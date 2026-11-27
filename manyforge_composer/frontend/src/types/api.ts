@@ -105,9 +105,12 @@ export interface CatalogEntry {
   parameters: CatalogParameter[];
   requiredCapabilities: CatalogCapabilityRequirement[];
   execution: {
-    blocking: boolean;
+    awaitsResult: boolean;
     cancellable: boolean;
     ownerApi: string;
+    /** The node `timing` values the kind accepts and its default; null accepts none. */
+    timing: { accepted: ProgramNodeTiming[]; default: ProgramNodeTiming } | null;
+    laterMotionsDepend: 'tool_or_scene' | 'end_position' | null;
   };
   runners: Record<string, string>;
   tags: string[];
@@ -125,7 +128,7 @@ export interface CatalogEntry {
 }
 
 export interface CatalogResponse {
-  apiVersion: 'manyforge.node_catalog.v3';
+  apiVersion: 'manyforge.node_catalog.v4';
   contentVersion: string;
   catalogId: string;
   entries: CatalogEntry[];
@@ -230,6 +233,14 @@ export type ProgramValueSource =
 
 export type ProgramOperatorStopPolicy = 'inherit' | 'hold' | 'continue';
 
+/** A node's execution timing; omitted means the kind's catalog default. */
+export type ProgramNodeTiming =
+  | 'stop_here'
+  | 'blocking'
+  | 'in_flow'
+  | 'decide_ahead'
+  | 'confirm_at_blend';
+
 /** Which motion groups stop while a run waits for the operator. */
 export type ProgramInterventionStopScope = 'all' | 'own_groups';
 
@@ -253,18 +264,12 @@ export interface ProgramTreeNode {
   metadata?: Record<string, JsonValue>;
   recovery_policy?: ProgramNodeRecoveryPolicy;
   operator_stop_policy?: ProgramOperatorStopPolicy;
+  timing?: ProgramNodeTiming;
   execution_groups?: 'inherit' | 'all' | string[];
 }
 
-export type ProgramExecutionPolicy =
-  | 'independent'
-  | 'common_start'
-  | 'common_start_and_finish'
-  | 'sync_offset_traj';
-
-export interface ProgramExecutionGroupDefinition {
-  execution_policy: ProgramExecutionPolicy;
-}
+/** A declared execution group; its definition carries no members. */
+export type ProgramExecutionGroupDefinition = Record<string, never>;
 
 /** Program types that accept an authored parameter default or key initial value. */
 export const PROGRAM_AUTHORED_VALUE_TYPES: ReadonlySet<string> = new Set([
@@ -321,11 +326,11 @@ export interface BlackboardKeyDeclaration {
 }
 
 export interface ProgramDocument {
-  api_version: 'manyforge.program.v4';
+  api_version: 'manyforge.program.v5';
   program_revision: string;
   program_profile: 'manyforge-cell-v1';
   catalog: {
-    api_version: 'manyforge.node_catalog.v3';
+    api_version: 'manyforge.node_catalog.v4';
     content_version: string;
   };
   compatibility?: Record<string, JsonValue>;
@@ -337,6 +342,10 @@ export interface ProgramDocument {
     keys: BlackboardKeyDeclaration[];
   };
   execution_groups?: Record<string, ProgramExecutionGroupDefinition>;
+  /** Motions prepared ahead per robot and branch, 0..5; omitted means 2. */
+  look_ahead_motions?: number;
+  /** Shortest background cycle in seconds, 0.001..1.0; omitted means 0.01. */
+  min_background_cycle_s?: number;
   tree: ProgramTreeNode;
 }
 
@@ -533,7 +542,9 @@ export type ScenarioUpgradeConversionKind =
   | 'collision_rules'
   | 'scenario_identity'
   | 'program_profile'
-  | 'lane_labels';
+  | 'lane_labels'
+  | 'execution_timing'
+  | 'simulator_component';
 
 export interface ScenarioUpgradeConversion {
   conversion: ScenarioUpgradeConversionKind;
@@ -818,9 +829,46 @@ export interface ProgramNodeWaitValue {
   observedAtUtcNs?: string;
 }
 
+/** Why a robot's look-ahead in one branch stops where it does. */
+export type ProgramLookAheadStopCode =
+  | 'blocking_node' | 'later_motion_depends' | 'parallel_boundary'
+  | 'reaction_scope' | 'window_full' | 'end_of_branch';
+
+/** Why a motion will stop exactly instead of blending (spec 400 §7.4.4). */
+export type ProgramBlendReasonCode =
+  | 'look_ahead_stopped' | 'tree_not_there_yet' | 'not_prepared_in_time'
+  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit';
+
+export interface ProgramBlendReason {
+  code: ProgramBlendReasonCode;
+  nodeInstanceId: string | null;
+}
+
+/** How far one robot's motions in one branch are prepared ahead, and why it stops there. */
+export interface ProgramLookAheadEntry {
+  robot: { componentId: string; commandTargetId: string };
+  /** The node instance of the branch root. */
+  branch: string;
+  stopsAt: string;
+  reason: {
+    code: ProgramLookAheadStopCode;
+    nodeKind: string | null;
+    otherTimings: ProgramNodeTiming[] | null;
+    dependsOn: 'tool_or_scene' | 'end_position' | 'value' | null;
+  };
+}
+
+/** A prepared motion's blend state; display only. */
+export interface ProgramMotionMark {
+  prepared: true;
+  blend: { status: 'ready' | 'will_stop_exactly'; reason: ProgramBlendReason } | null;
+  /** Kept until the node is entered again. */
+  lastBlendNotPossible: ProgramBlendReason | null;
+}
+
 export interface ProgramRunStatus {
-  /** v6 adds the running nodes' start times and wait values. */
-  schemaVersion: 'manyforge.program_run_status.v6';
+  /** v7 adds the look-ahead and the motion marks. */
+  schemaVersion: 'manyforge.program_run_status.v7';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;
@@ -850,6 +898,10 @@ export interface ProgramRunStatus {
   nodeRunningSinceUtcNs?: Record<string, string>;
   /** The waited value of running wait nodes the runner holds; absent from older owners. */
   nodeWaitValues?: Record<string, ProgramNodeWaitValue>;
+  /** Where each robot's look-ahead stops, per branch. */
+  lookAhead: ProgramLookAheadEntry[];
+  /** The prepared motions by node instance. */
+  motionMarks: Record<string, ProgramMotionMark>;
 }
 
 /** The immutable selectors accepted with one Program Reset intent. */
@@ -930,7 +982,7 @@ export interface ActivationPreparationRow extends CommandRow<'activation_prepara
 export interface ProgramCycleStatus {
   cycleGeneration: number;
   state: 'idle_after_reset' | 'starting' | 'running'
-    | 'resetting' | 'terminal_awaiting_reset' | 'recovery_required';
+    | 'resetting' | 'terminal_awaiting_reset';
   programRunId: number | null;
   cycleClaimGeneration: number | null;
   terminalOrSettlementReference: string | null;

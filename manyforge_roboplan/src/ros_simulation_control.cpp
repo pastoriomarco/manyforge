@@ -3,7 +3,10 @@
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <cmath>
+#include <future>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace manyforge::roboplan_backend {
@@ -118,6 +121,37 @@ template <class Service, class Accept>
   return SimulationCall{core::ActionOutcome::kSucceeded, std::nullopt};
 }
 
+/// One Program request (OD-427) as the runner's simulator control client
+/// made it (simulation_control.py): wait up to `timeout` for the service
+/// (`<Type> service not available`), send once, wait up to `timeout` for the
+/// response (`simulation_interfaces response timed out`; the late response
+/// is dropped), and a refused result is `<result>: <error_message>`. Nothing
+/// here withdraws a sent request: a cancel lets it settle.
+template <class Service, class Accept>
+[[nodiscard]] SimulationRequestResult
+program_request(const typename rclcpp::Client<Service>::SharedPtr &client,
+                const std::string_view type_name,
+                typename Service::Request::SharedPtr request,
+                const std::chrono::nanoseconds timeout, Accept accept) {
+  try {
+    if (!client || !client->wait_for_service(timeout))
+      return {false, std::string(type_name) + " service not available"};
+    auto sent = client->async_send_request(request);
+    if (sent.future.wait_for(timeout) != std::future_status::ready) {
+      client->remove_pending_request(sent.request_id);
+      return {false, "simulation_interfaces response timed out"};
+    }
+    const auto response = sent.future.get();
+    if (accept(*response))
+      return {true, {}};
+    return {false, std::to_string(response->result.result) + ": " +
+                       response->result.error_message};
+  } catch (const std::exception &error) {
+    // The runner's client reported a raised call by its text.
+    return {false, error.what()};
+  }
+}
+
 } // namespace
 
 SimulationServices simulation_services_from_row(const ModelLaneRow &row) {
@@ -125,7 +159,9 @@ SimulationServices simulation_services_from_row(const ModelLaneRow &row) {
                             service_name(row, "set_state_service"),
                             service_name(row, "reset_service"),
                             seconds(row, "response_timeout_s"),
-                            seconds(row, "state_poll_period_s")};
+                            seconds(row, "state_poll_period_s"),
+                            service_name(row, "step_service"),
+                            service_name(row, "set_entity_state_service")};
 }
 
 struct RosSimulationControl::State final {
@@ -140,6 +176,8 @@ struct RosSimulationControl::State final {
   rclcpp::Client<GetState>::SharedPtr get_state;
   rclcpp::Client<SetState>::SharedPtr set_state;
   rclcpp::Client<ResetSimulation>::SharedPtr reset;
+  rclcpp::Client<StepSimulation>::SharedPtr step;
+  rclcpp::Client<SetEntityState>::SharedPtr set_entity_state;
   rclcpp::TimerBase::SharedPtr timer;
   mutable std::mutex mutex;
   std::shared_ptr<Observation> observation = std::make_shared<Observation>();
@@ -231,6 +269,11 @@ std::shared_ptr<RosSimulationControl::State> RosSimulationControl::CreateState(
         state->node->create_client<SetState>(state->services.set_state);
     state->reset =
         state->node->create_client<ResetSimulation>(state->services.reset);
+    if (!state->services.step.empty())
+      state->step = state->node->create_client<StepSimulation>(state->services.step);
+    if (!state->services.set_entity_state.empty())
+      state->set_entity_state =
+          state->node->create_client<SetEntityState>(state->services.set_entity_state);
     std::weak_ptr<State> weak = state;
     state->timer = state->node->create_wall_timer(
         state->services.state_poll_period, [weak] {
@@ -337,6 +380,64 @@ SimulationCall RosSimulationControl::Reset(const std::stop_token stop) {
               [](const ResetSimulation::Response &response) {
                 return response.result.result == response.result.RESULT_OK;
               });
+}
+
+SimulationRequestResult RosSimulationControl::RequestReset() {
+  auto selected = Snapshot();
+  auto request = std::make_shared<ResetSimulation::Request>();
+  request->scope = ResetSimulation::Request::SCOPE_STATE;
+  return program_request<ResetSimulation>(
+      selected->reset, "ResetSimulation", request, selected->services.response_timeout,
+      [](const ResetSimulation::Response &response) {
+        return response.result.result == response.result.RESULT_OK;
+      });
+}
+
+SimulationRequestResult RosSimulationControl::RequestState(const SimulationState state) {
+  auto selected = Snapshot();
+  auto request = std::make_shared<SetState::Request>();
+  request->state.state = to_message(state);
+  auto result = program_request<SetState>(
+      selected->set_state, "SetSimulationState", request, selected->services.response_timeout,
+      [](const SetState::Response &response) {
+        return response.result.result == response.result.RESULT_OK ||
+               response.result.result == SetState::Response::ALREADY_IN_TARGET_STATE;
+      });
+  // As Set: the accepted state is the simulator's from now on.
+  if (result.success)
+    selected->Record(state);
+  return result;
+}
+
+SimulationRequestResult RosSimulationControl::RequestStep(const std::uint64_t steps) {
+  auto selected = Snapshot();
+  auto request = std::make_shared<StepSimulation::Request>();
+  request->steps = steps;
+  return program_request<StepSimulation>(
+      selected->step, "StepSimulation", request, selected->services.response_timeout,
+      [](const StepSimulation::Response &response) {
+        return response.result.result == response.result.RESULT_OK;
+      });
+}
+
+SimulationRequestResult RosSimulationControl::RequestEntityState(
+    const SimulationEntityState &state) {
+  auto selected = Snapshot();
+  auto request = std::make_shared<SetEntityState::Request>();
+  request->entity = state.entity;
+  request->state.header.frame_id = state.frame_id;
+  request->state.pose.position.x = state.position[0];
+  request->state.pose.position.y = state.position[1];
+  request->state.pose.position.z = state.position[2];
+  request->state.pose.orientation.x = state.orientation_xyzw[0];
+  request->state.pose.orientation.y = state.orientation_xyzw[1];
+  request->state.pose.orientation.z = state.orientation_xyzw[2];
+  request->state.pose.orientation.w = state.orientation_xyzw[3];
+  return program_request<SetEntityState>(
+      selected->set_entity_state, "SetEntityState", request,
+      selected->services.response_timeout, [](const SetEntityState::Response &response) {
+        return response.result.result == response.result.RESULT_OK;
+      });
 }
 
 } // namespace manyforge::roboplan_backend

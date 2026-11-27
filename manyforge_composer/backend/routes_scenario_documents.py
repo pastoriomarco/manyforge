@@ -906,7 +906,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             diagnostics: list[dict[str, str]] = []
             if authoring is not None:
                 try:
-                    require_program_format(authoring, supported_api_version="manyforge.program.v4")
+                    require_program_format(authoring, supported_api_version="manyforge.program.v5")
                     adopt_active_catalog(authoring, authoring_catalog)
                     validate_invariants(authoring, authoring_catalog)
                     program, diagnostics = derive_candidate(

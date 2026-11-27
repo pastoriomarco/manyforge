@@ -137,11 +137,11 @@ function workspace(
   programRevision = `sha256:${String(draftRevision).padStart(64, '0')}`,
 ): ProgramWorkspaceResponse {
   const program = {
-    api_version: 'manyforge.program.v4' as const,
+    api_version: 'manyforge.program.v5' as const,
     program_revision: programRevision,
     program_profile: 'manyforge-cell-v1' as const,
     catalog: {
-      api_version: 'manyforge.node_catalog.v3' as const,
+      api_version: 'manyforge.node_catalog.v4' as const,
       content_version: 'fixture',
     },
     tree: {

@@ -1,4 +1,4 @@
-"""Strict v3 node-catalog model and validator.
+"""Strict v4 node-catalog model and validator.
 
 The catalog is portable authored meaning.  It contains stable runner
 implementation identities, not Python imports or runtime availability.
@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Final, Mapping
 
 from manyforge_behavior.canonical_artifact import (
     StrictArtifactError,
@@ -31,11 +31,13 @@ from manyforge_behavior.catalog_schema import (
 )
 
 
-EXPECTED_API_VERSION = "manyforge.node_catalog.v3"
-EXPECTED_CONTENT_VERSION = "4.0.0"
+EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
+EXPECTED_CONTENT_VERSION = "5.0.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
+# The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
+RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:0fee3f75d18fda83a8aa4899158ba04757ef4fd8212d6e9ffcb7fcaf041d5991"
+    "sha256:2ac629b0759a7becc2cc268f82e2f28285eee1adf46801e7bb9c11cc01b30e26"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -268,7 +270,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class CatalogValidationError(ValueError):
-    """The descriptor is not the closed v3 catalog contract."""
+    """The descriptor is not the closed v4 catalog contract."""
 
 
 @dataclass(frozen=True)
@@ -299,11 +301,33 @@ class CatalogBlackboardBinding:
     missing_key: str | None = None
 
 
+# The values a node's `timing` may take (spec 420 §9.2; spec 440 §4.6):
+# `blocking` and `in_flow` for effects, the other three for decisions, reads
+# and waits.
+TIMING_VALUES: Final = (
+    "stop_here",
+    "blocking",
+    "in_flow",
+    "decide_ahead",
+    "confirm_at_blend",
+)
+# Why later motions depend on a node kind (`later_motions_depend`, model
+# §2.4): scene changes and Set TCP, and the motions whose end is their result.
+LATER_MOTIONS_DEPEND_VALUES: Final = ("tool_or_scene", "end_position")
+
+
 @dataclass(frozen=True)
 class CatalogExecution:
-    blocking: bool
+    # Whether the leaf may remain running, waiting for its result (v3
+    # `blocking`; renamed so it does not clash with the timing value).
+    awaits_result: bool
     cancellable: bool
     owner_api: str
+    # The `timing` values the kind accepts, in catalog order, and its
+    # default; empty and None for a kind that accepts none.
+    timing_accepted: tuple[str, ...] = ()
+    timing_default: str | None = None
+    later_motions_depend: str | None = None
 
 
 @dataclass(frozen=True)
@@ -702,7 +726,7 @@ class NodeCatalog:
             or self._catalog_digest != EXPECTED_BUILTIN_CATALOG_DIGEST
         ):
             raise CatalogValidationError(
-                f"catalog does not match the frozen built-in v3/{EXPECTED_CONTENT_VERSION} packet"
+                f"catalog does not match the frozen built-in v4/{EXPECTED_CONTENT_VERSION} packet"
             )
 
         self._entries = MappingProxyType(entries)
@@ -803,6 +827,10 @@ class NodeCatalog:
             label=f"{label}.required_capabilities",
         )
         execution = self._parse_execution(raw["execution"], f"{label}.execution")
+        if kind != "leaf" and execution.timing_accepted:
+            raise CatalogValidationError(
+                f"{label}.execution.timing: composites and decorators accept no timing"
+            )
         runners = self._parse_runners(raw["runners"], f"{label}.runners")
 
         stability = raw.get("stability", "stable")
@@ -1216,8 +1244,14 @@ class NodeCatalog:
         execution = _mapping(raw_execution, label)
         _closed(
             execution,
-            required={"blocking", "cancellable", "owner_api"},
-            allowed={"blocking", "cancellable", "owner_api"},
+            required={"awaits_result", "cancellable", "owner_api"},
+            allowed={
+                "awaits_result",
+                "cancellable",
+                "owner_api",
+                "timing",
+                "later_motions_depend",
+            },
             label=label,
         )
         owner_api = _identifier(execution["owner_api"], f"{label}.owner_api")
@@ -1225,10 +1259,47 @@ class NodeCatalog:
             raise CatalogValidationError(
                 f"{label}.owner_api is not an approved semantic client API"
             )
+        accepted: tuple[str, ...] = ()
+        default: str | None = None
+        if "timing" in execution:
+            timing = _mapping(execution["timing"], f"{label}.timing")
+            _closed(
+                timing,
+                required={"accepted", "default"},
+                allowed={"accepted", "default"},
+                label=f"{label}.timing",
+            )
+            values = _list(timing["accepted"], f"{label}.timing.accepted")
+            if (
+                not values
+                or any(type(value) is not str or value not in TIMING_VALUES for value in values)
+                or len(set(values)) != len(values)
+            ):
+                raise CatalogValidationError(
+                    f"{label}.timing.accepted must be a non-empty, duplicate-free "
+                    f"list of {', '.join(TIMING_VALUES)}"
+                )
+            accepted = tuple(values)
+            default = timing["default"]
+            if type(default) is not str or default not in accepted:
+                raise CatalogValidationError(
+                    f"{label}.timing.default must be one of the accepted values"
+                )
+        depend = execution.get("later_motions_depend")
+        if depend is not None and (
+            type(depend) is not str or depend not in LATER_MOTIONS_DEPEND_VALUES
+        ):
+            raise CatalogValidationError(
+                f"{label}.later_motions_depend must be "
+                f"{' or '.join(LATER_MOTIONS_DEPEND_VALUES)}"
+            )
         return CatalogExecution(
-            blocking=_boolean(execution["blocking"], f"{label}.blocking"),
+            awaits_result=_boolean(execution["awaits_result"], f"{label}.awaits_result"),
             cancellable=_boolean(execution["cancellable"], f"{label}.cancellable"),
             owner_api=owner_api,
+            timing_accepted=accepted,
+            timing_default=default,
+            later_motions_depend=depend,
         )
 
     @staticmethod
@@ -1236,21 +1307,21 @@ class NodeCatalog:
         runners = _mapping(raw_runners, label)
         _closed(
             runners,
-            required={"py_trees"},
-            allowed={"py_trees"},
+            required={RUNNER_ENGINE_ID},
+            allowed={RUNNER_ENGINE_ID},
             label=label,
         )
-        metadata = _mapping(runners["py_trees"], f"{label}.py_trees")
+        metadata = _mapping(runners[RUNNER_ENGINE_ID], f"{label}.{RUNNER_ENGINE_ID}")
         _closed(
             metadata,
             required={"implementation_id"},
             allowed={"implementation_id"},
-            label=f"{label}.py_trees",
+            label=f"{label}.{RUNNER_ENGINE_ID}",
         )
         return {
-            "py_trees": _identifier(
+            RUNNER_ENGINE_ID: _identifier(
                 metadata["implementation_id"],
-                f"{label}.py_trees.implementation_id",
+                f"{label}.{RUNNER_ENGINE_ID}.implementation_id",
             )
         }
 

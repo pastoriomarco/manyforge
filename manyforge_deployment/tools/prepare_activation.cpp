@@ -739,6 +739,21 @@ int main(int argc, char **argv) {
           })},
       });
       std::cout << deployment::canonical_json(refusal) << '\n';
+    } else if (error.node_timing_unsupported()) {
+      const auto &timing = *error.node_timing_unsupported();
+      deployment::CanonicalValue::Array accepted;
+      for (const auto &value : timing.accepted)
+        accepted.emplace_back(value);
+      const deployment::CanonicalValue refusal(deployment::CanonicalValue::Object{
+          {"code", deployment::CanonicalValue(error.code())},
+          {"details", deployment::CanonicalValue(deployment::CanonicalValue::Object{
+              {"node_id", deployment::CanonicalValue(timing.node_id)},
+              {"instance_id", deployment::CanonicalValue(timing.instance_id)},
+              {"timing", deployment::CanonicalValue(timing.timing)},
+              {"accepted", deployment::CanonicalValue(std::move(accepted))},
+          })},
+      });
+      std::cout << deployment::canonical_json(refusal) << '\n';
     }
     std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';
     return 2;

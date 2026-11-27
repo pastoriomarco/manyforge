@@ -29,6 +29,10 @@ _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 
 
 class ManagerPort(Protocol):
+    def run_start_read(
+        self, kind: str, members: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
     def scene_runtime_owner(self) -> dict[str, Any]: ...
 
     def scene_projection_revision(self) -> dict[str, Any]: ...
@@ -202,6 +206,22 @@ class ManagerCommandClient:
         return HeadlessApiError(
             error.code, error.message, details=error.details, producer=error.producer
         )
+
+    def run_start_read(
+        self, kind: str, members: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One run-start read of the Manager's own state (S1.10, O21:
+        ``applied_selection``, ``applied_status``, ``committed_activation``,
+        ``manager_status``, ``manager_graph``, ...), the value run start and
+        the engine read too; a refusal raises its typed Manager error."""
+
+        response = self._call(kind, members)
+        if response["ok"] is False:
+            _raise_refusal(response, "Manager run-start read")
+        value = response.get("value")
+        if response.get("read") != kind or not isinstance(value, dict):
+            raise _invalid("Manager run-start read reply is invalid")
+        return value
 
     def scene_runtime_owner(self) -> dict[str, Any]:
         """Read the existing Scene owner identity when a viewer source starts."""

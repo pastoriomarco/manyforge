@@ -361,8 +361,7 @@ std::string OperationFailureHistoryMessage(const CanonicalValue &state) {
       continue;
     if (!result.empty())
       result += "; ";
-    // Keep each participant's attribution beside its own error. In particular,
-    // a coordinated peer's cancellation must not be called the collision cause.
+    // Keep each participant's attribution beside its own error.
     const auto *scope = participant.find_object_member("execution_scope");
     if (scope != nullptr) {
       const auto *node = StringMember(*scope, "node_instance_id");

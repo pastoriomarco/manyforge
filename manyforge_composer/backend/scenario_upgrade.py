@@ -13,7 +13,18 @@ converter scripts' own conversions, in their order:
    ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the lane labels
    (Program ``compatibility.lanes``, Deployment ``compatibility.lane``) are
    removed. This one reads the
-   Deployment in the current format, so it runs second.
+   Deployment in the current format, so it runs second;
+3. ``execution_timing`` (:mod:`.scenario_convert_od411`): Program v4 to v5
+   (OD-411) with every new setting left at its default, so the Program
+   behaves as before, and a motion group's ``execution_policy: independent``
+   dropped (OD-426). Another policy is refused with
+   ``program_execution_policy_unsupported``. It reads the Program as the two
+   conversions before leave it;
+4. ``simulator_component`` (:mod:`.scenario_convert_od427`): a Scenario
+   whose Program uses the ``simulation.*`` nodes and whose Deployment has no
+   simulator component gains the Isaac Sim component (OD-427), through which
+   those nodes reach the simulator. It reads the Scenario as the conversions
+   before leave it, so it runs last.
 
 The check converts in memory and writes nothing. An upgrade copies the
 project folder next to it, converts the copy, then swaps the two folders in
@@ -24,7 +35,8 @@ takes the Scenario's name, and the original, now at the copy's hidden name, is
 then renamed to the backup ``<name>.scenario.before-<version>-<UTC time>``.
 A crash between the two steps leaves the converted Scenario in place and the
 original at the hidden name. Until the swap the original is untouched; a conversion that fails removes the copy and is refused with
-``scenario_upgrade_conversion_failed``, naming what could not be converted.
+``scenario_upgrade_conversion_failed``, naming what could not be converted
+(a synchronized motion-group policy: ``program_execution_policy_unsupported``).
 Each upgrade keeps exactly one backup. A Scenario already in the current
 format is left alone and gets none, so repeating a request (the same
 ``request_key`` after a lost reply) changes nothing.
@@ -49,6 +61,8 @@ from manyforge_behavior.canonical_artifact import StrictArtifactError
 from . import scenario_artifacts as sa
 from . import scenario_convert_od46 as od46
 from . import scenario_convert_od369 as od369
+from . import scenario_convert_od411 as od411
+from . import scenario_convert_od427 as od427
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +74,8 @@ _OD46_ERRORS = (od46.ConversionError, OSError, ValueError, yaml.YAMLError)
 _OD369_ERRORS = (
     OSError, StrictArtifactError, sa.ScenarioArtifactError, KeyError, ValueError,
 )
+_OD411_ERRORS = (OSError, StrictArtifactError, KeyError, ValueError)
+_OD427_ERRORS = (OSError, StrictArtifactError, sa.ScenarioArtifactError, KeyError, ValueError)
 
 
 def _conversion_failed(conversion: str, error: Exception) -> NoReturn:
@@ -114,6 +130,26 @@ def _convert(folder: Path, project: Path) -> tuple[list[dict[str, Any]], dict[st
                              ("lane_labels", lanes)):
         if rows:
             conversions.append({"conversion": conversion, "changes": rows})
+    files.update(outputs)
+    changed.update(outputs)
+    try:
+        changes, outputs = od411.convert_scenario_files(project, files)
+    except sa.ScenarioArtifactError as error:
+        if error.code == od411.POLICY_UNSUPPORTED:
+            raise
+        _conversion_failed("execution_timing", error)
+    except _OD411_ERRORS as error:
+        _conversion_failed("execution_timing", error)
+    if changes:
+        conversions.append({"conversion": "execution_timing", "changes": changes})
+    files.update(outputs)
+    changed.update(outputs)
+    try:
+        changes, outputs = od427.convert_scenario_files(project, files)
+    except _OD427_ERRORS as error:
+        _conversion_failed("simulator_component", error)
+    if changes:
+        conversions.append({"conversion": "simulator_component", "changes": changes})
     changed.update(outputs)
     return conversions, changed
 

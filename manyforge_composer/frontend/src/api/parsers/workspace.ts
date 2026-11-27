@@ -695,7 +695,8 @@ export function parseScenarioDocumentExportResponse(
 }
 
 const SCENARIO_UPGRADE_CONVERSIONS: readonly ScenarioUpgradeConversionKind[] = [
-  'collision_rules', 'scenario_identity', 'program_profile', 'lane_labels',
+  'collision_rules', 'scenario_identity', 'program_profile', 'lane_labels', 'execution_timing',
+  'simulator_component',
 ];
 
 export function parseScenarioUpgradeResponse(value: unknown): ScenarioUpgradeResponse {

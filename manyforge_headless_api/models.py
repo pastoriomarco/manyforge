@@ -3031,11 +3031,11 @@ class OperationIntentRequest(StartIdentityRequest):
     expected_graph_revision: str
     expected_retained_bundle_id: str
     expected_scene_revision: SceneRevisionRequest | None
+    # Exactly one participant.
     participants: Annotated[
         list[OperationParticipantRequest],
-        Field(min_length=1, max_length=MAX_OPERATION_PARTICIPANTS),
+        Field(min_length=1, max_length=1),
     ]
-    coordination_policy: Literal["independent", "coordinated_all"]
     manual_handover: ManualProgramHandoverContext | None = None
 
     @model_serializer(mode="wrap")
@@ -3061,19 +3061,14 @@ class OperationIntentRequest(StartIdentityRequest):
 
     @model_validator(mode="after")
     def validate_operation_scope(self) -> "OperationIntentRequest":
-        if (len(self.participants) == 1) != (self.coordination_policy == "independent"):
-            raise ValueError("participant count must match the coordination policy")
         if self.manual_handover is not None and (
-            self.coordination_policy != "independent"
-            or self.program_run_id is not None
+            self.program_run_id is not None
             or any(
                 getattr(row, "execution_scope", None) is not None
                 for row in self.participants
             )
         ):
-            raise ValueError(
-                "manual handover requires independent non-node work without a Run"
-            )
+            raise ValueError("manual handover requires non-node work without a Run")
         for participant in self.participants:
             span = participant.action_span
             if (

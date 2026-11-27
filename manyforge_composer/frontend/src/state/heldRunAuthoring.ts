@@ -39,8 +39,6 @@ export interface DocumentMotionCycle {
   runtimeControls: {
     executionSelections: { motionHeld: boolean; groups: ReadonlyArray<{ state: string }> };
   } | null;
-  /** The Runner's commands; `program_reset` allowed is the Reset it offers. */
-  allowedCommands?: ReadonlyArray<{ commandKind: string; allowed: boolean }>;
 }
 
 /**
@@ -73,10 +71,6 @@ export const DOCUMENT_MOTION_REASON = 'Not available while robots are moving. St
 export const STOP_IN_PROGRESS_REASON = 'A Stop is in progress.';
 /** Why New waits for a held run the held-run rule does not admit. */
 export const HELD_RUN_NEW_REASON = 'Not available until all Program motion is confirmed stopped.';
-/** Why New waits in `recovery_required` while the Runner offers a Reset. */
-export const RECOVERY_RESET_NEW_REASON = 'Reset the Program first.';
-/** Why New waits in `recovery_required` while no Reset is offered. */
-export const RECOVERY_NEW_REASON = 'Not available until the Program cycle is recovered.';
 /** Why New and Load wait while a component action runs (OD-194). */
 export const COMPONENT_ACTION_REASON = 'Not available while a component action is running.';
 
@@ -102,9 +96,7 @@ export function heldRunEditReason(cycleState: string): string {
  * starting cycle or a Reset (which may move the robot) as motion. A running
  * cycle waits unless the published held-run rule (`heldRunDraftEditAllowed`,
  * the server's own) admits it: as motion while its motion isn't held, until
- * all its motion is confirmed stopped otherwise. A recovery-required cycle,
- * which the server always refuses, waits for its Reset (the Runner's
- * `program_reset`, as the Reset button) or its recovery. Then a running
+ * all its motion is confirmed stopped otherwise. Then a running
  * component action (`componentActionRunning`, OD-194). A finished run or
  * Idle are the server's to decide.
  */
@@ -120,11 +112,6 @@ export function newMotionReason(
   if (cycle?.state === 'running' && !heldRunDraftEditAllowed) {
     return cycle.runtimeControls?.executionSelections.motionHeld === true
       ? HELD_RUN_NEW_REASON : DOCUMENT_MOTION_REASON;
-  }
-  if (cycle?.state === 'recovery_required') {
-    return cycle.allowedCommands?.some(
-      (command) => command.commandKind === 'program_reset' && command.allowed,
-    ) ? RECOVERY_RESET_NEW_REASON : RECOVERY_NEW_REASON;
   }
   if (componentActionActive) return COMPONENT_ACTION_REASON;
   return null;

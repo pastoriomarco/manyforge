@@ -90,7 +90,7 @@ make_binding(bool distinct_compiled_joint_names = false) {
               core::ControlRouteId("route.native"),
               core::ScalingDomainId("scale.native"),
               core::EndpointRoleId("runtime_scale_command"),
-              core::EndpointRoleId("runtime_scale_state"), std::nullopt,
+              core::EndpointRoleId("runtime_scale_state"),
               core::RuntimeScaleAcknowledgementKind::kAppliedState, 4.0,
               100'000'000}},
       std::nullopt,

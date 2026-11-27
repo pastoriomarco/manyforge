@@ -19,11 +19,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_immediate
     if (const auto valid = validate_operation_intent(intent); !valid.ok()) {
       return Result<OperationAcceptedDTO>::Err(valid.error());
     }
-    if (intent.participants.size() != 1U ||
-        intent.coordination_policy != OperationCoordinationPolicy::kIndependent) {
-      return reject<OperationAcceptedDTO>("an immediate step names exactly one component",
-                                          "operation_coordination_shape_invalid");
-    }
     resolved.emplace(resolve_registration(intent, 0U));
     if (!resolved->ok()) return Result<OperationAcceptedDTO>::Err(resolved->error());
     const auto& registration = resolved->value();

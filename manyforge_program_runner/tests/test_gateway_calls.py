@@ -23,7 +23,7 @@ from manyforge_program_runner.cell_admission import CellAdmission, CellAdmission
 
 from .fake_gateway import RecordingGateway
 
-_RESPONSE = "manyforge.execution_command_response.v6"
+_RESPONSE = "manyforge.execution_command_response.v7"
 _INTERNAL = {"transport": "internal", "assurance": "unverified", "principal_id": None}
 
 
@@ -166,7 +166,7 @@ def test_release_halt_crosses_the_core_with_internal_attribution(run_root: Path)
     finally:
         host.close()
     assert host.received == [("execution-command.sock", {
-        "api_version": "manyforge.execution_command.v4",
+        "api_version": "manyforge.execution_command.v5",
         "attribution": _INTERNAL,
         "command": "release_halt",
         "expected_hold_revision": 7,
@@ -196,7 +196,7 @@ def test_core_refusals_and_selection_rejections_keep_their_codes(run_root: Path)
         host.close()
     # cell_stop goes to the control socket with the internal attribution.
     assert host.received[1] == ("execution-control.sock", {
-        "api_version": "manyforge.execution_command.v4",
+        "api_version": "manyforge.execution_command.v5",
         "attribution": _INTERNAL,
         "command": "cell_stop",
         "request": {"request_context": {"request_key": "c" * 32, "source_label": "program"}},
@@ -211,19 +211,13 @@ def test_a_missing_host_is_the_typed_transport_failure(run_root: Path) -> None:
     assert lost.value.code == "execution_owner_unavailable"
 
 
-def test_the_runners_scene_commit_and_lookup_carry_the_http_attribution(run_root: Path) -> None:
+def test_the_runners_scene_commit_carries_the_http_attribution(run_root: Path) -> None:
     """The Manager records the runner's scene commits as when they went
     through Headless's scene route: http, unverified, no principal."""
 
-    from manyforge_behavior.production_ports import HeadlessSceneProgramPort
-
     manager = _Host(
         run_root,
-        lambda request: (
-            {"ok": True, "result": None}
-            if request["command"] == "scene_transaction_status"
-            else {"ok": False, "error": {"code": "invalid_request", "message": "no"}}
-        ),
+        lambda request: {"ok": False, "error": {"code": "invalid_request", "message": "no"}},
         leaves=("manager-command.sock",),
         response_version="manyforge.manager_command_response.v3",
     )
@@ -237,14 +231,12 @@ def test_the_runners_scene_commit_and_lookup_carry_the_http_attribution(run_root
     try:
         gateway = core.Gateway(None, str(run_root), attribution="internal")
         gateway.scene_commit(transaction)
-        assert HeadlessSceneProgramPort(gateway)._receipt(transaction) is None
     finally:
         manager.close()
     http = {"assurance": "unverified", "principal_id": None, "transport": "http"}
     assert [(leaf, request["command"], request["transaction"]["attribution"])
             for leaf, request in manager.received] == [
         ("manager-command.sock", "scene_commit", http),
-        ("manager-command.sock", "scene_transaction_status", http),
     ]
 
 

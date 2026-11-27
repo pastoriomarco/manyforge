@@ -37,7 +37,7 @@ namespace ci = manyforge::content_identity;
 using ci::CanonicalValue;
 
 constexpr const char *kHostOk =
-    R"({"api_version":"manyforge.execution_command_response.v6","command":"identity","ok":true})";
+    R"({"api_version":"manyforge.execution_command_response.v7","command":"identity","ok":true})";
 
 /// A private run root: a fresh 0700 directory removed at the end.
 class RunRoot {
@@ -146,7 +146,7 @@ TEST(GatewayOwnerLink, CanonicalRoundTrip) {
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   const auto reply = gateway.Host("identity", {});
   EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.execution_command.v4","command":"identity"})");
+            R"({"api_version":"manyforge.execution_command.v5","command":"identity"})");
   EXPECT_EQ(ci::canonical_json(reply), kHostOk);
 }
 
@@ -154,7 +154,7 @@ TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
   RunRoot root;
   FakeOwner owner(root.path(), "execution-command.sock");
   const std::string refusal =
-      R"({"api_version":"manyforge.execution_command_response.v6","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})";
+      R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})";
   owner.Serve(refusal);
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})), refusal);
@@ -163,7 +163,7 @@ TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
 TEST(GatewayOwnerLink, NonCanonicalReplyIsRefused) {
   RunRoot root;
   FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(R"({"ok":true, "api_version":"manyforge.execution_command_response.v6"})");
+  owner.Serve(R"({"ok":true, "api_version":"manyforge.execution_command_response.v7"})");
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
             "execution_command_response_invalid");
@@ -182,14 +182,14 @@ TEST(GatewayOwnerLink, WrongVersionAndNonBooleanOkAreRefused) {
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v6","command":"cell_admission_get","ok":true})");
+    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"cell_admission_get","ok":true})");
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("cell_admission_get", {}); }),
               "execution_command_response_invalid");
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v6","ok":1})");
+    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":1})");
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
               "execution_command_response_invalid");
   }
@@ -247,11 +247,13 @@ TEST(GatewayOwnerLink, ManagerReplyUpToTheSceneSnapshotBound) {
     owner.Serve(reply);
     EXPECT_EQ(ci::canonical_json(gateway.Manager(command, {})), reply) << command;
   }
+  // S1.10: a reply over one packet's bound is read whole too (the run-start
+  // reads' continuation packets, up to kMaximumManagerMessageBytes).
   std::filesystem::remove(root.path() / "manager-command.sock");
   FakeOwner owner(root.path(), "manager-command.sock");
-  owner.Serve(ManagerReplyOfSize(gw::kMaximumManagerResponseBytes + 1U));
-  EXPECT_EQ(CodeOf([&] { (void)gateway.Manager("scene_owner_read", {}); }),
-            "manager_command_response_invalid");
+  const auto larger = ManagerReplyOfSize(gw::kMaximumManagerResponseBytes + 1U);
+  owner.Serve(larger);
+  EXPECT_EQ(ci::canonical_json(gateway.Manager("scene_owner_read", {})), larger);
 }
 
 TEST(GatewayOwnerLink, ConnectLimitEndsAWaitForAFullBacklog) {
@@ -371,7 +373,7 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   {
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v6","command":"targets","ok":true})");
+    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"targets","ok":true})");
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("identity", {}); }),
               "execution_command_response_invalid");
   }
@@ -379,14 +381,14 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   {
     // A refusal need not name it.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v6","ok":false})");
+    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":false})");
     EXPECT_FALSE(Member(gateway.Host("identity", {}), "ok")->as_bool());
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
     // A command the Python never checked.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v6","ok":true})");
+    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":true})");
     EXPECT_TRUE(Member(gateway.Host("set_rule_active", {}), "ok")->as_bool());
   }
 }
@@ -403,7 +405,7 @@ TEST(GatewayManager, SceneOwnerReadIsTheBareCommand) {
   EXPECT_NE(gw::FindManagerCommand("scene_owner_read"), nullptr);
   EXPECT_EQ(ci::canonical_json(gateway.Manager("scene_owner_read", {})), reply);
   EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.manager_command.v4","command":"scene_owner_read"})");
+            R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})");
 }
 
 std::string AttributionSent(gw::AttributionTransport transport,
@@ -412,7 +414,7 @@ std::string AttributionSent(gw::AttributionTransport transport,
                             const std::string &leaf = "execution-command.sock") {
   RunRoot root;
   FakeOwner owner(root.path(), leaf);
-  owner.Serve(std::string(R"({"api_version":"manyforge.execution_command_response.v6","command":")") +
+  owner.Serve(std::string(R"({"api_version":"manyforge.execution_command_response.v7","command":")") +
               command + R"(","ok":true})");
   const auto gateway = MakeGateway(root, transport);
   (void)gateway.Host(command, {}, std::move(principal));
@@ -512,7 +514,7 @@ TEST(GatewaySceneCommit, WireBody) {
             reply);
   EXPECT_EQ(
       owner.Request(),
-      R"({"api_version":"manyforge.manager_command.v4","command":"scene_commit","transaction":{)"
+      R"({"api_version":"manyforge.manager_command.v5","command":"scene_commit","transaction":{)"
       R"("attribution":{"assurance":"externally_authenticated","principal_id":"operator.7","transport":"http"},)"
       R"("expected_admission_generation":null,)"
       R"("operation":{"carrier_component_id":"c","kind":"add_object"},)"

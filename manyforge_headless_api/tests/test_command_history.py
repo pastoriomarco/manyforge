@@ -217,18 +217,25 @@ def _start_body() -> dict[str, Any]:
     }
 
 
-class _NonExecutableCore(_Core):
-    def applied_program_selection(self) -> dict[str, Any]:
-        raise HeadlessApiError(
+class _NonExecutableRelay(FakeProgramRunner):
+    """The Manager, the run owner (OD-416), checks the applied selection
+    before it relays the run start: its refusal comes back with its code."""
+
+    def start_run(self, body: dict[str, Any]) -> dict[str, Any]:
+        from manyforge_headless_api.program_runner_client import ProgramRunnerClientError
+
+        self.calls.append(("start", dict(body)))
+        raise ProgramRunnerClientError(
             "program_applied_non_executable",
             "Applied Program is not executable in the active Deployment",
             details={"target_role": "gripper"},
+            producer="manager",
         )
 
 
 def test_a_refused_execute_is_one_row_with_its_caller_and_typed_details() -> None:
-    core = _NonExecutableCore()
-    service = _service(core, FakeManager(), FakeExecution(), program_runner=FakeProgramRunner())
+    core = _Core()
+    service = _service(core, FakeManager(), FakeExecution(), program_runner=_NonExecutableRelay())
     with TestClient(create_app(service=service)) as client:
         refused = client.post(
             "/api/program/runs", json=_start_body(), headers={"X-Request-ID": "composer.7"}

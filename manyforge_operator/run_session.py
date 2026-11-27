@@ -272,6 +272,15 @@ _RECORDS_LOST_TABLES = {
 _INCOMPLETE_REASON = " (some records of that start could not be written)"
 
 
+# Program-cycle journal schema 13 (the C++ Program engine): the v12 columns
+# without R2's acquire checkpoint, Reset claim records and reconciliation
+# latch.
+_PROGRAM_CYCLE_V13_QUERIES = [
+    "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL LIMIT 1",
+    "SELECT 1 FROM program_cycle_inflight_commands LIMIT 1",
+]
+
+
 def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[str]]:
     """Bounded scalar diagnostics only; never decode opaque owner formats.
 
@@ -325,10 +334,16 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
                         raise ValueError("unformatted Program journal schema")
                     if database.execute("SELECT singleton FROM program_cycle").fetchall() != [(1,)]:
                         raise ValueError("Program owner row absent or invalid")
+                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 13").fetchone() is not None:
+                        # Schema 13 (the C++ Program engine): R2 dropped the
+                        # acquire checkpoint and the reconciliation latch, so
+                        # a cycle is unresolved only by its state, its run,
+                        # its claim or an in-flight command.
+                        queries = _PROGRAM_CYCLE_V13_QUERIES
                     # A retained reconciliation bit on an idle cycle with no
                     # run/effect is unknown evidence, not a positive
-                    # unfinished operation.
-                    if database.execute("SELECT 1 FROM program_cycle WHERE state='idle_after_reset' AND program_run_id IS NULL AND claim_json IS NULL AND acquisition_pending_json IS NULL AND reconciliation_required != 0 AND NOT EXISTS(SELECT 1 FROM program_cycle_inflight_commands) LIMIT 1").fetchone():
+                    # unfinished operation (schema 12 and older only).
+                    elif database.execute("SELECT 1 FROM program_cycle WHERE state='idle_after_reset' AND program_run_id IS NULL AND claim_json IS NULL AND acquisition_pending_json IS NULL AND reconciliation_required != 0 AND NOT EXISTS(SELECT 1 FROM program_cycle_inflight_commands) LIMIT 1").fetchone():
                         unknown.append(family)
                 for query in queries:
                     if database.execute(query).fetchone() is not None:

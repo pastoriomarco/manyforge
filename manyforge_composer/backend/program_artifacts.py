@@ -166,7 +166,7 @@ def load_program_artifact(
             # an `edited_outside_manyforge` warning, not a refusal, and a
             # compatible older catalog selector loads as the active one.
             raw = load_strict_json_yaml(f"/proc/self/fd/{descriptor}")
-            require_program_format(raw, supported_api_version="manyforge.program.v4")
+            require_program_format(raw, supported_api_version="manyforge.program.v5")
             loaded = Program.from_dict(raw, catalog, path=resolved, authoring_load=True)
         except ProgramFormatUnsupported as error:
             raise ProgramArtifactError(

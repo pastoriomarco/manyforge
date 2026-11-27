@@ -661,7 +661,7 @@ def _definition_for(
         raise ExecutableNodeResolverError(
             "node implementation belongs to another qualified package"
         )
-    if row.engine_id != "py_trees":
+    if row.engine_id != "program_engine":
         raise ExecutableNodeResolverError(
             f"engine {row.engine_id!r} has no build-qualified resolver"
         )

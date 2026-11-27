@@ -244,6 +244,18 @@ TEST(ManagedRuntimeCompositionRefusal, LeavingComponentWithAFailedDisableDoesNot
   EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(faulted));
 }
 
+// OD-427: a playing simulator (`enabled`, `sim_reset`) leaves without a
+// Disable; an Apply never pauses the simulation.
+TEST(ManagedRuntimeCompositionRefusal, LeavingSimulatorNeverRefusesTheApply) {
+  core::ComponentState state;
+  state.component_id = "isaac_sim";
+  state.lifecycle = core::ComponentLifecycle::kEnabled;
+  state.activity = core::ComponentActivity::kIdle;
+  EXPECT_TRUE(host_detail::LeavingComponentRefusesApply(state));
+  state.capabilities = {core::Capability::kSimReset};
+  EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(state));
+}
+
 // OD-370 (B): an Apply that keeps an owner whose Kernel is not Idle is
 // refused before any effect, typed, and known to have changed nothing.
 TEST(ManagedRuntimeCompositionRefusal, KeptOwnerNotIdleRefusesTheApplyWithoutEffect) {
@@ -1321,14 +1333,14 @@ TEST(RetainedExecutionHostUnitAdapter,
       fixture.execution_run_root.path() / "execution-control.sock";
   const auto identity = ExecutionPacket(
       ordinary,
-      R"({"api_version":"manyforge.execution_command.v4","command":"identity"})");
+      R"({"api_version":"manyforge.execution_command.v5","command":"identity"})");
   const auto *error = identity.find_object_member("error");
   ASSERT_NE(error, nullptr);
   EXPECT_EQ(TextMember(*error, "code"), "execution_owner_not_ready");
   const std::string attribution =
       R"("attribution":{"transport":"internal","assurance":"unverified","principal_id":null})";
   const auto packet = [&](std::string_view command, std::string_view request) {
-    return "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+    return "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
            "\"" +
            std::string(command) + "\"," + attribution +
            ",\"request\":" + std::string(request) + "}";
@@ -1367,7 +1379,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     ASSERT_NE(event_id, nullptr) << encoded;
     ASSERT_TRUE(event_id->is_number()) << encoded;
     const auto read = ExecutionPacket(
-        priority, "{\"api_version\":\"manyforge.execution_command.v4\","
+        priority, "{\"api_version\":\"manyforge.execution_command.v5\","
                   "\"command\":\"read_stop\",\"event_id\":" +
                       std::to_string(
                           static_cast<std::uint64_t>(event_id->as_number())) +
@@ -1381,7 +1393,7 @@ TEST(RetainedExecutionHostUnitAdapter,
             "execution_command_invalid");
   const auto recognized = ExecutionPacket(
       priority,
-      "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+      "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
       "\"recognized_stop\",\"request_key\":\"" +
           core::RequestKeyText(TestRequestKey(++request_sequence)) +
           "\",\"recognized_route\":"
@@ -1473,7 +1485,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const std::string attribution =
       R"("attribution":{"transport":"internal","assurance":"unverified","principal_id":null})";
   const auto packet = [&](std::string_view command, std::string_view request) {
-    return "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+    return "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
            "\"" +
            std::string(command) + "\"," + attribution +
            ",\"request\":" + std::string(request) + "}";
@@ -1511,12 +1523,12 @@ TEST(RetainedExecutionHostUnitAdapter,
              "{\"schema_version\":\"manyforge.program_execution_selection.v3\","
              "\"request_context\":" + context() +
                  ",\"program_run_id\":154,\"group_ids\":[\"group.1\"]}"),
-      "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+      "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
       "\"recognized_stop\",\"request_key\":\"" +
           core::RequestKeyText(TestRequestKey(++request_sequence)) +
           "\",\"recognized_route\":\"/api/execution/stops\",\"reason\":"
           "\"recognized_stop_payload_invalid\",\"source_label\":null," + attribution + "}",
-      "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+      "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
       "\"read_stop\",\"event_id\":1," + attribution + "}",
       packet("set_carried_object_lost",
              "{\"controllable_component_id\":\"robot\",\"command_target_id\":"
@@ -1531,10 +1543,10 @@ TEST(RetainedExecutionHostUnitAdapter,
   // Component actions (plain and recover-enable), their preflight and the
   // component model are served on the component socket only.
   const std::vector<std::string> component_lane{
-      R"({"api_version":"manyforge.execution_command.v4","command":"read_component_model"})",
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_recovery_preflight","request":{"component_id":"absent.component"}})",
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_action","request":{"action":"enable","component_id":"absent.component"}})",
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_action","request":{"action":"enable","component_id":"absent.component","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"absent.component","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})"};
+      R"({"api_version":"manyforge.execution_command.v5","command":"read_component_model"})",
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_recovery_preflight","request":{"component_id":"absent.component"}})",
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"absent.component"}})",
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"absent.component","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"absent.component","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})"};
   for (const auto &request : component_lane) {
     SCOPED_TRACE(request);
     EXPECT_EQ(code(ExecutionPacket(control, request)),
@@ -1547,7 +1559,7 @@ TEST(RetainedExecutionHostUnitAdapter,
 
   // Operator-alarm attention: component socket only.
   const std::string attention =
-      "{\"api_version\":\"manyforge.execution_command.v4\",\"command\":"
+      "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
       "\"cell_admission_publish_operator_alarm_attention\",\"request\":{"
       "\"active_configuration\":null,\"cell_id\":\"cell.test\","
       "\"disk_cannot_keep_records\":false,\"generation\":1,\"members\":[],\"owner_host_boot_id\":\"boot.test\","
@@ -1560,7 +1572,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto published = ExecutionPacket(component, attention);
   EXPECT_TRUE(routed(published)) << content_identity::canonical_json(published);
   const std::string admission_get =
-      R"({"api_version":"manyforge.execution_command.v4","command":"cell_admission_get"})";
+      R"({"api_version":"manyforge.execution_command.v5","command":"cell_admission_get"})";
   EXPECT_EQ(code(ExecutionPacket(component, admission_get)),
             "execution_component_command_unsupported");
   EXPECT_EQ(code(ExecutionPacket(control, admission_get)),
@@ -1572,9 +1584,9 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto observation = run_root / "execution-observation.sock";
   ASSERT_TRUE(std::filesystem::is_socket(observation));
   const std::string model_read =
-      R"({"api_version":"manyforge.execution_command.v4","command":"read_component_model"})";
+      R"({"api_version":"manyforge.execution_command.v5","command":"read_component_model"})";
   const std::string observation_read =
-      R"({"api_version":"manyforge.execution_command.v4","command":"observation"})";
+      R"({"api_version":"manyforge.execution_command.v5","command":"observation"})";
   // Served on the observation lane (this fixture may answer it with an
   // owner error; the lane's own refusal would mean it was misrouted).
   const auto observed = [&](const content_identity::CanonicalValue &reply) {
@@ -1583,7 +1595,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   };
   std::uint64_t event_id = 0U;
   const auto read_stop = [&] {
-    return "{\"api_version\":\"manyforge.execution_command.v4\","
+    return "{\"api_version\":\"manyforge.execution_command.v5\","
            "\"command\":\"read_stop\",\"event_id\":" +
            std::to_string(event_id) + "," + attribution + "}";
   };

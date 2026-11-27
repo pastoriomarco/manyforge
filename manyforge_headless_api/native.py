@@ -89,8 +89,9 @@ class HeadlessApiConfig:
     execution_timeout_seconds: float = 10.0
     execution_event_poll_milliseconds: int = 100
     maximum_request_body_bytes: int = MAX_STANDARD_REQUEST_BODY_BYTES
-    # The Program runner's socket root (its program-command.sock and
-    # program-status.sock); None: no runner is configured.
+    # The Manager run root, where the Manager relays the Program runner's
+    # sockets (manager-run.sock, manager-run-status.sock; S1.10); None: no
+    # runner is configured.
     program_runner_socket_root: Path | None = None
     # Limits connecting to the Program runner only; a connected command
     # waits for its answer at acceptance (OD-214).
@@ -249,13 +250,9 @@ class HeadlessCorePort(Protocol):
 
     def assistant_mode_context(self, mode_id: str) -> dict[str, Any]: ...
 
-    def applied_program_selection(self) -> dict[str, Any]: ...
-
-    def applied_program_status(self) -> dict[str, Any]: ...
-
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def committed_scenario_activation(self) -> dict[str, Any]: ...
+    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def viewer_model_urdf(self) -> ViewerModelAsset: ...
 
@@ -390,6 +387,50 @@ def strict_json_object(
     return value
 
 
+def native_rule(method: str, *arguments: Any) -> Any:
+    """One shared C++ rule of ``manyforge_headless_py`` (S1.10: the node-
+    availability join and RunReadiness, the same implementation the Manager
+    runs): JSON values in, the value out; a refusal raises its code (and
+    details)."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
+
+    texts = [
+        argument if isinstance(argument, (str, bool)) else rfc8785.dumps(argument).decode()
+        for argument in arguments
+    ]
+    payload = getattr(core, method)(*texts)
+    if not isinstance(payload, str):
+        raise HeadlessApiError(
+            "headless_projection_response_invalid",
+            f"native {method} returned a non-text envelope",
+        )
+    envelope = strict_json_object(
+        payload, label=f"native {method} response", maximum_bytes=MAX_NATIVE_RESPONSE_BYTES
+    )
+    if envelope.get("ok") is True and set(envelope) == {"ok", "value"}:
+        return envelope["value"]
+    error = envelope.get("error")
+    if (
+        envelope.get("ok") is False
+        and isinstance(error, dict)
+        and isinstance(error.get("code"), str)
+        and error["code"]
+        and isinstance(error.get("message"), str)
+        and set(error) <= {"code", "details", "message"}
+    ):
+        details = error.get("details")
+        raise HeadlessApiError(
+            error["code"],
+            error["message"],
+            details=details if isinstance(details, dict) else None,
+        )
+    raise HeadlessApiError(
+        "headless_projection_response_invalid",
+        f"native {method} returned an invalid envelope",
+    )
+
+
 class NativeHeadlessCore:
     """Decode the canonical bridge envelope without recreating owner state."""
 
@@ -417,6 +458,9 @@ class NativeHeadlessCore:
                 config.freshness_milliseconds,
                 config.historian_queue_capacity,
                 config.historian_record_retention,
+                # History is the Manager's (S1.10b, OD-416 D4): its
+                # manager-history.sock in the Manager run root.
+                str(config.manager_run_root),
             )
             if config.workbench_previous_session_reports_root is not None:
                 self._replay_previous_session_reports(
@@ -767,28 +811,18 @@ class NativeHeadlessCore:
             method="assistant_mode_context",
         )
 
-    def applied_program_selection(self) -> dict[str, Any]:
+    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]:
+        # The applied read's frame facts, made again from their identities by
+        # the same capture (S1.10).
+        encoded = rfc8785.dumps(dict(identities)).decode("utf-8")
         return self._require_object(
-            self._invoke("applied_program_selection"),
-            method="applied_program_selection",
-        )
-
-    def applied_program_status(self) -> dict[str, Any]:
-        return self._require_object(
-            self._invoke("applied_program_status"),
-            method="applied_program_status",
+            self._invoke("program_frame_facts", encoded), method="program_frame_facts",
         )
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         encoded = rfc8785.dumps(dict(request)).decode("utf-8")
         return self._require_object(
             self._invoke("lookup_component_frame", encoded), method="lookup_component_frame",
-        )
-
-    def committed_scenario_activation(self) -> dict[str, Any]:
-        return self._require_object(
-            self._invoke("committed_scenario_activation"),
-            method="committed_scenario_activation",
         )
 
     def viewer_model_urdf(self) -> ViewerModelAsset:

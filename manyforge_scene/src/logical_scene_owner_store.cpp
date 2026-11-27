@@ -763,7 +763,7 @@ void ValidateCanonicalEmptyIntent(
       bundle.retained_bundle_id !=
           fixed_query.canonical_empty_retained_bundle_id ||
       bundle != admitted_bundle ||
-      graph.api_version != "manyforge.cell_graph.v1" ||
+      graph.api_version != "manyforge.cell_graph.v2" ||
       graph.cell_id != fixed_query.cell_id ||
       graph.graph_revision != fixed_query.canonical_empty_graph_revision ||
       graph.runtime_units.size() > 1U || !graph.model_instances.empty() ||

@@ -1,9 +1,9 @@
-api_version: manyforge.program.v4
-program_revision: sha256:6e56e456f016b181847192e33d7ec8b2009d3d2f347779d43add424b6b7bb2a6
+api_version: manyforge.program.v5
+program_revision: sha256:9b9e9db6db0a4a273e296f73a8c0e13fe27f2d94a49b439dff8b04c6e4b1fbb5
 program_profile: manyforge-cell-v1
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 4.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.0.0
 compatibility:
   assistant: forbidden
   requires: []
@@ -84,10 +84,8 @@ parameters:
     max_inclusive: 1.0
   description: Velocity scale shared by the two planned motions.
 execution_groups:
-  lite6_arm:
-    execution_policy: independent
-  ur5e_arm:
-    execution_policy: independent
+  lite6_arm: {}
+  ur5e_arm: {}
 tree:
   node_id: parallel
   instance_id: paired_joint_motion

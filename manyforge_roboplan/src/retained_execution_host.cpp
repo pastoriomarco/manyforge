@@ -1215,7 +1215,6 @@ create_retained_execution_host_participants(
         *motion_value.control_path->runtime_scale_qualification;
     if (runtime_scale.acknowledgement_kind !=
             core::RuntimeScaleAcknowledgementKind::kAppliedState ||
-        runtime_scale.coordinated_barrier_id.has_value() ||
         runtime_scale.maximum_slew_per_second !=
             qualified_runtime_scale_slew_per_second()) {
       throw std::invalid_argument("native motion runtime-scale qualification "
@@ -1275,12 +1274,10 @@ create_retained_execution_host_participants(
 
   runtime->clock = shared_clock != nullptr ? std::move(shared_clock)
                                            : std::make_shared<WallClock>();
-  // OD-217: the cell profile the robot's own check thread copies.
-  const auto cell_scheduler_config = config.scheduler;
   runtime->scheduler =
       shared_scheduler != nullptr
           ? std::move(shared_scheduler)
-          : std::make_shared<SimpleScheduler>(std::move(config.scheduler));
+          : std::make_shared<SimpleScheduler>();
   runtime->cache = std::make_shared<core::TrajectoryCache>(config.cache);
   runtime->planner = std::move(input.planner);
 
@@ -1447,7 +1444,7 @@ create_retained_execution_host_participants(
                                    nullptr,
                                    runtime->planning_scene_synchronizer,
                                    make_runtime_collision_check_scheduler(
-                                       cell_scheduler_config, runtime->scheduler),
+                                       runtime->scheduler),
                                    input.cell_model_state};
   config.kernel.log_label =
       runtime->motion_binding.value().controllable_component_id.value();

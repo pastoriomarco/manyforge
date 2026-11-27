@@ -235,7 +235,7 @@ def test_owner_captures_values_before_later_writes_without_changing_status_wire(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     admission = _admission_for_program(
         admission, Program.from_dict(document, admission.environment.catalog), []
@@ -652,10 +652,9 @@ class _ScopePort:
         if self.state is ProgramRunScopeState.UNKNOWN:
             raise RuntimeError("kernel_scope_unknown")
         return {
-            "schema_version": "manyforge.program_execution_selection.v3",
+            "schema_version": "manyforge.program_execution_selection.v4",
             "state": _ScopePort.execution_scope(self, request["program_run_id"]),
             "selected_node_indices": [],
-            "widened_node_indices": [],
             "stop": {"event_id": self.stop_requests, "replay_status": "accepted_new"},
         }
 
@@ -983,7 +982,7 @@ def _program_with_policies(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, admission.environment.catalog)
 
@@ -2610,14 +2609,14 @@ def test_motion_stop_holds_the_current_node_and_resume_hands_off_its_exact_fence
         document = admission.program.to_dict()
         document["tree"]["execution_groups"] = ["arm", "tools"]
         document["execution_groups"] = {
-            "arm": {"execution_policy": "independent"},
-            "tools": {"execution_policy": "independent"},
+            "arm": {},
+            "tools": {},
         }
         document["program_revision"] = compute_content_identity(
             document,
             own_field="program_revision",
             identity_domain="program-revision",
-            api_version="manyforge.program.v4",
+            api_version="manyforge.program.v5",
         )
         admission = _admission_for_program(
             admission, Program.from_dict(document, admission.environment.catalog), []
@@ -4121,7 +4120,7 @@ def test_parallel_stop_records_both_attempts_before_halt_recovery() -> None:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     admission = _admission_for_program(admission, program, [])
@@ -4182,7 +4181,7 @@ def test_selected_resume_refreshes_siblings_and_retains_partial_cleanup(policy) 
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     admission = _admission_for_program(
@@ -4324,13 +4323,13 @@ def _two_group_stop_run():
         "children": children,
     }
     document["execution_groups"] = {
-        group: {"execution_policy": "independent"} for group in ("arm", "tools")
+        group: {} for group in ("arm", "tools")
     }
     document["program_revision"] = compute_content_identity(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     rows = [row.to_dict() for row in program_node_policies(program)]
@@ -4414,6 +4413,39 @@ def test_resume_after_one_groups_operator_stop_reads_the_stopped_task(group_id) 
     assert scope.release_requests == releases + 1
     assert scope.last_selection_release["group_ids"] == [group_id]
     assert interventions.read_all(run_id) == ()
+    _stop(owner, run_id)
+
+
+def test_a_run_for_all_groups_while_they_run_succeeds_and_one_group_stays_gated() -> None:
+    """OD-420 (D): a Run or Resume naming several groups (or all) leaves the
+    running groups undisturbed and succeeds when they all run already;
+    nothing is released. One running group alone stays gated."""
+    owner, _task, scope, _interventions, run_id = _two_group_stop_run()
+    releases = scope.release_requests
+
+    resumed = owner.resume_motion(
+        run_id,
+        expected_hold_revision=scope.hold_revision,
+        request_key=_key(),
+        group_id="all",
+    )
+    assert resumed.state is ProgramRunState.RUNNING
+    started = owner.start_motion(
+        run_id,
+        expected_hold_revision=scope.hold_revision,
+        request_key=_key(),
+        group_id=["arm", "tools"],
+    )
+    assert started.state is ProgramRunState.RUNNING
+    assert scope.release_requests == releases
+    with pytest.raises(ProgramRunOwnerError) as gated:
+        owner.resume_motion(
+            run_id,
+            expected_hold_revision=scope.hold_revision,
+            request_key=_key(),
+            group_id="arm",
+        )
+    assert gated.value.code == "selection_not_held"
     _stop(owner, run_id)
 
 
@@ -4537,7 +4569,7 @@ def _timed_admission(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     return _admission_for_program(
@@ -5644,21 +5676,21 @@ def test_applied_selection_refuses_an_older_catalog_selector(monkeypatch) -> Non
     )
     selection = _scenario_selection(admission)
     catalog = admission.environment.catalog
-    # The shipped catalog is 4.0.0; emulate a later compatible minor so this
+    # The shipped catalog is 5.0.0; emulate a later compatible minor so this
     # still exercises an older same-major selector instead of inventing 4.-1.0.
-    monkeypatch.setattr(type(catalog), "content_version", property(lambda _: "4.1.0"))
+    monkeypatch.setattr(type(catalog), "content_version", property(lambda _: "5.1.0"))
     older = selection["program"]
-    older["catalog"]["content_version"] = "4.0.0"
+    older["catalog"]["content_version"] = "5.0.0"
     older["program_revision"] = compute_content_identity(
         older,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     selection["program_revision"] = older["program_revision"]
     selection["program_binding"]["program_revision"] = older["program_revision"]
 
-    with pytest.raises(ProgramValidationError, match="exact active v3 catalog"):
+    with pytest.raises(ProgramValidationError, match="exact active v4 catalog"):
         build_program_run_admission(
             selection,
             expected_scenario_id=admission.scenario_id,
@@ -5812,7 +5844,7 @@ def _timer_with_sourced_duration_admission(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     return _admission_for_program(
@@ -5958,7 +5990,7 @@ def _pausing_move(admission: ProgramRunAdmission) -> ProgramRunAdmission:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     return _admission_for_program(
@@ -6155,7 +6187,7 @@ def _program_dwell_admission(admission, policy="hold"):
     document["tree"] = {"node_id":"gripper.command_position","instance_id":"command",
         "parameters":{"target":{"component_id":"tool.1","command_target_id":"gripper.command"},"position":{"kind":"linear_m","value_m":0.008}},"operator_stop_policy":policy,"children":[]}
     document["program_revision"] = compute_content_identity(document,own_field="program_revision",
-        identity_domain="program-revision",api_version="manyforge.program.v4")
+        identity_domain="program-revision",api_version="manyforge.program.v5")
     program = Program.from_dict(document,admission.environment.catalog)
     return _admission_for_program(admission,program,[row.to_dict() for row in program_node_policies(program)])
 
@@ -6450,7 +6482,7 @@ def test_f6a_program_requested_stop_runs_the_fallback_recovery_motion() -> None:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     admission = _admission_for_program(
         admission, Program.from_dict(document, admission.environment.catalog), []
@@ -6608,7 +6640,7 @@ def _two_group_holds(
         "children": children,
     }
     document["execution_groups"] = {
-        group: {"execution_policy": "independent"}
+        group: {}
         for _node, groups in layout
         for group in groups or ()
     }
@@ -6616,7 +6648,7 @@ def _two_group_holds(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     rows = [row.to_dict() for row in program_node_policies(program)]
@@ -6818,13 +6850,13 @@ def test_own_groups_pause_settles_the_other_groups_node_on_its_first_tick(releas
         "children": children,
     }
     document["execution_groups"] = {
-        group: {"execution_policy": "independent"} for group in ("arm", "tools")
+        group: {} for group in ("arm", "tools")
     }
     document["program_revision"] = compute_content_identity(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     rows = [row.to_dict() for row in program_node_policies(program)]
@@ -8765,7 +8797,7 @@ def _operator_admission(
     }
     if groups:
         document["execution_groups"] = {
-            group: {"execution_policy": "independent"} for group in groups
+            group: {} for group in groups
         }
     else:
         document.pop("execution_groups", None)
@@ -8773,7 +8805,7 @@ def _operator_admission(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = Program.from_dict(document, admission.environment.catalog)
     return _admission_for_program(

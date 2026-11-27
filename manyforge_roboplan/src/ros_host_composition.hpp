@@ -6,6 +6,7 @@
 #include "mock_io_input_result.hpp"
 
 #include "execution_host_config.hpp"
+#include "execution_host_device_line_stalls.hpp"
 #include "host_component_runtime.hpp"
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <stop_token>
@@ -46,7 +47,7 @@
 
 namespace manyforge::ros2_control_execution { class VolatileMotionTrace; }
 
-namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; }
+namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; }
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -232,6 +233,10 @@ struct Composition final : ExecutionProduct {
   // serve. Several components can pin the same shared consumer.
   std::vector<std::pair<std::string, std::shared_ptr<AdapterTransportConsumer>>>
       adapter_transport_consumers;
+  /// A simulator component's Program requests (its family's
+  /// `ComponentAdapters::simulation_requests`, OD-427): the clients the
+  /// host's simulator element calls; null for every other component.
+  std::shared_ptr<ISimulationRequests> simulation_requests;
   /// This component's owner (machine) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
@@ -386,6 +391,12 @@ struct ExecutionCompositionAccess final {
   // Caller holds mutex. Invalid parallel physical/logical selections refuse;
   // there is no precedence fallback to a stale copy.
   [[nodiscard]] ExecutionProduct *product() const;
+  // Read without `mutex` by the speed-change lane (OD-414). `physical_cell`:
+  // `current` is set; changed with it, under `mutex`. `apply_in_progress`:
+  // the host is installing an Apply (no motion runs meanwhile), so a speed
+  // change is refused at once instead of waiting for the lock.
+  std::atomic<bool> physical_cell{};
+  std::atomic<bool> apply_in_progress{};
   // The stable cell Kernel. It is installed once and outlives every
   // composition; the Stop lane and cell admission read it without the
   // composition lock.
@@ -396,6 +407,10 @@ struct ExecutionCompositionAccess final {
   // stable Kernel and kept across Apply. The Stop lane and the host tick read
   // it without the composition lock.
   std::shared_ptr<HostComponentRuntime> component_runtime{};
+  // The I/O devices whose engine-link line counts as stalled (O10): set by
+  // the command surface's router, read by the component runtime's
+  // shared-transport fault hook without a lock.
+  std::shared_ptr<DeviceLineStalls> engine_line_stalls{std::make_shared<DeviceLineStalls>()};
 
   // Publish the installed transport membership while the existing Apply
   // mutation pin is held, before component state is refreshed. The callback
@@ -417,6 +432,10 @@ struct ExecutionCompositionAccess final {
   // Installed once with the stable host; no callback is invoked under Kernel.
   std::function<core::Result<void>(const core::IoProgramBlackboardScopeDTO &)>
       prepare_program_blackboard_context;
+
+  // O20 (S1.7 (b)): whether the installed product's NamedApply is still
+  // pending (memory, the composition by try_lock; nullopt while busy).
+  std::function<std::optional<bool>()> program_blackboard_apply_pending;
 
   // Retire borrowed Kernel/journal pointers and quiesce in-flight shared
   // call leases before their actual owners begin destruction.

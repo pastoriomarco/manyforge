@@ -707,18 +707,13 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
                     "applied_state_endpoint_role_id",
                     "acknowledgement_kind", "maximum_slew_per_second",
                     "freshness_budget_ns"},
-                   {"coordinated_barrier_id"}, item_path);
+                   {}, item_path);
     const double maximum_slew = require_number(
         require_member(object, "maximum_slew_per_second", item_path),
         child_path(item_path, "maximum_slew_per_second"));
     if (maximum_slew <= 0.0) {
       fail(child_path(item_path, "maximum_slew_per_second"),
            "must be positive");
-    }
-    std::optional<core::CoordinatedScalingBarrierId> barrier;
-    if (const auto* member = find_member(object, "coordinated_barrier_id")) {
-      barrier = parse_identity<core::CoordinatedScalingBarrierId>(
-          *member, child_path(item_path, "coordinated_barrier_id"));
     }
     result.push_back(core::RuntimeScaleRouteQualificationDTO{
         parse_identity<core::ControlRouteId>(
@@ -733,7 +728,6 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
         parse_identity<core::EndpointRoleId>(
             require_member(object, "applied_state_endpoint_role_id", item_path),
             child_path(item_path, "applied_state_endpoint_role_id")),
-        std::move(barrier),
         parse_runtime_scale_acknowledgement(
             require_member(object, "acknowledgement_kind", item_path),
             child_path(item_path, "acknowledgement_kind")),
@@ -1234,11 +1228,6 @@ template <typename StrongType>
           {"freshness_budget_ns",
            CanonicalValue(
                static_cast<double>(qualification.freshness_budget_ns))}};
-      if (qualification.coordinated_barrier_id.has_value()) {
-        value.emplace_back(
-            "coordinated_barrier_id",
-            identity_value(*qualification.coordinated_barrier_id));
-      }
       qualifications.emplace_back(std::move(value));
     }
     object.emplace_back("runtime_scale_route_qualifications",
@@ -1673,7 +1662,7 @@ TypedCellGraphCandidate decode_cell_graph_candidate(const ParsedArtifactCandidat
   const std::string& api_version =
       require_string(require_member(object, "api_version", "$"), "$.api_version");
   if (api_version != core::kCellGraphApiVersion) {
-    fail("$.api_version", "expected manyforge.cell_graph.v1");
+    fail("$.api_version", "expected manyforge.cell_graph.v2");
   }
 
   CellGraphDTO graph{

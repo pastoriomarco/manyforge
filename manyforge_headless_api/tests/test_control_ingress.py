@@ -473,7 +473,6 @@ def test_native_command_uses_projected_execution_owner_fence_and_surfaces_reject
         ("operation_reset", "old_revision"),
         ("operation_reset", "retired"),
         ("operation_reset", "not_allowed"),
-        ("operation_reset", "recovery"),
     ],
 )
 def test_running_program_controls_only_exact_native_manual_operation(kind, case):
@@ -486,7 +485,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
                 "execution_control_revision": 7,
                 "cycle_generation": 3,
                 "program_run_id": 1,
-                "state": "recovery_required" if case == "recovery" else "running",
+                "state": "running",
                 "allowed_commands": [
                     {
                         "command_kind": kind,
@@ -547,7 +546,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
         ingress.close()
     result, _ = _dispatch(Service())(request, _stamp())
     # Like Stop, a Reset resolves to the operation's current revision.
-    if case in {"current", "recovery", "old_revision"}:
+    if case in {"current", "old_revision"}:
         assert result.disposition == "received"
         assert calls == ["projection", "effect"]
     else:

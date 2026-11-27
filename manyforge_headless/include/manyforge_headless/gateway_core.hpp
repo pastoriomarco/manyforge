@@ -8,7 +8,10 @@
 // it in-process through `manyforge_headless_py`; Headless wraps it as a thin
 // HTTP/WebSocket adapter. The wire protocols are the existing ones: RFC 8785
 // canonical JSON over same-user Unix SEQPACKET sockets, one request per
-// connection.
+// connection. The Program engine's kept, ordered links to its receivers are
+// the engine link (`manyforge_private_stream/engine_link.hpp`), which this
+// library links for the engine; only their first connect goes through
+// PinnedRunRoot::Connect.
 //
 // Rules (AGENTS.md concurrency rules):
 // - Owners decide admission, replay and refusals; the core translates and
@@ -100,21 +103,21 @@ class PinnedRunRoot {
 
 /// Which owner protocol an exchange speaks (bounds, error codes).
 enum class OwnerProtocol {
-  kExecutionHost,  ///< manyforge.execution_command.v4
-  kManager,        ///< manyforge.manager_command.v4 / _response.v3
+  kExecutionHost,  ///< manyforge.execution_command.v5
+  kManager,        ///< manyforge.manager_command.v5 / _response.v3
 };
 
 inline constexpr std::string_view kExecutionCommandApiVersion =
-    "manyforge.execution_command.v4";
+    "manyforge.execution_command.v5";
 /// The host's reply version for every command except cell admission.
 inline constexpr std::string_view kExecutionResponseApiVersion =
-    "manyforge.execution_command_response.v6";
+    "manyforge.execution_command_response.v7";
 /// The host's reply version for the cell-admission commands (the host's
 /// cell-admission codec answers them).
 inline constexpr std::string_view kCellAdmissionResponseApiVersion =
     "manyforge.execution_command_response.v5";
 inline constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v4";
+    "manyforge.manager_command.v5";
 inline constexpr std::string_view kManagerResponseApiVersion =
     "manyforge.manager_command_response.v3";
 inline constexpr std::size_t kMaximumExecutionPacketBytes = 1024U * 1024U;
@@ -130,6 +133,21 @@ inline constexpr std::size_t kMaximumManagerPacketBytes =
 /// Manager's own `manager_command_response_oversized` refusal.
 inline constexpr std::size_t kMaximumManagerResponseBytes =
     384U * 1024U + 16U * 1024U;
+/// The largest Manager reply message (industrial execution S1.10, E5): P2's
+/// and P4's bound (O24), which is also the canonical JSON ceiling every
+/// reader parses within (`content_identity::kMaximumCanonicalJsonBytes`,
+/// spec 210 v1: 16 MiB) and the largest stored Program artifact
+/// (deployment `kMaxArtifactEncodedBytes`). A reply over
+/// kMaximumManagerResponseBytes (one packet) goes as continuation packets
+/// (`manyforge_private_stream/packet_framing.hpp`); a smaller reply is one
+/// packet as before. An applied selection carries the Program, its binding
+/// and their derived facts, so a valid selection can exceed this bound while
+/// each artifact is within it (reported for decision, S1.10).
+/// = content_identity::kMaximumArtifactMessageBytes: the largest artifact
+/// (16 MiB) plus a 64 KiB envelope, so an artifact read is never refused
+/// for its envelope (E5).
+inline constexpr std::size_t kMaximumManagerMessageBytes =
+    content_identity::kMaximumArtifactMessageBytes;
 inline constexpr std::string_view kManagerSocketFile = "manager-command.sock";
 
 /// Encodes `command` canonically, sends it on `leaf`, waits for the one reply

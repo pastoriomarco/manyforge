@@ -46,6 +46,8 @@ import yaml
 
 PROGRAM_V3 = "manyforge.program.v3"
 PROGRAM_V4 = "manyforge.program.v4"
+# Formats after this conversion; v4 to v5 is scenario_convert_od411.
+LATER_PROGRAM_VERSIONS = frozenset({PROGRAM_V4, "manyforge.program.v5"})
 DEPLOYMENT_V2 = "manyforge.deployment_intent.v2"
 DEPLOYMENT_V3 = "manyforge.deployment_intent.v3"
 CATALOG_OLD = "3.0.0"
@@ -466,7 +468,7 @@ def convert_program(document: _Document) -> list[str]:
     value = document.value
     where = str(document.path)
     version = value.get("api_version")
-    if version == PROGRAM_V4:
+    if version in LATER_PROGRAM_VERSIONS:
         return []
     if version != PROGRAM_V3:
         raise ConversionError(f"{where}: api_version {version!r} is not {PROGRAM_V3}")

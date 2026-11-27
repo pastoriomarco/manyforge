@@ -34,7 +34,7 @@ constexpr std::size_t kMaximumPackageRows = 256U;
 constexpr std::size_t kMaximumSourceRows = 65536U;
 constexpr std::string_view kManifestApiVersion =
     "manyforge.node_environment_manifest.v1";
-constexpr std::string_view kCatalogApiVersion = "manyforge.node_catalog.v3";
+constexpr std::string_view kCatalogApiVersion = "manyforge.node_catalog.v4";
 
 [[noreturn]] void Fail(const std::string &detail) {
   throw NodeEnvironmentProjectionError("node environment projection: " +
@@ -540,6 +540,11 @@ ActiveNodeEnvironmentProjection::ActiveNodeEnvironmentProjection(
                                          std::move(node_environment_manifest_path))) {}
 
 ActiveNodeEnvironmentProjection::~ActiveNodeEnvironmentProjection() = default;
+
+const std::string &
+ActiveNodeEnvironmentProjection::InstalledEnvironmentDigest() const noexcept {
+  return storage_->current_identity.environment_digest;
+}
 
 CanonicalValue ActiveNodeEnvironmentProjection::Project(
     const manyforge::deployment::RetainedBundle &active_bundle,

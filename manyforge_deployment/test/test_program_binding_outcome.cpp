@@ -88,8 +88,7 @@ TEST(ProgramBindingOutcome, AffectedScopeUsesExactComponentAndTarget) {
          true}}},
       {core::ProgramNodeInstanceId("wait"), "logic.wait", {}}};
   table.named_selections = {
-      {"arm_only", {1U}, core::ProgramExecutionPolicy::kIndependent},
-      {"grasp", {0U, 1U}, core::ProgramExecutionPolicy::kIndependent}};
+      {"arm_only", {1U}}, {"grasp", {0U, 1U}}};
   const auto scope = program_binding_affected_scope(
       table, {{core::ControllableComponentId("gripper"),
                core::CommandTargetId("jaw")}});

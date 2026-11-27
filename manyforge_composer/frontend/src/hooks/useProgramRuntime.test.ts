@@ -672,7 +672,7 @@ describe('Program runtime authority requests', () => {
         ...terminalSnapshot,
         programCycle: {
           ...terminalSnapshot.programCycle,
-          state: 'recovery_required',
+          state: 'running',
           terminalOrSettlementReference: null,
         },
       },

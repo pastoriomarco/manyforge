@@ -23,14 +23,7 @@
 #include <utility>
 #include <vector>
 
-#include <cstdlib>
 #include <filesystem>
-
-#ifdef __linux__
-#include <sched.h>
-#include <sys/resource.h>
-#include <unistd.h>
-#endif
 
 
 // Counts this thread's allocations while enabled (rule 4: a time-critical
@@ -424,233 +417,6 @@ TEST(NativeSchedulerTest, StopControlLaneFiresWhileLowerRolesAreBlocked) {
   EXPECT_TRUE(scheduler.drain_all_for(std::chrono::seconds(1)));
 }
 
-TEST(NativeSchedulerTest, StrictEnvironmentProfileIsExplicitAndOrdered) {
-#ifdef __linux__
-  const std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_SCHED_POLICY", "FIFO"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_PRIORITY", "45"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "4"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_PRIORITY", "40"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_CPU_AFFINITY", "5-6"},
-      {"MANYFORGE_RT_STOP_CONTROL_CPU_AFFINITY", "7"},
-  };
-
-  const auto config = SimpleSchedulerConfig::from_environment(environment);
-  const auto& controller =
-      config.workers[scheduler_priority_index(SchedulerPriority::ControllerCommand)];
-  const auto& safety =
-      config.workers[scheduler_priority_index(SchedulerPriority::RuntimeSafety)];
-  const auto& stop =
-      config.workers[scheduler_priority_index(SchedulerPriority::StopControl)];
-
-  ASSERT_TRUE(controller.policy.has_value());
-  EXPECT_EQ(*controller.policy, SCHED_FIFO);
-  EXPECT_EQ(controller.priority, 45);
-  EXPECT_EQ(controller.cpu_affinity, std::vector<int>({4}));
-  EXPECT_TRUE(controller.required);
-  EXPECT_EQ(safety.priority, 40);
-  EXPECT_EQ(safety.cpu_affinity, std::vector<int>({5, 6}));
-  // OD-58: StopControl is the highest lane by default, on its own CPUs.
-  EXPECT_EQ(stop.priority, 48);
-  EXPECT_GT(stop.priority, controller.priority);
-  EXPECT_EQ(stop.cpu_affinity, std::vector<int>({7}));
-  // OD-59: the strict profile locks the process memory and pre-faults the
-  // three priority workers' stacks.
-  EXPECT_TRUE(config.lock_memory);
-  EXPECT_TRUE(controller.prefault_stack);
-  EXPECT_TRUE(safety.prefault_stack);
-  EXPECT_TRUE(stop.prefault_stack);
-  EXPECT_FALSE(
-      config.workers[scheduler_priority_index(SchedulerPriority::Lifecycle)].prefault_stack);
-  EXPECT_FALSE(SimpleSchedulerConfig::from_environment({}).lock_memory);
-  EXPECT_FALSE(
-      config.workers[scheduler_priority_index(SchedulerPriority::Lifecycle)]
-          .requested());
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, StrictEnvironmentProfileRejectsMissingSafetyCpu) {
-#ifdef __linux__
-  const std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "2"},
-  };
-  EXPECT_THROW(
-      (void)SimpleSchedulerConfig::from_environment(environment),
-      std::invalid_argument);
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, StrictEnvironmentProfileRejectsUnboundedCpuRange) {
-#ifdef __linux__
-  const std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "0-2147483647"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_CPU_AFFINITY", "1"},
-  };
-  EXPECT_THROW(
-      (void)SimpleSchedulerConfig::from_environment(environment),
-      std::invalid_argument);
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, StrictEnvironmentProfileRejectsInvertedPriorities) {
-#ifdef __linux__
-  const std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_PRIORITY", "40"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "4"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_PRIORITY", "45"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_CPU_AFFINITY", "5"},
-      {"MANYFORGE_RT_STOP_CONTROL_PRIORITY", "48"},
-      {"MANYFORGE_RT_STOP_CONTROL_CPU_AFFINITY", "6"},
-  };
-  EXPECT_THROW(
-      (void)SimpleSchedulerConfig::from_environment(environment),
-      std::invalid_argument);
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-// OD-58: StopControl gets no ControllerCommand CPUs by default (its CPUs
-// are required), and a StopControl priority at or below ControllerCommand
-// is refused.
-TEST(NativeSchedulerTest, StrictEnvironmentProfileNeedsAHighestPriorityStopLaneWithItsOwnCpus) {
-#ifdef __linux__
-  std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "4"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_CPU_AFFINITY", "5"},
-  };
-  EXPECT_THROW((void)SimpleSchedulerConfig::from_environment(environment),
-               std::invalid_argument);
-  environment["MANYFORGE_RT_STOP_CONTROL_CPU_AFFINITY"] = "6";
-  EXPECT_NO_THROW((void)SimpleSchedulerConfig::from_environment(environment));
-  environment["MANYFORGE_RT_STOP_CONTROL_PRIORITY"] = "45";
-  EXPECT_THROW((void)SimpleSchedulerConfig::from_environment(environment),
-               std::invalid_argument);
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-// OD-59: a memory lock the OS refuses (here a zero memlock limit) refuses
-// the strict scheduler's construction with its error, like a rejected
-// worker profile; nothing crashes. Run in a child so the test process keeps
-// its own limits and memory unlocked.
-TEST(NativeSchedulerDeathTest, StrictMemoryLockRefusalRefusesConstruction) {
-#ifdef __linux__
-  if (::geteuid() == 0) GTEST_SKIP() << "root may lock memory past RLIMIT_MEMLOCK";
-  EXPECT_EXIT(
-      {
-        rlimit none{};  // both limits zero (no comma: EXPECT_EXIT is a macro)
-        if (::setrlimit(RLIMIT_MEMLOCK, &none) != 0) std::_Exit(2);
-        SimpleSchedulerConfig config;
-        config.lock_memory = true;
-        try {
-          SimpleScheduler scheduler(std::move(config));
-        } catch (const std::runtime_error& error) {
-          const std::string text = error.what();
-          std::_Exit(text.find("rejected its memory lock") != std::string::npos ? 3 : 4);
-        }
-        std::_Exit(0);
-      },
-      ::testing::ExitedWithCode(3), "");
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, StrictEnvironmentProfileRejectsSafetyCpuOverlap) {
-#ifdef __linux__
-  const std::map<std::string, std::string> environment = {
-      {"MANYFORGE_RT_RESOURCE_PROFILE", "strict"},
-      {"MANYFORGE_RT_CONTROLLER_COMMAND_CPU_AFFINITY", "4"},
-      {"MANYFORGE_RT_RUNTIME_SAFETY_CPU_AFFINITY", "4"},
-      {"MANYFORGE_RT_STOP_CONTROL_CPU_AFFINITY", "6"},
-  };
-  EXPECT_THROW(
-      (void)SimpleSchedulerConfig::from_environment(environment),
-      std::invalid_argument);
-#else
-  GTEST_SKIP() << "strict scheduler profiles are Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, RequiredWorkerAffinityIsAppliedBeforeCallbacks) {
-#ifdef __linux__
-  cpu_set_t inherited_set;
-  CPU_ZERO(&inherited_set);
-  ASSERT_EQ(sched_getaffinity(0, sizeof(inherited_set), &inherited_set), 0);
-  int selected_cpu = -1;
-  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-    if (CPU_ISSET(cpu, &inherited_set)) {
-      selected_cpu = cpu;
-      break;
-    }
-  }
-  ASSERT_GE(selected_cpu, 0);
-
-  SimpleSchedulerConfig config;
-  auto& background =
-      config.workers[scheduler_priority_index(SchedulerPriority::Background)];
-  background.policy = SCHED_OTHER;
-  background.priority = 0;
-  background.cpu_affinity = {selected_cpu};
-  background.required = true;
-  SimpleScheduler scheduler(std::move(config));
-
-  std::promise<std::pair<int, bool>> observed;
-  auto observed_future = observed.get_future();
-  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  scheduler.schedule(
-      now_ns,
-      [&]() {
-        cpu_set_t callback_set;
-        CPU_ZERO(&callback_set);
-        const bool exact_affinity =
-            sched_getaffinity(0, sizeof(callback_set), &callback_set) == 0 &&
-            CPU_COUNT(&callback_set) == 1 &&
-            CPU_ISSET(selected_cpu, &callback_set);
-        observed.set_value({sched_getscheduler(0), exact_affinity});
-      },
-      SchedulerPriority::Background);
-
-  ASSERT_EQ(observed_future.wait_for(std::chrono::seconds(1)),
-            std::future_status::ready);
-  const auto [policy, exact_affinity] = observed_future.get();
-  EXPECT_EQ(policy, SCHED_OTHER);
-  EXPECT_TRUE(exact_affinity);
-#else
-  GTEST_SKIP() << "worker affinity is Linux-only";
-#endif
-}
-
-TEST(NativeSchedulerTest, RequiredInvalidAffinityFailsConstructionClosed) {
-#ifdef __linux__
-  SimpleSchedulerConfig config;
-  auto& controller =
-      config.workers[scheduler_priority_index(SchedulerPriority::ControllerCommand)];
-  controller.policy = SCHED_OTHER;
-  controller.priority = 0;
-  controller.cpu_affinity = {CPU_SETSIZE};
-  controller.required = true;
-  EXPECT_THROW(SimpleScheduler scheduler(std::move(config)), std::runtime_error);
-#else
-  GTEST_SKIP() << "worker affinity is Linux-only";
-#endif
-}
-
 TEST(NativeSchedulerTest, DestructionWakesParkedWorkersOnAllRoles) {
   auto scheduler = std::make_unique<SimpleScheduler>();
   const auto far_future =
@@ -944,9 +710,8 @@ TEST(NativeSchedulerTest, DrainAllSharesOneDeadlineAcrossBlockedLanes) {
 // detaches without waiting for A.
 TEST(NativeSchedulerTest, RobotCheckThreadsAreIndependent) {
   auto cell = std::make_shared<SimpleScheduler>();
-  const SimpleSchedulerConfig cell_config;
-  auto lane_a = make_runtime_collision_check_scheduler(cell_config, cell);
-  auto lane_b = make_runtime_collision_check_scheduler(cell_config, cell);
+  auto lane_a = make_runtime_collision_check_scheduler(cell);
+  auto lane_b = make_runtime_collision_check_scheduler(cell);
   WallClock clock;
   std::atomic<bool> release_a{false};
   ReleaseOnExit release_on_exit{release_a};
@@ -988,7 +753,7 @@ TEST(NativeSchedulerTest, RobotCheckThreadContainsThroughTheCellSink) {
     std::lock_guard lock(mu);
     contained.emplace_back(reason);
   });
-  auto lane = make_runtime_collision_check_scheduler(SimpleSchedulerConfig{}, cell);
+  auto lane = make_runtime_collision_check_scheduler(cell);
   (void)lane->schedule(
       0, []() { throw std::runtime_error("check threw"); }, SchedulerPriority::RuntimeSafety);
   EXPECT_TRUE(wait_until_true([&]() {

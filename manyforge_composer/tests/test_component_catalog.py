@@ -631,3 +631,18 @@ def test_machine_rows_are_not_offered_alone_and_owner_is_not_followed() -> None:
     }
     # The assembly follows component references only, not `owner`.
     assert catalog_module._assembly("lite6_robot", rows) == ["lite6_robot"]
+
+
+def test_the_simulator_of_the_isaac_examples_is_offered_as_a_simulator() -> None:
+    """OD-427: the shipped Isaac Scenarios hold the simulator component, and
+    the Add catalog offers it as a `simulator` entry, so a Scenario carries it
+    from the GUI as it carries any other component."""
+    catalog = component_catalog(None)
+    simulators = [
+        entry for entry in _row_entries(catalog)
+        if any(row.get("configuration", {}).get("runtime_kind") == "simulator"
+               for row in entry["components"])
+    ]
+    assert simulators
+    assert {entry["kind"] for entry in simulators} == {"simulator"}
+    assert {entry["componentProfileId"] for entry in simulators} == {"nvidia.isaac_sim"}

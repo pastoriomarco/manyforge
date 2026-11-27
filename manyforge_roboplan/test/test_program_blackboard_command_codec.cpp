@@ -20,11 +20,11 @@ namespace manyforge::roboplan_backend::host_detail {
 namespace {
 TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirmation) {
   const auto preflight = DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
   EXPECT_EQ(preflight.kind, CommandKind::kComponentRecoveryPreflight);
   EXPECT_EQ(preflight.component_id, std::optional<std::string>("arm"));
   const auto confirmed = DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
   ASSERT_TRUE(confirmed.recovery_preflight);
   // Served only on the component socket, never beside Stop.
   for (const auto kind : {preflight.kind, confirmed.kind, CommandKind::kReadComponentModel}) {
@@ -35,7 +35,7 @@ TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirm
   ASSERT_EQ(confirmed.recovery_preflight->confirmed.size(), 1U);
   EXPECT_EQ(confirmed.recovery_preflight->confirmed[0].vendor_code, std::optional<std::string>("C31"));
   EXPECT_THROW(DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v4","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), std::exception);
+      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), std::exception);
 }
 using Value = content_identity::CanonicalValue;
 
@@ -581,7 +581,7 @@ TEST(ProgramMockRunPauseCodecTest, RequiresExplicitCanonicalHeldNodeMaskInExisti
 TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControlLaneEffects) {
   const auto request = [](double allowance) {
     return content_identity::canonical_json(Value(Value::Object{
-        {"api_version", Value("manyforge.execution_command.v4")},
+        {"api_version", Value("manyforge.execution_command.v5")},
         {"command", Value("read_volatile_motion_trace")},
         {"allowance_bytes", Value(allowance)},
         {"attribution", Value(Value::Object{
@@ -691,7 +691,6 @@ TEST(MotionEndpointCommandCodecTest,
             {"expected_graph_revision", Value("graph")},
             {"expected_retained_bundle_id", Value("bundle")},
             {"expected_scene_revision", Value(nullptr)},
-            {"coordination_policy", Value("independent")},
             {"participants", Value(Value::Array{Value(Value::Object{
                                  {"target", Value(Value::Object{{"component_id", Value("robot")}, {"command_target_id", Value("arm")}})},
                                  {"required_capability_id",
@@ -924,7 +923,6 @@ TEST(MotionEndpointCommandCodecTest, DecodesTheSetTcpPayload) {
             {"expected_graph_revision", Value("graph")},
             {"expected_retained_bundle_id", Value("bundle")},
             {"expected_scene_revision", Value(nullptr)},
-            {"coordination_policy", Value("independent")},
             {"participants", Value(Value::Array{Value(Value::Object{
                                  {"target", Value(Value::Object{{"component_id", Value("robot")}, {"command_target_id", Value("arm")}})},
                                  {"required_capability_id",
@@ -1575,17 +1573,14 @@ TEST(StopResponseCodec, StopAcceptedHasTheExactMemberSet) {
 TEST(StopResponseCodec, SelectionStopCarriesScopeAndStopAccepted) {
   core::ProgramExecutionSelectionAcceptedDTO selection;
   selection.selected_node_indices = {1U, 3U};
-  selection.widened_node_indices = {1U, 2U, 3U};
   selection.stop = AcceptedFixture();
   auto value = ProgramSelectionAcceptedValue(selection, {"left", "right"});
   EXPECT_EQ(MemberNames(value),
-            Sorted({"schema_version", "state", "group_ids", "selected_node_indices",
-                    "widened_node_indices", "stop"}));
+            Sorted({"schema_version", "state", "group_ids", "selected_node_indices", "stop"}));
   EXPECT_EQ(value.find_object_member("schema_version")->as_string(),
-            "manyforge.program_execution_selection.v3");
+            "manyforge.program_execution_selection.v4");
   EXPECT_TRUE(value.find_object_member("state")->is_null());
   EXPECT_EQ(value.find_object_member("group_ids")->as_array().size(), 2U);
-  EXPECT_EQ(value.find_object_member("widened_node_indices")->as_array().size(), 3U);
   EXPECT_EQ(*value.find_object_member("stop"), StopAcceptedValue(selection.stop));
   selection.state = core::ProgramExecutionScopeStateDTO{
       core::CellAdmissionClaimGeneration(1U), core::ProgramRunNumber(9U), 8U, {}, {}};

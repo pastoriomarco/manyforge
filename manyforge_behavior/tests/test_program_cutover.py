@@ -62,7 +62,7 @@ def _identified(document: dict[str, Any]) -> dict[str, Any]:
         result,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return result
 
@@ -504,7 +504,7 @@ def test_program_stale_revision_does_not_hide_semantic_errors() -> None:
     document["program_revision"] = "sha256:" + "f" * 64
     document["tree"]["children"][0]["node_id"] = "motion.not_in_catalog"
 
-    with pytest.raises(ProgramNodeValidationError, match="absent from the active v3 catalog"):
+    with pytest.raises(ProgramNodeValidationError, match="absent from the active v4 catalog"):
         Program.from_dict(document, _catalog(), authoring_load=True)
 
 
@@ -536,17 +536,17 @@ def test_program_saved_under_older_catalog_minor_loads_as_active(monkeypatch: py
     import manyforge_behavior.catalog as catalog_module
 
     catalog = _catalog()
-    # The shipped v3 catalog starts at minor zero. Exercise the same
-    # compatibility boundary against a later synthetic active minor.
-    monkeypatch.setattr(catalog_module, "EXPECTED_CONTENT_VERSION", "4.1.0")
+    # The shipped v4 catalog (content 5.0.0) starts at minor zero. Exercise
+    # the same compatibility boundary against a later synthetic active minor.
+    monkeypatch.setattr(catalog_module, "EXPECTED_CONTENT_VERSION", "5.1.0")
     major, minor, _patch = catalog.content_version.split(".")
     assert int(minor) > 0
-    source = _with_catalog_version(load_strict_json_yaml(_ROOT / _MINIMAL_PROGRAM), "4.1.0")
+    source = _with_catalog_version(load_strict_json_yaml(_ROOT / _MINIMAL_PROGRAM), "5.1.0")
     active = Program.from_dict(source, catalog)
     older = _with_catalog_version(source, f"{major}.{int(minor) - 1}.0")
 
     # Strict (Applied/runtime) reads keep the catalog-minor check: an older selector is refused.
-    with pytest.raises(ProgramValidationError, match="exact active v3 catalog"):
+    with pytest.raises(ProgramValidationError, match="exact active v4 catalog"):
         Program.from_dict(older, catalog)
     program = Program.from_dict(older, catalog, authoring_load=True)
 
@@ -570,7 +570,7 @@ def test_program_incompatible_catalog_version_is_refused(offset: str) -> None:
     }[offset]
     source = load_strict_json_yaml(_ROOT / _MINIMAL_PROGRAM)
 
-    with pytest.raises(ProgramValidationError, match="compatible active v3 catalog"):
+    with pytest.raises(ProgramValidationError, match="compatible active v4 catalog"):
         Program.from_dict(
             _with_catalog_version(source, version), catalog, authoring_load=True
         )
@@ -696,7 +696,7 @@ def test_program_accepts_ordered_free_text_parameter_defaults() -> None:
         ("catalog_version", "catalog"),
         ("duplicate_scene", "unique.*scene_resource_id"),
         ("non_unit_quaternion", "unit quaternion"),
-        ("unknown_node", "absent from the active v3 catalog"),
+        ("unknown_node", "absent from the active v4 catalog"),
         ("leaf_with_child", "must contain 0-0 children"),
         ("missing_required_parameter", "missing required catalog parameter"),
         ("invalid_parameter_default", "default violates max_inclusive"),

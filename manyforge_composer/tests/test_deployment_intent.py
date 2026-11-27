@@ -924,6 +924,35 @@ def test_an_assistant_row_is_a_lane_free_component() -> None:
         validate_deployment_intent(intent, source="test")
 
 
+def test_a_simulator_row_names_its_lane_and_has_no_settings() -> None:
+    """OD-427: the simulator component (Isaac Sim) names the lane it
+    simulates; its model's lane row is its whole configuration."""
+    intent = _intent()
+    row = {
+        "component_id": "isaac_sim",
+        "component_profile_id": "nvidia.isaac_sim",
+        "lane": "isaac",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "simulator", "runtime_configuration": {}},
+    }
+    intent["components"].append(row)
+    normalized = validate_deployment_intent(intent, source="test")
+    assert next(
+        component for component in normalized["components"]
+        if component["component_id"] == "isaac_sim"
+    ) == row
+    for invalid, message in (
+        ({**row, "configuration": {"runtime_kind": "simulator",
+                                   "runtime_configuration": {"response_timeout_s": 1.0}}},
+         "runtime_configuration must be empty for a simulator"),
+        ({**row, "target_settings": {"arm": {}}}, "target_settings must be empty for a simulator"),
+        ({key: value for key, value in row.items() if key != "lane"}, "lane"),
+    ):
+        intent["components"][-1] = invalid
+        with pytest.raises(DeploymentIntentError, match=message):
+            validate_deployment_intent(intent, source="test")
+
+
 def _with_fallbacks(primary: str, fallbacks: object) -> dict:
     intent = _intent()
     stop = intent["components"][0]["target_settings"]["arm"]["controlled_stop"]

@@ -235,6 +235,7 @@ function controller(
     cellLatch: null,
     composerRefusalReason: null,
     runnerBusyReason: null,
+    applyInProgress: false,
     state: {
       currentScenario: null,
       applied: {
@@ -256,12 +257,12 @@ function controller(
           applicationStartId: '3f9a00000000002a',
         }],
         program: {
-          api_version: 'manyforge.program.v4',
+          api_version: 'manyforge.program.v5',
           program_revision: `sha256:${'b'.repeat(64)}`,
           program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
-            content_version: '4.0.0',
+            api_version: 'manyforge.node_catalog.v4',
+            content_version: '5.0.0',
           },
           tree: {
             node_id: 'logic.check_condition',
@@ -278,7 +279,7 @@ function controller(
           graph_revision: `sha256:${'b'.repeat(64)}`,
           node_environment: {
             catalog_id: 'manyforge.default',
-            content_version: '4.0.0',
+            content_version: '5.0.0',
             catalog_digest: `sha256:${'a'.repeat(64)}`,
             environment_digest: `sha256:${'c'.repeat(64)}`,
           },
@@ -306,7 +307,7 @@ function controller(
         },
       },
       run: {
-        schemaVersion: 'manyforge.program_run_status.v6',
+        schemaVersion: 'manyforge.program_run_status.v7',
         ownerId: 'program-runner.cell-a',
         runRevision: 4,
         state,
@@ -336,6 +337,8 @@ function controller(
         message: '',
         runEnd: null,
         halt: ['halting', 'halted'].includes(state) ? { kind: 'halt', sourceLabel: null } : null,
+        lookAhead: [],
+        motionMarks: {},
       },
       controls: null,
       nonExecutable: null,
@@ -910,7 +913,7 @@ describe('Program runtime projection', () => {
     running.state.controls = controls;
     const applied = running.state.applied!;
     applied.program.viewer = { hidden_execution_groups: ['all'] };
-    applied.program.execution_groups = { robot_a: { execution_policy: 'independent' } };
+    applied.program.execution_groups = { robot_a: {} };
     applied.program.tree = {
       node_id: 'motion.move_to_pose', instance_id: 'a',
       parameters: { target: { component_id: 'ur10e', command_target_id: 'arm' } },
@@ -1183,6 +1186,27 @@ describe('Program runtime projection', () => {
     expect(markup).toMatch(
       /class="danger-button transport-full-stop transport-unique-control"(?![^>]*disabled)[^>]*>Halt<\/button>/,
     );
+  });
+
+  it('disables the speed control during an Apply and says why', () => {
+    const executing = controller('running');
+    const controls = ordinaryMotionStopControls();
+    controls.recoveryOffer = null;
+    const group = controls.executionSelections.groups[0];
+    executing.state.controls = controls;
+    const selector = group.runtimeScaleSelector!;
+    const status = runtimeScaleStatus(selector, 0.4);
+    executing.groupRuntimeScales = {
+      all: { selector, status, draft: 0.4, pending: false, error: null },
+    };
+    executing.applyInProgress = true;
+
+    const markup = renderToStaticMarkup(
+      <ProgramTransportControls enabled program={executing} robot={robotController()} />,
+    );
+
+    expect(markup).toMatch(/class="transport-group-scale" title="A Manager Apply is in progress\."/);
+    expect(markup).toMatch(/type="range"[^>]*disabled=""/);
   });
 
   it('keeps Halt available with no Program executing', () => {
@@ -1582,7 +1606,7 @@ describe('Program runtime projection', () => {
     idle.state.run = null;
     idle.state.controls = null;
     idle.state.applied!.program.execution_groups = {
-      robot_group: { execution_policy: 'independent' },
+      robot_group: {},
     };
     idle.state.applied!.program.tree.execution_groups = ['robot_group'];
 
@@ -1793,12 +1817,19 @@ describe('Program runtime projection', () => {
   });
 
   it('points Program faults to recovery and normal terminal runs to Reset', () => {
-    const program = controller('intervention_required', 'recovery_required');
-    program.state.run!.message = 'Participant requires reconciliation';
-    program.cycleFailure = {
-      code: 'program_runtime_control_outcome_unknown',
-      command_kind: 'resume_motion',
-      message: 'The Resume Motion outcome could not be confirmed. Reset is required.',
+    const program = controller('intervention_required');
+    program.state.controls = {
+      ...ordinaryMotionStopControls(),
+      recoveryOffer: {
+        ...ordinaryMotionStopOffer(),
+        recoveryClass: 'node_failure_pause',
+        reason: {
+          code: 'owner_request_failed',
+          message: 'Move to pick was refused.',
+          details: null,
+          origin: null,
+        },
+      },
     };
     const robot = robotController();
     robot.currentStatus = statusFixture();
@@ -1812,17 +1843,15 @@ describe('Program runtime projection', () => {
     const [recovery] = guidance();
     expect(recovery).toMatchObject({
       id: 'recovery.program', severity: 'error', title: 'Program recovery required',
-      message: 'The Resume Motion outcome could not be confirmed. Reset is required.',
+      message: 'Move to pick was refused.',
     });
-    // A recovery-required cycle has no owner offers: its notice carries Reset.
-    expect(recovery.actions?.map((action) => action.label)).toEqual(['Reset']);
+    // A held Program fault offers its owner recovery actions.
+    expect(recovery.actions?.map((action) => action.label)).toEqual(['Review Program recovery']);
     recovery.actions?.[0].run();
-    expect(reset).toHaveBeenCalledOnce();
-    expect(review).not.toHaveBeenCalled();
-    expect(renderToStaticMarkup(<ProgramTransportControls
-      enabled program={program} robot={robot} />))
-      .toMatch(/class="transport-reset transport-unique-control meaningful"(?![^>]*disabled)/);
+    expect(review).toHaveBeenCalledOnce();
+    expect(reset).not.toHaveBeenCalled();
     program.cycleState = 'terminal_awaiting_reset';
+    program.state.controls = null;
     // A normal finished run is information, not a warning or error.
     program.cycleFailure = null;
     expect(guidance()).toEqual([expect.objectContaining({
@@ -1979,7 +2008,11 @@ describe('Program runtime projection', () => {
   });
 
   it('keeps real cell and Program recovery visible alongside verified empty', () => {
-    const program = controller('intervention_required', 'recovery_required');
+    const program = controller('intervention_required');
+    program.state.controls = {
+      ...ordinaryMotionStopControls(),
+      recoveryOffer: { ...ordinaryMotionStopOffer(), recoveryClass: 'node_failure_pause' },
+    };
     const robot = robotController();
     robot.state.status = statusFixture();
     program.cellLatch = { latched: true, causes: [{ component_id: 'lite6_robot', kind: 'offline' }] };
@@ -2766,8 +2799,9 @@ describe('Per-hold Retry and Continue', () => {
 
   it('shows the Recovery block cause first, with each command\'s reason', () => {
     const program = heldWithAlarms();
-    program.cycleState = 'recovery_required';
-    program.cycleFailure = { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal' };
+    const offer = program.state.controls!.recoveryOffer!;
+    offer.recoveryClass = 'failed_validation' as typeof offer.recoveryClass;
+    offer.reason = { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal', details: null, origin: null };
     const command = (label: string, reason: string | null = null) => ({
       label, enabled: reason === null, reason, run: vi.fn(),
     });
@@ -2781,10 +2815,6 @@ describe('Per-hold Retry and Continue', () => {
           reset: command('Reset'),
         }}
       />,
-    );
-    // The cycle failure is an error, not a green status line.
-    expect(markup).toContain(
-      '<div class="program-feedback error-state" role="status"><span>RoboPlan could not resolve the pose goal</span></div>',
     );
     expect(markup).toContain('class="runtime-control-section program-recovery-failed"');
     expect(markup).toMatch(/<h3 id="runtime-recovery-title">Recovery<\/h3>.*<p class="program-recovery-cause">RoboPlan could not resolve the pose goal<\/p>/);

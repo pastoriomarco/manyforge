@@ -68,4 +68,13 @@ prepare_activation_assistant_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles);
 
+/// One derived component type per simulator (tag `simulator`, no command
+/// targets, OD-427) with its `sensors` runtime row: `adapter_row` its model's
+/// `lanes.<lane>` row as canonical JSON (the adapter family, the simulator's
+/// services and timing), `settings` `{}`.
+[[nodiscard]] std::vector<ActivationPreparedIoType>
+prepare_activation_simulator_types(
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> profiles);
+
 } // namespace manyforge::deployment::detail

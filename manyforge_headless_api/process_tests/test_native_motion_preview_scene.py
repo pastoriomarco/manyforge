@@ -119,7 +119,6 @@ def test_managed_preview_computes_on_the_current_scene_after_a_scene_edit(
                     },
                 }
             ],
-            "coordination_policy": "independent",
         }
 
         # The receipt names the latest revision the preview was computed on.

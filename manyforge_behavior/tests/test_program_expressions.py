@@ -80,10 +80,10 @@ def _base_program_document() -> dict[str, Any]:
     # Construct the v3 document explicitly: historical role assignments are
     # deliberately not converted into direct references.
     return {
-        "api_version": "manyforge.program.v4",
+        "api_version": "manyforge.program.v5",
         "program_revision": "sha256:" + "0" * 64,
         "program_profile": "manyforge-cell-v1",
-        "catalog": {"api_version": "manyforge.node_catalog.v3", "content_version": _catalog().content_version},
+        "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": _catalog().content_version},
         "parameters": [],
     }
 
@@ -119,7 +119,7 @@ def _program(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _catalog())
 
@@ -417,7 +417,7 @@ def _conformance_program(case: dict[str, Any]) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _catalog())
 
@@ -473,7 +473,7 @@ def _pose_conformance_program(case: dict[str, Any]) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _catalog())
 

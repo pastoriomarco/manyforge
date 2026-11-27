@@ -43,6 +43,18 @@ target_link_libraries(manyforge_private_stream INTERFACE
   manyforge::content_identity
   Threads::Threads)
 
+# The engine link `manyforge.engine_link.v1` (engine-receiver contract §1):
+# its frames, codec and sequence rules, and both ends of a link. Shared by the
+# Program engine (through manyforge::gateway), the execution host and the
+# Manager. Transport, not core: no ROS and no manyforge_core.
+add_library(manyforge_engine_link STATIC
+  src/engine_link.cpp
+  src/engine_link_connection.cpp)
+add_library(manyforge::engine_link ALIAS manyforge_engine_link)
+target_link_libraries(manyforge_engine_link PUBLIC manyforge::private_stream)
+set_target_properties(manyforge_engine_link PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(MANYFORGE_PRIVATE_STREAM_TESTING_DEFAULT ON)
 else()

@@ -67,8 +67,8 @@ COMPONENT_MODEL_STATE_FIELDS = (
     "rule_holds",
     "signal_samples",
 )
-EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v4"
-EXECUTION_RESPONSE_VERSION = "manyforge.execution_command_response.v6"
+EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v5"
+EXECUTION_RESPONSE_VERSION = "manyforge.execution_command_response.v7"
 # The Kernel's selection-request schema, bumped with the removal of the
 # runner owner epoch and claim generation (contract 1.9).
 PROGRAM_EXECUTION_SELECTION_VERSION = "manyforge.program_execution_selection.v3"

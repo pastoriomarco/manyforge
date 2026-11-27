@@ -1286,8 +1286,9 @@ def _descriptor_path(root: Path, descriptor: Descriptor) -> str | None:
 def check_component_model_registration(
     root: Path, descriptor: Descriptor, report: Report
 ) -> None:
-    """A machine, a model-form I/O device, a sensor or the assistant is listed
-    in the description's `component_models`, which the compiler reads without a URDF."""
+    """A machine, a model-form I/O device, a sensor, the assistant or a
+    simulator is listed in the description's `component_models`, which the
+    compiler reads without a URDF."""
     path = _descriptor_path(root, descriptor)
     if path is None:
         report.error("component_not_registered", descriptor.label,
@@ -1708,7 +1709,8 @@ def check(
                      "--scenario checks a robot's or a tool's components only")
     if descriptor.kind == "machine":
         check_machine_members(root, descriptor, report)
-    if descriptor.kind in ("machine", "sensor", "assistant") or is_io_model_form(descriptor.data):
+    if descriptor.kind in ("machine", "sensor", "assistant", "simulator") or is_io_model_form(
+            descriptor.data):
         check_component_model_registration(root, descriptor, report)
     if descriptor.kind == "io_device" and not report.errors:
         report.note(f"{descriptor.id}: {len(descriptor.data['signals'])} signal(s)")
@@ -1843,13 +1845,14 @@ def _register_component_model(
 def register(root: Path, folder: Path) -> tuple[Report, list[str]]:
     """Write a robot's or tool's model family row, naming its descriptor
     (`component_descriptor`); list a machine, a model-form I/O device, a
-    sensor or the assistant in `component_models`. Lane rows stay in the descriptor, which the runtime
+    sensor, the assistant or a simulator in `component_models`. Lane rows stay in the descriptor, which the runtime
     reads. Writes nothing when the row already matches."""
     report = Report()
     descriptor = load_descriptor(root, folder, report)
     if descriptor is None or report.errors:
         return report, []
-    if descriptor.kind in ("machine", "sensor", "assistant") or is_io_model_form(descriptor.data):
+    if descriptor.kind in ("machine", "sensor", "assistant", "simulator") or is_io_model_form(
+            descriptor.data):
         return _register_component_model(root, descriptor, report)
     if descriptor.kind not in ("robot", "tool"):
         report.note(f"{descriptor.id}: a {descriptor.kind} descriptor has no rows to register")

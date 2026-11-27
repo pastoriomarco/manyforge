@@ -5,6 +5,7 @@
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <map>
@@ -30,11 +31,16 @@ int RunExecutionHostMain(int argc, char **argv);
 /// Whether a replaced or removed component keeps
 /// the host Apply from going ahead. An `enabled` one does, unless its latest
 /// action is a failed Disable (the Apply's own, `apply_orchestration`), no
-/// action runs and it isn't moving: that one is stopped like a dead one.
+/// action runs and it isn't moving: that one is stopped like a dead one. A
+/// simulator (`sim_reset`) never does: `enabled` is the simulation playing,
+/// which an Apply leaves as it is (OD-427).
 [[nodiscard]] inline bool
 LeavingComponentRefusesApply(const manyforge::core::ComponentState &state) {
   using manyforge::core::ActionOutcome;
   using manyforge::core::ComponentAction;
+  if (std::find(state.capabilities.begin(), state.capabilities.end(),
+                manyforge::core::Capability::kSimReset) != state.capabilities.end())
+    return false;
   const bool disable_failed = state.last_action &&
                               state.last_action->action == ComponentAction::kDisable &&
                               state.last_action->outcome == ActionOutcome::kFailed;

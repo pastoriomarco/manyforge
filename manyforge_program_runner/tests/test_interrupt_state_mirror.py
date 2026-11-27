@@ -683,7 +683,7 @@ def test_known_to_unknown_catalog_makes_declared_keys_unavailable() -> None:
 
 
 def _stream(kind: str, **fields: Any) -> dict[str, Any]:
-    return {"api_version": "manyforge.execution_event_stream.v4", "type": kind, **fields}
+    return {"api_version": "manyforge.execution_event_stream.v5", "type": kind, **fields}
 
 
 def _state(baseline: Any, catalog: Any, rows: list[Any] | None = None,
@@ -1611,7 +1611,9 @@ def test_the_core_follower_feeds_the_mirror_its_table_and_the_wake_set(tmp_path)
     try:
         assert json.loads(connection.recv(4096))["after_cursor"] == 0
         entry = {"control_pending": False, "last_control": None, "operation_id": 4,
-                 "operation": {"operation_id": 4, "state": "executing"}}
+                 "operation": {"operation_id": 4, "state": "executing"},
+                 "recovery_assessment": {"assessment_revision": 2, "reason_code": "x",
+                                         "status": "waiting"}}
         state = {
             **_state(_ready({"door": "clear"}), _CATALOG_A),
             "active_tcp_baseline": [],
@@ -1627,6 +1629,8 @@ def test_the_core_follower_feeds_the_mirror_its_table_and_the_wake_set(tmp_path)
         assert events.connected() and mirror.current() == {"door": "clear"}
         assert events.operation_envelope(4, 3)["operation"] == entry["operation"]
         assert events.planning_job_state("job") == "planning"
+        assert events.recovery_assessment_revision(4) == 2
+        assert events.recovery_assessment_revision(5) is None
         with pytest.raises(core.GatewayError) as behind:
             events.operation_envelope(4, 4)
         assert behind.value.code == "execution_event_mirror_behind"

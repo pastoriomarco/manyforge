@@ -1531,6 +1531,31 @@ def test_register_lists_an_assistant_in_component_models(tmp_path: Path) -> None
     assert listed == sorted(listed)
 
 
+ISAAC_SIM = ROOT / "manyforge_example_models/models/isaac_sim"
+
+
+def test_curated_isaac_sim_passes_and_is_listed() -> None:
+    """OD-427: the simulator is a component model the compiler reads."""
+    report, loaded = descriptor.check(ROOT, ISAAC_SIM)
+    assert report.errors == [] and loaded is not None and loaded.kind == "simulator"
+    lane = loaded.data["lanes"]["isaac"]
+    assert lane["adapter"] == "simulation_interfaces"
+    assert lane["step_service"] == "/step_simulation"
+    assert lane["set_entity_state_service"] == "/set_entity_state"
+
+
+def test_register_lists_a_simulator_in_component_models(tmp_path: Path) -> None:
+    root = _workspace(tmp_path)
+    folder = root / "components/simulator/acme.sim"
+    shutil.copytree(ISAAC_SIM, folder)
+    _edit(folder, _set("id", "acme.sim"))
+    report, written = descriptor.register(root, folder)
+    listed = json.loads((root / descriptor.DESCRIPTION).read_text())["component_models"]
+    assert report.errors == [] and written
+    assert "components/simulator/acme.sim/component.yaml" in listed
+    assert listed == sorted(listed)
+
+
 def test_an_assistant_needs_its_adapter_row(tmp_path: Path) -> None:
     root = _workspace(tmp_path)
     folder = root / "components/assistant/acme.assistant"

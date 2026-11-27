@@ -283,7 +283,9 @@
     },
     "details": null,
     "halt": null,
+    "look_ahead": [],
     "message": "No pick candidate is feasible",
+    "motion_marks": {},
     "node_running_since_utc_ns": {},
     "node_status_revision": 2,
     "node_statuses": {
@@ -349,7 +351,7 @@
     "reason_code": "no_feasible_candidate",
     "run_end": null,
     "run_revision": 6,
-    "schema_version": "manyforge.program_run_status.v6",
+    "schema_version": "manyforge.program_run_status.v7",
     "state": "intervention_required",
     "tree_status": "running"
   },

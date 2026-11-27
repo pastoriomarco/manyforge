@@ -166,9 +166,7 @@ def test_program_variants_keep_one_noninteracting_wall_scenario() -> None:
             "ur5e_robot",
         }
 
-    assert loaded["grouped"].execution_group_policies == {
-        "robot_group": "independent"
-    }
+    assert loaded["grouped"].execution_group_ids == ("robot_group",)
     assert {
         tuple(child.execution_groups) for child in loaded["grouped"].tree.children
     } == {("robot_group",)}

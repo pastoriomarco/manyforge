@@ -1713,7 +1713,6 @@ function buildMotionIntent(
       action_span: null,
       payload,
     }],
-    coordination_policy: 'independent',
   };
 }
 
@@ -1886,7 +1885,6 @@ export function buildGripperCommandIntent(
         }],
       },
     }],
-    coordination_policy: 'independent',
   };
 }
 

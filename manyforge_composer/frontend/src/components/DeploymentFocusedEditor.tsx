@@ -138,12 +138,15 @@ interface RuntimeConfiguration {
   sensor: boolean;
   /** The AI assistant (runtime_kind assistant): edited in its own section. */
   assistant: boolean;
+  /** The simulator (runtime_kind simulator, OD-427): no settings. */
+  simulator: boolean;
 }
 
 const POSE_SOURCE_RUNTIME_KIND = 'pose_source';
 const AI_MODEL_RUNTIME_KIND = 'ai_model';
 const SENSOR_RUNTIME_KIND = 'sensor';
 const ASSISTANT_RUNTIME_KIND = 'assistant';
+const SIMULATOR_RUNTIME_KIND = 'simulator';
 /** An absolute ROS topic name (the compiler checks it fully). */
 const ROS_TOPIC = /^\/[A-Za-z0-9_/~{}]*$/;
 
@@ -234,6 +237,7 @@ function runtimeConfigurations(
         aiModel: configuration.runtime_kind === AI_MODEL_RUNTIME_KIND,
         sensor: configuration.runtime_kind === SENSOR_RUNTIME_KIND,
         assistant: configuration.runtime_kind === ASSISTANT_RUNTIME_KIND,
+        simulator: configuration.runtime_kind === SIMULATOR_RUNTIME_KIND,
       }];
     });
   }
@@ -258,6 +262,7 @@ function runtimeConfigurations(
         aiModel: false,
         sensor: false,
         assistant: false,
+        simulator: false,
       }]
       : [];
   });
@@ -1407,6 +1412,31 @@ function EffectiveReset({ controller, effective, path, label, disabled }: {
 }
 
 /**
+ * The simulator (`kind: simulator` models, runtime_kind `simulator`, OD-427):
+ * the Program's simulation nodes reach the simulator through it. It has no
+ * settings; the page names its lane.
+ */
+function SimulatorSection({ runtimes }: { runtimes: RuntimeConfiguration[] }) {
+  return (
+    <details className="dcard" open>
+      <summary>Simulator</summary>
+      <div className="deployment-focused-body">
+        {runtimes.map((runtime) => (
+          <section className="deployment-runtime-unit" key={runtime.runtimeUnitId}
+            aria-label={`${runtime.runtimeUnitId} simulator`}>
+            <header><strong>{runtime.runtimeUnitId}</strong></header>
+            <p className="muted">
+              {`The Program's simulation nodes (reset, step, set state, entity poses) reach the simulator through this component${
+                runtime.lane !== null ? ` on the ${runtime.lane} lane` : ''}. It has no settings.`}
+            </p>
+          </section>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+/**
  * Sensor components (`kind: sensor` models, runtime_kind `sensor`): the
  * point-cloud source's topic and source frame (required, no default; a
  * sensor has no lane) and its limits, with their effective values.
@@ -2421,12 +2451,15 @@ export function DeploymentFocusedEditor({
     componentId === null || runtimeHoldsComponent(runtime, componentId)
   )), [componentId, document]);
   // Model-free components (I/O devices, pose sources, AI models, the AI
-  // assistant) and sensors have no robot model, motion, gripper, frame or Stop inputs.
+  // assistant), sensors and the simulator have no robot model, motion,
+  // gripper, frame or Stop inputs.
   const motionRuntimes = useMemo(
     () => runtimes.filter((runtime) => (
-      !runtime.ioProvider && !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant)),
+      !runtime.ioProvider && !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
+      && !runtime.simulator)),
     [runtimes]);
   const sensorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.sensor), [runtimes]);
+  const simulatorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.simulator), [runtimes]);
   const limits = useMemo(() => motionTargetLimits(motionRuntimes)
     .filter((limit) => componentId === null || limit.componentId === componentId), [componentId, motionRuntimes]);
   const controlledStop = useMemo(() => controlledStopTargets(document)
@@ -2445,7 +2478,8 @@ export function DeploymentFocusedEditor({
   }, [componentId, document, gripperDescriptors]);
   const effective = useEffectiveValues(controller);
   const ioRuntimes = useMemo(() => runtimes.filter((runtime) => (
-    !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant)).map((runtime) => ({
+    !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
+    && !runtime.simulator)).map((runtime) => ({
     index: runtime.index,
     runtimeUnitId: runtime.runtimeUnitId,
     configuration: runtime.configuration,
@@ -2500,6 +2534,7 @@ export function DeploymentFocusedEditor({
         scope={scope} />
       <AiModelComponentSection controller={controller} effective={effective} scope={scope} />
       <AssistantComponentSection controller={controller} effective={effective} scope={scope} />
+      {simulatorRuntimes.length > 0 && scope !== 'cell' && <SimulatorSection runtimes={simulatorRuntimes} />}
       {sensorRuntimes.length > 0 && scope !== 'cell' && (
         <SensorSection controller={controller} runtimes={sensorRuntimes} effective={effective} />
       )}

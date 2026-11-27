@@ -10,6 +10,7 @@ import type {
   ProgramDocument,
   ProgramAuthoringDocument,
   ProgramNodeRecoveryPolicy,
+  ProgramNodeTiming,
   ProgramParameterDeclaration,
   ProgramOperatorStopPolicy,
   ProgramSceneFrameRef,
@@ -138,9 +139,50 @@ function parseBlackboardBinding(
   return binding;
 }
 
+function parseCatalogTiming(
+  value: unknown,
+  path: string,
+): CatalogEntry['execution']['timing'] {
+  if (value === null) return null;
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['accepted', 'default'], path);
+  const accepted = arrayAt(record.accepted, `${path}.accepted`).map(
+    (item, index) => programNodeTimingAt(item, `${path}.accepted[${index}]`),
+  );
+  if (accepted.length === 0 || new Set(accepted).size !== accepted.length) {
+    return fail(`${path}.accepted`, 'a non-empty duplicate-free timing list');
+  }
+  const defaultTiming = programNodeTimingAt(record.default, `${path}.default`);
+  if (!accepted.includes(defaultTiming)) {
+    return fail(`${path}.default`, 'one of the accepted timings');
+  }
+  return { accepted, default: defaultTiming };
+}
+
 function parseCatalogEntry(value: unknown, path: string): CatalogEntry {
   const record = objectAt(value, path);
   const execution = objectAt(record.execution, `${path}.execution`);
+  exactKeysAt(
+    execution,
+    ['awaitsResult', 'cancellable', 'ownerApi', 'timing', 'laterMotionsDepend'],
+    `${path}.execution`,
+  );
+  const laterMotionsDepend = nullableStringAt(
+    execution.laterMotionsDepend,
+    `${path}.execution.laterMotionsDepend`,
+  ) as CatalogEntry['execution']['laterMotionsDepend'];
+  if (
+    laterMotionsDepend !== null
+    && laterMotionsDepend !== 'tool_or_scene'
+    && laterMotionsDepend !== 'end_position'
+  ) {
+    return fail(
+      `${path}.execution.laterMotionsDepend`,
+      '"tool_or_scene", "end_position" or null',
+    );
+  }
+  const runners = stringRecordAt(record.runners, `${path}.runners`);
+  exactKeysAt(runners, ['program_engine'], `${path}.runners`);
   const blackboard = objectAt(record.blackboard, `${path}.blackboard`);
   const rawOwnerContext = record.ownerContext;
   const ownerContext = rawOwnerContext === null
@@ -166,14 +208,19 @@ function parseCatalogEntry(value: unknown, path: string): CatalogEntry {
       parseCapability(item, `${path}.requiredCapabilities[${index}]`),
     ),
     execution: {
-      blocking: booleanAt(execution.blocking, `${path}.execution.blocking`),
+      awaitsResult: booleanAt(
+        execution.awaitsResult,
+        `${path}.execution.awaitsResult`,
+      ),
       cancellable: booleanAt(
         execution.cancellable,
         `${path}.execution.cancellable`,
       ),
       ownerApi: stringAt(execution.ownerApi, `${path}.execution.ownerApi`),
+      timing: parseCatalogTiming(execution.timing, `${path}.execution.timing`),
+      laterMotionsDepend,
     },
-    runners: stringRecordAt(record.runners, `${path}.runners`),
+    runners,
     tags: stringArrayAt(record.tags, `${path}.tags`),
     minProgramProfile: nullableStringAt(
       record.minProgramProfile,
@@ -252,10 +299,10 @@ function parseStartupScenarioNotice(value: unknown): StartupScenarioNotice {
 export function parseCatalogResponse(value: unknown): CatalogResponse {
   const record = objectAt(value, 'catalog');
   const apiVersion = stringAt(record.apiVersion, 'catalog.apiVersion');
-  if (apiVersion !== 'manyforge.node_catalog.v3') {
+  if (apiVersion !== 'manyforge.node_catalog.v4') {
     return fail(
       'catalog.apiVersion',
-      'the literal "manyforge.node_catalog.v3"',
+      'the literal "manyforge.node_catalog.v4"',
     );
   }
   return {
@@ -313,6 +360,20 @@ const OPERATOR_STOP_POLICIES = new Set<ProgramOperatorStopPolicy>([
   'continue',
 ]);
 
+const NODE_TIMINGS = new Set<ProgramNodeTiming>([
+  'stop_here',
+  'blocking',
+  'in_flow',
+  'decide_ahead',
+  'confirm_at_blend',
+]);
+
+function programNodeTimingAt(value: unknown, path: string): ProgramNodeTiming {
+  const timing = stringAt(value, path) as ProgramNodeTiming;
+  if (!NODE_TIMINGS.has(timing)) return fail(path, 'a closed node timing');
+  return timing;
+}
+
 function parseProgramNodeRecoveryPolicy(
   value: unknown,
   path: string,
@@ -357,6 +418,7 @@ function parseProgramTreeNode(
       'metadata',
       'recovery_policy',
       'operator_stop_policy',
+      'timing',
       'execution_groups',
     ],
     path,
@@ -391,6 +453,9 @@ function parseProgramTreeNode(
       return fail(`${path}.operator_stop_policy`, 'a closed Stop policy');
     }
     node.operator_stop_policy = operatorStop;
+  }
+  if (record.timing !== undefined) {
+    node.timing = programNodeTimingAt(record.timing, `${path}.timing`);
   }
   if (record.execution_groups !== undefined) {
     const groupPath = `${path}.execution_groups`;
@@ -698,8 +763,8 @@ function parseProgramViewerMetadata(
 export function parseProgramDocument(value: unknown, path = 'program'): ProgramDocument {
   const record = objectAt(value, path);
   const apiVersion = stringAt(record.api_version, `${path}.api_version`);
-  if (apiVersion !== 'manyforge.program.v4') {
-    return fail(`${path}.api_version`, 'the literal "manyforge.program.v4"');
+  if (apiVersion !== 'manyforge.program.v5') {
+    return fail(`${path}.api_version`, 'the literal "manyforge.program.v5"');
   }
   allowedKeysAt(
     record,
@@ -717,6 +782,8 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
       'parameters',
       'blackboard',
       'execution_groups',
+      'look_ahead_motions',
+      'min_background_cycle_s',
     ],
     path,
   );
@@ -727,10 +794,10 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
   const catalog = objectAt(record.catalog, `${path}.catalog`);
   exactKeysAt(catalog, ['api_version', 'content_version'], `${path}.catalog`);
   const catalogApiVersion = stringAt(catalog.api_version, `${path}.catalog.api_version`);
-  if (catalogApiVersion !== 'manyforge.node_catalog.v3') {
+  if (catalogApiVersion !== 'manyforge.node_catalog.v4') {
     return fail(
       `${path}.catalog.api_version`,
-      'the literal "manyforge.node_catalog.v3"',
+      'the literal "manyforge.node_catalog.v4"',
     );
   }
   const result: ProgramDocument = {
@@ -870,20 +937,21 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
     }
     result.execution_groups = Object.fromEntries(names.map((name) => {
       const definitionPath = `${groupPath}.${name}`;
-      const definition = objectAt(definitions[name], definitionPath);
-      exactKeysAt(definition, ['execution_policy'], definitionPath);
-      const policy = stringAt(
-        definition.execution_policy,
-        `${definitionPath}.execution_policy`,
-      );
-      if (![
-        'independent',
-        'common_start',
-        'common_start_and_finish',
-        'sync_offset_traj',
-      ].includes(policy)) return fail(`${definitionPath}.execution_policy`, 'a supported policy');
-      return [name, { execution_policy: policy as NonNullable<ProgramDocument['execution_groups']>[string]['execution_policy'] }];
+      exactKeysAt(objectAt(definitions[name], definitionPath), [], definitionPath);
+      return [name, {}];
     }));
+  }
+  if (record.look_ahead_motions !== undefined) {
+    const lookAhead = integerAt(record.look_ahead_motions, `${path}.look_ahead_motions`);
+    if (lookAhead > 5) return fail(`${path}.look_ahead_motions`, 'an integer 0..5');
+    result.look_ahead_motions = lookAhead;
+  }
+  if (record.min_background_cycle_s !== undefined) {
+    const cycle = numberAt(record.min_background_cycle_s, `${path}.min_background_cycle_s`);
+    if (cycle < 0.001 || cycle > 1.0) {
+      return fail(`${path}.min_background_cycle_s`, 'a number 0.001..1.0');
+    }
+    result.min_background_cycle_s = cycle;
   }
   const declaredSceneResources = new Set(
     (result.scene ?? []).map((resource) => resource.scene_resource_id),
@@ -920,6 +988,8 @@ export function parseProgramAuthoringDocument(
       'parameters',
       'blackboard',
       'execution_groups',
+      'look_ahead_motions',
+      'min_background_cycle_s',
     ],
     path,
   );

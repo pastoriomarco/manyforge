@@ -137,7 +137,7 @@ def _write_two_group_workbench(stack: ProcessStack) -> tuple[Path, _Cycle]:
     program = deepcopy(document["program_draft"])
     assert set(program["execution_groups"]) == {"robot_group"}, program["execution_groups"]
     program["execution_groups"] = {
-        group: {"execution_policy": "independent"} for group in GROUP_OF_COMPONENT.values()
+        group: {} for group in GROUP_OF_COMPONENT.values()
     }
     nodes: list[str] = []
     group_of: dict[str, str] = {}
@@ -439,8 +439,7 @@ def _assert_cycle_completed(
         for intent in intents for participant in intent["participants"]
     }
     assert (
-        all(intent["coordination_policy"] == "independent" for intent in intents)
-        and all(len(intent["participants"]) == 1 for intent in intents)
+        all(len(intent["participants"]) == 1 for intent in intents)
         and targets == ARM_TARGETS
         and set(watch.operations_by_node(program_run_id)) == set(MOVES)
     ), (

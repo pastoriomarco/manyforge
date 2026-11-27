@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-11-24 19:00:07 UTC
+  Last regenerated: 2026-11-26 17:11:41 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -7354,14 +7354,6 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
             ],
             "title": "Application Start Id"
           },
-          "coordination_policy": {
-            "enum": [
-              "independent",
-              "coordinated_all"
-            ],
-            "title": "Coordination Policy",
-            "type": "string"
-          },
           "expected_graph_revision": {
             "title": "Expected Graph Revision",
             "type": "string"
@@ -7394,7 +7386,7 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
             "items": {
               "$ref": "#/$defs/OperationParticipantRequest"
             },
-            "maxItems": 4096,
+            "maxItems": 1,
             "minItems": 1,
             "title": "Participants",
             "type": "array"
@@ -7431,8 +7423,7 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
           "expected_graph_revision",
           "expected_retained_bundle_id",
           "expected_scene_revision",
-          "participants",
-          "coordination_policy"
+          "participants"
         ],
         "title": "OperationIntentRequest",
         "type": "object"

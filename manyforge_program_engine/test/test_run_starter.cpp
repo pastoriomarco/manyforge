@@ -1,0 +1,831 @@
+// S2.7 part B: the run starter. Describe's refusals in their order (format,
+// rule_unknown, the simulator, each assistant bind refusal), the capture's
+// exact members and node-policy digest, the grasp-lost keys and the Active
+// TCP robots, Build's runnable tree, the Applied Program's stored-value
+// facts. (P1's `read_runtime_controls` is in test_engine_surface.cpp.)
+
+#include "engine_test_support.hpp"
+#include "node_action_test_support.hpp"
+
+#include "manyforge_program_engine/run_owner.hpp"
+#include "manyforge_program_engine/run_starter.hpp"
+
+#include <manyforge_core/types/error_catalog.generated.hpp>
+
+#include <set>
+
+namespace manyforge::program_engine::test {
+namespace {
+
+namespace codes = core::error_codes;
+using Object = CanonicalValue::Object;
+
+const std::string kBundle = "sha256:" + std::string(64, 'b');
+const std::string kGraph = "sha256:" + std::string(64, 'c');
+const std::string kRevision = "sha256:" + std::string(64, 'd');
+const std::string kBinding = "sha256:" + std::string(64, 'e');
+const std::string kEnvironment = "sha256:" + std::string(64, 'f');
+const std::string kRecord = "sha256:" + std::string(64, '1');
+const std::string kDocument = "sha256:" + std::string(64, '2');
+const std::string kStart = "3f9a00000000002a";
+
+[[nodiscard]] CanonicalValue Entry(const char *id, const char *owner_api, Object extra = {}) {
+  Object entry{{"id", Text(id)},
+               {"parameters", Arr({})},
+               {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(false)}, {"owner_api", Text(owner_api)}})}};
+  for (auto &member : extra) {
+    bool replaced = false;
+    for (auto &[name, value] : entry)
+      if (name == member.first) {
+        value = member.second;
+        replaced = true;
+      }
+    if (!replaced)
+      entry.push_back(std::move(member));
+  }
+  return Obj(std::move(entry));
+}
+
+[[nodiscard]] CanonicalValue Catalog() {
+  const CanonicalValue writes = Obj({{"accepted", Arr({Text("blocking"), Text("in_flow")})}, {"default", Text("in_flow")}});
+  return Obj(
+      {{"api_version", Text("manyforge.node_catalog.v4")},
+       {"entries",
+        Arr({Entry("sequence", "orchestration.control_flow"),
+             Entry("logic.set_value", "orchestration.blackboard",
+                   {{"execution", Obj({{"awaits_result", Flag(false)},
+                                       {"cancellable", Flag(false)},
+                                       {"owner_api", Text("orchestration.blackboard")},
+                                       {"timing", writes}})},
+                    {"parameters", Arr({Obj({{"id", Text("key")}, {"required", Flag(true)}}),
+                                        Obj({{"id", Text("value")}, {"required", Flag(true)}})})}}),
+             Entry("rules.set_active", "kernel.rules"),
+             Entry("simulation.step", "simulator.control",
+                   {{"required_capabilities", Arr({Obj({{"capability_id", Text("simulator.control.step")},
+                                                        {"scope", Text("cell_global")}})})}}),
+             Entry("motion.move_to_pose", "kernel.operation"),
+             Entry("scene.attach_carried_object", "scene.carried_attachment"),
+             Entry("assistant.query_model", "assistant.model"),
+             Entry("assistant.other", "assistant.model")})}});
+}
+
+[[nodiscard]] CanonicalValue Node(const char *id, const char *kind, CanonicalValue::Array children = {},
+                                  Object parameters = {}, Object extra = {}) {
+  Object node{{"children", Arr(std::move(children))},
+              {"instance_id", Text(id)},
+              {"node_id", Text(kind)},
+              {"parameters", Obj(std::move(parameters))}};
+  for (auto &member : extra)
+    node.push_back(std::move(member));
+  return Obj(std::move(node));
+}
+
+[[nodiscard]] CanonicalValue Key(const char *key, const char *type, CanonicalValue::Array fields = {}) {
+  Object row{{"access", Text("read_write")}, {"key", Text(key)}, {"persistence", Text("run")}, {"type", Text(type)}};
+  if (!fields.empty())
+    row.emplace_back("fields", Arr(std::move(fields)));
+  return Obj(std::move(row));
+}
+
+[[nodiscard]] CanonicalValue Field(const char *name, const char *type) {
+  return Obj({{"field", Text(name)}, {"type", Text(type)}});
+}
+
+[[nodiscard]] CanonicalValue ProgramOf(const CanonicalValue &tree, CanonicalValue::Array keys = {},
+                                       const char *api_version = "manyforge.program.v5") {
+  return Obj({{"api_version", Text(api_version)},
+              {"blackboard", Obj({{"keys", Arr(std::move(keys))}, {"namespaces", Arr({})}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.0.0")}})},
+              {"program_revision", Text(kRevision)},
+              {"tree", tree}});
+}
+
+/// The Applied selection with its artifacts (applied_reads.hpp's shape).
+struct Fixture {
+  explicit Fixture(CanonicalValue program_value) : program(std::move(program_value)) {}
+
+  [[nodiscard]] Object Applied() const {
+    const Object binding{{"graph_revision", Text(kGraph)},
+                         {"node_environment", Obj({{"catalog_digest", Text(kEnvironment)},
+                                                   {"catalog_id", Text("manyforge_builtin")},
+                                                   {"content_version", Text("5.0.0")},
+                                                   {"environment_digest", Text(kEnvironment)}})},
+                         {"node_policies", Arr(NodePolicies(program))},
+                         {"program_binding_id", Text(kBinding)},
+                         {"program_revision", Text(kRevision)},
+                         {"retained_bundle_id", Text(kBundle)},
+                         {"signal_bindings", Arr({})},
+                         {"component_bindings", Arr({})},
+                         {"frame_bindings", Arr({})},
+                         {"target_bindings", Arr({})}};
+    Object applied{{"assistant_mode", Text(assistant_mode)},
+                   {"assistant_projection", projection},
+                   {"graph_revision", Text(kGraph)},
+                   {"node_environment_digest", Text(kEnvironment)},
+                   {"owner_identities",
+                    Arr({Obj({{"application_start_id", Text(kStart)}, {"role", Text("manager")}}),
+                         Obj({{"application_start_id", Text(kStart)}, {"role", Text("headless_projection")}})})},
+                   {"program", program},
+                   {"program_binding", Obj(binding)},
+                   {"program_binding_id", Text(kBinding)},
+                   {"program_revision", Text(kRevision)},
+                   {"project_path", Text("/projects/cell")},
+                   {"retained_bundle_id", Text(kBundle)},
+                   {"scenario_id", Text("cell")},
+                   {"source", Obj({{"record_digest", Text(kRecord)}, {"source_generation", Num(4)}})},
+                   {"source_document_digest", Text(kDocument)}};
+    if (manager_graph.has_value())
+      applied.emplace_back("manager_graph", *manager_graph);
+    if (rule_catalog.has_value())
+      applied.emplace_back("rule_catalog", *rule_catalog);
+    return applied;
+  }
+  [[nodiscard]] static Object Members() {
+    return {{"scenario_id", Text("cell")}, {"source_document_digest", Text(kDocument)}};
+  }
+  [[nodiscard]] static Object Environment() {
+    return {{"catalog", Catalog()}, {"catalog_id", Text("manyforge_builtin")}, {"content_version", Text("5.0.0")}};
+  }
+
+  std::variant<RunStarter::Described, TypedError> Describe() {
+    starter = std::make_unique<ProgramRunStarter>(RunStarterConfig{kStart, nullptr});
+    return starter->Describe(5U, Members(), Applied(), Environment());
+  }
+  std::string Refusal() {
+    auto described = Describe();
+    if (auto *refused = std::get_if<TypedError>(&described)) {
+      message = refused->message;
+      return refused->code;
+    }
+    message.clear();
+    return "described";
+  }
+
+  CanonicalValue program;
+  std::string assistant_mode{"optional"};
+  CanonicalValue projection;
+  std::optional<CanonicalValue> manager_graph;
+  std::optional<CanonicalValue> rule_catalog;
+  std::unique_ptr<ProgramRunStarter> starter;
+  std::string message;
+};
+
+// --- Describe's refusals, in order. ---
+
+// runtime.py `start_run`: the simulator requirement, then the admission
+// (format, identities), then `rule_unknown` against the rule catalog (F6).
+TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) {
+  const CanonicalValue tree = Node("root", "sequence",
+                                   {Node("rule", "rules.set_active", {}, {{"rule_id", Text("door")}}),
+                                    Node("step", "simulation.step")});
+  // The simulator node needs the Manager graph: refused before the format.
+  Fixture simulator(ProgramOf(tree, {}, "manyforge.program.v4"));
+  EXPECT_EQ(simulator.Refusal(), codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(simulator.message, "Program simulation dependency has no fresh captured Manager graph");
+
+  const CanonicalValue rules_only = Node("root", "sequence", {Node("rule", "rules.set_active", {}, {{"rule_id", Text("door")}})});
+  Fixture v4(ProgramOf(rules_only, {}, "manyforge.program.v4"));
+  EXPECT_EQ(v4.Refusal(), codes::kProgramFormatUnsupported);
+
+  Fixture unknown(ProgramOf(rules_only));
+  EXPECT_EQ(unknown.Refusal(), codes::kRuleUnknown);
+  // F6's catalog (`applied.rule_catalog`) names the Deployment's rules.
+  Fixture known(ProgramOf(rules_only));
+  known.rule_catalog = Arr({Obj({{"rule_id", Text("door")}, {"read_keys", Arr({})}})});
+  EXPECT_EQ(known.Refusal(), "described");
+}
+
+// `simulator_component`: the Scenario holds a simulator component (OD-427),
+// a component of the simulator's derived type.
+[[nodiscard]] CanonicalValue Graph(const char *simulator, const bool simulator_component = true) {
+  CanonicalValue::Array components{Obj({{"controllable_component_id", Text("arm")}, {"runtime_unit_ids", Arr({Text("ros")})}})};
+  if (simulator_component)
+    components.push_back(Obj({{"component_type_id", Text("manyforge.simulator.0123")},
+                              {"controllable_component_id", Text("isaac_sim")},
+                              {"runtime_unit_ids", Arr({Text("ros")})}}));
+  return Obj({{"schema_version", Text("manyforge.manager_graph_projection.v2")},
+              {"source", Obj({{"available", Flag(true)}, {"freshness", Text("fresh")}, {"known_gaps", Arr({})}})},
+              {"retained_bundle_id", Text(kBundle)},
+              {"graph_revision", Text(kGraph)},
+              {"cell_graph",
+               Obj({{"graph_revision", Text(kGraph)},
+                    {"controllable_components", CanonicalValue(std::move(components))},
+                    {"runtime_units",
+                     Arr({Obj({{"runtime_unit_id", Text("ros")},
+                               {"runtime_profile_id", Text("manyforge.ros2_control_execution_runtime")},
+                               {"configuration", Obj({{"controller_profiles",
+                                                       Arr({Obj({{"controllable_component_id", Text("arm")}})})}})}})})},
+                    {"control_domains", Arr({})},
+                    {"control_bindings", Arr({})}})},
+              {"component_simulator_dependencies",
+               Arr({Obj({{"controllable_component_id", Text("arm")}, {"simulator", Text(simulator)}})})}});
+}
+
+TEST(RunStarterDescribe, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
+  Fixture isaac(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
+  isaac.manager_graph = Graph("isaac");
+  EXPECT_EQ(isaac.Refusal(), "described");
+  Fixture none(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
+  none.manager_graph = Graph("none");
+  EXPECT_EQ(none.Refusal(), codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(none.message,
+            "Cannot start Program: required simulator is unavailable for the applied cell or configured owner");
+}
+
+// OD-427: the simulator owner is the Scenario's simulator component; without
+// one a simulator node is refused as by today's unconfigured runner.
+TEST(RunStarterDescribe, ASimulatorNodeNeedsTheScenariosSimulatorComponent) {
+  Fixture without(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
+  without.manager_graph = Graph("isaac", false);
+  EXPECT_EQ(without.Refusal(), codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(without.message,
+            "Cannot start Program: required simulator is unavailable for the applied cell or configured owner");
+  const CanonicalValue with = Graph("isaac");
+  EXPECT_TRUE(ScenarioHasSimulator(&with));
+  EXPECT_FALSE(ScenarioHasSimulator(nullptr));
+}
+
+// --- The assistant bind refusals (assistant_program_port.py `bind`). ---
+
+[[nodiscard]] CanonicalValue Projection(const bool tool_call = false) {
+  const CanonicalValue contract = Obj({{"default_timeout_s", Num(10)},
+                                       {"max_output_tokens", Num(256)},
+                                       {"supported_image_transports", Arr({})},
+                                       {"supports_image_input", Flag(false)},
+                                       {"supports_json_object", Flag(true)},
+                                       {"supports_response_tools", Flag(false)},
+                                       {"tool_call_family", Text("openai_chat_tools")}});
+  const CanonicalValue response =
+      tool_call ? Obj({{"response_mode", Text("tool_call")}, {"tool_description", Text("pick")}, {"tool_name", Text("pick")}})
+                : Obj({{"response_mode", Text("json_object")}});
+  return Obj({{"ai_models", Arr({})},
+              {"api_version", Text("manyforge.retained_assistant.v3")},
+              {"audit_policy", Obj({{"redact_argument_values", Flag(false)},
+                                    {"store_full_prompts", Flag(false)},
+                                    {"store_full_responses", Flag(false)}})},
+              {"instruments", Arr({})},
+              {"model_endpoint_aliases", Arr({Obj({{"external_resource_alias", Text("site")},
+                                                   {"model_endpoint_alias", Text("fast")},
+                                                   {"model_id", Text("m")},
+                                                   {"request_contract", contract}})})},
+              {"modes", Obj({})},
+              {"projection_digest", Text("sha256:" + std::string(64, '3'))},
+              {"prompt_templates", Arr({Obj({{"content_digest", Text("sha256:" + std::string(64, '4'))},
+                                             {"prompt_template_id", Text("pick")},
+                                             {"response_contract", response},
+                                             {"template_text", Text("Pick the {colour} part")},
+                                             {"variables", Obj({{"colour", Text("string")}})},
+                                             {"version", Text("1")}})})}});
+}
+
+struct Query {
+  Object parameters{{"model_endpoint_alias", Text("fast")},
+                    {"output_key", Text("answer")},
+                    {"prompt_template_id", Text("pick")},
+                    {"template_variables", Obj({{"colour", Text("red")}})}};
+  CanonicalValue::Array fields{Field("confidence", "float64"), Field("label", "string")};
+  const char *output_type{"model_response"};
+  CanonicalValue projection{Projection()};
+
+  /// The port's bind, which the starter's Build makes after the claim and
+  /// the capture, as the runner's bind ran at the host run's start.
+  [[nodiscard]] std::string Refusal(std::string *message = nullptr) const {
+    const CanonicalValue program =
+        ProgramOf(Node("root", "sequence", {Node("ask", "assistant.query_model", {}, parameters)}),
+                  {Key("answer", output_type, fields)});
+    const auto refused = RequireAssistantBind(program, projection.is_null() ? nullptr : &projection);
+    if (message != nullptr)
+      *message = refused.has_value() ? refused->message : std::string();
+    return refused.has_value() ? refused->code : "described";
+  }
+};
+
+TEST(RunStarterAssistantBind, AWellFormedQueryIsDescribed) {
+  EXPECT_EQ(Query{}.Refusal(), "described");
+}
+
+TEST(RunStarterAssistantBind, EachRefusalKeepsThePortsCodeAndText) {
+  const auto refused = [](const Query &query) {
+    std::string message;
+    EXPECT_EQ(query.Refusal(&message), codes::kProgramRunAdmissionFailed);
+    return message;
+  };
+  Query no_projection;
+  no_projection.projection = CanonicalValue();
+  EXPECT_EQ(refused(no_projection), "query_model has no retained assistant projection");
+
+  Query endpoint;
+  endpoint.parameters[0].second = Text("slow");
+  EXPECT_EQ(refused(endpoint), "query_model references an unretained endpoint or template");
+
+  Query variables;
+  variables.parameters[3].second = Obj({{"shade", Text("red")}});
+  EXPECT_EQ(refused(variables), "query_model template_variables differ from the variables of its prompt template");
+
+  Query typed;
+  typed.parameters[3].second = Obj({{"colour", Num(3)}});
+  EXPECT_EQ(refused(typed),
+            "query_model template variable 'colour' is not the string value its prompt template declares");
+
+  Query output;
+  output.output_type = "string";
+  EXPECT_EQ(refused(output), "query_model output key is not one declared model_response");
+
+  Query fields;
+  fields.fields = {};
+  EXPECT_EQ(refused(fields), "query_model output key has no closed response fields");
+
+  Query confidence;
+  confidence.fields = {Field("confidence", "string")};
+  confidence.parameters.emplace_back("min_confidence", Num(0.5));
+  EXPECT_EQ(refused(confidence), "query_model confidence threshold has no numeric output field");
+
+  Query mode;
+  mode.projection = Projection(true);
+  EXPECT_EQ(refused(mode), "query_model response mode is unsupported by its endpoint");
+
+  Query image;
+  image.parameters.emplace_back("scene_attachment", Text("snapshot_image"));
+  EXPECT_EQ(refused(image), "query_model image transport is unsupported by its endpoint");
+
+  Query attachment;
+  attachment.parameters.emplace_back("scene_attachment", Text("video"));
+  EXPECT_EQ(refused(attachment), "query_model scene attachment is invalid");
+}
+
+// --- The capture, the grasp-lost keys, the Active TCP robots. ---
+
+TEST(RunStarterCapture, TheCaptureIsTheRunnersV3WithItsNodePolicyDigest) {
+  Fixture fixture(ProgramOf(
+      Node("root", "sequence",
+           {Node("count_a", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}},
+                 {{"recovery_policy", Obj({{"allow_intervention", Flag(true)}, {"max_retries", Num(2)}})}}),
+            Node("count_b", "logic.set_value", {}, {{"key", Text("b")}, {"value", Flag(true)}},
+                 {{"operator_stop_policy", Text("continue")}})}),
+      {Key("a", "bool"), Key("b", "bool")}));
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  const auto &setup = std::get<RunStarter::Described>(described);
+  const CanonicalValue capture(setup.owner.capture);
+  std::set<std::string> names;
+  for (const auto &[name, value] : setup.owner.capture) {
+    static_cast<void>(value);
+    names.insert(name);
+  }
+  EXPECT_EQ(names, (std::set<std::string>{"schema_version", "program_run_id", "applied_record_digest", "scenario_id",
+                                          "source_document_digest", "program_revision", "program_binding_id",
+                                          "retained_bundle_id", "graph_revision", "node_environment_digest",
+                                          "node_policies", "node_policy_digest", "owner_identities"}));
+  EXPECT_EQ(*capture.find_object_member("schema_version"), Text("manyforge.program_run_capture.v3"));
+  EXPECT_EQ(*capture.find_object_member("program_run_id"), Num(5));
+  EXPECT_EQ(*capture.find_object_member("applied_record_digest"), Text(kRecord));
+  EXPECT_EQ(*capture.find_object_member("node_environment_digest"), Text(kEnvironment));
+  // RFC 8785 of the sorted sparse policy rows, as Python's rfc8785.dumps.
+  EXPECT_EQ(content_identity::canonical_json(*capture.find_object_member("node_policies")),
+            R"([{"instance_id":"count_a","operator_stop_policy":"inherit","recovery_policy":{"allow_intervention":true,"max_retries":2}},)"
+            R"({"instance_id":"count_b","operator_stop_policy":"continue","recovery_policy":{"allow_intervention":false,"max_retries":0}}])");
+  EXPECT_EQ(*capture.find_object_member("node_policy_digest"),
+            Text("sha256:e09e4f59632fddfd0232e2450adae9f12b6f345a3ec3f1fde14795a2c40863fd"));
+  // Role-sorted, with this engine's `program_runner`.
+  const auto &owners = capture.find_object_member("owner_identities")->as_array();
+  ASSERT_EQ(owners.size(), 3U);
+  EXPECT_EQ(*owners[0].find_object_member("role"), Text("headless_projection"));
+  EXPECT_EQ(*owners[1].find_object_member("role"), Text("manager"));
+  EXPECT_EQ(*owners[2].find_object_member("role"), Text("program_runner"));
+  EXPECT_EQ(*owners[2].find_object_member("application_start_id"), Text(kStart));
+  // `open_run`'s identities.
+  const CanonicalValue open(setup.open_run);
+  EXPECT_EQ(*open.find_object_member("program_binding_id"), Text(kBinding));
+  EXPECT_EQ(*open.find_object_member("graph_revision"), Text(kGraph));
+  EXPECT_EQ(setup.owner.node_ids, (std::vector<std::string>{"count_a", "count_b", "root"}));
+  ASSERT_NE(setup.owner.program, nullptr);
+  EXPECT_EQ(NodePolicyDigest({}), "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
+}
+
+TEST(RunStarterCapture, ABindingWhosePoliciesDifferIsRefused) {
+  Fixture fixture(ProgramOf(Node("root", "sequence", {Node("a", "logic.set_value", {}, {{"key", Text("x")}, {"value", Flag(true)}},
+                                                           {{"operator_stop_policy", Text("continue")}})}),
+                            {Key("x", "bool")}));
+  auto applied = fixture.Applied();
+  for (auto &[name, value] : applied)
+    if (name == "program_binding") {
+      Object binding = value.as_object();
+      for (auto &[member, row] : binding)
+        if (member == "node_policies")
+          row = Arr({});
+      value = Obj(std::move(binding));
+    }
+  ProgramRunStarter starter(RunStarterConfig{kStart, nullptr});
+  auto described = starter.Describe(5U, Fixture::Members(), applied, Fixture::Environment());
+  ASSERT_TRUE(std::holds_alternative<TypedError>(described));
+  EXPECT_EQ(std::get<TypedError>(described).code, codes::kProgramRunAdmissionFailed);
+}
+
+[[nodiscard]] CanonicalValue Attach(const char *id, const char *key) {
+  return Node(id, "scene.attach_carried_object", {},
+              {{"on_grasp_lost", Obj({{"set_key", Text(key)}})},
+               {"target", Target("lite_gripper", "gripper")}});
+}
+
+TEST(RunStarterCapture, GraspLostKeysAreByCarrierTargetAndTheActiveTcpRobotsAreTheMovingOnes) {
+  const CanonicalValue program = ProgramOf(
+      Node("root", "sequence",
+           {Node("move", "motion.move_to_pose", {}, {{"target", Target("robot", "arm")}}), Attach("hold", "part_lost")}),
+      {Key("part_lost", "bool")});
+  auto keys = GraspLostKeys(program);
+  ASSERT_TRUE((std::holds_alternative<std::map<std::string, std::string, std::less<>>>(keys)));
+  EXPECT_EQ((std::get<std::map<std::string, std::string, std::less<>>>(keys)),
+            (std::map<std::string, std::string, std::less<>>{{"lite_gripper/gripper", "part_lost"}}));
+  EXPECT_EQ(ActiveTcpComponents(program), std::vector<std::string>{"robot"});
+  // The moving robot's Active TCP key is declared (read-only tcp_entry).
+  auto values = ReadProgramValues(program, nullptr);
+  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(values));
+  bool declared = false;
+  for (const auto &key : std::get<ProgramValuesInput>(values).keys)
+    declared = declared || (key.key == ActiveTcpKey("robot", "arm") && key.type == "tcp_entry" &&
+                            key.access == KeyAccess::kRead);
+  EXPECT_TRUE(declared);
+
+  Fixture fixture(program);
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  const auto &owner = std::get<RunStarter::Described>(described).owner;
+  EXPECT_EQ(owner.grasp_lost_keys.at("lite_gripper/gripper"), "part_lost");
+  EXPECT_EQ(owner.active_tcp_components, std::vector<std::string>{"robot"});
+  EXPECT_FALSE(owner.mock_lane);
+
+  const CanonicalValue conflicting = ProgramOf(
+      Node("root", "sequence", {Attach("hold", "part_lost"), Attach("again", "other_lost")}),
+      {Key("part_lost", "bool"), Key("other_lost", "bool")});
+  auto refused = GraspLostKeys(conflicting);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
+  EXPECT_EQ(std::get<TypedError>(refused).code, codes::kProgramCaptureResolutionFailed);
+}
+
+// --- Build: a runnable tree. ---
+
+class NoProgress final : public CommandProgress {
+ public:
+  void OnStep(std::uint64_t, std::string_view) override {}
+  void OnEnded(std::uint64_t, std::optional<TypedError>) override {}
+};
+class EndSink final : public RunStateSink {
+ public:
+  void OnRunChanged(RunId) override {}
+  void OnRunEnded(RunId, const RunState state) override { ended = state; }
+  std::optional<RunState> ended;
+};
+
+/// The run start's `targets` reply: the host serves the captured deployment.
+[[nodiscard]] Object ServedTargets(const std::string &graph = kGraph) {
+  return {{"identity", Obj({{"graph_revision", Text(graph)}, {"retained_bundle_id", Text(kBundle)}})}};
+}
+
+TEST(RunStarterBuild, AHostServingAnotherDeploymentRefusesAtBuild) {
+  Fixture fixture(ProgramOf(Node("root", "sequence",
+                                 {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
+                            {Key("a", "bool")}));
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets("sha256:other"), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  auto built = fixture.starter->Build(5U, owner, keys);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(built));
+  EXPECT_EQ(std::get<TypedError>(built).code, codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(std::get<TypedError>(built).message, "native execution owner and captured Program deployment disagree");
+}
+
+TEST(RunStarterBuild, ATwoNodeProgramRunsToItsEnd) {
+  Fixture fixture(ProgramOf(Node("root", "sequence",
+                                 {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}}),
+                                  Node("second", "logic.set_value", {}, {{"key", Text("b")}, {"value", Num(7)}})}),
+                            {Key("a", "bool"), Key("b", "int64")}));
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets(), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  auto built = fixture.starter->Build(5U, owner, keys);
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message;
+  RunSetup run = std::get<RunSetup>(std::move(built));
+  EXPECT_EQ(run.minimum_background_cycle, 10 * kMillisecond);
+  EXPECT_EQ(run.root.kind, NodeKind::kSequence);
+  ASSERT_EQ(run.root.children.size(), 2U);
+  EXPECT_EQ(run.root.children[0].kind, NodeKind::kLeaf);
+  ASSERT_NE(owner.store(), nullptr);
+  run.observer = &owner;
+  run.holds = &owner;
+  auto opened = engine.loop.OpenRun(std::move(run));
+  ASSERT_TRUE(std::holds_alternative<::manyforge::program_engine::Run *>(opened));
+  owner.Attach(*std::get<::manyforge::program_engine::Run *>(opened));
+  engine.Settle();
+  EXPECT_EQ(std::get<CanonicalValue>(owner.store()->Read("a")), Flag(true));
+  EXPECT_EQ(std::get<CanonicalValue>(owner.store()->Read("b")), Num(7));
+  ASSERT_TRUE(sink.ended.has_value());
+  EXPECT_EQ(*sink.ended, RunState::kSucceeded);
+  engine.loop.CloseRun(5U);
+  fixture.starter->Release(5U);
+  EXPECT_EQ(fixture.starter->captured(5U), nullptr);
+}
+
+// The assistant bind refuses at Build, after the claim and the capture, so
+// the failed start needs a Reset (runtime.py: the bind runs in
+// `self._host.start_run`, then `program_run_started_then_failed`).
+TEST(RunStarterBuild, TheAssistantBindRefusesAtBuildNotAtDescribe) {
+  Query query;
+  Fixture fixture(ProgramOf(Node("root", "sequence", {Node("ask", "assistant.query_model", {}, query.parameters)}),
+                            {Key("answer", query.output_type, query.fields)}));
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets(), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  auto built = fixture.starter->Build(5U, owner, keys);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(built));
+  EXPECT_EQ(std::get<TypedError>(built).code, codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(std::get<TypedError>(built).message, "query_model has no retained assistant projection");
+}
+
+// --- The Applied Program's stored-value facts. ---
+
+TEST(AppliedProgramValues, TheCommittedActivationAndTheRunsOwnWriteCheck) {
+  Object persistent{{"access", Text("read_write")}, {"initial", Num(0)}, {"key", Text("count")},
+                    {"persistence", Text("persistent")}, {"type", Text("int64")}};
+  Object fixed{{"access", Text("read")}, {"key", Text("fixed")}, {"persistence", Text("persistent")},
+               {"type", Text("bool")}};
+  Fixture fixture(ProgramOf(Node("root", "sequence"), {Obj(persistent), Obj(fixed)}));
+  AppliedProgramValues source;
+  auto read = source.FromApplied(fixture.Applied());
+  ASSERT_TRUE(std::holds_alternative<AppliedValues>(read));
+  const AppliedValues &values = std::get<AppliedValues>(read);
+  EXPECT_EQ(values.activation.record_digest, kRecord);
+  EXPECT_EQ(values.activation.project_path, "/projects/cell");
+  EXPECT_EQ(values.activation.apply_id, 4U);
+  EXPECT_EQ(values.scenario_id, "cell");
+  EXPECT_EQ(values.program_revision, kRevision);
+  ASSERT_NE(values.activation.program, nullptr);
+  const KeyDeclaration *count = values.activation.program->Find("count");
+  ASSERT_NE(count, nullptr);
+  EXPECT_EQ(count->persistence, KeyPersistence::kPersistent);
+  EXPECT_FALSE(values.check(*count, Num(3)).has_value());
+  EXPECT_EQ(values.check(*count, Text("three"))->code, codes::kPersistentKeyValueInvalid);
+  EXPECT_EQ(values.check(*values.activation.program->Find("fixed"), Flag(true))->code,
+            codes::kPersistentKeyValueInvalid);
+
+  Object without = fixture.Applied();
+  for (auto &[name, value] : without)
+    if (name == "program")
+      value = CanonicalValue();
+  auto refused = source.FromApplied(without);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
+  EXPECT_EQ(std::get<TypedError>(refused).code, codes::kPersistentKeyProgramUnavailable);
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test
+
+namespace manyforge::program_engine::test {
+namespace {
+
+// RP-09 (production_ports.py `_initial_scene_operations`,
+// `_initial_pose_and_frame`): one `add_object` per Program scene row, ids in
+// order, pick objects last; a component frame is the binding's, a cell frame
+// names its cell later (the preparation's view).
+TEST(AppliedSceneTargets, TheInitialSceneIsTheProgramsRowsWithPickObjectsLast) {
+  const auto row = [](const char *id, CanonicalValue frame, bool pick) {
+    Object value{{"scene_resource_id", Text(id)},
+                 {"shape", Obj({{"type", Text("box")}, {"box_dimensions_m", Arr({Num(0.1), Num(0.1), Num(0.1)})}})},
+                 {"pose", Obj({{"frame_ref", std::move(frame)},
+                               {"position_m", Arr({Num(0.5), Num(0.0), Num(0.1)})},
+                               {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}})}};
+    if (pick)
+      value.emplace_back("resource_roles", Arr({Text("pick_object")}));
+    return Obj(std::move(value));
+  };
+  const CanonicalValue cell = Obj({{"kind", Text("cell_frame")}});
+  const CanonicalValue table = Obj({{"kind", Text("component_frame")},
+                                    {"frame", Obj({{"component_id", Text("table")}, {"frame_id", Text("top")}})}});
+  Object applied{{"source", Obj({{"record_digest", Text(kRecord)}})},
+                 {"program_revision", Text(kRevision)},
+                 {"program_binding_id", Text(kBinding)},
+                 {"retained_bundle_id", Text(kBundle)},
+                 {"graph_revision", Text(kGraph)},
+                 {"program", Obj({{"scene", Arr({row("a", table, false), row("b", cell, true), row("c", cell, false)})}})},
+                 {"program_binding",
+                  Obj({{"program_binding_id", Text(kBinding)},
+                       {"frame_bindings", Arr({Obj({{"reference", Obj({{"component_id", Text("table")},
+                                                                       {"frame_id", Text("top")}})},
+                                                   {"model_instance_id", Text("table_1")}})})},
+                       {"target_bindings", Arr({})}})}};
+  AppliedSceneTargets source;
+  auto target = source.FromApplied(applied);
+  ASSERT_TRUE(std::holds_alternative<SceneTarget>(target)) << std::get<TypedError>(target).message;
+  const auto &scene = std::get<SceneTarget>(target);
+  EXPECT_EQ(scene.capture.applied_record_digest, kRecord);
+  EXPECT_EQ(scene.capture.program_binding_id, kBinding);
+  ASSERT_EQ(scene.operations.size(), 3U);
+  std::vector<std::string> ids;
+  for (const auto &operation : scene.operations)
+    ids.push_back(Member(operation, "scene_resource_id").as_string());
+  EXPECT_EQ(ids, (std::vector<std::string>{"a", "c", "b"}));
+  EXPECT_EQ(Member(scene.operations[0], "kind"), Text("add_object"));
+  EXPECT_EQ(Member(scene.operations[0], "frame_ref"),
+            Obj({{"kind", Text("component_frame")}, {"controllable_component_id", Text("table")},
+                 {"model_instance_id", Text("table_1")}, {"frame_role_id", Text("top")}}));
+  EXPECT_EQ(Member(scene.operations[1], "frame_ref"), Obj({{"kind", Text("cell_frame")}, {"cell_id", Text("")}}));
+  EXPECT_EQ(Member(Member(scene.operations[1], "pose").as_object(), "position_m"),
+            Obj({{"x_m", Num(0.5)}, {"y_m", Num(0.0)}, {"z_m", Num(0.1)}}));
+  // A frame the binding lacks refuses the scene.
+  applied[5].second = Obj({{"scene", Arr({row("a", Obj({{"kind", Text("component_frame")},
+                                                        {"frame", Obj({{"component_id", Text("x")},
+                                                                       {"frame_id", Text("y")}})}}),
+                                             false)})}});
+  EXPECT_TRUE(std::holds_alternative<TypedError>(source.FromApplied(applied)));
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test
+
+namespace manyforge::program_engine::test {
+namespace {
+
+// S2.2 / R15: Build creates the run's value source and subscribes it to the
+// union of the keys the Deployment's rules read (F6's catalog) that the
+// Program declares; its baseline goes to the host's values element.
+TEST(RunStarterBuild, TheRunsValueSourceIsSubscribedToTheRuleKeysAndSendsItsBaseline) {
+  Fixture fixture(ProgramOf(Node("root", "sequence",
+                                 {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
+                            {Key("a", "bool")}));
+  fixture.rule_catalog = Arr({Obj({{"rule_id", Text("door")}, {"read_keys", Arr({Text("a")})}})});
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets(), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  auto built = fixture.starter->Build(5U, owner, keys);
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message;
+  engine.Settle();
+  bool baseline = false;
+  for (const auto &request : engine.host.sent)
+    baseline = baseline || request.command == "publish_program_bbkeys";
+  EXPECT_TRUE(baseline);
+  fixture.starter->Release(5U);  // retired at Reset
+  EXPECT_EQ(fixture.starter->captured(5U), nullptr);
+}
+
+// O20 (OD-411 R15): a run's baseline answered `bb_source_not_ready` stays
+// pending; the host's `value_source_ready` fact naming the run sends a new
+// baseline from the values then (runtime.py `_retry_pending_bbkey_sources`).
+TEST(RunStarterBuild, ARunsPendingSourceSendsItsBaselineOnTheReadyFact) {
+  Fixture fixture(ProgramOf(Node("root", "sequence",
+                                 {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
+                            {Key("a", "bool")}));
+  fixture.rule_catalog = Arr({Obj({{"rule_id", Text("door")}, {"read_keys", Arr({Text("a")})}})});
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets(), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  auto built = fixture.starter->Build(5U, owner, keys);
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message;
+  const auto frames = [&engine] {
+    std::vector<const el::Request *> out;
+    for (const auto &request : engine.host.sent)
+      if (request.command == "publish_program_bbkeys")
+        out.push_back(&request);
+    return out;
+  };
+  ASSERT_EQ(frames().size(), 1U);
+  el::Result not_ready;
+  not_ready.seq = ++engine.seq;
+  not_ready.request_id = frames()[0]->request_id;
+  not_ready.outcome = el::LinkError{"bb_source_not_ready", "the Apply is still installing", {}, "kernel"};
+  engine.inbox.PostFrame(LinkId::kExecutionHost, not_ready);
+  engine.Settle();
+  ASSERT_NE(owner.store()->publisher(), nullptr);
+  EXPECT_TRUE(owner.store()->publisher()->pending());
+  RunSetup run = std::get<RunSetup>(std::move(built));
+  run.observer = &owner;
+  run.holds = &owner;
+  auto opened = engine.loop.OpenRun(std::move(run));
+  ASSERT_TRUE(std::holds_alternative<::manyforge::program_engine::Run *>(opened));
+  owner.Attach(*std::get<::manyforge::program_engine::Run *>(opened));
+  engine.Settle();
+  EXPECT_EQ(frames().size(), 1U);  // writes only commit while pending
+  engine.PostFact(std::string(el::kFactValueSourceReady), {{"program_run_id", Num(5)}}, {});
+  engine.Settle();
+  const auto sent = frames();
+  ASSERT_EQ(sent.size(), 2U);
+  const CanonicalValue *frame = sent[1]->members.empty() ? nullptr : &sent[1]->members[0].second;
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(*frame->find_object_member("kind"), Text("baseline"));
+  engine.loop.CloseRun(5U);
+  fixture.starter->Release(5U);
+}
+
+// RP-11 (test_node_correction_preview.py): the capture's identities first,
+// then the exact held attempt, then the preview; the reply names the
+// capture. The motion half is test_node_preview.cpp.
+TEST(RunStarterPreview, TheCaptureThenTheHeldAttemptAreCheckedAndTheReplyNamesTheCapture) {
+  Fixture fixture(ProgramOf(Node("root", "sequence",
+                                 {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
+                            {Key("a", "bool")}));
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  EndSink sink;
+  setup.owner.program_run_id = 5U;
+  RunOwner owner(std::move(setup.owner), requests, progress, sink);
+  fixture.starter->Admitted(5U, ServedTargets(), {{"claim_generation", Num(3)}});
+  RunnerKeyMinter keys;
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(fixture.starter->Build(5U, owner, keys)));
+  const auto before = owner.store()->CurrentValues().size();
+  const auto sent = engine.host.sent.size();
+
+  NodePreviewRequest request;
+  request.request_key = "0123456789abcdef0123456789abcdef";
+  request.program_run_id = 5U;
+  request.program_revision = kRevision;
+  request.program_binding_id = kBinding;
+  request.node_instance_id = "first";
+  request.node_attempt_id = 1U;
+  const auto code = [&](const NodePreviewRequest &named, const bool held, const RunId run = 5U) {
+    auto reply = fixture.starter->PreviewNodeCorrection(run, 4U, held, named);
+    return std::holds_alternative<TypedError>(reply) ? std::get<TypedError>(reply).code : std::string();
+  };
+  NodePreviewRequest other = request;
+  other.program_revision = "sha256:" + std::string(64, '9');
+  EXPECT_EQ(code(other, true), codes::kProgramNodePreviewIdentityStale);
+  other = request;
+  other.program_binding_id = "sha256:" + std::string(64, '9');
+  EXPECT_EQ(code(other, true), codes::kProgramNodePreviewIdentityStale);
+  EXPECT_EQ(code(request, false), codes::kProgramNodePreviewAttemptStale);
+  other = request;
+  other.node_instance_id = "remove_table";
+  EXPECT_EQ(code(other, true), codes::kProgramNodePreviewAttemptStale);
+  EXPECT_EQ(code(request, true, 6U), codes::kProgramRunNotFound);
+
+  auto previewed = fixture.starter->PreviewNodeCorrection(5U, 4U, true, request);
+  ASSERT_TRUE(std::holds_alternative<Object>(previewed)) << std::get<TypedError>(previewed).message;
+  const Object &reply = std::get<Object>(previewed);
+  EXPECT_EQ(Member(reply, "schema_version"), Text("manyforge.program_node_correction_preview_intent.v3"));
+  EXPECT_EQ(Member(reply, "request_key"), Text(request.request_key));
+  EXPECT_EQ(Member(reply, "program_run_id"), Num(5));
+  EXPECT_EQ(Member(reply, "run_revision"), Num(4));
+  EXPECT_EQ(Member(reply, "program_revision"), Text(kRevision));
+  EXPECT_EQ(Member(reply, "program_binding_id"), Text(kBinding));
+  EXPECT_EQ(Member(reply, "retained_bundle_id"), Text(kBundle));
+  EXPECT_EQ(Member(reply, "graph_revision"), Text(kGraph));
+  EXPECT_EQ(Member(reply, "node_instance_id"), Text("first"));
+  EXPECT_EQ(Member(reply, "node_attempt_id"), Num(1));
+  EXPECT_EQ(Member(reply, "node_id"), Text("logic.set_value"));
+  EXPECT_EQ(Member(reply, "proposed_paths"), Arr({}));
+  EXPECT_TRUE(Member(reply, "parameters_digest").is_string());
+  EXPECT_TRUE(Member(reply, "target").is_null());
+  EXPECT_TRUE(Member(reply, "operation").is_null());
+  EXPECT_EQ(Member(Member(reply, "unavailable_reason").as_object(), "code"),
+            Text(std::string(codes::kNodeMotionPreviewUnsupported)));
+  EXPECT_EQ(reply.size(), 16U);
+  // Nothing was written, nothing was sent.
+  EXPECT_EQ(owner.store()->CurrentValues().size(), before);
+  EXPECT_EQ(engine.host.sent.size(), sent);
+  fixture.starter->Release(5U);
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test

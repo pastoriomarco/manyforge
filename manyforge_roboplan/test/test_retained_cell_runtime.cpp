@@ -894,7 +894,7 @@ TEST(RetainedCellRuntimeTest,
   // `arm.tool` carries `arm.tool.nozzle`; `ur5` has no retained path;
   // `io_box` owns no model; `fixture.model` is passive.
   const core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-1"),
       core::CellId("cell"),
       {},
@@ -978,7 +978,7 @@ TEST(RetainedCellRuntimeTest,
         core::PlacementPoseDTO{}};
   };
   const core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-1"),
       core::CellId("cell"),
       {},

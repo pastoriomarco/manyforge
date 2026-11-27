@@ -48,7 +48,7 @@ def test_activation_request_contains_no_role_assignment() -> None:
         "project_path": "/projects/scenario_a.scenario", "captured_input_digest": _DIGEST,
         "deployment": {"component": "robot"}, "model_source_closure": _CLOSURE,
         "scene_mesh_closure": _MESHES,
-        "program": {"api_version": "manyforge.program.v4"},
+        "program": {"api_version": "manyforge.program.v5"},
         "expected_admission_generation": 1,
     }
     assert "program_role_assignment" not in ActivationPreparationRequest.model_validate(
@@ -124,7 +124,7 @@ def _preparer(tmp_path: Path) -> ActivationPreparer:
 @lru_cache(maxsize=1)
 def _admitted_program() -> dict[str, object]:
     catalog = NodeCatalog(_ROOT / "manyforge_behavior/resources/node_catalog.yaml")
-    context = {"api_version": "manyforge.program.v4", "program_profile": "manyforge-cell-v1",
+    context = {"api_version": "manyforge.program.v5", "program_profile": "manyforge-cell-v1",
                "catalog": {"api_version": catalog.api_version,
                            "content_version": catalog.content_version}}
     skill = load_skill(default_skills_dir() / "move_to_named_config.skill.yaml")
@@ -135,7 +135,7 @@ def _admitted_program() -> dict[str, object]:
     document = {**context, "tree": expanded["tree"], "program_revision": _DIGEST}
     document["program_revision"] = compute_content_identity(
         document, own_field="program_revision", identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog).to_dict()
 
@@ -383,12 +383,29 @@ def test_reference_refusal_rejects_inconsistent_truncation() -> None:
 
 def test_format_refusal_keeps_typed_versions() -> None:
     details = {"actual_api_version": "manyforge.program.v2",
-               "supported_api_version": "manyforge.program.v4"}
-    assert activation_preparer._format_refusal(json.dumps({
+               "supported_api_version": "manyforge.program.v5"}
+    assert activation_preparer._contract_refusal(json.dumps({
         "code": "program_format_unsupported", "details": details,
-    }).encode()) == details
-    assert activation_preparer._format_refusal(json.dumps({
+    }).encode()) == ("program_format_unsupported", details)
+    assert activation_preparer._contract_refusal(json.dumps({
         "code": "program_format_unsupported", "details": {**details, "extra": "x"},
+    }).encode()) is None
+
+
+def test_timing_refusal_keeps_its_typed_details() -> None:
+    """spec 420 §9.2: `node_timing_unsupported` reaches the client with
+    {node_id, instance_id, timing, accepted}, not as a preparation failure."""
+
+    details = {"node_id": "io.set_output", "instance_id": "glue", "timing": "stop_here",
+               "accepted": ["blocking", "in_flow"]}
+    assert activation_preparer._contract_refusal(json.dumps({
+        "code": "node_timing_unsupported", "details": details,
+    }).encode()) == ("node_timing_unsupported", details)
+    assert activation_preparer._contract_refusal(json.dumps({
+        "code": "node_timing_unsupported", "details": {**details, "accepted": "blocking"},
+    }).encode()) is None
+    assert activation_preparer._contract_refusal(json.dumps({
+        "code": "program_node_invalid", "details": details,
     }).encode()) is None
 
 
@@ -397,7 +414,7 @@ def test_preparer_propagates_format_refusal(
 ) -> None:
     preparer = _preparer(tmp_path)
     details = {"actual_api_version": "manyforge.program.v2",
-               "supported_api_version": "manyforge.program.v4"}
+               "supported_api_version": "manyforge.program.v5"}
 
     def run(_command, **kwargs):
         kwargs["stdout"].write(json.dumps({
@@ -634,7 +651,7 @@ def test_reference_candidate_rejects_old_format_before_digest(tmp_path: Path) ->
     assert caught.value.code == "program_format_unsupported"
     assert caught.value.details == {
         "actual_api_version": "manyforge.program.v2",
-        "supported_api_version": "manyforge.program.v4",
+        "supported_api_version": "manyforge.program.v5",
     }
 
 
@@ -942,7 +959,7 @@ def _without_tree_with_valid_identity(program: dict[str, object]) -> None:
         program,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
 
 
@@ -952,7 +969,7 @@ def _with_unknown_node_parameter(program: dict[str, object]) -> None:
         program,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
 
 

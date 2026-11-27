@@ -42,7 +42,8 @@ _PROGRAM = from_program(
     Program(_ROOT / "examples/pick_and_place_minimal.program.yaml",
             build_node_environment().catalog)
 )
-_ALL = ["collision_rules", "scenario_identity", "program_profile", "lane_labels"]
+_ALL = ["collision_rules", "scenario_identity", "program_profile", "lane_labels",
+        "execution_timing"]
 # A Scenario as 0.3.1 saved it (examples/mock_ur5_pick_and_place_minimal.scenario
 # at v0.3.1).
 _V031 = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1/mock_ur5_pick_and_place_minimal"
@@ -102,7 +103,8 @@ def _age(project: Path, conversions: list[str]) -> None:
 
         def old_program(value: dict) -> None:
             value["api_version"] = "manyforge.program.v3"
-            value["catalog"]["content_version"] = "3.0.0"
+            value["catalog"] = {"api_version": "manyforge.node_catalog.v3",
+                                "content_version": "3.0.0"}
 
         _edit(project, "deployment.yaml", old_deployment)
         _edit(project, "program.yaml", old_program)
@@ -114,11 +116,24 @@ def _age(project: Path, conversions: list[str]) -> None:
     if "program_profile" in conversions:
         _edit(project, "program.yaml", lambda value: value.update(
             program_profile="composable-cell-v1"))
+    if "execution_timing" in conversions and "collision_rules" not in conversions:
+        _edit(project, "program.yaml", _program_v4)
     if "lane_labels" in conversions:
         _edit(project, "program.yaml", lambda value: value["compatibility"].update(
             lanes=["manyforge-only"]))
         _edit(project, "deployment.yaml", lambda value: value.update(
             compatibility={"lane": "manyforge-only", "tags": ["cell"]}))
+
+
+def _program_v4(value: dict) -> None:
+    value["api_version"] = "manyforge.program.v4"
+    value["catalog"] = {"api_version": "manyforge.node_catalog.v3", "content_version": "4.0.0"}
+
+
+def _expected(conversion: str) -> list[str]:
+    """A Program older than v4 also takes the v4 to v5 conversion."""
+
+    return [conversion, "execution_timing"] if conversion == "collision_rules" else [conversion]
 
 
 def _files(folder: Path) -> dict[str, bytes]:
@@ -201,12 +216,12 @@ def test_each_conversion_alone_is_offered_and_applied(tmp_path: Path, conversion
     _age(project, [conversion])
     client = _client(tmp_path)
 
-    assert [row["conversion"] for row in _check(client, project).json()["conversions"]] == [
-        conversion]
+    assert [row["conversion"] for row in _check(client, project).json()["conversions"]] == (
+        _expected(conversion))
     reply = _upgrade(client, project)
 
     assert reply.status_code == 200, reply.text
-    assert [row["conversion"] for row in reply.json()["conversions"]] == [conversion]
+    assert [row["conversion"] for row in reply.json()["conversions"]] == _expected(conversion)
     capture_scenario_artifact(str(project), allowed_roots=[str(tmp_path)])
 
 
@@ -347,7 +362,8 @@ def test_an_upgraded_0_3_1_scenario_builds(tmp_path: Path) -> None:
     assert [row["conversion"] for row in reply.json()["conversions"]] == _ALL
     program = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
     assert "lanes" not in program["compatibility"]
-    lane_changes = reply.json()["conversions"][-1]["changes"]
+    lane_changes = next(row["changes"] for row in reply.json()["conversions"]
+                        if row["conversion"] == "lane_labels")
     assert lane_changes == ["program.yaml: compatibility.lanes removed",
                             "deployment.yaml: compatibility.lane removed"]
     catalog = build_node_environment().catalog
@@ -396,3 +412,137 @@ def test_a_lanes_only_scenario_is_refused_as_older_and_upgrades_to_load(tmp_path
     document, _source, _digest = capture_scenario_artifact(
         str(project), allowed_roots=[str(tmp_path)])
     assert "lanes" not in document["program_draft"]["compatibility"]
+
+
+def test_a_v4_program_is_refused_at_load_and_converts_with_its_behaviour(tmp_path: Path) -> None:
+    """OD-411: a v4 Program is refused with guidance; Upgrade and load writes
+    v5 with no new setting (every default, D29) and drops the motion group's
+    `independent` policy (OD-426)."""
+
+    project = _current(tmp_path)
+    _age(project, ["execution_timing"])
+
+    def grouped(value: dict) -> None:
+        value["execution_groups"] = {"robot_group": {"execution_policy": "independent"}}
+        value["forest"][0]["execution_groups"] = ["robot_group"]
+
+    _edit(project, "program.yaml", grouped)
+    before = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
+    client = _client(tmp_path)
+
+    checked = _check(client, project).json()
+    upgraded = _upgrade(client, project)
+
+    assert checked["status"] == "available"
+    assert [row["conversion"] for row in checked["conversions"]] == ["execution_timing"]
+    assert upgraded.status_code == 200, upgraded.text
+    changes = upgraded.json()["conversions"][0]["changes"]
+    assert "program.yaml: execution_groups.robot_group: execution_policy independent removed" in (
+        changes)
+    after = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
+    assert after["api_version"] == "manyforge.program.v5"
+    assert after["catalog"] == {"api_version": "manyforge.node_catalog.v4",
+                                "content_version": "5.0.0"}
+    assert after["execution_groups"] == {"robot_group": {}}
+    # Nothing else changed: no timing, zone, trigger or Program setting.
+    for value in (before, after):
+        value.pop("api_version")
+        value.pop("catalog")
+        value.pop("execution_groups")
+    assert after == before
+    capture_scenario_artifact(str(project), allowed_roots=[str(tmp_path)])
+
+
+def test_a_synchronized_group_policy_is_refused_and_nothing_changes(tmp_path: Path) -> None:
+    project = _current(tmp_path)
+    _age(project, ["execution_timing"])
+    _edit(project, "program.yaml", lambda value: value.update(
+        execution_groups={"robot_group": {"execution_policy": "common_start"}}))
+    before = _files(project)
+    client = _client(tmp_path)
+
+    for reply in (_check(client, project), _upgrade(client, project)):
+        assert reply.status_code == 409
+        detail = reply.json()["detail"]
+        assert detail["code"] == "program_execution_policy_unsupported"
+        assert "never supported" in detail["message"]
+    assert _files(project) == before
+    assert _siblings(project) == ["cell.scenario"]
+
+
+def _with_simulation_reset(value: dict) -> None:
+    value["forest"][0]["children"].append({
+        "children": [], "instance_id": "reset_simulation", "node_id": "simulation.reset",
+        "parameters": {}})
+
+
+def test_simulation_nodes_without_a_simulator_component_gain_it(tmp_path: Path) -> None:
+    """OD-427: the simulation nodes reach the simulator through the
+    Scenario's simulator component; the upgrade adds Isaac Sim's, shown in its
+    check, and changes nothing else."""
+
+    project = _current(tmp_path)
+    _edit(project, "program.yaml", _with_simulation_reset)
+    program = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
+    deployment = json.loads((project / "deployment.yaml").read_text(encoding="utf-8"))
+    client = _client(tmp_path)
+
+    checked = _check(client, project).json()
+    upgraded = _upgrade(client, project)
+
+    assert checked["status"] == "available"
+    assert checked["conversions"] == [{
+        "conversion": "simulator_component",
+        "changes": ["deployment.yaml: components: simulator component isaac_sim "
+                    "(nvidia.isaac_sim, lane isaac) added for the Program's simulation nodes"],
+    }]
+    assert upgraded.status_code == 200, upgraded.text
+    assert upgraded.json()["conversions"] == checked["conversions"]
+    document, _source, _digest = capture_scenario_artifact(
+        str(project), allowed_roots=[str(tmp_path)])
+    assert document["program_draft"] == program
+    components = document["deployment_draft"]["components"]
+    assert [row["component_id"] for row in components] == ["fixture_robot", "isaac_sim"]
+    assert components[1] == {
+        "component_id": "isaac_sim",
+        "component_profile_id": "nvidia.isaac_sim",
+        "configuration": {"runtime_configuration": {}, "runtime_kind": "simulator"},
+        "lane": "isaac",
+        "target_settings": {},
+    }
+    assert components[0] == deployment["components"][0]
+    validate_deployment_intent(document["deployment_draft"], source="deployment.yaml")
+    # Upgraded once: the Scenario is current now.
+    assert _check(client, project).json()["status"] == "current"
+
+
+def test_a_scenario_with_a_simulator_or_without_simulation_nodes_is_left_alone(
+    tmp_path: Path,
+) -> None:
+    without_nodes = _current(tmp_path, "plain")
+    with_simulator = _current(tmp_path, "simulated")
+    _edit(with_simulator, "program.yaml", _with_simulation_reset)
+    _edit(with_simulator, "deployment.yaml", lambda value: value["components"].append({
+        "component_id": "sim", "component_profile_id": "nvidia.isaac_sim", "lane": "isaac",
+        "configuration": {"runtime_configuration": {}, "runtime_kind": "simulator"},
+        "target_settings": {}}))
+    client = _client(tmp_path)
+
+    assert _check(client, without_nodes).json()["status"] == "current"
+    assert _check(client, with_simulator).json()["status"] == "current"
+
+
+def test_an_older_scenario_with_simulation_nodes_takes_every_conversion(tmp_path: Path) -> None:
+    project = _current(tmp_path)
+    _edit(project, "program.yaml", _with_simulation_reset)
+    _age(project, _ALL)
+
+    reply = _upgrade(_client(tmp_path), project)
+
+    assert reply.status_code == 200, reply.text
+    assert [row["conversion"] for row in reply.json()["conversions"]] == [
+        *_ALL, "simulator_component"]
+    document, _source, _digest = capture_scenario_artifact(
+        str(project), allowed_roots=[str(tmp_path)])
+    assert [row["component_id"] for row in document["deployment_draft"]["components"]] == [
+        "fixture_robot", "isaac_sim"]

@@ -40,7 +40,7 @@ Object input_row(std::string name = "ready", std::string source = "source.io") {
 }
 
 CellGraphDTO io_graph(Array rows = {JsonValueDTO{input_row()}}) {
-  return {"manyforge.cell_graph.v1",
+  return {"manyforge.cell_graph.v2",
           GraphRevision("graph.io"),
           CellId("cell.io"),
           {{RuntimeUnitId("host.io"),

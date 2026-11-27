@@ -568,7 +568,7 @@ function runtimeScaleResponse(selector: RuntimeScaleControlSelector): Record<str
       : {}),
   };
   return {
-    api_version: 'manyforge.execution_command_response.v6',
+    api_version: 'manyforge.execution_command_response.v7',
     command: 'get_runtime_scale_control',
     ok: true,
     runtime_scale_control: status,
@@ -606,11 +606,11 @@ function workspaceFixture(): Record<string, unknown> {
     children: [],
   };
   const programFields = {
-    api_version: 'manyforge.program.v4',
+    api_version: 'manyforge.program.v5',
     program_profile: 'manyforge-cell-v1',
     catalog: {
-      api_version: 'manyforge.node_catalog.v3',
-      content_version: '4.0.0',
+      api_version: 'manyforge.node_catalog.v4',
+      content_version: '5.0.0',
     },
   };
   return {

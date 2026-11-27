@@ -33,6 +33,7 @@ import type {
   StructuredError,
 } from '../types/api';
 import type { ComposerHeadlessState } from '../types/headless';
+import { pendingManagerApply } from '../state/viewerModelReadiness';
 import type { CellLatch, CellState, RunReadiness } from '../types/components';
 import { useActivateExecute } from './useActivateExecute';
 import {
@@ -426,7 +427,7 @@ export function programPendingAfterProjection(
       || (origin?.cycleGeneration != null && cycle.cycleGeneration > origin.cycleGeneration)
     )) return null;
     return cycle !== null
-      && ['resetting', 'terminal_awaiting_reset', 'recovery_required']
+      && ['resetting', 'terminal_awaiting_reset']
         .includes(cycle.state)
       ? null : pending;
   }
@@ -517,21 +518,12 @@ export function buildProgramResetRequest(
   const allowed = cycle?.allowedCommands.some(
     (command) => command.commandKind === 'program_reset' && command.allowed,
   ) ?? false;
-  // A failed Reset (recovery_required that retains its accepted occurrence)
-  // is retried with exactly that occurrence's options, run or no run.
-  const retainedReset = cycle?.state === 'recovery_required'
-    && cycle.currentCommandKind === 'program_reset'
-    ? cycle.resetOptions : null;
   if (
     cycle === undefined
     || !allowed
-    // A recovery_required cycle whose acquire outcome is unknown announces no
-    // run; its Reset names the cycle generation alone.
-    || (cycle.programRunId === null && retainedReset === null
-      && cycle.state !== 'recovery_required' && (cycle.state !== 'idle_after_reset'
+    || (cycle.programRunId === null && (cycle.state !== 'idle_after_reset'
       || cycle.cycleClaimGeneration !== null || cycle.terminalOrSettlementReference !== null))
   ) return null;
-  const selected = retainedReset ?? options;
   return {
     source_label: 'operator_ui',
     program_run_id: cycle.programRunId,
@@ -539,9 +531,9 @@ export function buildProgramResetRequest(
     expected_claim_generation: cycle.cycleClaimGeneration,
     terminal_reference: cycle.terminalOrSettlementReference,
     settlement_evidence_digest: cycle.terminalOrSettlementReference,
-    reload_initial_scene: selected.reloadInitialScene ?? false,
-    reset_robot_position: selected.resetRobotPosition ?? false,
-    reset_stored_values: selected.resetStoredValues ?? false,
+    reload_initial_scene: options.reloadInitialScene ?? false,
+    reset_robot_position: options.resetRobotPosition ?? false,
+    reset_stored_values: options.resetStoredValues ?? false,
   };
 }
 
@@ -1928,6 +1920,10 @@ export function useProgramRuntime(
   );
   const cycleState = snapshot?.programCycle?.state ?? null;
   const cycleFailure = snapshot?.programCycle?.failure ?? null;
+  // A Manager Apply in flight (from any client): the execution host refuses
+  // speed changes meanwhile (`apply_in_progress`).
+  const managerPayload = snapshot?.runtime.sections.manager.payload ?? null;
+  const applyInProgress = managerPayload !== null && pendingManagerApply(managerPayload) === true;
   const resetRobotPositionAvailability = snapshot?.programCycle?.resetRobotPosition ?? null;
   const runnerAllows = useCallback((commandKind: RunnerCommandKind): boolean => (
     snapshot?.programCycle.allowedCommands.some(
@@ -1958,6 +1954,7 @@ export function useProgramRuntime(
   return useMemo(() => ({
     state,
     applicationStartId,
+    applyInProgress,
     cycleState,
     cycleFailure,
     resetRobotPositionAvailability,
@@ -1992,6 +1989,7 @@ export function useProgramRuntime(
     active,
     answerOperatorQuestion,
     applicationStartId,
+    applyInProgress,
     applyRecoveryAction,
     dismissError,
     cycleFailure,

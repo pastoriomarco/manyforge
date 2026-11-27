@@ -410,6 +410,8 @@ component_stream_absent	Component data stream absent	A data stream this componen
 component_stream_stale	Component data stream stale	A data stream this component needs stopped updating in time. Check that the component and its driver or simulation are running.
 component_unavailable	Launch not ready	The launch could not confirm that all its owned processes are present and ready, so it is degraded. The details give the reason.
 component_unhealthy	Component needs attention	A component in the cell isn't healthy; fix it before running.
+node_timing_unsupported	Node timing not accepted	This node sets a timing its kind does not accept. The details name the node, the timing and the values its kind accepts; choose one of them, or remove the timing to use the kind's default.
+program_execution_policy_unsupported	Motion group policy not supported	The Program names a synchronized motion-group policy (common_start, common_start_and_finish or sync_offset_traj) that ManyForge never supported, so the Scenario was not upgraded and nothing was changed. Remove the policy from the motion group and upgrade again.
 runtime_unavailable	Composer has no runtime	Composer does not own a runtime, so this action is unavailable. Configure the headless API to issue the owner's runtime and try again.
 composer_applied_program_validation_failed	Applied Program is not valid here	The Applied Program does not validate against the current nodes, so the Draft could not return to it. The details name the problem.
 composer_authoring_child_capacity_exceeded	Too many child nodes	A Program node has more children than it accepts. Remove the extra children.
@@ -557,16 +559,8 @@ coordinate_identity_missing_or_duplicate	Joint state names missing or repeated	A
 coordinate_position_nonfinite	Joint position not a number	An internal check failed: a joint state sample has a non-finite position. Collect the logs and report it.
 coordinate_unit_mismatch	Joint position and velocity units differ	An internal check failed: a joint state sample has velocity units that do not match its position units. Collect the logs and report it.
 coordinate_velocity_nonfinite	Joint velocity not a number	An internal check failed: a joint state sample has a non-finite velocity. Collect the logs and report it.
-coordinated_multi_motion_unsupported	Coordinated motions not supported	A coordinated operation can carry only one motion; several motions in one coordinated operation are not supported, so it was refused. Run the motions as separate steps.
-coordinated_participant_authority_missing	Participant authority missing	An internal check failed: a coordinated participant has no sealed readiness or motion policy. Collect the logs and report it.
-coordinated_participant_engine_ambiguous	Participant engine ambiguous	The participants of the coordinated operation resolve to the same subordinate engine, so the operation was refused. Check that each participant belongs to a different component.
-coordinated_participant_execution_port_missing	Participant execution port missing	An internal check failed: a coordinated motion participant lacks its prepared or Stop execution port. Collect the logs and report it.
-coordinated_participant_resource_overlap	Participant resources overlap	Two participants of the coordinated operation use the same resource, so the operation was refused. Give each participant its own resources.
-coordinated_pre_dispatch_barrier_race	Coordinated barrier race	An internal check failed: a preparation failure arrived after the coordinated start was released. Collect the logs and report it.
-coordinated_pre_dispatch_terminal_failure	Participant ended before start	A participant of the coordinated operation ended before the operation was dispatched, so the operation failed. Check the participant's error, then run again.
-coordinated_prepared_product_missing	Prepared participant product lost	An internal check failed: a participant lost its prepared product after the coordinated barrier was complete. Collect the logs and report it.
-coordinated_runtime_scale_not_qualified	Coordinated speed scaling refused	Runtime speed scaling is refused for a coordinated operation because it has no released shared execution clock. Change the speed before starting it.
-coordinated_runtime_scale_not_ready	Coordinated speed frozen	Synchronized velocity needs every participant ready on the shared clock, so the group speed stays frozen. Wait until all participants are ready.
+pre_dispatch_failure_after_release	Dispatch barrier race	An internal check failed: a preparation failure arrived after the dispatch was released. Collect the logs and report it.
+released_prepared_product_missing	Prepared participant product lost	An internal check failed: a participant lost its prepared product when its dispatch was released. Collect the logs and report it.
 covariance_exceeded	Pose uncertainty too high	The pose source reported a position uncertainty above the configured maximum. Check the sensor or raise the allowed variance.
 critical_progress_sequence_regressed	Progress report went backwards	A runtime report's critical progress sequence is lower than the last one accepted for this component, so the report was rejected.
 current_route_missing	Robot has no active control route	The robot has no active control configuration, so its state could not be read. Check that the robot component is Active.
@@ -652,7 +646,6 @@ detection_not_found	Object not detected	The pose source received detections, but
 detection_timeout	Detection timed out	The perception detection did not finish in time and failed. Try again; if it repeats, check the perception provider.
 diagnostic_planner_projection_mismatch	Diagnostic planner projection mismatch	An internal check failed: the diagnostic planner changed the retained projection or resources. Collect the logs and report it.
 diagnostic_planning_not_preparable	Diagnostic plan cannot be prepared	An internal check failed: a diagnostic planning request without enforced collision checking reached motion preparation. Collect the logs and report it.
-direct_control_coordination_unsupported	Manual work cannot be coordinated	Manual work admits one participant only, so a coordinated manual operation was refused. Run each manual action on its own.
 direct_control_joint_limit_invalid	Manual dynamics limit invalid	The retained manual dynamics ceiling has a value that is not positive and finite, so manual motion was refused. Check the joint limits of the robot, then Apply.
 direct_control_primary_target_ambiguous	Direct-control target ambiguous	The runtime found multiple rows for the exact direct-control target. Collect the logs and report it.
 direct_control_primary_target_missing	Direct-control target unavailable	The exact direct-control target or its required capability is unavailable. Collect the logs and report it.
@@ -1018,7 +1011,6 @@ gripper_command_scope_unsupported	Gripper needs one command resource	The retaine
 motion_model_group_cardinality_invalid	Motion needs one model group	The motion requires exactly one retained model group, so it was refused. Check the motion target configuration.
 preview_capability_command_invalid	Command preview needs one command	A command preview requires exactly one independent capability command. Preview a single command.
 preview_primary_motion_invalid	Preview needs one motion	A preview requires exactly one independent motion participant. Preview a single motion.
-preview_single_participant_only	Preview limited to one participant	A preview admits only one independent participant. Preview a single step.
 identity_array_invalid	Identity list invalid	An internal check failed: a prepared operation has a missing or oversized identity list. Collect the logs and report it.
 ik_failed	Target unreachable	No joint configuration reaches the target pose. Choose a reachable target pose and try again.
 incompatible_owner	Existing launch has a different setup	A launch for this instance already exists with a different configuration, is stopping, or still runs processes. Stop it with the launcher before starting again.
@@ -1459,7 +1451,7 @@ manifest_set_offers_not_locally_valid	Manifest set offers invalid	The offers in 
 manual_handover_capture_unavailable	Program target mapping unavailable	The target mapping or hold of the captured Program is unavailable, so manual control cannot take over. Stop the Program run and try again.
 manual_handover_claim_conflict	Manual handover claim conflict	Cell authoring is not ready for the manual handover: the handover does not see exactly one held claim. Check the Program run state, then try again.
 manual_handover_cleanup_incomplete	Manual handover cleanup incomplete	The manual handover cleanup was accepted but did not finish. Check the Program run state before continuing.
-manual_handover_context_invalid	Manual handover context invalid	The manual handover request has an invalid context: bad Program run identity, more than one participant, or an unsupported coordination. Correct the request.
+manual_handover_context_invalid	Manual handover context invalid	The manual handover request has an invalid context: bad Program run identity, or a participant scoped to a Program node. Correct the request.
 manual_handover_evidence_invalid	Manual handover evidence invalid	An internal check failed: the handover evidence of a manual operation claim does not match its offering owner, transaction or parent Program cycle claim, or has no resources. Collect the logs and report it.
 manual_handover_intent_invalid	Manual control needs a direct target	Manual control requires a current direct target for one participant. Select the target directly and try again.
 manual_handover_parent_not_current	Manual handover parent not current	Cell authoring is not ready for the manual handover: the Program cycle it hands over from is not current or not held. Check the Program run state, then try again.
@@ -2020,7 +2012,6 @@ operation_control_resource_owner_mismatch	Operation resource owner differs	An in
 operation_control_settlement_kind_invalid	Operation control cannot settle	An internal check failed: a control other than acknowledge-completed or Reset tried to settle an operation. Collect the logs and report it.
 operation_control_settlement_missing	Operation control settlement unclaimed	An internal check failed: an operation control settlement has no durable resident claim. Collect the logs and report it.
 operation_control_state_invalid	Control not valid in this state	This control is not valid for the operation's current state. Check the operation status and choose an action that is offered.
-operation_coordination_shape_invalid	Immediate step needs one component	An immediate step must name exactly one component, run independently. Change the step so it targets a single component.
 operation_effect_in_flight	Operation effect still in flight	An internal check failed: a cancelled command still lacks proof that it had no effect on the component. Collect the logs and report it.
 operation_execution_scope_invalid	Operation node scope invalid	An internal check failed: the authored Program node scope of an operation is malformed. Collect the logs and report it.
 operation_id_conflict	Operation id already resident	An internal check failed: a new operation was given an identity that is already resident. Collect the logs and report it.
@@ -2037,8 +2028,7 @@ operation_journal_records_lost	Operation records lost	Some operation records cou
 operation_journal_start_invalid	Operation journal start invalid	An internal check failed: the operation journal was started with an invalid application start, start time or request capacity. Collect the logs and report it.
 operation_journal_storage_failure	Operation record store failed	The operation record could not be read or written because the store reported a storage error. The details give the SQLite reason; check the storage, then try again.
 operation_not_resident	Operation not active	The operation is not active in the runtime any more, so the control could not be applied. Check the operation status.
-operation_partial_dispatch	Coordinated dispatch partly sent	A coordinated dispatch failed after physical work was already released on some components. Check the robot and cell state, stop and recover before running again.
-operation_participant_count_invalid	Operation participant count invalid	An internal check failed: an operation has no participants or more than the allowed number. Collect the logs and report it.
+operation_participant_count_invalid	Operation participant count invalid	An internal check failed: an operation does not name exactly one participant. Collect the logs and report it.
 operation_participant_identity_empty	Operation participant identity empty	An internal check failed: an operation participant has an empty component, target or capability. Collect the logs and report it.
 operation_participant_index_invalid	Operation participant index invalid	An internal check failed: a participant index is outside the operation request. Collect the logs and report it.
 operation_participant_state_missing	Operation participant state missing	An internal check failed: an operation has no state row for one of its participants. Collect the logs and report it.
@@ -2125,9 +2115,6 @@ parametric_tool_kind_unsupported	Tool parameters not supported	The tool paramete
 parametric_tool_mesh_unavailable	Tool mesh unavailable	A mesh named by the tool parameters could not be read. A mesh path is relative to the parameter file's folder (inline parameters: the Scenario folder) or absolute, and must lie inside an allowed folder; check the path and that the file is present.
 parametric_tool_swept_space_unsupported	Spring slider cannot be swept	A spring slider with swept_space needs parts ManyForge can sweep along its axis: a box or a cylinder whose own axis is the slider axis, or a sphere. A mesh part, or a box or cylinder at an angle to the axis, is refused. Change the part's collision shape or turn swept_space off.
 parent_cycle_intervention_unsettled	Program cycle intervention unsettled	Cell authoring is not ready: the Program cycle still has an unsettled intervention on its child claims, so it cannot be released. Check the Program run state, then try again.
-partial_dispatch_operation_mismatch	Partial dispatch operation changed	An internal check failed: the operation authority of a partially dispatched Stop scope changed, so the Stop was refused. Collect the logs and report it.
-partial_dispatch_participant_not_released	Partial dispatch names unreleased work	An internal check failed: the partial-dispatch Stop scope names work that was not released to a backend, so the Stop was refused. Collect the logs and report it.
-partial_dispatch_scope_invalid	Partial dispatch scope invalid	An internal check failed: the partial-dispatch containment scope of a Stop is invalid, so the Stop was refused. Collect the logs and report it.
 participant_api_version_invalid	Prepared operation version not supported	An internal check failed: a prepared operation has an unsupported format version. Collect the logs and report it.
 participant_engine_busy	Component busy	The component is running another operation, so this one was refused. Wait until it finishes, then try again.
 participant_fields_invalid	Prepared operation fields invalid	An internal check failed: a prepared operation has missing or extra fields. Collect the logs and report it.
@@ -2510,16 +2497,13 @@ program_execution_capture_nodes_invalid	Program capture nodes invalid	An interna
 program_execution_capture_rebound	Program run capture cannot change	A Program run cannot be rebound to a different execution capture. Start a new run instead.
 program_execution_capture_selections_invalid	Program capture selections invalid	An internal check failed: the Program selections in the capture are not canonical or exceed their limits. Collect the logs and report it.
 program_execution_capture_stale	Program capture is outdated	The Program execution capture no longer matches the current owner, claim or product, so it was refused. Refresh and try again.
-program_execution_capture_synchronization_invalid	Program synchronized group invalid	An internal check failed: a synchronized (coordinated) Program group has fewer than two nodes or is otherwise not valid. Collect the logs and report it.
 program_execution_scope_capacity_exhausted	Program run capacity reached	The Program run tracking capacity is exhausted, so no further Program run can be fenced. Collect the logs and report it.
 program_execution_scope_duplicate	Program node scope repeated	The operation repeats the same authored Program node scope. Collect the logs and report it.
 program_execution_scope_effect_mismatch	Operation not a Program effect	The operation's target and capability is not an effectful association captured from the Program. Apply the Program again and retry.
 program_execution_scope_missing	Program node scope missing	A captured Program effect arrived without its original authored node scope. Collect the logs and report it.
 program_execution_scope_unavailable	Program scope not current	The Program execution scope is not current for this run. Refresh and try again.
 program_execution_scope_unknown	Program node not recognized	The node transaction does not match its sealed owner API in the captured Program. Apply the Program again and retry.
-program_execution_synchronization_mismatch	Operation not a Program sync group	A coordinated operation does not match any synchronized group authored in the Program. Check the synchronization in the Program, then Apply.
-program_execution_synchronization_required	Program motion must be synchronized	This Program motion belongs to a synchronized group and cannot be dispatched on its own. Run it with its group.
-program_format_unsupported	Program format not supported	This Program uses an unsupported format. For a Scenario saved with an older version, use Upgrade and load in the Load dialog, or convert it with scripts/convert_scenario_od46.py; otherwise re-author the Program in the supported format.
+program_format_unsupported	Program format not supported	This Program uses an unsupported format. For a Scenario saved with an older version, use Upgrade and load in the Load dialog; otherwise re-author the Program in the supported format.
 program_frame_resolution_context_invalid	Program reference context changed	The Program reference context differs from the one retained at admission, so the motion was refused. Try again.
 program_frame_role_ambiguous	Frame role matches several frames	The Program's frame role matches more than one frame in the applied component model. Correct the component descriptor.
 program_frame_role_missing	Frame role not found	The Program's frame role is not present in the applied component model. Check the role assignment and Apply again.
@@ -2649,6 +2633,8 @@ program_selection_stale	Program node check outdated	The Program node check does 
 program_selection_unknown	Selected Program node not found	The selected Program node is not present in the captured Program. Refresh and select again.
 program_terminal_scope_not_settled	Program ended with operations still active	The Program tree ended before its operations settled, so the run was stopped.
 program_tick_worker_failed	Program Runner failed	The Program Runner failed and cannot run or Reset Programs until ManyForge restarts. Stop ManyForge, start it again, and report the logs.
+program_engine_internal_error	Program engine failed	The Program engine hit an internal error and cannot run or Reset Programs until ManyForge restarts; Stop still works. Stop ManyForge, start it again, and report the logs.
+program_engine_silent	Program engine not answering	The Program engine has work waiting but has made no progress for 5 s, so new Program commands are refused; running motions continue and Stop still works. When it answers again, new Program commands stay refused until a Reset; if it stays silent, collect the logs, then stop and start ManyForge.
 program_ticks_late	Program steps ran late	The Program runner needed longer than its step period for some steps, so the Program reacted later than intended. Nothing was stopped. The log line gives how many steps were late and the longest one. If it keeps happening, check the load on the controller computer.
 program_tree_failed	Program failed	The Program failed at a step that reported no reason of its own, so the run ended. Check that step and its settings, then reset the Program and run it again.
 program_workspace_invalid	Program workspace invalid	The Program workspace folder is missing, unsafe or changed while opening, so ManyForge did not start. Check the authoring state folder.
@@ -2784,19 +2770,19 @@ resource_admission_table_unbound	Resource table not bound	Kernel operation admis
 resource_owner_invalid	Resource owner invalid	An internal check failed: a resource reservation was requested with an invalid owner. Collect the logs and report it.
 resource_owner_mismatch	Resource owner mismatch	An internal check failed: the resource owner does not match the one holding the resource (for a cancelled preparation, it lost its exact resources). Collect the logs and report it.
 resource_owner_revision_invalid	Resource owner revision invalid	An internal check failed: a resource owner revision did not advance monotonically. Collect the logs and report it.
-resource_release_batch_not_canonical	Resource release owners invalid	An internal check failed: the owners of a coordinated resource release are duplicated or unsorted. Collect the logs and report it.
-resource_release_batch_row_invalid	Resource release row invalid	An internal check failed: a row of a coordinated resource release is empty, unsorted or has duplicate resources. Collect the logs and report it.
-resource_release_batch_scope_overlap	Resource release scopes overlap	An internal check failed: the scopes of a coordinated resource release overlap. Collect the logs and report it.
+resource_release_batch_not_canonical	Resource release owners invalid	An internal check failed: the owners of a batch resource release are duplicated or unsorted. Collect the logs and report it.
+resource_release_batch_row_invalid	Resource release row invalid	An internal check failed: a row of a batch resource release is empty, unsorted or has duplicate resources. Collect the logs and report it.
+resource_release_batch_scope_overlap	Resource release scopes overlap	An internal check failed: the scopes of a batch resource release overlap. Collect the logs and report it.
 resource_release_state_invalid	Resource cannot be released	An internal check failed: only a reserved or terminal resource can be released, and a resource in the scope was in another state. Collect the logs and report it.
-resource_reservation_not_canonical	Resource reservation owners invalid	An internal check failed: the owners of a coordinated resource reservation are duplicated or unsorted. Collect the logs and report it.
-resource_reservation_operation_revision_inconsistent	Reservation revisions disagree	An internal check failed: the participants of one coordinated reservation disagree on their operation revision. Collect the logs and report it.
-resource_reservation_owner_count_invalid	Reservation owner count invalid	An internal check failed: a coordinated resource reservation has no owners or more owners than resources. Collect the logs and report it.
-resource_reservation_row_invalid	Resource reservation row invalid	An internal check failed: a row of a coordinated resource reservation is empty, unsorted or has duplicate resources. Collect the logs and report it.
-resource_reservation_scope_overlap	Resource reservation scopes overlap	An internal check failed: the scopes of a coordinated resource reservation overlap. Collect the logs and report it.
-resource_revision_batch_not_canonical	Resource revision owners invalid	An internal check failed: the owners of a coordinated resource revision update are duplicated or unsorted. Collect the logs and report it.
-resource_revision_batch_operation_invalid	Resource revision operation invalid	An internal check failed: a coordinated resource revision update does not advance one valid operation. Collect the logs and report it.
-resource_revision_batch_row_invalid	Resource revision row invalid	An internal check failed: a row of a coordinated resource revision update is invalid or names another operation revision. Collect the logs and report it.
-resource_revision_batch_scope_overlap	Resource revision scopes overlap	An internal check failed: the scopes of a coordinated resource revision update overlap. Collect the logs and report it.
+resource_reservation_not_canonical	Resource reservation owners invalid	An internal check failed: the owners of a batch resource reservation are duplicated or unsorted. Collect the logs and report it.
+resource_reservation_operation_revision_inconsistent	Reservation revisions disagree	An internal check failed: the participants of one batch reservation disagree on their operation revision. Collect the logs and report it.
+resource_reservation_owner_count_invalid	Reservation owner count invalid	An internal check failed: a batch resource reservation has no owners or more owners than resources. Collect the logs and report it.
+resource_reservation_row_invalid	Resource reservation row invalid	An internal check failed: a row of a batch resource reservation is empty, unsorted or has duplicate resources. Collect the logs and report it.
+resource_reservation_scope_overlap	Resource reservation scopes overlap	An internal check failed: the scopes of a batch resource reservation overlap. Collect the logs and report it.
+resource_revision_batch_not_canonical	Resource revision owners invalid	An internal check failed: the owners of a batch resource revision update are duplicated or unsorted. Collect the logs and report it.
+resource_revision_batch_operation_invalid	Resource revision operation invalid	An internal check failed: a batch resource revision update does not advance one valid operation. Collect the logs and report it.
+resource_revision_batch_row_invalid	Resource revision row invalid	An internal check failed: a row of a batch resource revision update is invalid or names another operation revision. Collect the logs and report it.
+resource_revision_batch_scope_overlap	Resource revision scopes overlap	An internal check failed: the scopes of a batch resource revision update overlap. Collect the logs and report it.
 resource_scope_busy	Resources are busy	One or more of the resources the operation needs are not free, usually because another motion or operation is still using them. Wait for it to finish or stop it, then try again.
 resource_scope_count_invalid	Resource scope size invalid	An internal check failed: a resource scope is empty or larger than the resource inventory. Collect the logs and report it.
 resource_scope_identity_invalid	Resource scope identity invalid	An internal check failed: a resource scope contains an empty or duplicate resource. Collect the logs and report it.
@@ -2818,9 +2804,6 @@ resource_transfer_scope_overlap	Resource transfer scopes overlap	An internal che
 resource_transfer_snapshot_mismatch	Resource transfer snapshot mismatch	An internal check failed: a resource ownership transfer differs from the exact resource state it was prepared against. Collect the logs and report it.
 resource_transfer_state_invalid	Resource not transferable	An internal check failed: only dispatched resources can move ownership and only terminal resources can settle ownership, and a resource in the scope was in another state. Collect the logs and report it.
 resource_transfer_target_invalid	Resource transfer target invalid	An internal check failed: the target owner of a resource ownership transfer is invalid. Collect the logs and report it.
-resource_transition_batch_not_canonical	Resource transition owners invalid	An internal check failed: the owners of a coordinated resource transition are duplicated or unsorted. Collect the logs and report it.
-resource_transition_batch_row_invalid	Resource transition row invalid	An internal check failed: a row of a coordinated resource transition is empty, unsorted or has duplicate resources. Collect the logs and report it.
-resource_transition_batch_scope_overlap	Resource transition scopes overlap	An internal check failed: the scopes of a coordinated resource transition overlap. Collect the logs and report it.
 resource_transition_illegal	Resource transition illegal	An internal check failed: a resource was asked to move to a state that is not allowed from its current one. Collect the logs and report it.
 resume_current_state_unavailable	Resume cannot read current state	Resume could not plan because the fresh current robot state could not be read. Check that the robot and its state feedback are connected and healthy, then try again.
 resume_ingress_rejected	Contact input resume refused	The contact input could not resume and was left disabled. Check its source, then try again.
@@ -3150,7 +3133,6 @@ runtime_scale_control_unsupported	Speed scale unsupported	The speed scale target
 runtime_scale_effect_outcome_unknown	Speed scale outcome unknown	The outcome of a speed scale change on a participant is unknown, so it cannot be relied on. Check the robot state and set the speed scale again; if it persists, Collect the logs and report it.
 runtime_scale_effect_rejected	Speed scale rejected	A participant rejected the speed scale change. Set the speed scale again; if it persists, Collect the logs and report it.
 runtime_scale_generation_exhausted	Speed scale generation exhausted	An internal limit was reached: the speed scale can take no further changes. Collect the logs and report it.
-runtime_scale_group_control_required	Group speed control required	A synchronized motion of several robots can only be slowed or sped up through its group velocity control, which is not available, so the motion is frozen. Use the group velocity control.
 runtime_scale_group_member_duplicate	Group speed targets overlap	The group velocity targets name the same control scope more than once, so the speed change was refused. Name each control scope once.
 runtime_scale_group_scope_busy	Speed group overlaps another motion	The velocity group overlaps a different active execution scope, so the motion is frozen for speed changes. Wait for the other motion to finish or stop it.
 runtime_scale_group_state_invalid	Group motion cannot change speed now	A group motion is not in a state where its velocity can be scaled. Wait until it is running again or stop it.
@@ -3346,7 +3328,6 @@ sensor_configuration_invalid	Sensor settings invalid	A sensor component's settin
 services_invalid	Apply services invalid	An internal check failed: the Apply did not provide valid lifecycle services. Collect the logs and report it.
 session_selection_unavailable	Run folder could not be prepared	The launcher could not archive the previous run and create a fresh run folder, so nothing was started. The message gives the reason; check the instance folder, then start again.
 set_tcp_current_invalid	Set TCP needs a TCP	Set TCP was asked for the Current TCP, which changes nothing. Choose a TCP or the default TCP of a tool.
-set_tcp_shape_invalid	Set TCP names more than one robot	An internal check failed: a Set TCP request must name exactly one robot. Collect the logs and report it.
 set_tcp_unavailable	Set TCP not available	This robot cannot change its Active TCP. Check that it is a robot with motion in the applied Deployment.
 settlement_fault_persistence_failed	Settlement fault not saved	The fault found while settling the operation could not be stored. Collect the logs and report it.
 settlement_not_proven	Settlement not proven	Cell authoring is not ready: the release of this claim could not be proven settled.
@@ -3624,6 +3605,8 @@ assistant_provider_rejected	Assistant service rejected request	The assistant ser
 assistant_task_failed	AI model step failed	The AI model step failed with an unexpected error. The message gives the cause; if it repeats, collect the logs and report it.
 assistant_task_invalid	AI model step request invalid	The AI model step could not run because its settings or its Scene selection are invalid. The message gives the reason; correct the step and Apply.
 bb_source_not_ready	Program values source not ready	The Program values source is not ready: the matching Apply is still installing it, or the cell has not yet observed the newer Program cycle. Wait a moment and try again.
+blackboard_read_failed	Program value not readable	A node could not read a Program value: the key is not declared, its access does not allow reads, or it has no value. The message names the key; check the Program's key declarations.
+blackboard_write_failed	Program value not written	A node or an operator edit could not write a Program value: the key is not declared, is computed or read-only, or the value does not match its declared type. The message names the key; nothing was written.
 cartesian_fidelity_evidence_invalid	Straight-path accuracy record invalid	An internal check failed: the accuracy record of a Cartesian path candidate is invalid. Collect the logs and report it.
 cartesian_path_too_dense	Cartesian path needs too many points	A segment of the Cartesian path needs more intermediate points than allowed. Shorten the segment named in the details, or split it with extra waypoints.
 cartesian_trajectory_interpolant_joint_mapping_invalid	Cartesian trajectory joint mapping invalid	An internal check failed: the Cartesian planner returned a trajectory whose joint mapping is invalid. Collect the logs and report it.
@@ -4064,3 +4047,29 @@ source_stale	Data source not current	A data source behind this status has not up
 spring_back_initial_state_invalid	Spring-back start state invalid	The spring-back Stop could not use the robot's current state as its starting point, so the Stop continued with its hard Stop. Check the robot before any further motion.
 stop_metadata_unavailable	Stop details unavailable	The Stop response of this robot target could not be read, so the target is shown without its Stop details.
 stop_state_unavailable	Stop state unavailable	The current controlled Stop state could not be read, so the status shows the controlled Stop as unavailable. Check the cell status and try again.
+execution_owner_connection_lost	Execution host connection lost	The Program's connection to the execution host closed: the execution host exited, or a message between them was invalid. Every Program run ended; the outcome of each request that was not yet answered is unknown, and nothing was sent again. Check the robot before any further motion, then collect the logs and report it.
+manager_connection_lost	Manager connection lost	The Program's connection to the Manager closed: the Manager exited, or a message between them was invalid. Every Program run ended; the outcome of each request that was not yet answered, such as a Scene change, is unknown, and nothing was sent again. Check the cell state, then collect the logs and report it.
+model_receiver_connection_lost	AI model service connection lost	The Program's connection to the AI model service closed: the service exited, or a message between them was invalid. Every Program run ended; the outcome of each model request that was not yet answered is unknown, and nothing was sent again. Collect the logs and report it.
+engine_link_capacity_exceeded	Request beyond its element's capacity	An internal check failed: the Program had more requests outstanding at one element than its captured Program allows, so this one was refused and its node failed. Collect the logs and report it.
+io_device_stalled	I/O device stalled	An output write was refused because the I/O device has not answered two earlier writes of the same node or trigger. The device counts as stalled, which blocks execution until its writes are answered. Check the device and its connection.
+engine_request_not_available	Engine request not available	The execution host does not serve this Program engine request yet; the details name what builds it. The node fails. Report it if a Program needs it.
+watch_value_condition_unsupported	Wait condition not supported	A wait on a rule state compares the state with == to inactive, clear or tripped. Change the Wait for value node to one of these.
+pneumatic_route_unavailable	Pneumatic route unavailable	The pneumatic gripper command could not be resolved against the captured Program: the target has no pneumatic I/O mapping, or a required input is not declared in it. Check the gripper's I/O mapping in the Deployment, then Reset.
+node_request_interrupted	Node request interrupted	The node's request was cancelled before it completed (a Stop at its element, or its node ended early) and the cancel was confirmed. A held node is started again when it is resumed.
+stopped_by_earlier_failure	Stopped by an earlier failure	The robot stopped this motion because an earlier node's answer failed after the motion had started. The failure belongs to the earlier node, which the record names; this motion did not fail by itself.
+operation_reset_failed	Operation not reset	The Program's Reset operation node asked to reset the target's operation, but the operation is still resident afterwards. Check the operation in the cell view, then Retry or Reset the run.
+model_receiver_request_invalid	AI model service request invalid	An internal check failed: a message between the Program and the AI model service could not be written or read. The step failed, or the connection to the service closed. Collect the logs and report it.
+model_receiver_request_oversized	AI model request too large	The AI model step's request, with its prompt template and inputs, exceeds the size the Program may send to the AI model service. Nothing was sent; the step failed. Shorten the template or the inputs.
+model_receiver_response_invalid	AI model service reply invalid	An internal check failed: the AI model service sent the Program a malformed message. The connection closed and every Program run ended. Collect the logs and report it.
+model_receiver_response_oversized	AI model service reply too large	The AI model service's answer exceeds the size it may send to the Program. The step failed. Lower the audit policy's stored content or the model's output size.
+model_receiver_socket_unavailable	AI model service socket unavailable	The AI model service could not open its socket in the Manager's run folder (the folder is missing or not private, or another service holds it), so the application did not start. Check the run folder and that no other ManyForge instance runs.
+model_receiver_unavailable	AI model service not reachable	The Program has AI model steps, but the AI model service could not be reached when the Run started, so the Run was not started. The service starts after the cell's first baseline; check its log and start the Run again.
+historian_owner_busy	Event history busy	The Manager's event history was serving its largest number of connections at once, so this request was refused without being read. Try again.
+historian_owner_unavailable	Event history not reachable	The Manager's event history could not be reached, so the request did not complete. The message names the cause; check that the Manager runs.
+historian_request_invalid	Event history request invalid	An internal check failed: the Manager's event history received a request it cannot read. Collect the logs and report it.
+historian_wire_invalid	Event history message invalid	An internal check failed: a message between Headless and the Manager's event history is invalid, so it was not recorded. Collect the logs and report it.
+planning_pool_closed	Motion planning closed	The execution host's planning had already stopped, so the motion was not planned and its operation ended. This happens while the application stops.
+program_records_frame_invalid	Program record invalid	An internal check failed: the Program engine sent the event history a record it cannot read, so that record was lost. Collect the logs and report it.
+program_run_stop_failed	Program Stop faulted	The Program run's Stop faulted a node, so the state of its motion is unknown. Check the faulted node and its component before you Reset.
+rule_state_watch_bound_exceeded	Too many rule-state waits	The Program waits on more interrupt rule states at once than the execution host keeps, so this wait was refused. Wait on fewer rule states at the same time.
+run_readiness_request_invalid	Run readiness check invalid	An internal check failed: the Run readiness check met a Program state reason it does not know. Collect the logs and report it.

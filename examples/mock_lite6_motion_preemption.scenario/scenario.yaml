@@ -7,11 +7,11 @@
   "description": "Mock Lite6 motion preemption. A slow priority-10 move is taken over after 1 s by a priority-50 move (expect preempted plus a smooth takeover or spring-back); then a priority-10 newcomer against a running priority-50 move is refused_by_priority. Both losers return success (preempted_result) so the tree continues to the outcome-key checks.",
   "members": {
     "deployment.yaml": "sha256:9b35c919c52e4f7b66f114641567e700feb198a0735fed6d6752fd8a26a238dc",
-    "program.yaml": "sha256:7fc7eeb9cb1dadc3ff86e7fbef3e85c403d45d98721000eb80d020c831a6816a"
+    "program.yaml": "sha256:22d1ec6ca144befba3f099df82635a6ce491625ebed3573304a5d5636ad697a2"
   },
   "name": "mock_lite6_motion_preemption",
   "saved_status": {
-    "checked_content_digest": "sha256:ce8c3ad9dde9ff297d2fe9468191b5577c93de9780706030ef81bac8a6405842",
+    "checked_content_digest": "sha256:e99993b1b55b3dab2ff8e20701144faa9ba2c1b9e2bc87d11b60725659afdcc5",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

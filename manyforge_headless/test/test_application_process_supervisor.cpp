@@ -74,6 +74,19 @@ TEST(ApplicationProcessList, DecodesTheThreeRolesInListOrder) {
   EXPECT_EQ(specs[2].environment.front().first, "MANYFORGE_STATE_DIR");
 }
 
+// S2.6 (OD-416 D1): the model receiver is listed under its role `model`
+// and started after the baseline, as Composer is.
+TEST(ApplicationProcessList, DecodesTheModelReceiverAfterTheBaseline) {
+  const auto specs = ParseApplicationProcessList(Document(
+      Entry("program_runner", R"(["/usr/bin/engine"])") + "," +
+      Entry("model", R"(["/usr/bin/python3","-m","manyforge_model_receiver"])",
+            "after_baseline")));
+  ASSERT_EQ(specs.size(), 2U);
+  EXPECT_EQ(specs[1].role, core::ApplicationRole::kModel);
+  EXPECT_TRUE(specs[1].after_baseline);
+  EXPECT_EQ(core::ApplicationRoleText(core::ApplicationRole::kModel), "model");
+}
+
 TEST(ApplicationProcessList, RefusesEveryOutOfContractDocument) {
   const std::vector<std::string> invalid{
       R"({"api_version":"manyforge.application_processes.v0","processes":[]})",

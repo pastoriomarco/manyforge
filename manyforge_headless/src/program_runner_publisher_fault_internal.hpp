@@ -25,11 +25,12 @@ DecodeProgramRunnerManagerState(std::string_view state) {
   throw std::invalid_argument("Program Runner liveness state is invalid");
 }
 
-/// A Runner fault (OD-267) has one of these codes: a failed BB key
-/// publication or a failed Program tick worker.
+/// A Program engine fault (OD-267; liveness v3): a failed value
+/// publication, or the engine's internal error (OD-411 R19). The tick-worker
+/// fault is gone with the tick pool (D19, OD-411 R25).
 [[nodiscard]] inline bool IsProgramRunnerFaultCode(std::string_view code) {
   return code == "program_bbkey_publication_failed" ||
-         code == "program_tick_worker_failed";
+         code == "program_engine_internal_error";
 }
 
 /// Decode only after the existing heartbeat receiver/set/sequence identity
@@ -53,18 +54,10 @@ DecodeProgramRunnerFault(const content_identity::CanonicalValue &value) {
       !content_identity::is_utf8_nfc(message->as_string()) || !details ||
       !details->is_object())
     invalid();
-  // A tick worker fault may name where it was raised: `last_frame`, the
-  // last traceback frame as "file:line function" (<= 512 bytes).
+  // v3: an engine fault carries no details.
   std::map<std::string, std::string> kept;
-  for (const auto &[name, value] : details->as_object()) {
-    if (name != "last_frame" ||
-        code->as_string() != "program_tick_worker_failed" ||
-        !value.is_string() || value.as_string().empty() ||
-        value.as_string().size() > 512U ||
-        !content_identity::is_utf8_nfc(value.as_string()))
-      invalid();
-    kept.emplace(name, value.as_string());
-  }
+  if (!details->as_object().empty())
+    invalid();
   return core::ErrorDTO{code->as_string(), message->as_string(),
                         std::move(kept)};
 }

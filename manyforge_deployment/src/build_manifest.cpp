@@ -62,9 +62,9 @@ constexpr std::string_view kExecutablePackageApiVersion =
 constexpr std::string_view kExecutablePackageIdentityDomain =
     "executable-package-content";
 constexpr std::string_view kBuiltinCatalogApiVersion =
-    "manyforge.node_catalog.v3";
+    "manyforge.node_catalog.v4";
 constexpr std::string_view kBuiltinCatalogId = "manyforge_builtin";
-constexpr std::string_view kBuiltinCatalogContentVersion = "4.0.0";
+constexpr std::string_view kBuiltinCatalogContentVersion = "5.0.0";
 constexpr std::string_view kPythonSourcePackageFormat =
     "manyforge.python-source-package.v1";
 constexpr std::string_view kCompositionNamingScheme =
@@ -733,7 +733,7 @@ compiler_contract_candidate(std::string_view own_digest) {
       {"compiler_contract_digest", CanonicalValue(std::string(own_digest))},
       {"supported_apis", CanonicalValue(sorted_text_values({
                              "manyforge.capability_definition.v1",
-                             "manyforge.cell_graph.v1",
+                             "manyforge.cell_graph.v2",
                              "manyforge.closed_schema.v1",
                              "manyforge.component_type.v1",
                              "manyforge.control_interface_contract.v1",
@@ -1044,7 +1044,7 @@ void require_node_environment_shape(const CanonicalValue &candidate) {
                                   "node_environment_manifest.catalog"),
                    "node_environment_manifest.catalog.content_version") !=
           kBuiltinCatalogContentVersion) {
-    fail("node-environment manifest does not select the frozen v3 catalog");
+    fail("node-environment manifest does not select the frozen v4 catalog");
   }
   (void)require_digest(require_member(catalog, "catalog_digest",
                                       "node_environment_manifest.catalog"),

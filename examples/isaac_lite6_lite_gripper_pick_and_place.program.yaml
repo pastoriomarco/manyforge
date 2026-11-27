@@ -1,9 +1,9 @@
-api_version: manyforge.program.v4
-program_revision: sha256:9944d4ad3cfeb4c2495c560c261696f84403fb148b5521e8167ce5140844a5dc
+api_version: manyforge.program.v5
+program_revision: sha256:fefd2a1c68074e556495fce9bc4893de41f3a6558cf81164c02ef1288918c050
 program_profile: manyforge-cell-v1
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 4.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.0.0
 compatibility:
   assistant: forbidden
   requires:

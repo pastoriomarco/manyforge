@@ -35,18 +35,28 @@ V N(double number) { return V(number); }
 V S(const char *text) { return V(text); }
 
 V Message(const char *type, O fields) {
-  fields.emplace_back("api_version", S("manyforge.execution_event_stream.v4"));
+  fields.emplace_back("api_version", S("manyforge.execution_event_stream.v5"));
   fields.emplace_back("type", S(type));
   return V(std::move(fields));
 }
 
-V Entry(double operation_id, const char *state = "executing") {
+/// A resident row's published recovery assessment (v5, OD-396).
+V Assessment(double revision, const char *status = "waiting",
+             const char *reason = "terminal_cleanup_pending") {
+  return V(O{{"assessment_revision", N(revision)},
+             {"reason_code", S(reason)},
+             {"status", S(status)}});
+}
+
+V Entry(double operation_id, const char *state = "executing",
+        V assessment = V(nullptr)) {
   return V(O{{"control_pending", V(false)},
              {"last_control", V(nullptr)},
              {"operation", V(O{{"operation_id", N(operation_id)},
                                {"operation_revision", N(1)},
                                {"state", S(state)}})},
-             {"operation_id", N(operation_id)}});
+             {"operation_id", N(operation_id)},
+             {"recovery_assessment", std::move(assessment)}});
 }
 
 V Job(const char *job_id, const char *state, V run = N(3)) {
@@ -110,7 +120,7 @@ class Connection {
     const auto packet = content_identity::parse_canonical_json(buffer);
     EXPECT_EQ(packet.as_object().size(), 3U);
     EXPECT_EQ(packet.find_object_member("api_version")->as_string(),
-              "manyforge.execution_command.v4");
+              "manyforge.execution_command.v5");
     EXPECT_EQ(packet.find_object_member("command")->as_string(), "subscribe_events");
     return packet.find_object_member("after_cursor")->as_number();
   }
@@ -297,6 +307,13 @@ V Replace(const V &object, const char *member, V value) {
   return V(std::move(members));
 }
 
+V Without(const V &object, const char *member) {
+  O members;
+  for (const auto &[name, current] : object.as_object())
+    if (name != member) members.emplace_back(name, current);
+  return V(std::move(members));
+}
+
 TEST(PushedOperationMirror, MalformedTableThrowsAndMakesTheCopyUnavailable) {
   const auto table = [](V change, V resident, V total) {
     return V(O{{"change", std::move(change)},
@@ -314,6 +331,12 @@ TEST(PushedOperationMirror, MalformedTableThrowsAndMakesTheCopyUnavailable) {
       table(N(1), V(A{Replace(Entry(4), "control_pending", V(nullptr))}), N(1)),
       table(N(1), V(A{Replace(Entry(4), "last_control", N(3))}), N(1)),
       table(N(1), V(A{Replace(Entry(0), "operation", V(nullptr))}), N(1)),
+      // v5: the recovery assessment is required, null or well formed.
+      table(N(1), V(A{Without(Entry(4), "recovery_assessment")}), N(1)),
+      table(N(1), V(A{Replace(Entry(4), "recovery_assessment", N(3))}), N(1)),
+      table(N(1), V(A{Entry(4, "failed", Assessment(-1))}), N(1)),
+      table(N(1), V(A{Entry(4, "failed", Replace(Assessment(2), "status", N(1)))}), N(1)),
+      table(N(1), V(A{Entry(4, "failed", Without(Assessment(2), "reason_code"))}), N(1)),
       table(N(1.5), V(A{}), N(0)),
       V(O{{"change", N(1)}, {"resident", V(A{})}}),
   };
@@ -324,6 +347,20 @@ TEST(PushedOperationMirror, MalformedTableThrowsAndMakesTheCopyUnavailable) {
                "execution_event_stream_invalid");
     ExpectCode([&] { static_cast<void>(mirror.Envelope(4, 7)); }, kEventMirrorUnavailable);
   }
+}
+
+// OD-396: the published recovery-assessment revision of a listed operation.
+TEST(PushedOperationMirror, RecoveryAssessmentRevisionIsMemoryOnly) {
+  PushedOperationMirror mirror;
+  ExpectCode([&] { static_cast<void>(mirror.RecoveryAssessmentRevision(4)); },
+             kEventMirrorUnavailable);
+  mirror.ApplyState(State(1, A{Entry(4, "failed", Assessment(3)), Entry(5)}));
+  EXPECT_EQ(mirror.RecoveryAssessmentRevision(4), std::optional<std::uint64_t>(3));
+  EXPECT_EQ(mirror.RecoveryAssessmentRevision(5), std::nullopt);  // Not published.
+  EXPECT_EQ(mirror.RecoveryAssessmentRevision(6), std::nullopt);  // Not listed.
+  mirror.StreamLost();
+  ExpectCode([&] { static_cast<void>(mirror.RecoveryAssessmentRevision(4)); },
+             kEventMirrorUnavailable);
 }
 
 TEST(PushedOperationMirror, PlanningJobStateIsMemoryOnly) {
@@ -781,6 +818,19 @@ TEST(ExecutionEvents, WakesTheRunsWatchingWhatAMessageChanged) {
       State(2, A{Entry(4, "completed"), Entry(5)}, A{Job("job", "done")})));
   EXPECT_EQ(Type(subscription->Next(kLong)), "state");
   EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{9}));
+  // OD-396: a new published recovery assessment of 5 alone wakes its watcher.
+  connection->Send(StateMessage(State(
+      2, A{Entry(4, "completed"), Entry(5, "executing", Assessment(1))},
+      A{Job("job", "done")})));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
+  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{8}));
+  EXPECT_EQ(events.RecoveryAssessmentRevision(5), std::optional<std::uint64_t>(1));
+  connection->Send(StateMessage(State(
+      2, A{Entry(4, "completed"), Entry(5, "executing", Assessment(2, "retry_ready", "ready"))},
+      A{Job("job", "done")})));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
+  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{8}));
+  EXPECT_EQ(events.RecoveryAssessmentRevision(5), std::optional<std::uint64_t>(2));
   // Progress rows wake no run (the runner reads no progress).
   connection->Send(Progress(A{V(O{{"operation_id", N(5)}, {"progress", N(1)}})}));
   EXPECT_EQ(Type(subscription->Next(kLong)), "progress");

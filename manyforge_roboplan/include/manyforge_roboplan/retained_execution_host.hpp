@@ -44,7 +44,6 @@ class RetainedGripperRuntime;
 struct RetainedExecutionHostConfig final {
   core::CacheConfig cache;
   core::ExecutionKernelConfig kernel;
-  SimpleSchedulerConfig scheduler;
   /// Exact motion-resource order from the retained runtime-unit product.
   /// Empty remains available only to lower-level fixtures that intentionally
   /// bootstrap from the scene's already-established state.

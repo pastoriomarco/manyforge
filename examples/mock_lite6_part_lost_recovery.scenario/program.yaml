@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.program.v4",
+  "api_version": "manyforge.program.v5",
   "blackboard": {
     "keys": [
       {
@@ -21,8 +21,8 @@
     "namespaces": []
   },
   "catalog": {
-    "api_version": "manyforge.node_catalog.v3",
-    "content_version": "4.0.0"
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.0.0"
   },
   "compatibility": {
     "assistant": "forbidden",
@@ -35,9 +35,7 @@
     ]
   },
   "execution_groups": {
-    "carry": {
-      "execution_policy": "independent"
-    }
+    "carry": {}
   },
   "forest": [
     {

@@ -24,7 +24,6 @@ from manyforge_headless_api.models import (
     ManualProgramHandover,
     ManualProgramHandoverContext,
     MotionParticipantRequest,
-    MAX_OPERATION_PARTICIPANTS,
     OperationControlRequest,
     OperationIntentRequest,
     OperationParticipantRequest,
@@ -136,7 +135,7 @@ def test_native_failure_detail_keys_match_the_runtime_constant() -> None:
     assert frozenset(FAILURE_DETAIL_KEYS) == _CONTRACT_FAILURE_DETAIL_KEYS
     source = (
         Path(__file__).resolve().parents[2]
-        / "manyforge_headless/src/headless_api_core.cpp"
+        / "manyforge_headless/src/history_records.cpp"
     ).read_text(encoding="utf-8")
     block = source.split("kFailureDetailKeys{", maxsplit=1)[1].split("};", maxsplit=1)[0]
     assert frozenset(re.findall(r'"([a-z_]+)"', block)) == frozenset(FAILURE_DETAIL_KEYS)
@@ -332,7 +331,6 @@ def _planning_operation(
                 "payload": payload,
             }
         ],
-        "coordination_policy": "independent",
     }
 
 
@@ -419,45 +417,16 @@ def _tool_payload() -> dict[str, object]:
     }
 
 
-@pytest.mark.parametrize(
-    ("count", "policy", "valid"),
-    [
-        (0, "independent", False),
-        (1, "independent", True),
-        (1, "coordinated_all", False),
-        (2, "independent", False),
-        (2, "coordinated_all", True),
-        (2, "invented", False),
-        (MAX_OPERATION_PARTICIPANTS, "coordinated_all", True),
-        (MAX_OPERATION_PARTICIPANTS + 1, "coordinated_all", False),
-    ],
-)
-def test_operation_participant_bounds_and_coordination(count, policy, valid) -> None:
+@pytest.mark.parametrize(("count", "valid"), [(0, False), (1, True), (2, False)])
+def test_operation_names_exactly_one_participant(count, valid) -> None:
     operation = _planning_operation("bounded-participants", _tool_payload(), tool=True)
     operation["participants"] *= count
-    operation["coordination_policy"] = policy
     if valid:
         parsed = OperationIntentRequest.model_validate(operation)
         assert len(parsed.participants) == count
-        assert parsed.coordination_policy == policy
     else:
         with pytest.raises(ValidationError):
             OperationIntentRequest.model_validate(operation)
-
-
-def test_coordinated_operation_checks_every_participant_action_span() -> None:
-    operation = _planning_operation("spans", _tool_payload(), tool=True)
-    operation["coordination_policy"] = "coordinated_all"
-    operation["participants"].append(deepcopy(operation["participants"][0]))
-    operation["participants"][1]["action_span"] = {
-        "action_source": "system",
-        "action_span_id": "span.second",
-        "program_run_id": 2,
-    }
-    with pytest.raises(ValidationError, match="must match the operation"):
-        OperationIntentRequest.model_validate(operation)
-    operation["participants"][1]["action_span"]["program_run_id"] = 1
-    assert OperationIntentRequest.model_validate(operation).participants[1].action_span
 
 
 def _cartesian_path() -> dict[str, object]:
@@ -2261,9 +2230,6 @@ def test_no_run_selected_reset_requires_retained_options_and_truthful_phase():
                                "reset_stored_values": False},
              "reset_robot_position": {"available": False, "reason": "unsupported"}, "allowed_commands": []}
     ProgramCycleStatusDTO.model_validate(cycle)
-    failure = {"code": "scene_failed", "failed_phase": "restoring_scene"}
-    recovery = {**cycle, "state": "recovery_required", "failure": failure}
-    ProgramCycleStatusDTO.model_validate(recovery)
     for change in ({"reset_options": None}, {"reset_phase": "stopping"},
                    {"cycle_claim_generation": 1}, {"current_command_kind": None},
                    {"reset_options": {"reload_initial_scene": True, "reset_robot_position": False}},
@@ -2274,8 +2240,10 @@ def test_no_run_selected_reset_requires_retained_options_and_truthful_phase():
                    {"reset_robot_position": {"available": False, "reason": None}}):
         with pytest.raises(ValidationError):
             ProgramCycleStatusDTO.model_validate({**cycle, **change})
+    # Control state v5 has no cycle state `recovery_required` (OD-411 R2).
+    failure = {"code": "scene_failed", "failed_phase": "restoring_scene"}
     with pytest.raises(ValidationError):
-        ProgramCycleStatusDTO.model_validate({**recovery, "failure": {"code": "scene_failed", "failed_phase": "releasing"}})
+        ProgramCycleStatusDTO.model_validate({**cycle, "state": "recovery_required", "failure": failure})
 
 
 def test_idle_reset_scene_authorization_is_a_closed_union_with_the_existing_run_shape():

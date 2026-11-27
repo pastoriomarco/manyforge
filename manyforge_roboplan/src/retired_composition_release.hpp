@@ -43,6 +43,8 @@ struct RetainedComponentSnapshot final {
   /// The owner's selected measured lane; a kept view carries it as a fresh
   /// build sets it (Reset robot position reads it).
   std::optional<RetainedMeasuredJointStateLane> measured_joint_state_lane{};
+  /// A retained simulator keeps its Program requests with its adapter.
+  std::shared_ptr<ISimulationRequests> simulation_requests{};
 };
 
 struct PendingDiscard final {

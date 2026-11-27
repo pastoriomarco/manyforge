@@ -143,7 +143,7 @@ Graph(std::vector<core::RuntimeUnitDTO> runtime_units,
       std::vector<core::ControlDomainDTO> domains,
       std::vector<core::ControlBindingDTO> bindings) {
   return {
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-r1"),
       core::CellId("cell"),
       std::move(runtime_units),

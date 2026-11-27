@@ -237,7 +237,7 @@ make_program_root(const RetainedBundle &bundle,
       {"program_profile", CanonicalValue("manyforge-cell-v1")},
       {"catalog",
        CanonicalValue(CanonicalValue::Object{
-           {"api_version", CanonicalValue("manyforge.node_catalog.v3")},
+           {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
            {"content_version",
             CanonicalValue(
                 bundle.value().catalogs.node_environment.content_version)},
@@ -268,7 +268,7 @@ make_program_root(const RetainedBundle &bundle,
   });
 }
 
-/// A v4 Program whose move has one collision rule over the Lite gripper's
+/// A v5 Program whose move has one collision rule over the Lite gripper's
 /// collision body.
 [[nodiscard]] CanonicalValue
 make_collision_rule_program_root(const RetainedBundle &bundle) {
@@ -1053,7 +1053,7 @@ TEST(ProgramBindingCompilerTest, RejectsLegacyProgramBeforeBinding) {
     EXPECT_EQ(error.code(), "program_format_unsupported");
     ASSERT_TRUE(error.unsupported_format());
     EXPECT_EQ(error.unsupported_format()->actual_api_version, "manyforge.program.v2");
-    EXPECT_EQ(error.unsupported_format()->supported_api_version, "manyforge.program.v4");
+    EXPECT_EQ(error.unsupported_format()->supported_api_version, "manyforge.program.v5");
   }
 }
 

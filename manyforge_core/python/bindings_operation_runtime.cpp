@@ -68,7 +68,6 @@ void register_operation_runtime_bindings(py::module_& module) {
       .value("kProgramEnd", StopKind::kProgramEnd)
       .value("kInternalFault", StopKind::kInternalFault)
       .value("kTakeover", StopKind::kTakeover)
-      .value("kPartialDispatch", StopKind::kPartialDispatch)
       .value("kRuntimeCollision", StopKind::kRuntimeCollision)
       .value("kHoldTimeout", StopKind::kHoldTimeout)
       .value("kOperationReset", StopKind::kOperationReset)

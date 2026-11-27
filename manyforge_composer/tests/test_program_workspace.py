@@ -56,7 +56,7 @@ def test_program_artifact_preserves_unsupported_format_details(tmp_path: Path) -
     assert response.value.detail["code"] == "program_format_unsupported"
     assert response.value.detail["context"] == {
         "actual_api_version": "manyforge.program.v2",
-        "supported_api_version": "manyforge.program.v4",
+        "supported_api_version": "manyforge.program.v5",
     }
 
 
@@ -1016,7 +1016,7 @@ def test_observed_scene_save_preserves_program_metadata_and_source_identity() ->
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     state = ComposerState(application_start_id=0x3F9A0000000000A1, program=Program.from_dict(document, catalog))
     state.headless_client = Headless()  # type: ignore[assignment]
@@ -1552,7 +1552,7 @@ def _expression_program(tmp_path: Path) -> Path:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     target = tmp_path / "formulas.program.yaml"
     target.write_text(json.dumps(document), encoding="utf-8")

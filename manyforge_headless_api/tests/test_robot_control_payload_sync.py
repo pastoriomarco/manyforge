@@ -165,16 +165,3 @@ def test_unavailable_motion_is_rejected_before_submit():
     assert response.disposition == "rejected"
     assert response.code == "command_not_allowed"
     assert calls == []
-
-
-def test_mixed_operation_reaches_native_submit():
-    calls = []
-    motion = _payload(_direct_motion_request())
-    gripper = _payload(_direct_command_request())
-    motion["participants"].append(gripper["participants"][0])
-    motion["coordination_policy"] = "coordinated_all"
-    client = _client(lambda _command: pytest.fail("unexpected execution bridge request"),
-                     calls, {"ok": True, "accepted": {}})
-    response, _ = _dispatch(_Service(client), motion)
-    assert response.disposition == "received"
-    assert calls == ["submit"]

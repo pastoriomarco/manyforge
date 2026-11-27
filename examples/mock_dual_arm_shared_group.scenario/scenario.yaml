@@ -7,11 +7,11 @@
   "description": "Mock UR5e and Lite6 on a wall-separated bench: two independent joint trajectories in one shared control group, without synchronized timing.",
   "members": {
     "deployment.yaml": "sha256:c1d6c8da77814c58080f8f4c1d46067149f2aba859e338b5f63fb2040fee31f3",
-    "program.yaml": "sha256:c7e25f4194b5f809fd3a234bcdb42b4e8db4a848c4df6e8333338d2abc7eeccb"
+    "program.yaml": "sha256:cbdee2b020be02b6ed9aa387854162cb9005c4e26551ee9c3f898b6444b56940"
   },
   "name": "mock_dual_arm_shared_group",
   "saved_status": {
-    "checked_content_digest": "sha256:983c72d9bcddc01ecb6bd9a9e26f5b8cdc2f4bbbfaee1f8cc8799d2a5a774f1e",
+    "checked_content_digest": "sha256:6dcfe980f6a222b7d466ad9f731dcc5e64ac8cf70d5ca0d17eff5ca866650d5a",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

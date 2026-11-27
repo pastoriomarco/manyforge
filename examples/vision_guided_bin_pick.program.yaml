@@ -1,4 +1,4 @@
-api_version: manyforge.program.v4
+api_version: manyforge.program.v5
 blackboard:
   keys:
   - access: read_write
@@ -96,8 +96,8 @@ blackboard:
   - namespace_id: pick_place
     owner: program
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 4.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.0.0
 compatibility:
   assistant: required
   requires:
@@ -107,7 +107,7 @@ compatibility:
   - ur5
   - vision-pick
 program_profile: manyforge-cell-v1
-program_revision: sha256:df16a7e615ce45bfbb8016cd33b5b71d47ff604a7ae6f30f4ae73f05515db86b
+program_revision: sha256:8238abdf2c801257232aede5ae7a8248e634240f5960a94530e3b52bea5d1c4e
 scene:
 - pose:
     frame_ref:

@@ -35,7 +35,7 @@ def _participant(component_id="arm_1", *, state="failed", kind="motion", stop=No
 def _event(sequence=1, *, state="failed", participants=None, record_kind="state_observed",
            operation_id=7, stop_event_id=None, program_run_id=3):
     payload = {
-        "api_version": "manyforge.operation_journal_record.v10",
+        "api_version": "manyforge.operation_journal_record.v11",
         "intent": {},
         "operation_state": {
             "operation_id": operation_id,
@@ -128,7 +128,7 @@ def test_record_names_the_file_and_its_cause() -> None:
         "request_count": 1,
     })
     assert record == {
-        "schema_version": "manyforge.activity_event.v2",
+        "schema_version": "manyforge.activity_event.v3",
         "kind": "motion_trace_captured",
         "subject": "arm_1",
         "action": None,
@@ -268,7 +268,7 @@ class _PumpExecution(FollowedEventSource, _Execution):
         self.event = event
 
     def identity(self) -> dict[str, Any]:
-        return {"api_version": "manyforge.execution_command_response.v6",
+        return {"api_version": "manyforge.execution_command_response.v7",
                 "command": "identity", "ok": True,
                 "identity": {"application_start_id": _START}}
 

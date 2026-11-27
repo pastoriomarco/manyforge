@@ -67,7 +67,7 @@ def _program(*, metadata: dict | None = None) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog)
 
@@ -80,7 +80,7 @@ def _program_with_instance_id(instance_id: str) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog)
 
@@ -113,7 +113,7 @@ def _lite6_program_with_literal_tcp_limit(limit_mps: float = 0.14) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog)
 
@@ -505,7 +505,7 @@ def test_store_observed_move_updates_only_selected_node(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     session = ComposerDraftSession(Program.from_dict(document, catalog))
 
@@ -1824,7 +1824,7 @@ def _lite6_document_with(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog)
 
@@ -2025,7 +2025,7 @@ def test_pick_macro_children_inherit_unset_motion_fields() -> None:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     session = ComposerDraftSession(Program.from_dict(document, catalog))
 
@@ -2819,7 +2819,7 @@ def _rename_fixture_session() -> ComposerDraftSession:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return ComposerDraftSession(Program.from_dict(document, catalog))
 

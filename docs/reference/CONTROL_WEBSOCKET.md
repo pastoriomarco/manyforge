@@ -15,7 +15,7 @@ session.
 
 | Property | Value |
 |---|---:|
-| Protocol/schema version | `manyforge.execution_control.v5` |
+| Protocol/schema version | `manyforge.execution_control.v6` |
 | Heartbeat challenge period | 250 ms |
 | Delayed classification | 500 ms without a confirmed heartbeat |
 | Stale command cutoff | 1,000 ms without a confirmed heartbeat |

@@ -6,12 +6,12 @@
   },
   "description": "Isaac Sim UR10e pick and place with a Robotiq gripper in the light scene, driven through ROS 2 control. Start Isaac, then Load and Execute the Program.",
   "members": {
-    "deployment.yaml": "sha256:4e8f0929d38bd7fa5a8a8b2d9cc16e4c1d887b2d337bcf8a706df260240b7568",
-    "program.yaml": "sha256:3654b414e761e8318168be2fdaf69b3e9ed5f13ac156e872427557a5f5a1c716"
+    "deployment.yaml": "sha256:70df3afb1d236071c3e9ada33cd9ba52ed3d64a35ab6a2680908ca532af95a90",
+    "program.yaml": "sha256:90d01d3b6de54115d8061d0098c85ee0d3d6b64f91bd66d0c33440f7b9f5aac0"
   },
   "name": "sim_ur10e_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:67ef2233e7ce27a9943e094ceede390af824b631aea8055d1f7f5153b3598f71",
+    "checked_content_digest": "sha256:eefb60357b4ca56fa8cdf02904e385e0d03e3fb41f7e8fa3ffe2a65ed9da7442",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

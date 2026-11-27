@@ -286,6 +286,15 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
   return Result<void>::Ok();
 }
 
+bool ResourceAddressedExecutionKernel::program_blackboard_source_ready(
+    const std::uint64_t cycle_generation) const {
+  // The two not-ready reasons the Kernel gives (`program_bb_cycle_status_closed`,
+  // `program_bb_cycle_not_observed`) both end here; the guard is released at
+  // once and nothing is admitted.
+  const auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
+  return owner.ok() && owner.value().cycle().cycle_generation >= cycle_generation;
+}
+
 Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardContext(
     AppliedProgramBlackboardContextDTO context,
     const std::shared_ptr<IIoSignalService>& expected_service) {

@@ -111,8 +111,9 @@ ParseApplicationProcessList(const std::string_view document) {
                          : std::nullopt;
     if (!parsed_role || (*parsed_role != core::ApplicationRole::kHeadless &&
                          *parsed_role != core::ApplicationRole::kProgramRunner &&
-                         *parsed_role != core::ApplicationRole::kComposer))
-      Invalid(label + " role must be headless, program_runner or composer");
+                         *parsed_role != core::ApplicationRole::kComposer &&
+                         *parsed_role != core::ApplicationRole::kModel))
+      Invalid(label + " role must be headless, program_runner, composer or model");
     if (!roles.insert(*parsed_role).second)
       Invalid(label + " repeats role " + RoleText(*parsed_role));
     spec.role = *parsed_role;

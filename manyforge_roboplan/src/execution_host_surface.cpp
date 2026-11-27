@@ -177,7 +177,74 @@ ExecutionCommandSurface::ExecutionCommandSurface(
         control_socket_(run_root, kControlSocketFileName),
         observation_socket_(run_root, kObservationSocketFileName),
         component_socket_(run_root, kComponentSocketFileName),
-        event_stream_socket_(run_root, kEventStreamSocketFileName) {
+        event_stream_socket_(run_root, kEventStreamSocketFileName),
+        engine_link_socket_(run_root, engine_link::kExecutionEngineSocketName),
+        engine_link_(engine_link::kExecutionHostReceiver, start_id_text_,
+                     [this](engine_link::Request request) {
+                       RouteEngineRequest(std::move(request));
+                     }),
+        engine_facts_(
+            EngineFactSource(),
+            engine_facts::Sink{
+                [this](const std::uint64_t id, CanonicalValue::Object value) {
+                  return engine_link_.SendAccepted(id, std::move(value));
+                },
+                [this](const std::uint64_t id, CanonicalValue::Object value) {
+                  return engine_link_.SendResult(id, std::move(value));
+                },
+                [this](const std::uint64_t id, engine_link::LinkError error) {
+                  return engine_link_.SendRefusal(id, std::move(error));
+                },
+                [this](std::string fact, CanonicalValue::Object subject,
+                       CanonicalValue::Object value) {
+                  return engine_link_.SendFact(std::move(fact), std::move(subject),
+                                               std::move(value));
+                }},
+            core::execution_event_change_signal()),
+        engine_elements_(
+            engine_host_,
+            engine_elements::FactHooks{
+                [this](const std::uint64_t request_id, const std::uint64_t operation_id) {
+                  engine_facts_.BindOperation(request_id, operation_id);
+                },
+                [this](const std::uint64_t request_id, engine_facts::WatchRead read) {
+                  engine_facts_.BindWatch(request_id, std::move(read));
+                },
+                [this](const std::uint64_t request_id, std::string job_id) {
+                  engine_facts_.BindPlanningJob(request_id, std::move(job_id));
+                },
+                [this](const std::uint64_t run, engine_facts::ReadyProbe probe) {
+                  engine_facts_.NoteValueSourcePending(run, std::move(probe));
+                },
+                [this](const std::uint64_t run) { engine_facts_.CloseRun(run); }},
+            core::execution_event_change_signal()),
+        engine_router_(
+            engine_routing::EngineRequestRouter::Sink{
+                // S1.6: every answer goes through the facts' one FIFO, so a
+                // request's facts precede its result (ordering R1, R2).
+                [this](const std::uint64_t id, CanonicalValue::Object value) {
+                  engine_facts_.Accepted(id, std::move(value));
+                  return true;
+                },
+                [this](const std::uint64_t id, CanonicalValue::Object value) {
+                  engine_facts_.Result(id, std::move(value));
+                  return true;
+                },
+                [this](const std::uint64_t id, engine_link::LinkError error) {
+                  engine_facts_.Refusal(id, std::move(error));
+                  return true;
+                },
+                // O10: the device's component fault, published by the host
+                // tick (the reconciliation lane's Refresh).
+                [this](const std::string &component_id) {
+                  composition_access_.engine_line_stalls->Mark(component_id);
+                },
+                [this](const std::string &component_id) {
+                  composition_access_.engine_line_stalls->Clear(component_id);
+                }},
+            engine_elements_.Handlers(),
+            engine_routing::PlannerPoolWorkers()) {
+    engine_elements_.Attach(engine_router_);
     if (!lane_wake_) {
       FailErrno("create execution lane wake");
     }
@@ -233,6 +300,16 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_ev_accept");
       event_stream_.Run(event_stream_socket_.get(), stop_token);
     });
+    // The engine's link L1: its reader never executes a line's work; its
+    // writer is the link's own thread.
+    std::jthread engine_link_thread([this](std::stop_token stop_token) {
+      ::pthread_setname_np(::pthread_self(), "mf_engine_link");
+      engine_link_.Run(engine_link_socket_.get(), stop_token);
+    });
+    // L1's facts (S1.6): woken by the Kernel's change signal, no period.
+    engine_facts_.Start();
+    // The ends of the engine's opened requests (S1.7): same signal.
+    engine_elements_.Start();
     LaneConnections connections;
     while (g_stop_requested == 0 && !stop_token.stop_requested() &&
            !reconciliation_lane_failed_.load(std::memory_order_acquire)) {
@@ -272,6 +349,10 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     motion_trace_thread.request_stop();
     runtime_scale_thread.request_stop();
     event_stream_thread.request_stop();
+    engine_link_thread.request_stop();
+    engine_elements_.Stop();
+    engine_facts_.Stop();
+    engine_link_thread.join();
     event_stream_thread.join();
     submission_ordered_thread.join();
     scene_read_thread.join();
@@ -3012,6 +3093,38 @@ CanonicalValue ExecutionCommandSurface::ComponentActionResponse(const Command &c
       {"ok", CanonicalValue(true)}});
 }
 
+CanonicalValue ExecutionCommandSurface::SetRuntimeScaleControlResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+  Require(command.runtime_scale_control.has_value(), "speed change command has no request");
+  // OD-414: no motion runs during an Apply; the change is refused at once,
+  // never queued behind the composition lock the Apply holds.
+  if (composition_access_.apply_in_progress.load(std::memory_order_acquire))
+    return ErrorResponse("apply_in_progress",
+                         "a speed change is not accepted while an Apply is in progress");
+  if (!composition_access_.physical_cell.load(std::memory_order_acquire))
+    return OwnerNotReadyResponse(command);
+  if (!manager_liveness_admission_.Allows(
+          component_manager::detail::ManagerLivenessCommandClass::kEffectful))
+    return ErrorResponse("manager_liveness_not_current",
+                         "ordinary execution command requires an exact current unfenced "
+                         "Manager lease");
+  // The Kernel records the setting (latest value wins, OD-72) and applies it
+  // to the current participants; a motion started later is seeded with it.
+  const auto result = addressed_kernel.set_runtime_scale_control(*command.runtime_scale_control);
+  if (!result.ok())
+    return CanonicalValue(CanonicalValue::Object{
+        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+        {"error", ErrorValue(result.error())},
+        {"ok", CanonicalValue(false)},
+    });
+  return CanonicalValue(CanonicalValue::Object{
+      {"accepted", RuntimeScaleControlAcceptedValue(result.value())},
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue("set_runtime_scale_control")},
+      {"ok", CanonicalValue(true)},
+  });
+}
+
 CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
     const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
   Require(command.io_output_signal.has_value(), "set I/O output command has no signal");
@@ -3263,6 +3376,10 @@ CanonicalValue ExecutionCommandSurface::ActiveTcpStatusValue(Composition &compos
                                                {"sequence", CanonicalValue(static_cast<double>(reading.sequence))}});
 }
 
+void ExecutionCommandSurface::RouteEngineRequest(engine_link::Request request) {
+  engine_router_.Route(std::move(request));
+}
+
 CanonicalValue ExecutionCommandSurface::EventStreamState() const {
   bool execution_owner_ready;
   {
@@ -3276,7 +3393,17 @@ CanonicalValue ExecutionCommandSurface::EventStreamState() const {
   // reply reads its operation before its `active_tcp`: a TCP a move commits
   // before its goal is sent is in the baseline once the table shows the move
   // running or ended.
-  auto operations = OperationTableValue(owner.get_operation_table());
+  auto table = owner.get_operation_table();
+  if (!table.recovery_assessment_refresh_owed.empty()) {
+    // OD-396: a participant published a changed recovery assessment; the
+    // operation's own is published here (memory only, no lock held across
+    // the reads) and the table read again, so the pushed row carries it. A
+    // read refused now (a Stop effect in flight) is made at a later round.
+    for (const auto &operation_id : table.recovery_assessment_refresh_owed)
+      static_cast<void>(owner.get_operation_recovery_assessment(operation_id));
+    table = owner.get_operation_table();
+  }
+  auto operations = OperationTableValue(table);
   // The same owner facts as the `events` reply, read the same way.
   auto state = InterruptRuleEventMetadataFields(owner.ReadInterruptRuleStateBaseline());
   state.emplace_back("active_tcp_baseline", ActiveTcpBaselineValue());
@@ -3302,6 +3429,258 @@ CanonicalValue ExecutionCommandSurface::EventStreamState() const {
   for (auto &field : ComponentModelFields(owner, ComponentModelRead::kState))
     state.push_back(std::move(field));
   return CanonicalValue(std::move(state));
+}
+
+// --- The engine's pushed facts (contract §4, S1.6) --------------------------
+// Each read is memory only, one short section of its owner, made on the facts
+// publisher's thread with no lock of the surface held. None reads the journal
+// (the event stream above still does, for observers; O1).
+
+engine_facts::Source ExecutionCommandSurface::EngineFactSource() {
+  return engine_facts::Source{
+      [this] { return EngineFactCell(); },
+      [this] { return EngineFactRunScope(); },
+      [this](const std::uint64_t event_id) { return EngineFactStop(event_id); },
+      [this](const std::vector<std::uint64_t> &ids) { return EngineFactOperations(ids); },
+      [this] { return EngineFactRuleStates(); },
+      [this] { return EngineFactSystemValues(); },
+      [this] { return EngineFactJobs(); },
+      [this] { return EngineFactGripperStatuses(); },
+      [this] { return EngineFactResetPositionCapability(); }};
+}
+
+std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPositionCapability() const {
+  // F19 (OD-415 NM-6): what `reset_robot_position_capability` answers, as
+  // the runner read it (runtime.py 1985-1990 for the status, 6768-6784 for
+  // the Reset): the availability with its reason, and the deployment
+  // identity the position reset must name. Memory reads under the
+  // composition's shared lock, taken by try_lock only (never behind an
+  // Apply): the capability reads the component states and the Kernel's
+  // disk refusal from memory.
+  std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
+  if (!composition_lock.owns_lock()) return std::nullopt;
+  auto *const current = composition_access_.current;
+  const auto unavailable = [](std::string reason) {
+    return CanonicalValue::Object{{"available", CanonicalValue(false)},
+                                  {"expected_deployment_identity", CanonicalValue(nullptr)},
+                                  {"reason", CanonicalValue(std::move(reason))}};
+  };
+  if (current == nullptr) return unavailable("The execution host has no active composition");
+  auto capability = composition_access_.reset_robot_position_capability
+      ? composition_access_.reset_robot_position_capability(*current)
+      : core::Result<ProgramResetPositionCapability>::Ok(ProgramResetPositionCapability{
+            false, "The active Deployment has no qualified simulator position-reset capability"});
+  if (!capability.ok())
+    return unavailable("Position-reset capability is unavailable (" + capability.error().code + ")");
+  const auto fields = IdentityFields(*current, current->projection_revision);
+  CanonicalValue::Object identity;
+  for (const auto &[name, value] : fields)
+    if (name == "application_start_id" || name == "active_publication_generation" ||
+        name == "retained_bundle_id" || name == "graph_revision")
+      identity.emplace_back(name, value);
+  const auto &value = capability.value();
+  return CanonicalValue::Object{
+      {"available", CanonicalValue(value.available)},
+      {"expected_deployment_identity", CanonicalValue(std::move(identity))},
+      {"reason", value.reason ? CanonicalValue(*value.reason) : CanonicalValue(nullptr)}};
+}
+
+std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactCell() const {
+  auto *const owner = composition_access_.addressed_kernel.load();
+  if (owner == nullptr) return std::nullopt;
+  // F8: the latch with its causes, the component states and faults, the
+  // Kernel's blocks, the runtime faults and the admission generation. The
+  // control read takes the composition lock with try_lock only; its signal
+  // samples are not part of the fact (they change at the sample rate, E6).
+  const auto authoring = owner->GetAuthoringAdmission();
+  CanonicalValue::Object cell{
+      {"admission_generation",
+       CanonicalValue(static_cast<double>(authoring.admission_generation.value()))},
+      // The cell admission's `authoring_allowed` (cell_admission_command_codec
+      // `authoring_admission`): the engine's check before a scene preparation.
+      {"authoring_allowed", CanonicalValue(authoring.authoring_allowed)},
+      {"runtime_faults", RuntimeFaultsValue(*owner)}};
+  for (auto &[name, value] : ComponentModelFields(*owner, ComponentModelRead::kControl))
+    if (name == "cell_latch" || name == "component_states" || name == "rule_holds" ||
+        name == "execution_blocks")
+      cell.emplace_back(std::move(name), std::move(value));
+  return cell;
+}
+
+engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() const {
+  engine_facts::RunScopeRead read;
+  auto *const owner = composition_access_.addressed_kernel.load();
+  if (owner == nullptr) return read;
+  const auto facts = owner->get_stop_stream_facts();
+  if (facts.last_stop_event_id) read.last_stop_event_id = facts.last_stop_event_id->value();
+  if (!facts.program_run_hold) return read;
+  const auto run = facts.program_run_hold->program_run_id;
+  // F3: the scope (claim generation, hold revision, the ready, held,
+  // stopping and faulted node indices, D17's node mask) and the hold facts.
+  const auto scope = owner->get_program_execution_scope(run);
+  if (!scope.ok()) return read;  // The claim ended between the two reads.
+  read.program_run_id = run.value();
+  read.value.emplace_back("scope", ProgramExecutionScopeValue(scope.value()));
+  AppendStopStreamFacts(read.value, facts);
+  return read;
+}
+
+std::optional<CanonicalValue::Object>
+ExecutionCommandSurface::EngineFactStop(const std::uint64_t event_id) const {
+  auto *const owner = composition_access_.addressed_kernel.load();
+  if (owner == nullptr || event_id == 0U) return std::nullopt;
+  const auto record = owner->read_stop(core::StopEventId(event_id));
+  if (!record.ok()) return std::nullopt;  // Left the ring.
+  auto value = StopEventStatusValue(record.value());
+  if (!value.is_object()) return std::nullopt;
+  return value.as_object();
+}
+
+std::vector<std::pair<std::uint64_t, CanonicalValue::Object>>
+ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) {
+  std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> rows;
+  auto *const owner = composition_access_.addressed_kernel.load();
+  if (owner == nullptr) return rows;
+  // OD-396: which operations' participants published a newer assessment.
+  const auto owed = owner->get_operation_table().recovery_assessment_refresh_owed;
+  for (const auto id : operation_ids) {
+    const core::OperationNumber operation_id(id);
+    const auto projection = owner->get_operation_projection(operation_id);
+    if (!projection.ok()) {
+      engine_fact_recovery_.erase(id);
+      continue;  // Gone: no longer pushed.
+    }
+    const bool resident = projection.value().resident;
+    const auto &state = projection.value().operation;
+    const std::optional<std::uint64_t> stop =
+        state.stop_event_id ? std::optional<std::uint64_t>(state.stop_event_id->value())
+                            : std::nullopt;
+    auto cached = engine_fact_recovery_.find(id);
+    const bool stale = cached == engine_fact_recovery_.end() ||
+                       cached->second.operation_revision != state.operation_revision.value() ||
+                       cached->second.stop_event_id != stop ||
+                       std::find(owed.begin(), owed.end(), operation_id) != owed.end();
+    if (stale && resident) {
+      // The full assessment (D17), published by this read when it changed.
+      // Refused while a Stop's effect is in flight: read again at a later
+      // cut (the Stop's end raises the change signal).
+      const auto recovery = owner->get_operation_recovery_assessment(operation_id);
+      if (recovery.ok()) {
+        cached = engine_fact_recovery_
+                     .insert_or_assign(
+                         id, EngineFactRecovery{
+                                 state.operation_revision.value(), stop,
+                                 RecoveryAssessmentValue(recovery.value().assessment),
+                                 RecoveryParticipantsValue(recovery.value().participants)})
+                     .first;
+      } else if (cached != engine_fact_recovery_.end()) {
+        engine_fact_recovery_.erase(cached);
+        cached = engine_fact_recovery_.end();
+      }
+    }
+    CanonicalValue::Object value{
+        {"operation", OperationTableStateValue(state)},
+        {"operation_id", CanonicalValue(static_cast<double>(id))},
+        {"recovery_assessment", cached != engine_fact_recovery_.end()
+                                    ? cached->second.recovery_assessment
+                                    : CanonicalValue(nullptr)},
+        {"recovery_participants", cached != engine_fact_recovery_.end()
+                                      ? cached->second.participants
+                                      : CanonicalValue(CanonicalValue::Array{})},
+        // The operation table's `resident`: false in the operation's last F4,
+        // once the Kernel retired it (the publisher then stops pushing it).
+        {"resident", CanonicalValue(resident)}};
+    rows.emplace_back(id, std::move(value));
+    if (!resident)
+      engine_fact_recovery_.erase(id);
+  }
+  return rows;
+}
+
+std::vector<std::pair<std::string, CanonicalValue::Object>>
+ExecutionCommandSurface::EngineFactRuleStates() const {
+  std::vector<std::pair<std::string, CanonicalValue::Object>> rows;
+  auto *const owner = composition_access_.addressed_kernel.load();
+  if (owner == nullptr) return rows;
+  // F6: state, sequence (every change), at_ns; evaluated at the source, a
+  // wait on the rule is kept there (D8). `read_keys`: the installed rule's
+  // condition keys (contract F6 "the rule catalog at install").
+  for (const auto &fact : owner->read_rule_state_facts()) {
+    CanonicalValue::Array keys;
+    for (const auto &key : fact.read_keys) keys.emplace_back(key);
+    rows.emplace_back(
+        fact.rule_id.value(),
+        CanonicalValue::Object{
+            {"at_ns", CanonicalValue(static_cast<double>(fact.changed_at_ns))},
+            {"installed", CanonicalValue(true)},
+            {"read_keys", CanonicalValue(std::move(keys))},
+            {"sequence", CanonicalValue(static_cast<double>(fact.sequence))},
+            {"state", CanonicalValue(std::string(core::io_global_rule_state_token(fact.state)))}});
+  }
+  return rows;
+}
+
+std::optional<std::vector<engine_facts::SubjectValue>>
+ExecutionCommandSurface::EngineFactSystemValues() const {
+  std::vector<engine_facts::SubjectValue> rows;
+  {
+    // F7 `active_tcp`, per robot: try_lock, never behind an Apply.
+    std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
+    if (!composition_lock.owns_lock()) return std::nullopt;
+    const auto robots = composition_access_.current != nullptr
+                            ? ActiveTcpBaselineValue(*composition_access_.current)
+                            : CanonicalValue(CanonicalValue::Array{});
+    for (const auto &robot : robots.as_array()) {
+      const auto *component = robot.find_object_member("component_id");
+      const auto *entry = robot.find_object_member("entry");
+      const auto *sequence = robot.find_object_member("sequence");
+      const auto *generation = robot.find_object_member("registration_generation");
+      if (component == nullptr || entry == nullptr || sequence == nullptr ||
+          generation == nullptr)
+        continue;
+      rows.push_back(
+          {{{"kind", CanonicalValue("active_tcp")},
+            {"target", CanonicalValue(CanonicalValue::Object{{"component_id", *component}})}},
+           {{"entry", *entry},
+            {"registration_generation", *generation},
+            {"sequence", *sequence}}});
+    }
+  }
+  // F7 `grasp_lost`, per carrier target: the newest loss.
+  std::map<std::pair<std::string, std::string>, CanonicalValue::Object> losses;
+  const auto lost = CarriedObjectLostSignalsValue();
+  for (const auto &row : lost.as_array()) {
+    const auto *component = row.find_object_member("controllable_component_id");
+    const auto *target = row.find_object_member("command_target_id");
+    const auto *object = row.find_object_member("scene_resource_id");
+    const auto *sequence = row.find_object_member("loss_event_id");
+    if (component == nullptr || target == nullptr || object == nullptr || sequence == nullptr ||
+        !component->is_string() || !target->is_string())
+      continue;
+    losses.insert_or_assign({component->as_string(), target->as_string()},
+                            CanonicalValue::Object{{"object", *object}, {"sequence", *sequence}});
+  }
+  for (auto &[target, value] : losses)
+    rows.push_back({{{"kind", CanonicalValue("grasp_lost")},
+                     {"target", CanonicalValue(CanonicalValue::Object{
+                                    {"command_target_id", CanonicalValue(target.second)},
+                                    {"component_id", CanonicalValue(target.first)}})}},
+                    std::move(value)});
+  return rows;
+}
+
+std::vector<std::pair<std::string, CanonicalValue::Object>>
+ExecutionCommandSurface::EngineFactJobs() const {
+  std::vector<std::pair<std::string, CanonicalValue::Object>> rows;
+  // F9: the job table's states (its own leaf lock), never the results.
+  const auto jobs = PlanningJobsStreamValue(planning_jobs_.StreamRows());
+  for (const auto &row : jobs.as_array()) {
+    const auto *job_id = row.find_object_member("job_id");
+    const auto *state = row.find_object_member("state");
+    if (job_id == nullptr || state == nullptr || !job_id->is_string()) continue;
+    rows.emplace_back(job_id->as_string(), CanonicalValue::Object{{"state", *state}});
+  }
+  return rows;
 }
 
 CanonicalValue ExecutionCommandSurface::OperationProgressValue(
@@ -3505,7 +3884,8 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
 [[nodiscard]] CanonicalValue
   ExecutionCommandSurface::Execute(const Command &command, Composition &composition,
           const core::ProjectionRevisionDTO &projection,
-          const std::stop_token planning_stop_token) {
+          const std::stop_token planning_stop_token,
+          const std::optional<core::ProjectionRevisionDTO> &latched_scene) {
     if (auto result = ExecuteProgramCommand(command, composition,
                                              composition.active_addressed_kernel()))
       return std::move(*result);
@@ -3748,19 +4128,9 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       }
       auto preview_intent = *command.operation;
       // Preview plans on the latest Scene; the caller names no revision.
-      std::optional<core::ProjectionRevisionDTO> minimum;
-      if (composition.runtime->planning_scene_synchronizer != nullptr) {
-        auto synchronized = composition.runtime->planning_scene_synchronizer
-                                ->SynchronizeBeforePlanning();
-        if (!synchronized.ok()) {
-          return CanonicalValue(CanonicalValue::Object{
-              {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-              {"error", ErrorValue(synchronized.error())},
-              {"ok", CanonicalValue(false)},
-          });
-        }
-        minimum = synchronized.value();
-      }
+      // OD-420 (A): the latch ran before the composition lock was taken
+      // (DeferredResponse); its revision is the floor.
+      const std::optional<core::ProjectionRevisionDTO> minimum = latched_scene;
       const auto preview_lease_id = core::ProjectionLeaseId{
           "motion-preview." +
           core::RequestKeyText(preview_intent.request_context.request_key)};
@@ -3890,9 +4260,9 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       const auto result =
           command.kind == CommandKind::kPlanPick
               ? composition.pick_place_planning_owner->PlanPick(
-                    *command.pick_planning, planning_stop_token)
+                    *command.pick_planning, planning_stop_token, latched_scene)
               : composition.pick_place_planning_owner->PlanPlace(
-                    *command.place_planning, planning_stop_token);
+                    *command.place_planning, planning_stop_token, latched_scene);
       if (!result.ok()) {
         return CanonicalValue(CanonicalValue::Object{
             {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
@@ -3976,25 +4346,6 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           {"ok", CanonicalValue(true)},
           {"runtime_scale_control",
            RuntimeScaleControlStatusValue(status.value())},
-      });
-    }
-    if (command.kind == CommandKind::kSetRuntimeScaleControl) {
-      const auto result =
-          composition.active_addressed_kernel()
-              ->set_runtime_scale_control(
-              *command.runtime_scale_control);
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"accepted", RuntimeScaleControlAcceptedValue(result.value())},
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("set_runtime_scale_control")},
-          {"ok", CanonicalValue(true)},
       });
     }
     if (command.kind == CommandKind::kApplyOperationRecovery) {
@@ -4493,6 +4844,8 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                     : IsPlanningJobControl(command.kind)
                         ? PlanningJobResponse(command)
                         : ExecuteStop(command, owner);
+                if (command.kind == CommandKind::kSetCarriedObjectLost)
+                  PushCarriedObjectLost(*command.carried_object_lost_set);
               } else if (lane == CommandLane::kComponent &&
                          !IsComponentLaneCommand(command.kind)) {
                 response = ErrorResponse(
@@ -4534,6 +4887,11 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                     "execution_ordinary_command_unsupported",
                     "Stop status is served by the independent Stop control "
                     "socket");
+              } else if (command.kind == CommandKind::kSetRuntimeScaleControl) {
+                response = ErrorResponse(
+                    "execution_ordinary_command_unsupported",
+                    "speed changes are served by the independent Stop control "
+                    "socket");
               } else if (IsComponentLaneCommand(command.kind)) {
                 response = ErrorResponse(
                     "execution_ordinary_command_unsupported",
@@ -4550,26 +4908,7 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
               } else if (command.kind == CommandKind::kSetRuleActive ||
                          command.kind == CommandKind::kResetRuleActivation ||
                          command.kind == CommandKind::kClearOutsideChange) {
-                // Program node effects on core-held state; never a fault.
-                auto &owner = StableKernel();
-                const auto result =
-                    command.kind == CommandKind::kSetRuleActive
-                        ? owner.set_rule_active(*command.rule_id, command.rule_active)
-                    : command.kind == CommandKind::kResetRuleActivation
-                        ? owner.reset_rule_activation()
-                        : owner.clear_outside_change(*command.outside_change_output);
-                response = !result.ok()
-                    ? ErrorResponse(result.error().code, result.error().message,
-                                    result.error().details)
-                    : CanonicalValue(CanonicalValue::Object{
-                          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-                          {"command", CanonicalValue(std::string(
-                                          command.kind == CommandKind::kSetRuleActive
-                                              ? "set_rule_active"
-                                          : command.kind == CommandKind::kResetRuleActivation
-                                              ? "reset_rule_activation"
-                                              : "clear_outside_change"))},
-                          {"ok", CanonicalValue(true)}});
+                response = RuleEffectResponse(command);
               } else if (command.kind == CommandKind::kSetIoOutput) {
                 // Allowed when idle and during a pause; the Kernel refuses
                 // it during a latch or a rule's hold. Admitted and written
@@ -4598,9 +4937,6 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                                  ? OwnerNotReadyResponse(command)
                                  : AcceptPlanningJob(
                                        command, *composition_access_.current);
-                } else if (ordinary &&
-                           command.kind == CommandKind::kSetRuntimeScaleControl) {
-                  deferred.emplace(&runtime_scale_lane_, command);
                 } else if (composition_access_.current == nullptr) {
                   if (ordinary && IsSubmissionOrdered(command.kind))
                     deferred.emplace(&submission_ordered_lane_, command);
@@ -4971,8 +5307,33 @@ CanonicalValue ExecutionCommandSurface::ReadVolatileMotionTrace(
                   composition_access_.current->scene_authority_proxy == scene,
               "execution identity changed during Scene read");
     }
+    // OD-420 (A): a preview's or pick/place plan's before-planning scene
+    // latch is a Manager round trip; it runs first, with the composition
+    // lock released (as the Scene read above), and planning uses its
+    // revision. The synchronizer is shared, so it outlives the unlocked call.
+    std::optional<core::ProjectionRevisionDTO> latched_scene;
+    if (LatchesSceneBeforePlanning(command.kind) &&
+        composition_access_.current->runtime != nullptr &&
+        composition_access_.current->runtime->planning_scene_synchronizer != nullptr) {
+      const auto generation = composition_access_.current->publication_generation;
+      const auto synchronizer =
+          composition_access_.current->runtime->planning_scene_synchronizer;
+      composition_lock.unlock();
+      auto latched = synchronizer->SynchronizeBeforePlanning();
+      composition_lock.lock();
+      Require(composition_access_.current != nullptr &&
+                  composition_access_.current->publication_generation == generation &&
+                  composition_access_.current->runtime != nullptr &&
+                  composition_access_.current->runtime->planning_scene_synchronizer ==
+                      synchronizer,
+              "execution identity changed during the before-planning scene latch");
+      if (!latched.ok())
+        return ErrorResponse(latched.error().code, latched.error().message,
+                             latched.error().details);
+      latched_scene = std::move(latched.value());
+    }
     return Execute(command, *composition_access_.current, projection,
-                   cancellation);
+                   cancellation, latched_scene);
   }
 
 void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
@@ -5013,6 +5374,7 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
           // the cell's component runtime, which outlive every composition,
           // so an Apply never delays it; the Kernel admits it now, at its
           // start, and a started write always completes (no stop token).
+          // A speed change uses only the stable Kernel too (OD-414).
           response =
               pending->command.kind == CommandKind::kReadVolatileMotionTrace
                   ? ReadVolatileMotionTrace(
@@ -5020,6 +5382,8 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
                         AtomicResponseCapacity(pending->client.get()))
               : pending->command.kind == CommandKind::kSetIoOutput
                   ? SetIoOutputResponse(pending->command, StableKernel())
+              : pending->command.kind == CommandKind::kSetRuntimeScaleControl
+                  ? SetRuntimeScaleControlResponse(pending->command, StableKernel())
                   : DeferredResponse(pending->command,
                                      pending->cancellation.get_token(),
                                      stop_token);

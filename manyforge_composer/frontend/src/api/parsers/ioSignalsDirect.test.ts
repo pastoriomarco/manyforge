@@ -47,7 +47,7 @@ describe('direct I/O signal transport', () => {
     const value = { liveness: { mode: 'in_process', warning: null }, signal_name: 'ready', value_type: 'bool',
       value: true, quality: 'fresh', source_id: 'source', source_epoch: '1', source_sequence: '1',
       receipt_age_ns: 1, continuity_loss_generation: '0', error: null };
-    const response = { api_version: 'manyforge.execution_command_response.v6', command: 'query_target', ok: true,
+    const response = { api_version: 'manyforge.execution_command_response.v7', command: 'query_target', ok: true,
       target_observation: { schema_version: 'manyforge.target_observation.v3',
         program_binding_id: digest, kind: 'io_signal', signal: reference, evaluated_at_ns: 1, value } };
     expect(parseIoSignalResponse(response, 'query_target', selector).value).toBe(true);

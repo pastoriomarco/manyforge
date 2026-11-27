@@ -144,7 +144,7 @@ make_binding(CoordinateKind kind, std::string target = "gripper.target",
                         ControlRouteId("route.native"),
                         ScalingDomainId("scale.native"),
                         EndpointRoleId("runtime_scale_command"),
-                        EndpointRoleId("runtime_scale_state"), std::nullopt,
+                        EndpointRoleId("runtime_scale_state"),
                         RuntimeScaleAcknowledgementKind::kAppliedState, 4.0,
                         100'000'000})
                   : std::nullopt},
@@ -2664,8 +2664,7 @@ TEST(RetainedGripperRuntimeTest,
             std::nullopt, CapabilityCommandIntentDTO{
                 schema.command_schema_id, schema.command_schema_revision,
                 GripperPositionCommandValueDTO{LinearPositionDTO{0.02}, std::nullopt},
-                2.0, {}}}},
-          OperationCoordinationPolicy::kIndependent};
+                2.0, {}}}}};
       const auto before = kernel.resource_table_snapshot();
       const auto refused = kernel.execute(intent);
       ASSERT_FALSE(refused.ok());

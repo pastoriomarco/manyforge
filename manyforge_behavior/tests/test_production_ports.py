@@ -737,33 +737,6 @@ def _context() -> ProgramRunPortContext:
     )
 
 
-def _deferred_policy_context() -> ProgramRunPortContext:
-    return replace(
-        _context(),
-        program={
-            "program_revision": _DIGEST_A,
-            "execution_groups": {
-                "robot_group": {"execution_policy": "common_start"}
-            },
-            "tree": {
-                "node_id": "parallel",
-                "instance_id": "paired_motion",
-                "parameters": {"success_policy": "all"},
-                "children": [
-                    {
-                        "node_id": "motion.move_to_pose",
-                        "instance_id": instance,
-                        "execution_groups": ["robot_group"],
-                        "parameters": {},
-                        "children": [],
-                    }
-                    for instance in ("arm_a", "arm_b")
-                ],
-            },
-        },
-    )
-
-
 _ATTEMPTS: dict[str, int] = {}
 
 
@@ -807,16 +780,6 @@ def _motion_inputs() -> OwnerNodeInputs:
             "cache_mode": "default",
         }
     )
-
-
-def test_deferred_execution_policy_is_rejected_before_binding_effects() -> None:
-    transport = _Transport()
-    port = NativeKernelProgramPort(KernelClient(transport_gateway(transport)))
-
-    with pytest.raises(ProductionPortError, match="unavailable until F2"):
-        port.bind(_deferred_policy_context())
-
-    assert transport.submissions == []
 
 
 @pytest.mark.parametrize(
@@ -3759,7 +3722,7 @@ class _SceneTransport:
     # The gateway core calls of the scene port (a fake Manager and host).
     def cell_admission_get(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "cell_admission_get",
             "ok": True,
             "authoring_admission": self.authoring_admission(),
@@ -3947,9 +3910,6 @@ class _SceneTransport:
             "update_status": "geometry_changed",
         }
 
-    def scene_transaction_status(self, members):
-        return {"api_version": "manyforge.manager_command_response.v3", "ok": True, "result": None}
-
 
 def _owner_pose_form(pose: Mapping[str, Any]) -> dict[str, Any]:
     """A published pose in the owner's snapshot form."""
@@ -3986,13 +3946,6 @@ def _owner_object_form(row: Mapping[str, Any]) -> dict[str, Any]:
         result["placement"] = {**row["placement"],
                                "pose_in_cell": _owner_pose_form(row["placement"]["pose_in_cell"])}
     return result
-
-
-def _lookup_of(transaction: Mapping[str, Any]) -> dict[str, Any]:
-    """The status lookup members of one sent transaction."""
-
-    return {"transaction": {**transaction, "attribution": {
-        "assurance": "unverified", "principal_id": None, "transport": "http"}}}
 
 
 def _scene_port(transport):
@@ -4790,85 +4743,10 @@ def test_scene_context_can_bind_atomically_before_initialization_and_release() -
     assert "not initialized" in result.message
 
 
-def test_lost_scene_reply_is_observed_while_held_without_replaying_the_action() -> None:
-    class LostReply(_SceneTransport):
-        lose_reply = False
-        receipt_ready = False
-        receipt = None
-
-        def commit_scene_transaction(self, body):
-            result = super().commit_scene_transaction(body)
-            if self.lose_reply:
-                self.receipt = result
-                raise TimeoutError("accepted transaction reply was lost")
-            return result
-
-        def scene_transaction_status(self, members):
-            # The lookup names the one sent transaction; it never resends it.
-            assert members == _lookup_of(self.submissions[-1])
-            return {
-                "api_version": "manyforge.manager_command_response.v3",
-                "ok": True,
-                "result": self.receipt if self.receipt_ready else None,
-            }
-
-    transport = LostReply()
-    port = _scene_port(transport)
-    context = _scene_context()
-    port.prepare_initial_scene(context, _authored_scene())
-    port.bind(context)
-    before = len(transport.submissions)
-    transport.lose_reply = True
-    action = OwnerInvocationAdapter(
-        name="remove",
-        node_id="scene.remove_object",
-        node_instance_id="remove",
-        port=port,
-        parameters={"scene_resource_id": "graspable"},
-        value_sources={},
-        attempt_source=SimpleNamespace(begin=lambda node: _identity(node)),
-        input_resolver=SimpleNamespace(
-            snapshot=lambda **kwargs: SimpleNamespace(
-                parameters=kwargs["parameters"], blackboard={}
-            )
-        ),
-    )
-    next_action = py_trees.behaviours.Success("next")
-    state = OperatorMotionStopState({"remove": (), "next": (), "root": ("remove", "next")})
-    leaves = [
-        OperatorMotionStopPolicy(child=child, node_instance_id=child.name, stop_state=state)
-        for child in (action, next_action)
-    ]
-    root = OperatorMotionStopPolicy(
-        child=py_trees.composites.Sequence("sequence", memory=True, children=leaves),
-        node_instance_id="root",
-        stop_state=state,
-        drain_children=True,
-    )
-    list(root.tick())
-    assert action.has_active_task
-    assert "graspable" not in transport.objects
-    state.publish(OperatorMotionStopSnapshot(1, frozenset({"remove", "next", "root"})))
-    assert action.reconcile_halt_task(selected_resume=True) == "active"
-    list(root.tick())
-    assert next_action.status is py_trees.common.Status.INVALID
-    transport.receipt_ready = True
-    assert action.reconcile_halt_task(selected_resume=True) == "settled"
-    list(root.tick())
-    assert leaves[0].presented_status is py_trees.common.Status.SUCCESS
-    assert next_action.status is py_trees.common.Status.INVALID
-    state.publish(OperatorMotionStopSnapshot(2))
-    list(root.tick())
-    assert root.status is py_trees.common.Status.SUCCESS
-    assert len(transport.submissions) == before + 1
-
-
-@pytest.mark.parametrize("lose_reply", [False, True])
-def test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release(lose_reply) -> None:
+def test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release() -> None:
     class StopWins(_SceneTransport):
         held = False
         rejections = []
-        receipt = None
 
         def commit_scene_transaction(self, body):
             if not self.held:
@@ -4879,18 +4757,7 @@ def test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release(lose_reply
                 "reason": "program_node_stop_fence_active",
                 "hold_revision": "1",
             }
-            self.receipt = error.response
-            if lose_reply:
-                raise TimeoutError("rejection reply lost")
             raise error
-
-        def scene_transaction_status(self, members):
-            assert members == _lookup_of(self.rejections[-1])
-            return {
-                "api_version": "manyforge.manager_command_response.v3",
-                "ok": True,
-                "result": self.receipt,
-            }
 
     transport = StopWins()
     port = _scene_port(transport)
@@ -4925,8 +4792,6 @@ def test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release(lose_reply
         ),
     )
     list(action.tick())
-    if lose_reply:
-        action.observe_while_operator_stop_held()
     assert not action.has_active_task
     assert action.presented_status is py_trees.common.Status.INVALID
     assert action.failure_reason_code is None
@@ -5553,16 +5418,6 @@ class _LedgerManager(_SceneTransport):
         self.ledger[key] = (deepcopy(dict(transaction)), deepcopy(result))
         return result
 
-    def scene_transaction_status(self, members: Mapping[str, Any]) -> dict[str, Any]:
-        transaction = dict(members["transaction"])
-        # The commit's form (http, no principal): not mutation intent.
-        assert transaction.pop("attribution") == {
-            "assurance": "unverified", "principal_id": None, "transport": "http"}
-        recorded = self.ledger.get(transaction["request_context"]["request_key"])
-        assert recorded is None or recorded[0] == transaction
-        return {"api_version": "manyforge.manager_command_response.v3", "ok": True,
-                "result": None if recorded is None else deepcopy(recorded[1])}
-
 
 def _remove_graspable(port, identity):
     return port.invoke(
@@ -5597,33 +5452,27 @@ def test_scene_node_key_reaches_the_manager_unchanged_and_a_resend_replays() -> 
     assert len(manager.submissions) == 1
 
 
-def test_unknown_scene_outcome_is_looked_up_by_its_key_never_resubmitted() -> None:
+def test_a_lost_scene_reply_is_an_unknown_outcome_never_resubmitted() -> None:
+    """O15: the Manager keeps no result lookup for a run's own commit; a lost
+    reply is an unknown outcome, shown and never sent again."""
+
     import manyforge_headless_py as core
 
-    from manyforge_behavior.orchestration_ports import OwnerInvocationPendingError
-
     class LostReply(_LedgerManager):
-        lose = True
-
         def scene_commit(self, transaction):
-            result = super().scene_commit(transaction)
-            if self.lose:
-                raise core.GatewayError(
-                    "manager_command_response_invalid", "reply lost", {"reason": "peer_closed"}
-                )
-            return result
+            super().scene_commit(transaction)
+            raise core.GatewayError(
+                "manager_command_response_invalid", "reply lost", {"reason": "peer_closed"}
+            )
 
     manager = LostReply()
     manager.objects["graspable"] = _fixed_scene_object("graspable")
     port = _scene_port(manager)
     port.bind(_scene_context())
 
-    with pytest.raises(OwnerInvocationPendingError) as pending:
-        _remove_graspable(port, _identity("lost-remove"))
-    observed = pending.value.observe()
-
-    assert observed.succeeded is True
-    assert observed.output["committed_projection_revision"] == manager.revision
+    result = _remove_graspable(port, _identity("lost-remove"))
+    assert result.succeeded is False
+    assert result.reason_code == "scene_program_request_failed"
     assert len(manager.sent) == 1
     assert len(manager.submissions) == 1
 

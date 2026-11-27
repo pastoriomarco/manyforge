@@ -10,6 +10,7 @@
 #include <manyforge_deployment/program_binding.hpp>
 #include <manyforge_deployment/program_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
+#include <manyforge_headless/applied_program_projection.hpp>
 #include <manyforge_headless/assistant_mode_projection.hpp>
 #include <manyforge_headless/event_historian.hpp>
 #include <manyforge_headless/node_environment_projection.hpp>
@@ -32,12 +33,6 @@ inline constexpr std::string_view kHeadlessApiMutationResponseSchemaVersion =
     "manyforge.headless_api_mutation_response.v1";
 inline constexpr std::string_view kViewerModelAssetSchemaVersion =
     "manyforge.viewer_model_asset.v1";
-inline constexpr std::string_view kAppliedProgramSelectionSchemaVersion =
-    "manyforge.applied_program_selection.v5";
-inline constexpr std::string_view kAppliedProgramStatusSchemaVersion =
-    "manyforge.applied_program_status.v2";
-inline constexpr std::string_view kCommittedScenarioActivationSchemaVersion =
-    "manyforge.committed_scenario_activation.v6";
 inline constexpr std::string_view kSourceModelContextSchemaVersion =
     "manyforge.source_model_context.v1";
 inline constexpr std::string_view kAssistantModeContextSchemaVersion =
@@ -47,7 +42,7 @@ inline constexpr std::size_t kMaximumViewerModelResourceUriBytes = 4096U;
 /// runtime-fault snapshot. Per-field owner contracts remain independently checked.
 inline constexpr std::size_t kMaximumRuntimeFaultSnapshotBytes =
     manyforge::core::kMaximumCellAdmissionJsonResponseBytes;
-/// The event stream's frame bound (`execution_event_stream.v4`) also bounds
+/// The event stream's frame bound (`execution_event_stream.v5`) also bounds
 /// the operations table it carries.
 inline constexpr std::size_t kMaximumOperationTableBytes = 4U * 1024U * 1024U;
 inline constexpr std::string_view kAlarmSourceRefreshSchemaVersion =
@@ -178,6 +173,13 @@ struct HeadlessApiCoreConfig final {
   RuntimeSnapshotFreshnessPolicy freshness_policy;
   std::size_t historian_queue_capacity{kDefaultHistorianQueueCapacity};
   std::size_t historian_record_retention{kDefaultHistorianRecordRetention};
+  /// The Manager run root, where the Manager serves History
+  /// (`manager-history.sock`, S1.10b, OD-416 D4): Headless's records,
+  /// queries, health and disk signals go there.
+  std::filesystem::path history_socket_root{};
+  /// A test's own store in place of the Manager's (test code only; the
+  /// product never sets it).
+  std::function<std::shared_ptr<IRetainedHistoryStore>()> history_store_for_test{};
 };
 
 struct HeadlessApiCoreClocks final {
@@ -210,6 +212,10 @@ public:
   AssistantModeContext(std::string_view mode_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   AppliedProgramSelection();
+  /// The frame facts of a read that names them by identity (S1.10; the
+  /// capture the applied selection carries).
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  ProgramFrameFacts(const manyforge::content_identity::CanonicalValue &identities);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   LookupComponentFrame(const manyforge::content_identity::CanonicalValue &request);
   /// Derived executable/non-executable status of the active Applied Program.
@@ -494,14 +500,12 @@ private:
   std::unique_ptr<PackageRootDescriptor> package_root_descriptor_;
   manyforge::deployment::FilesystemVerifiedRetainedBundleSource
       retained_bundle_source_;
-  manyforge::deployment::FilesystemProgramRepository program_repository_;
-  manyforge::deployment::FilesystemProgramBindingRepository binding_repository_;
+  // The applied selection, status, committed activation and node
+  // environment (the one implementation the Manager also runs), under the
+  // core mutex.
+  AppliedProgramProjection applied_projection_;
   manyforge::deployment::FilesystemVerifiedRetainedModelMapSource
       retained_model_map_source_;
-  // Single current Applied capture, protected by the existing core mutex.
-  std::optional<std::pair<std::string, manyforge::content_identity::CanonicalValue>>
-      applied_program_frame_facts_;
-  ActiveNodeEnvironmentProjection node_environment_projection_;
   ActiveSourceModelProjection source_model_projection_;
   manyforge::deployment::FilesystemVerifiedRetainedViewerModelSource
       viewer_model_source_;
@@ -515,7 +519,7 @@ private:
       assistant_mode_index_cache_;
   std::map<std::string, manyforge::content_identity::CanonicalValue>
       assistant_mode_projection_cache_;
-  std::shared_ptr<SqliteEventHistoryStore> history_store_;
+  std::shared_ptr<IRetainedHistoryStore> history_store_;
   AsyncEventHistorian historian_;
   ManagerStatusMirror manager_status_;
   RuntimeSnapshotAggregator runtime_aggregator_;
@@ -563,8 +567,6 @@ private:
   };
   std::map<std::string, RuntimeMonitorStopCondition> active_runtime_collisions_;
   mutable std::mutex mutex_;
-  std::uint64_t node_environment_generation_{};
-  std::string previous_node_environment_digest_;
   std::uint64_t source_model_generation_{};
   std::string previous_source_model_digest_;
   /// Monotonic observation time of the last completed `RefreshLocked`;
@@ -574,10 +576,5 @@ private:
 };
 
 [[nodiscard]] HeadlessApiCoreClocks ProductionHeadlessApiClocks();
-/// The Applied Program selection's `assistant_projection.ai_models`: every AI
-/// model component row of `graph` (`controllable_component_id`, `base_url`,
-/// `model`, `api_key_env` or null) in retained (id) order; empty when none.
-[[nodiscard]] manyforge::content_identity::CanonicalValue
-AssistantAiModels(const manyforge::core::CellGraphDTO &graph);
 
 } // namespace manyforge::headless

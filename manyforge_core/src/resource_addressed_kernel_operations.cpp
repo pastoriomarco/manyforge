@@ -38,8 +38,8 @@ void reseed_runtime_scale_status(std::optional<RuntimeScaleStatusDTO>& status,
 }
 
 /// The rule actions a prepared motion carries: one per interrupt scope of its
-/// request, from the policies admitted with it. Used by the ordinary start,
-/// the coordinated start and a take-over's replacement alike.
+/// request, from the policies admitted with it. Used by the ordinary start
+/// and a take-over's replacement alike.
 [[nodiscard]] Result<void> add_interrupt_scope_actions(
     ResolvedPreparedMotionExecutionRequestDTO& request,
     const std::vector<IoMotionRulePolicyBindingDTO>& policies) {
@@ -106,8 +106,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_target_locked(
                                             control.control_binding_revision,
                                             qualification.scaling_domain_id,
                                             control.active_control_configuration_id,
-                                            control.active_control_configuration_generation,
-                                            qualification.coordinated_barrier_id};
+                                            control.active_control_configuration_generation};
     if (selected.has_value() && *selected != candidate) {
       return reject<RuntimeScaleControlResolution>(
           "runtime-scale target resolves to more than one control scope",
@@ -148,8 +147,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_target_locked(
                                                 control.control_binding_revision,
                                                 qualification.scaling_domain_id,
                                                 control.active_control_configuration_id,
-                                                control.active_control_configuration_generation,
-                                                qualification.coordinated_barrier_id};
+                                                control.active_control_configuration_generation};
         if (selected && *selected != candidate) {
           return reject<RuntimeScaleControlResolution>(
               "captured runtime-scale target resolves to more than one control scope",
@@ -331,22 +329,6 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
       continue;
     }
     active.push_back(operation.get());
-  }
-
-  if (present_group && !group && active.size() == 1U &&
-      active.front()->intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll &&
-      active.front()->participants.size() > 1U &&
-      std::all_of(active.front()->participants.begin(), active.front()->participants.end(),
-                  [](const auto& row) {
-                    return row.payload_kind == OperationParticipantPayloadKind::kMotion;
-                  })) {
-    RuntimeScaleControlSelectorDTO group_selector{active.front()->intent.program_binding_id,
-                                                  ControllableComponentId(""), CommandTargetId("")};
-    for (const auto& participant : active.front()->participants) {
-      const auto& binding = participant.binding.value();
-      group_selector.group_targets.push_back({binding.controllable_component_id, binding.command_target_id});
-    }
-    return runtime_scale_control_locked(group_selector, false);
   }
 
   // An ordinary execution group consists of independent operations. Present
@@ -553,14 +535,6 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
     status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
                           "runtime-scale control is frozen while Stop is active",
                           "runtime_scale_control_stop_active");
-  } else if (!group &&
-             active.front()->intent.coordination_policy ==
-                 OperationCoordinationPolicy::kCoordinatedAll &&
-             active.front()->participants.size() > 1U) {
-    status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "synchronized motion requires its group velocity control",
-                          "runtime_scale_group_control_required");
   } else if (group && std::any_of(active.begin(), active.end(), [&](const auto* operation) {
                return std::any_of(operation->participants.begin(), operation->participants.end(),
                                   [&](const auto& participant) {
@@ -573,16 +547,6 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
     status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
                           "velocity group overlaps a different active execution scope",
                           "runtime_scale_group_scope_busy");
-  } else if (group && active.size() == 1U &&
-             active.front()->intent.coordination_policy ==
-                 OperationCoordinationPolicy::kCoordinatedAll) {
-    // Shared-start execution is removed: a synchronized motion never
-    // has a shared clock, so its group velocity stays frozen.
-    status.frozen = true;
-    status.reason =
-        error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-              "synchronized velocity requires every participant ready on the shared clock",
-              "coordinated_runtime_scale_not_ready");
   } else if (group && std::any_of(active.begin(), active.end(), [](const auto* operation) {
                return operation->state.state != OperationStateKind::kPlanning &&
                       operation->state.state != OperationStateKind::kValidating &&
@@ -652,17 +616,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
   if (!validation.ok()) {
     return Result<OperationAcceptedDTO>::Err(validation.error());
   }
-  const bool single_independent =
-      intent.participants.size() == 1U &&
-      intent.coordination_policy == OperationCoordinationPolicy::kIndependent;
-  const bool coordinated =
-      intent.participants.size() > 1U &&
-      intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll;
-  if (!single_independent && !coordinated) {
-    return reject<OperationAcceptedDTO>(
-        "operation participant cardinality differs from its coordination policy",
-        "operation_coordination_shape_invalid");
-  }
 
   {
     std::lock_guard state_lock(state_mutex_);
@@ -707,10 +660,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       pending_program_run_admission_ = intent.program_run_id;
       pending_program_run_registered = true;
     }
-  }
-
-  if (coordinated) {
-    return execute_coordinated_motion_after_preflight(intent, end_admission);
   }
 
   auto resolved = resolve_registration(intent, 0U);
@@ -1000,7 +949,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                                         operation_revision,
                                         intent.program_binding_id,
                                         intent.program_run_id,
-                                        intent.coordination_policy,
                                         OperationStateKind::kResolving,
                                         {std::move(participant_state)},
                                         accepted_at_ns,
@@ -1310,7 +1258,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     return Result<OperationAcceptedDTO>::Ok(accepted);
   }
 
-  Result<void> dispatch_result = Result<void>::Ok();
   if (payload_kind == OperationParticipantPayloadKind::kMotion) {
     // The motion is resident (registered and reserved above, so Apply and
     // Reset settled-work checks see it): release submission ordering before
@@ -1318,88 +1265,50 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     // here on reaches its participant's ramp target, which the motion reads
     // when it registers its ramp (OD-72).
     end_admission();
-    ResolvedPreparedMotionExecutionRequestDTO prepare_request{
-        *motion_request,
-        operation_revision,
-        resolved.value().binding,
-        *resolved.value().stop_readiness,
-        requested_tcp_linear_speed_mps,
-        *resolved.value().deployment_maximum_tcp_linear_speed_mps,
-        resolved.value().retained_default_stop_limits,
-        resolved.value().stop_node_category,
-        retained_stop_plan,
-        retained_fault_stop_plan,
-        continuation};
-    auto prepared_execution = [&]() -> Result<std::uint64_t> {
-      if (const auto actions = add_interrupt_scope_actions(
-              prepare_request, resolved.value().io_motion_rule_policies);
-          !actions.ok())
-        return Result<std::uint64_t>::Err(actions.error());
-      return resolved.value().prepared_motion_engine->PrepareMotion(std::move(prepare_request));
-    }();
-    if (!prepared_execution.ok()) {
-      dispatch_result = Result<void>::Err(prepared_execution.error());
-    } else {
-      bool cancel_preparation = false;
-      {
-        OperationCommitGuard commit(*this, operation_id);
-        std::unique_lock state_lock(state_mutex_);
-        auto* active_operation = find_active_operation_locked(operation_id);
-        if (active_operation == nullptr) {
-          cancel_preparation = true;
-          dispatch_result =
-              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                      "active operation disappeared during subordinate admission",
-                                      "active_operation_lost"));
-        } else {
-          cancel_preparation = active_operation->terminal_stop_result().has_value();
-          // A timed-out Stop keeps this call's borrow until its late product
-          // has been disposed of. The ended Stop cannot do cleanup.
-          active_operation->participants.front().prepare_in_flight = cancel_preparation;
-          if (!cancel_preparation) wake_stop_after_preparation_borrow_locked(operation_id);
-        }
-        auto* participant =
-            active_operation == nullptr ? nullptr : &active_operation->participants.front();
-        if (participant != nullptr && participant->subordinate_id != 0U &&
-            participant->subordinate_id != prepared_execution.value()) {
-          dispatch_result =
-              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                      "subordinate event and execute result identities disagree",
-                                      "subordinate_execution_id_mismatch"));
-        } else if (participant != nullptr) {
-          participant->subordinate_id = prepared_execution.value();
-          participant->preparation_id = prepared_execution.value();
-          if (active_operation->state.state == OperationStateKind::kResolving) {
-            auto planning_state = active_operation->state;
-            planning_state.state = OperationStateKind::kPlanning;
-            planning_state.participants.front().state = OperationStateKind::kPlanning;
-            planning_state.updated_at_ns = clock_.now();
-            auto durable_state =
-                record_operation_state_locked(planning_state,
-                                              active_operation->runtime_scale_status.has_value()
-                                                  ? &*active_operation->runtime_scale_status
-                                                  : nullptr,
-                                              "subordinate_motion_admitted");
-            if (durable_state.ok() && durable_state.value()) {
-              active_operation->state = std::move(planning_state);
-            } else if (!durable_state.ok()) {
-              dispatch_result = Result<void>::Err(durable_state.error());
-            }
-          }
-        }
+    auto prepare = std::make_shared<MotionPrepareContinuation>(MotionPrepareContinuation{
+        operation_id,
+        engine,
+        resolved.value().prepared_motion_engine,
+        resolved.value().io_motion_rule_policies,
+        ResolvedPreparedMotionExecutionRequestDTO{
+            *motion_request,
+            operation_revision,
+            resolved.value().binding,
+            *resolved.value().stop_readiness,
+            requested_tcp_linear_speed_mps,
+            *resolved.value().deployment_maximum_tcp_linear_speed_mps,
+            resolved.value().retained_default_stop_limits,
+            resolved.value().stop_node_category,
+            retained_stop_plan,
+            retained_fault_stop_plan,
+            continuation}});
+    // OD-418 (1): `accepted` is the answer once the operation is admitted;
+    // planning admission and planning follow on the host's planning pool.
+    // The participant keeps `prepare_in_flight` (set above) until the
+    // Prepare has returned, as on the caller before.
+    if (const auto pool = planning_pool_.load(std::memory_order_acquire)) {
+      const auto& target = prepare->request.binding.value();
+      const bool posted = pool->Post(
+          PlanningPoolElement{target.controllable_component_id, target.command_target_id},
+          [ingress = engine_event_ingress_, prepare]() {
+            auto entered = ingress->Enter();
+            if (entered.owner() == nullptr) return;  // the Kernel is closing
+            entered.owner()->prepare_admitted_motion(std::move(*prepare));
+          });
+      if (!posted) {
+        finish_subordinate_admission(
+            operation_id,
+            Result<void>::Err(error(std::string(to_string(ErrorCode::kExecutionRejected)),
+                                    "the execution host's planning pool is closed",
+                                    "planning_pool_closed")));
       }
-      if (cancel_preparation) {
-        const auto cancelled = resolved.value().prepared_motion_engine->CancelPreparedMotion(
-            prepared_execution.value());
-        if (!cancelled.ok()) {
-          dispatch_result = Result<void>::Err(cancelled.error());
-        }
-      }
+      return Result<OperationAcceptedDTO>::Ok(accepted);
     }
-    if (dispatch_result.ok()) {
-      dispatch_result = advance_prepared_motion(operation_id, engine);
-    }
-  } else {
+    prepare_admitted_motion(std::move(*prepare));
+    return Result<OperationAcceptedDTO>::Ok(accepted);
+  }
+  Result<void> dispatch_result = Result<void>::Ok();
+  {
     ResolvedPreparedCapabilityCommandExecutionRequestDTO prepare_request{
         retained_command_product,
         resolved.value().binding,
@@ -1455,7 +1364,141 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       dispatch_result = advance_prepared_capability_command(operation_id, engine);
     }
   }
+  finish_subordinate_admission(operation_id, std::move(dispatch_result));
+  return Result<OperationAcceptedDTO>::Ok(accepted);
+}
 
+void ResourceAddressedExecutionKernel::prepare_admitted_motion(
+    MotionPrepareContinuation continuation) {
+  const auto& operation_id = continuation.operation_id;
+  auto* const engine = continuation.engine;
+  Result<void> dispatch_result = Result<void>::Ok();
+  bool superseded_while_queued = false;
+  {
+    // A Stop that reached the operation while its Prepare was queued owns it:
+    // nothing is planned, and the Stop's wait for this borrow ends here.
+    std::lock_guard state_lock(state_mutex_);
+    auto* operation = find_active_operation_locked(operation_id);
+    if (operation == nullptr ||
+        operation->participants.front().stop_owns_reconciliation() ||
+        operation->state.stop_event_id.has_value() || terminal(operation->state.state)) {
+      if (operation != nullptr) {
+        operation->participants.front().prepare_in_flight = false;
+        settle_completed_control_locked(operation_id);
+        wake_stop_after_preparation_borrow_locked(operation_id);
+      }
+      return;
+    }
+    // OD-420 (C): a program take-over superseded this motion while its
+    // Prepare was queued. Today the Prepare ran before the take-over was
+    // admitted, and the take-over then cancelled the unsent preparation;
+    // here nothing is planned, and the take-over continues at once on this
+    // robot's pool line with the same outcome (`advance_unsent_motion_takeover`).
+    auto& participant = operation->participants.front();
+    if (!operation->pending_motion_takeover.empty() && operation->state.preemption &&
+        operation->state.preemption->kind == OperationPreemptionKind::kSupersededUnsent &&
+        participant.preparation_id == 0U && participant.subordinate_id == 0U &&
+        !participant.prepared_dispatch_released) {
+      participant.superseded_before_prepare = true;
+      participant.prepare_in_flight = false;
+      settle_completed_control_locked(operation_id);
+      wake_stop_after_preparation_borrow_locked(operation_id);
+      superseded_while_queued = true;
+    }
+  }
+  if (superseded_while_queued) {
+    // No lock held: the take-over's step that today followed this Prepare.
+    static_cast<void>(advance_motion_takeover(operation_id));
+    return;
+  }
+  {
+    auto& prepare_request = continuation.request;
+    auto prepared_execution = [&]() -> Result<std::uint64_t> {
+      if (const auto actions = add_interrupt_scope_actions(
+              prepare_request, continuation.io_motion_rule_policies);
+          !actions.ok())
+        return Result<std::uint64_t>::Err(actions.error());
+      return continuation.prepared_motion_engine->PrepareMotion(std::move(prepare_request));
+    }();
+    if (!prepared_execution.ok()) {
+      dispatch_result = Result<void>::Err(prepared_execution.error());
+    } else {
+      bool cancel_preparation = false;
+      {
+        OperationCommitGuard commit(*this, operation_id);
+        std::unique_lock state_lock(state_mutex_);
+        auto* active_operation = find_active_operation_locked(operation_id);
+        if (active_operation == nullptr) {
+          cancel_preparation = true;
+          dispatch_result =
+              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
+                                      "active operation disappeared during subordinate admission",
+                                      "active_operation_lost"));
+        } else {
+          cancel_preparation = active_operation->terminal_stop_result().has_value();
+          // A timed-out Stop keeps this call's borrow until its late product
+          // has been disposed of. The ended Stop cannot do cleanup.
+          active_operation->participants.front().prepare_in_flight = cancel_preparation;
+          if (!cancel_preparation) wake_stop_after_preparation_borrow_locked(operation_id);
+        }
+        auto* participant =
+            active_operation == nullptr ? nullptr : &active_operation->participants.front();
+        if (participant != nullptr && participant->subordinate_id != 0U &&
+            participant->subordinate_id != prepared_execution.value()) {
+          dispatch_result =
+              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
+                                      "subordinate event and execute result identities disagree",
+                                      "subordinate_execution_id_mismatch"));
+        } else if (participant != nullptr) {
+          participant->subordinate_id = prepared_execution.value();
+          participant->preparation_id = prepared_execution.value();
+          if (active_operation->state.state == OperationStateKind::kResolving) {
+            auto planning_state = active_operation->state;
+            planning_state.state = OperationStateKind::kPlanning;
+            planning_state.participants.front().state = OperationStateKind::kPlanning;
+            planning_state.updated_at_ns = clock_.now();
+            auto durable_state =
+                record_operation_state_locked(planning_state,
+                                              active_operation->runtime_scale_status.has_value()
+                                                  ? &*active_operation->runtime_scale_status
+                                                  : nullptr,
+                                              "subordinate_motion_admitted");
+            if (durable_state.ok() && durable_state.value()) {
+              active_operation->state = std::move(planning_state);
+            } else if (!durable_state.ok()) {
+              dispatch_result = Result<void>::Err(durable_state.error());
+            }
+          }
+        }
+      }
+      if (cancel_preparation) {
+        const auto cancelled = continuation.prepared_motion_engine->CancelPreparedMotion(
+            prepared_execution.value());
+        if (!cancelled.ok()) {
+          dispatch_result = Result<void>::Err(cancelled.error());
+        }
+      }
+    }
+    if (dispatch_result.ok()) {
+      dispatch_result = advance_prepared_motion(operation_id, engine);
+    }
+  }
+  finish_subordinate_admission(operation_id, std::move(dispatch_result));
+  // OD-420 (C): a take-over admitted while this Prepare ran waited for its
+  // borrow ("the original Prepare borrow has not returned"); it continues
+  // now, on this robot's pool line, as it did right after the Prepare when
+  // both Starts shared one lane, instead of on the next reconcile pass.
+  bool takeover_pending = false;
+  {
+    std::lock_guard state_lock(state_mutex_);
+    const auto* operation = find_active_operation_locked(operation_id);
+    takeover_pending = operation != nullptr && !operation->pending_motion_takeover.empty();
+  }
+  if (takeover_pending) static_cast<void>(advance_motion_takeover(operation_id));
+}
+
+void ResourceAddressedExecutionKernel::finish_subordinate_admission(
+    const OperationNumber& operation_id, Result<void> dispatch_result) {
   {
     std::lock_guard state_lock(state_mutex_);
     if (auto* operation = find_active_operation_locked(operation_id)) {
@@ -1471,9 +1514,10 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     if (active_operation != nullptr) {
       auto& participant = active_operation->participants.front();
       participant.dispatch_effect_in_flight = false;
+      state_mutex_.owe_change_signal();  // the dispatch effect ended (settlement waiters)
       if (participant.stop_owns_reconciliation()) {
         participant.last_subordinate_error = dispatch_result.error();
-        return Result<OperationAcceptedDTO>::Ok(accepted);
+        return;
       }
       auto failed_state = active_operation->state;
       failed_state.state = OperationStateKind::kInterventionRequired;
@@ -1497,751 +1541,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
         active_operation->state = std::move(failed_state);
       }
     }
-    return Result<OperationAcceptedDTO>::Ok(accepted);
   }
-  return Result<OperationAcceptedDTO>::Ok(accepted);
-}
-
-Result<OperationAcceptedDTO>
-ResourceAddressedExecutionKernel::execute_coordinated_motion_after_preflight(
-    const OperationIntentDTO& intent, const std::function<void()>& end_admission) {
-  struct PreparedAdmission final {
-    RuntimeParticipantExecutionRegistration registration;
-    OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
-    std::optional<ExecuteRequestDTO> motion_request;
-    std::optional<double> requested_tcp_linear_speed_mps;
-    std::optional<GripperCommandRequestDTO> command_request;
-    std::shared_ptr<const PreparedOperationParticipantDTO> prepared_command_product;
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> stop_plan;
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> fault_stop_plan;
-  };
-
-  if (next_operation_id_ == 0U || next_operation_id_ == std::numeric_limits<std::uint64_t>::max()) {
-    return reject<OperationAcceptedDTO>("operation identity space is exhausted",
-                                        "operation_id_exhausted", ErrorCode::kInternalError);
-  }
-  const auto operation_id = OperationNumber(next_operation_id_);
-  const OperationRevision operation_revision(1U);
-  const auto accepted_at_ns = clock_.now();
-  std::vector<PreparedAdmission> admissions;
-  std::vector<OperationParticipantAssignmentDTO> assignments;
-  std::vector<OperationParticipantStateDTO> participant_states;
-  std::vector<ActiveOperationParticipant> active_participants;
-  std::vector<ResourceSlotReservationOwnerDTO> reservation_rows;
-  std::set<IResolvedParticipantExecutionEngine*> selected_engines;
-  std::set<ResourceId> selected_resources;
-  const bool all_motion = std::all_of(
-      intent.participants.begin(), intent.participants.end(), [](const auto& participant) {
-        return std::holds_alternative<MotionParticipantIntentDTO>(participant.payload);
-      });
-  if (all_motion) {
-    RuntimeScaleControlSelectorDTO selector{intent.program_binding_id, ControllableComponentId(""),
-                                            CommandTargetId("")};
-    for (const auto& participant : intent.participants) {
-      selector.group_targets.push_back({participant.target.component_id, participant.target.command_target_id});
-    }
-    std::lock_guard state_lock(state_mutex_);
-    auto scope = resolve_runtime_scale_control_locked(selector);
-    if (!scope.ok()) return Result<OperationAcceptedDTO>::Err(scope.error());
-    // The group seed is read where the operation is inserted (below).
-  }
-  admissions.reserve(intent.participants.size());
-  assignments.reserve(intent.participants.size());
-  participant_states.reserve(intent.participants.size());
-  active_participants.reserve(intent.participants.size());
-  reservation_rows.reserve(intent.participants.size());
-
-  for (std::size_t index = 0U; index < intent.participants.size(); ++index) {
-    auto resolved = resolve_registration(intent, index);
-    {
-      std::lock_guard state_lock(state_mutex_);
-      if (motion_admission_closed_locked())
-        return reject<OperationAcceptedDTO>(
-            "new motion admission is closed until the execution host restarts",
-            "motion_admission_closed", ErrorCode::kInvalidStateTransition);
-    }
-    if (!resolved.ok()) {
-      return Result<OperationAcceptedDTO>::Err(resolved.error());
-    }
-    auto& registration = resolved.value();
-    if (registration.intrinsic_direct_control) {
-      return reject<OperationAcceptedDTO>(
-          "compiler-direct products admit one manual operation participant",
-          "direct_control_coordination_unsupported", ErrorCode::kInvalidRequest);
-    }
-    if (registration.engine == nullptr || registration.prepared_motion_engine == nullptr ||
-        registration.stop_execution_port == nullptr) {
-      return reject<OperationAcceptedDTO>(
-          "coordinated motion participant lacks its prepared or Stop execution port",
-          "coordinated_participant_execution_port_missing", ErrorCode::kMissingReference);
-    }
-    if (!selected_engines.insert(registration.engine).second) {
-      return reject<OperationAcceptedDTO>(
-          "coordinated participants resolve to one ambiguous subordinate engine",
-          "coordinated_participant_engine_ambiguous", ErrorCode::kInvalidRequest);
-    }
-    const auto payload_kind =
-        std::holds_alternative<MotionParticipantIntentDTO>(intent.participants[index].payload)
-            ? OperationParticipantPayloadKind::kMotion
-            : OperationParticipantPayloadKind::kCapabilityCommand;
-    if (!registration.stop_readiness.has_value() ||
-        (payload_kind == OperationParticipantPayloadKind::kMotion &&
-         !registration.participant_policy.has_value())) {
-      return reject<OperationAcceptedDTO>(
-          "coordinated participant lacks sealed readiness or motion policy",
-          "coordinated_participant_authority_missing", ErrorCode::kMissingReference);
-    }
-    const auto& binding = registration.binding.value();
-    if (!binding.control_path.has_value()) {
-      return reject<OperationAcceptedDTO>("resolved participant has no active control path",
-                                          "runtime_participant_control_path_missing",
-                                          ErrorCode::kMissingReference);
-    }
-    const auto* control = &*binding.control_path;
-    if (runtime_route_configuration_publication_required_.contains(control->control_domain_id)) {
-      return reject<OperationAcceptedDTO>(
-          "runtime route configuration has not been published after reconfiguration",
-          "runtime_route_publication_required", ErrorCode::kInvalidStateTransition);
-    }
-    const auto route_readback =
-        runtime_route_configuration_readbacks_.find(control->control_domain_id);
-    if (route_readback != runtime_route_configuration_readbacks_.end() &&
-        (!route_readback->second.operation_admission_open ||
-         route_readback->second.active_configuration.active_control_configuration_id !=
-             control->active_control_configuration_id ||
-         route_readback->second.active_configuration.active_control_configuration_generation !=
-             control->active_control_configuration_generation)) {
-      return reject<OperationAcceptedDTO>("runtime route configuration is unreconciled or stale",
-                                          "runtime_route_configuration_not_ready",
-                                          ErrorCode::kInvalidStateTransition);
-    }
-    if (auto refusal = component_command_refusal_locked(registration); refusal.has_value()) {
-      return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
-    }
-
-    std::vector<ResourceId> resources;
-    resources.reserve(binding.resources.size());
-    for (const auto& resource : binding.resources) {
-      if (!selected_resources.insert(resource.resource_id).second) {
-        return reject<OperationAcceptedDTO>("coordinated participant resource scopes overlap",
-                                            "coordinated_participant_resource_overlap",
-                                            ErrorCode::kInvalidRequest);
-      }
-      resources.push_back(resource.resource_id);
-    }
-    const auto exact_identity = runtime_participant_binding_identity(binding);
-    if (!exact_identity.ok()) return Result<OperationAcceptedDTO>::Err(exact_identity.error());
-
-    const auto ordinal = static_cast<std::uint32_t>(index + 1U);
-    const OperationParticipantId participant_id{operation_id, ordinal};
-    const ControllerGoalId controller_goal_id{operation_id, ordinal, 1U};
-    const auto& participant_intent = intent.participants[index];
-    std::optional<ExecuteRequestDTO> motion_request;
-    std::optional<double> requested_tcp_linear_speed_mps;
-    std::optional<GripperCommandRequestDTO> command_request;
-    if (payload_kind == OperationParticipantPayloadKind::kMotion) {
-      const auto& motion = std::get<MotionParticipantIntentDTO>(participant_intent.payload);
-      requested_tcp_linear_speed_mps = motion.speed_profile.max_tcp_linear_speed_mps;
-      if (binding.control_path.has_value() &&
-          binding.control_path->runtime_scale_qualification.has_value() &&
-          runtime_scale_availability_of(registration.engine) ==
-              RuntimeScaleMechanismAvailability::kControllerNotListening) {
-        return reject<OperationAcceptedDTO>(
-            "a motion's controller is not listening for runtime scale input",
-            kRuntimeScaleControllerNotListening, ErrorCode::kUnsupportedCapability);
-      }
-      // Placeholders: the seed and its order are read in the section that
-      // inserts the operation (OD-72).
-      const double initial_runtime_scale = 1.0;
-      const std::uint64_t initial_runtime_scale_sequence = 0U;
-      auto request =
-          build_motion_request(intent, participant_intent, motion, binding, operation_id,
-                               operation_revision, participant_id, controller_goal_id, registration, initial_runtime_scale,
-                               initial_runtime_scale_sequence);
-      if (!request.ok()) {
-        return Result<OperationAcceptedDTO>::Err(request.error());
-      }
-      motion_request = std::move(request.value());
-    } else {
-      auto request = build_command_request(
-          std::get<CapabilityCommandIntentDTO>(participant_intent.payload), binding,
-          registration.engine->gripper_actuation_kind(binding.command_target_id.value()),
-          registration.engine->gripper_output_mode(binding.command_target_id.value()));
-      if (!request.ok()) {
-        return Result<OperationAcceptedDTO>::Err(request.error());
-      }
-      auto private_validation = registration.engine->validate_gripper_command(request.value());
-      if (!private_validation.ok()) {
-        return Result<OperationAcceptedDTO>::Err(private_validation.error());
-      }
-      command_request = std::move(request.value());
-    }
-
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> retained_stop_plan;
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> retained_fault_stop_plan;
-    std::shared_ptr<const PreparedOperationParticipantDTO> prepared_command_product;
-    {
-      PreparedParticipantStopPlanContextDTO stop_context{
-          operation_id,
-          operation_revision,
-          participant_id,
-          intent.program_revision,
-          intent.program_binding_id,
-          intent.program_run_id,
-          payload_kind == OperationParticipantPayloadKind::kMotion
-              ? registration.default_operator_stop_profile
-              : std::optional<MotionInterruptStopProfileDTO>{},
-          payload_kind == OperationParticipantPayloadKind::kMotion &&
-                  registration.default_operator_stop_profile.has_value()
-              ? ParticipantStopProfilePurposeDTO::kOperator
-              : ParticipantStopProfilePurposeDTO::kOrdinary,
-          std::nullopt,
-          registration.stop_node_category};
-      auto stop_plan = MakePreparedParticipantStopPlan(
-          registration.stop_readiness->value().resolved_stop_base_plan, std::move(stop_context),
-          binding.resources, registration.retained_default_stop_limits);
-      if (!stop_plan.ok()) {
-        return Result<OperationAcceptedDTO>::Err(stop_plan.error());
-      }
-      auto fault_stop_plan = make_runtime_fault_stop_plan(
-          *registration.stop_readiness,
-          payload_kind == OperationParticipantPayloadKind::kMotion
-              ? registration.default_fault_stop_profile
-              : std::optional<MotionInterruptStopProfileDTO>{},
-          binding, registration.retained_default_stop_limits, registration.stop_node_category,
-          operation_id, operation_revision, participant_id, intent.program_revision,
-          intent.program_binding_id, intent.program_run_id);
-      if (!fault_stop_plan.ok()) {
-        return Result<OperationAcceptedDTO>::Err(fault_stop_plan.error());
-      }
-      try {
-        retained_stop_plan =
-            std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(stop_plan.value()));
-        if (fault_stop_plan.value().has_value()) {
-          retained_fault_stop_plan = std::make_shared<const PreparedParticipantStopPlanDTO>(
-              std::move(*fault_stop_plan.value()));
-        }
-        if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
-          auto prepared = build_prepared_capability_command_participant(
-              intent, std::get<CapabilityCommandIntentDTO>(participant_intent.payload),
-              registration.binding, *registration.stop_readiness,
-              registration.retained_default_stop_limits, registration.stop_node_category,
-              operation_id, operation_revision, participant_id, *retained_stop_plan);
-          if (!prepared.ok()) {
-            return Result<OperationAcceptedDTO>::Err(prepared.error());
-          }
-          prepared_command_product =
-              std::make_shared<const PreparedOperationParticipantDTO>(std::move(prepared.value()));
-        }
-      } catch (...) {
-        return reject<OperationAcceptedDTO>(
-            "the coordinated Stop plan could not be retained before reservation",
-            "operation_admission_capacity_unavailable", ErrorCode::kInternalError);
-      }
-    }
-    ResourceSlotOwnerDTO slot_owner{operation_id,
-                                    operation_revision,
-                                    participant_id,
-                                    control->control_domain_id,
-                                    control->control_domain_revision,
-                                    control->control_binding_id,
-                                    control->control_binding_revision,
-                                    control->controller_topology_id,
-                                    control->topology_revision,
-                                    control->control_route_id,
-                                    control->active_control_configuration_id,
-                                    control->active_control_configuration_generation,
-                                    control->containment_granularity};
-    ResourceSlotReservationOwnerDTO reservation{slot_owner, resources};
-    assignments.push_back(OperationParticipantAssignmentDTO{index, participant_id});
-    participant_states.push_back(OperationParticipantStateDTO{
-        participant_id, controller_goal_id,
-        binding.controllable_component_id, binding.command_target_id, binding.capability_id,
-        exact_identity.value(), payload_kind, OperationStateKind::kResolving, 0.0, resources,
-        std::nullopt, participant_intent.execution_scope});
-    active_participants.push_back(
-        ActiveOperationParticipant{registration.binding,
-                                   registration.stop_readiness,
-                                   registration.retained_default_stop_limits,
-                                   registration.stop_node_category,
-                                   registration.default_operator_stop_profile,
-                                   retained_stop_plan,
-                                   registration.default_fault_stop_profile,
-                                   retained_fault_stop_plan,
-                                   std::nullopt,
-                                   registration.engine,
-                                   registration.prepared_motion_engine,
-                                   registration.stop_execution_port,
-                                   slot_owner,
-                                   resources,
-                                   payload_kind,
-                                   ResourceSlotState::kReserved,
-                                   0U,
-                                   0U,
-                                   0U,
-                                   false,
-                                   false,
-                                   false,
-                                   false,
-                                   false,
-                                   false,
-                                   std::nullopt,
-                                   motion_request});
-    active_participants.back().engine_subscription_id = registration.engine_subscription_id;
-    active_participants.back().io_motion_rule_policies = registration.io_motion_rule_policies;
-    if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand)
-      active_participants.back().gripper_actuation =
-          registration.engine->gripper_actuation_kind(binding.command_target_id.value());
-    reservation_rows.push_back(reservation);
-    admissions.push_back(
-        PreparedAdmission{std::move(registration), payload_kind, std::move(motion_request),
-                          requested_tcp_linear_speed_mps, std::move(command_request),
-                          std::move(prepared_command_product), std::move(retained_stop_plan),
-                          std::move(retained_fault_stop_plan)});
-  }
-
-  // Synchronized multi-motion execution is withdrawn. Keep the
-  // existing resolved route/readiness/model checks, then refuse centrally
-  // before admission; participant adapters cannot turn it into independent motion.
-  if (std::count_if(admissions.begin(), admissions.end(), [](const auto& admission) {
-        return admission.motion_request.has_value();
-      }) > 1) {
-    return reject<OperationAcceptedDTO>("coordinated multi-motion execution is not supported",
-                                        "coordinated_multi_motion_unsupported",
-                                        ErrorCode::kUnsupportedCapability);
-  }
-
-  if (std::any_of(admissions.begin(), admissions.end(), [](const auto& admission) {
-        return admission.motion_request.has_value() &&
-               !admission.registration.default_fault_stop_profile.has_value() &&
-               controller_goal_cancel_stage_index(*admission.stop_plan) ==
-                   admission.stop_plan->stage_commands.size();
-      })) {
-    return reject<OperationAcceptedDTO>(
-        "motion without a fault Stop profile requires a qualified controller-goal cancel",
-        "runtime_collision_cancel_unqualified", ErrorCode::kUnsupportedCapability);
-  }
-
-  std::sort(reservation_rows.begin(), reservation_rows.end(),
-            [](const auto& left, const auto& right) {
-              return std::tie(left.owner.operation_id, left.owner.participant_id) <
-                     std::tie(right.owner.operation_id, right.owner.participant_id);
-            });
-  const OperationAcceptedDTO accepted{intent.request_context.request_key,
-                                      RequestReplayStatusDTO::kAcceptedNew,
-                                      operation_id,
-                                      operation_revision,
-                                      assignments,
-                                      accepted_at_ns};
-  OperationStateDTO operation_state{operation_id,
-                                    operation_revision,
-                                    intent.program_binding_id,
-                                    intent.program_run_id,
-                                    intent.coordination_policy,
-                                    OperationStateKind::kResolving,
-                                    std::move(participant_states),
-                                    accepted_at_ns,
-                                    std::nullopt,
-                                    std::nullopt};
-  std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type prepared_operation;
-  ReplayEntry prepared_replay{intent, accepted};
-  bool prepare_allowed = false;
-  try {
-    std::optional<RuntimeScaleStatusDTO> initial_runtime_scale_status;
-    const bool all_scalable =
-        std::all_of(admissions.begin(), admissions.end(), [](const auto& item) {
-          return item.motion_request && item.motion_request->initial_runtime_scale;
-        });
-    if (all_scalable) {
-      const double scale =
-          admissions.front().motion_request->initial_runtime_scale->requested_scale;
-      initial_runtime_scale_status = RuntimeScaleStatusDTO{operation_id,
-                                                           operation_revision,
-                                                           RuntimeScaleGeneration(0U),
-                                                           scale,
-                                                           scale,
-                                                           {},
-                                                           RuntimeScaleApplicationState::kPending,
-                                                           accepted_at_ns};
-      for (const auto& admission : admissions)
-        initial_runtime_scale_status->participants.push_back(initial_scale_status(
-            *admission.motion_request->initial_runtime_scale,
-            admission.registration.binding.value().control_path->provider_runtime_epoch));
-      operation_state.runtime_scale_generation = RuntimeScaleGeneration(0U);
-    }
-    std::map<OperationNumber, std::unique_ptr<ActiveOperation>> staging;
-    staging.emplace(operation_id, std::make_unique<ActiveOperation>(ActiveOperation{
-                                      intent, accepted, std::move(active_participants),
-                                      operation_state, std::nullopt, false, false,
-                                      std::move(initial_runtime_scale_status)}));
-    stamp_operation_capture_locked(*staging.at(operation_id), operation_state);
-    staging.at(operation_id)->state = operation_state;
-    prepared_operation = staging.extract(operation_id);
-  } catch (...) {
-    return reject<OperationAcceptedDTO>(
-        "the coordinated operation state could not be retained before reservation",
-        "operation_admission_capacity_unavailable", ErrorCode::kInternalError);
-  }
-
-  {
-    // Match single-participant admission: ordering precedes Kernel state so a
-    // blocked durable claim cannot convoy recognized Stop.
-    std::lock_guard admission_lock(*admission_mutex_);
-    std::lock_guard state_lock(state_mutex_);
-    for (const auto& admission : admissions) {
-      if (auto refusal = component_command_refusal_locked(admission.registration)) {
-        return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
-      }
-    }
-    if (motion_admission_closed_locked()) {
-      return reject<OperationAcceptedDTO>(
-          "new motion admission closed while the operation was being prepared",
-          "motion_admission_closed", ErrorCode::kInvalidStateTransition);
-    }
-    if (const auto scope = validate_program_execution_scope_locked(
-            intent, std::all_of(prepared_operation.mapped()->participants.begin(),
-                                prepared_operation.mapped()->participants.end(),
-                                [](const auto& row) { return row.non_motion_transaction(); }));
-        !scope.ok()) {
-      return Result<OperationAcceptedDTO>::Err(scope.error());
-    }
-    // One intersecting participant rejects the complete coordinated admission.
-    if (auto refusal = operator_alarm_attention_refusal_locked(
-            std::vector<ResourceId>(selected_resources.begin(), selected_resources.end()))) {
-      return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
-    }
-    if (program_cycle_claim_run_ && program_cycle_claim_run_->capture &&
-        program_cycle_claim_run_->program_run_id == intent.program_run_id) {
-      const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
-      for (std::size_t index = 0U; index < intent.participants.size(); ++index) {
-        const auto& scope = *intent.participants[index].execution_scope;
-        const auto node =
-            std::lower_bound(nodes.begin(), nodes.end(), scope.node_instance_id,
-                             [](const auto& row, const auto& id) { return row.instance_id < id; });
-        const auto node_index = static_cast<std::size_t>(node - nodes.begin());
-        if (node_index >= program_cycle_claim_run_->motion_continuations.size()) continue;
-        const auto& pending = program_cycle_claim_run_->motion_continuations[node_index];
-        if (!pending) continue;
-        // A sent take-over newcomer whose rest could not be captured (OD-269).
-        if (pending->resume_refusal) return Result<OperationAcceptedDTO>::Err(*pending->resume_refusal);
-        const auto& admission = admissions[index];
-        if (node == nodes.end() || node->owner_api != "kernel.operation" ||
-            pending->origin.node_instance_id != scope.node_instance_id ||
-            pending->origin.node_attempt_id == scope.node_attempt_id ||
-            admission.payload_kind != OperationParticipantPayloadKind::kMotion ||
-            pending->binding.value() != admission.registration.binding.value() ||
-            !admission.motion_request ||
-            pending->base_frame != admission.motion_request->binding.base_frame ||
-            pending->tcp_frame != admission.motion_request->binding.tcp_frame ||
-            pending->planner_capability !=
-                admission.motion_request->binding.planner_capability_binding ||
-            pending->authored_motion_kind !=
-                std::get<MotionParticipantIntentDTO>(intent.participants[index].payload)
-                    .motion.index()) {
-          return reject<OperationAcceptedDTO>(
-              "new synchronized attempt differs from its retained motion continuation",
-              "program_motion_continuation_mismatch", ErrorCode::kInvalidRequest);
-        }
-        auto& participant = prepared_operation.mapped()->participants[index];
-        participant.continuation = pending->intent;
-        participant.continuation_node_index = node_index;
-      }
-    }
-    const bool engine_in_use =
-        std::any_of(selected_engines.begin(), selected_engines.end(),
-                    [&](auto* engine) { return immediate_step_engines_.contains(engine); }) ||
-        std::any_of(active_operations_.begin(), active_operations_.end(), [&](const auto& item) {
-          return std::any_of(
-              selected_engines.begin(), selected_engines.end(),
-              [&](const auto* engine) { return item.second->participant_for(engine) != nullptr; });
-        });
-    if (replay_ledger_.contains(intent.request_context.request_key)) {
-      return Result<OperationAcceptedDTO>::Err(
-          error("request_id_conflict", "operation request ID was used during admission",
-                "request_id_conflict"));
-    }
-    if (engine_in_use) {
-      return reject<OperationAcceptedDTO>(
-          "one coordinated participant engine became busy during admission",
-          "participant_engine_busy");
-    }
-    if (!make_operation_admission_capacity_locked()) {
-      return Result<OperationAcceptedDTO>::Err(
-          error("operation_capacity_full", "active operation capacity reached its fixed bound",
-                "operation_capacity_full"));
-    }
-    // The seed and its order are taken together with the insert: one value
-    // and one sequence for a group of motions, a speed change after this
-    // section finds the resident operation (OD-72).
-    std::optional<double> group_seed;
-    std::uint64_t group_seed_sequence = 0U;
-    if (all_motion) {
-      RuntimeScaleControlSelectorDTO selector{intent.program_binding_id,
-                                              ControllableComponentId(""), CommandTargetId("")};
-      for (const auto& participant : intent.participants)
-        selector.group_targets.push_back(
-            {participant.target.component_id, participant.target.command_target_id});
-      auto scope = resolve_runtime_scale_control_locked(selector);
-      if (!scope.ok()) return Result<OperationAcceptedDTO>::Err(scope.error());
-      const auto setting = std::find_if(
-          runtime_scale_control_settings_.begin(), runtime_scale_control_settings_.end(),
-          [&](const auto& candidate) { return candidate.resolution.same_control_scope(scope.value()); });
-      group_seed = setting != runtime_scale_control_settings_.end() ? setting->requested_scale : 1.0;
-      group_seed_sequence = next_runtime_scale_value_sequence();
-    }
-    auto& seeded_operation = *prepared_operation.mapped();
-    for (std::size_t index = 0U; index < admissions.size(); ++index) {
-      auto& admission = admissions[index];
-      if (!admission.motion_request.has_value() ||
-          !admission.motion_request->initial_runtime_scale.has_value())
-        continue;
-      const auto seed = group_seed.value_or(
-          runtime_scale_setting_for_binding_locked(admission.registration.binding.value()));
-      const auto seed_sequence =
-          group_seed.has_value() ? group_seed_sequence : next_runtime_scale_value_sequence();
-      reseed_runtime_scale(admission.motion_request, seed, seed_sequence);
-      reseed_runtime_scale(seeded_operation.participants[index].motion_request, seed,
-                           seed_sequence);
-    }
-    if (group_seed.has_value())
-      reseed_runtime_scale_status(seeded_operation.runtime_scale_status, *group_seed);
-    auto reservation =
-        config_.operation_admission_gate != nullptr
-            ? config_.operation_admission_gate->reserve_batch(*resource_slots_, reservation_rows)
-            : resource_slots_->reserve_batch(reservation_rows);
-    if (!reservation.ok()) {
-      return Result<OperationAcceptedDTO>::Err(reservation.error());
-    }
-    const auto inserted = active_operations_.insert(std::move(prepared_operation));
-    if (!inserted.inserted) {
-      const auto released = resource_slots_->release_batch(reservation_rows);
-      if (!released.ok()) {
-        return Result<OperationAcceptedDTO>::Err(released.error());
-      }
-      return reject<OperationAcceptedDTO>("operation identity is already resident",
-                                          "operation_id_conflict", ErrorCode::kInvariantViolation);
-    }
-    ++next_operation_id_;
-    // Accepted in this section: recorded and replayable.
-    post_journal_record_locked(
-        JournalRecord{JournalOperationAccepted{intent, accepted, operation_state},
-                      "operation_accepted", intent.request_context.request_key});
-    replay_ledger_.push_back(std::move(prepared_replay));
-    const auto& participants = inserted.position->second->participants;
-    prepare_allowed = std::all_of(participants.begin(), participants.end(),
-                                  [](const auto& participant) {
-                                    return !participant.stop_owns_reconciliation() &&
-                                           participant.slot_state == ResourceSlotState::kReserved;
-                                  });
-  }
-
-  // The coordinated operation is resident and replayable: release
-  // submission ordering before any participant Prepare or dispatch (OD-67).
-  // No setting can miss it: multi-motion is refused above, a mixed operation
-  // has no runtime_scale_status, and its scale control reports frozen
-  // (runtime_scale_group_control_required).
-  end_admission();
-  if (!prepare_allowed) {
-    const auto discarded = discard_uncommitted_ordinary_preparations(operation_id);
-    if (!discarded.ok()) return Result<OperationAcceptedDTO>::Err(discarded.error());
-    return Result<OperationAcceptedDTO>::Ok(accepted);
-  }
-
-  for (auto& admission : admissions) {
-    std::shared_ptr<const detail::MotionResumeIntent> continuation;
-    {
-      std::lock_guard state_lock(state_mutex_);
-      auto* operation = find_active_operation_locked(operation_id);
-      auto* participant = operation == nullptr
-                              ? nullptr
-                              : operation->participant_for(admission.registration.engine);
-      if (participant == nullptr) {
-        return Result<OperationAcceptedDTO>::Ok(accepted);
-      }
-      if (participant->stop_owns_reconciliation() || participant->stop_cancelled_pre_dispatch ||
-          terminal(operation->state.state)) {
-        break;  // Dispose remaining ordinary members after leaving state ordering.
-      }
-      participant->prepare_in_flight = true;
-      continuation = participant->continuation;
-    }
-    Result<std::uint64_t> prepared = [&]() {
-      if (admission.payload_kind == OperationParticipantPayloadKind::kMotion) {
-        ResolvedPreparedMotionExecutionRequestDTO authority{
-            *admission.motion_request,
-            operation_revision,
-            admission.registration.binding,
-            *admission.registration.stop_readiness,
-            admission.requested_tcp_linear_speed_mps,
-            *admission.registration.deployment_maximum_tcp_linear_speed_mps,
-            admission.registration.retained_default_stop_limits,
-            admission.registration.stop_node_category,
-            admission.stop_plan,
-            admission.fault_stop_plan,
-            std::move(continuation)};
-        if (const auto actions = add_interrupt_scope_actions(
-                authority, admission.registration.io_motion_rule_policies);
-            !actions.ok())
-          return Result<std::uint64_t>::Err(actions.error());
-        return admission.registration.prepared_motion_engine->PrepareMotion(authority);
-      }
-      return admission.registration.prepared_motion_engine->PrepareCapabilityCommand(
-          ResolvedPreparedCapabilityCommandExecutionRequestDTO{
-              admission.prepared_command_product, admission.registration.binding,
-              *admission.registration.stop_readiness,
-              admission.registration.retained_default_stop_limits,
-              admission.registration.stop_node_category, *admission.command_request});
-    }();
-    if (!prepared.ok()) {
-      {
-        // This exact initial Prepare call has returned without a product.
-        // Retire its borrow even when a sibling already owns the abort.
-        std::lock_guard state_lock(state_mutex_);
-        auto* operation = find_active_operation_locked(operation_id);
-        if (auto* participant = operation == nullptr
-                                    ? nullptr
-                                    : operation->participant_for(admission.registration.engine)) {
-          participant->last_subordinate_error = prepared.error();
-          participant->prepare_in_flight = false;
-          settle_completed_control_locked(operation_id);
-          wake_stop_after_preparation_borrow_locked(operation_id);
-        }
-      }
-      (void)fail_pre_dispatch(operation_id, admission.registration.engine, prepared.error());
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-
-    Result<void> admitted = Result<void>::Ok();
-    bool preparation_orphaned = false;
-    bool stop_owns_preparation = false;
-    bool cancel_late_preparation = false;
-    std::optional<StopControlWorkToken> stop_wakeup;
-    {
-      OperationCommitGuard commit(*this, operation_id);
-      std::unique_lock state_lock(state_mutex_);
-      auto* operation = find_active_operation_locked(operation_id);
-      auto* participant = operation == nullptr
-                              ? nullptr
-                              : operation->participant_for(admission.registration.engine);
-      if (participant == nullptr) {
-        preparation_orphaned = true;
-        admitted = reject<void>("coordinated participant disappeared during preparation",
-                                "active_operation_lost", ErrorCode::kInvariantViolation);
-      } else {
-        // An abort captured while this call was still in flight did not own
-        // its returned product. Keep the borrow until that exact product has
-        // been cancelled, or handed to an actual Stop transaction.
-        cancel_late_preparation = participant->stop_cancelled_pre_dispatch &&
-                                  (!operation->state.stop_event_id.has_value() ||
-                                   operation->terminal_stop_result().has_value());
-        participant->prepare_in_flight = cancel_late_preparation;
-        if (participant->subordinate_id != 0U && participant->subordinate_id != prepared.value()) {
-          admitted =
-              reject<void>("prepared result identity changed during coordinated admission",
-                           "subordinate_execution_id_mismatch", ErrorCode::kInvariantViolation);
-        } else {
-          participant->subordinate_id = prepared.value();
-          participant->preparation_id = prepared.value();
-          const auto state_row =
-              std::find_if(operation->state.participants.begin(),
-                           operation->state.participants.end(), [&](const auto& row) {
-                             return row.participant_id == participant->slot_owner.participant_id;
-                           });
-          if (state_row == operation->state.participants.end()) {
-            admitted =
-                reject<void>("coordinated participant state row is missing",
-                             "operation_participant_state_missing", ErrorCode::kInvariantViolation);
-          } else if (participant->stop_owns_reconciliation() &&
-                     operation->state.stop_event_id.has_value()) {
-            stop_owns_preparation = !cancel_late_preparation;
-            stop_wakeup = wake_participant_stop_locked(*participant);
-          } else if (!cancel_late_preparation) {
-            auto captured = operation->state;
-            captured.participants[std::distance(operation->state.participants.begin(), state_row)]
-                .state = admission.payload_kind == OperationParticipantPayloadKind::kMotion
-                             ? OperationStateKind::kPlanning
-                             : OperationStateKind::kPrepared;
-            captured.state = aggregate_participant_state(captured.participants);
-            captured.updated_at_ns = clock_.now();
-            auto durable = record_operation_state_locked(captured, nullptr,
-                admission.payload_kind == OperationParticipantPayloadKind::kMotion
-                    ? "coordinated_participant_motion_admitted"
-                    : "coordinated_participant_command_admitted");
-            if (!durable.ok()) {
-              admitted = Result<void>::Err(durable.error());
-            } else if (durable.value()) {
-              operation->state = std::move(captured);
-            } else {
-              stop_owns_preparation = true;
-            }
-          }
-        }
-      }
-    }
-    if (stop_wakeup.has_value()) {
-      stop_control_executor_->Publish(*stop_wakeup);
-    }
-    if (stop_owns_preparation) {
-      const auto discarded = discard_uncommitted_ordinary_preparations(operation_id);
-      if (!discarded.ok()) return Result<OperationAcceptedDTO>::Err(discarded.error());
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-    if (cancel_late_preparation) {
-      const auto cancelled = cancel_prepared_participant(
-          *admission.registration.prepared_motion_engine, admission.payload_kind, prepared.value());
-      OperationCommitGuard commit(*this, operation_id);
-      std::unique_lock state_lock(state_mutex_);
-      auto* operation = find_active_operation_locked(operation_id);
-      auto* participant = operation == nullptr
-                              ? nullptr
-                              : operation->participant_for(admission.registration.engine);
-      if (participant == nullptr) {
-        return Result<OperationAcceptedDTO>::Ok(accepted);
-      }
-      participant->prepare_in_flight = false;
-      if (!cancelled.ok()) {
-        participant->last_subordinate_error = cancelled.error();
-        for (auto& row : operation->state.participants) {
-          if (row.participant_id == participant->slot_owner.participant_id) {
-            row.state = OperationStateKind::kInterventionRequired;
-            row.terminal_error = cancelled.error();
-          }
-        }
-        operation->state.state = OperationStateKind::kInterventionRequired;
-        operation->state.updated_at_ns = clock_.now();
-        stamp_operation_capture_locked(*operation, operation->state);
-        if (!operation->state.stop_event_id.has_value()) {
-          auto captured = operation->state;
-          auto durable = record_operation_state_locked(captured, nullptr,
-                                                       "coordinated_late_prepare_cancel_failed");
-          if (durable.ok() && durable.value()) operation->state = std::move(captured);
-        }
-      }
-      // This path follows an abort or an already terminal Stop. Disposal
-      // releases the borrowed product; there is no active Stop to wake.
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-    if (preparation_orphaned) {
-      static_cast<void>(cancel_prepared_participant(
-          *admission.registration.prepared_motion_engine, admission.payload_kind, prepared.value()));
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-    if (!admitted.ok()) {
-      (void)fail_pre_dispatch(operation_id, admission.registration.engine, admitted.error());
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-    auto advanced =
-        admission.payload_kind == OperationParticipantPayloadKind::kMotion
-            ? advance_prepared_motion(operation_id, admission.registration.engine)
-            : advance_prepared_capability_command(operation_id, admission.registration.engine);
-    if (!advanced.ok()) {
-      (void)fail_pre_dispatch(operation_id, admission.registration.engine, advanced.error());
-      return Result<OperationAcceptedDTO>::Ok(accepted);
-    }
-  }
-  const auto discarded = discard_uncommitted_ordinary_preparations(operation_id);
-  if (!discarded.ok()) return Result<OperationAcceptedDTO>::Err(discarded.error());
-  return Result<OperationAcceptedDTO>::Ok(accepted);
 }
 
 Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::reset(
@@ -2338,7 +1638,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     }
     if (active_operation->pending_control.has_value() ||
         active_operation->recovery_effect_in_flight ||
-        active_operation->coordinated_cancellation_in_flight) {
+        active_operation->pre_dispatch_cancellation_in_flight) {
       return reject<OperationControlAcceptedDTO>(
           "another operation control is already being admitted", "operation_control_busy");
     }
@@ -2616,7 +1916,7 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
   if (operation->has_pending_io_rule_response() ||
       operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
       !operation->next_motion_takeover.empty() || operation->ordinary_commit_in_flight ||
-      operation->coordinated_cancellation_in_flight ||
+      operation->pre_dispatch_cancellation_in_flight ||
       operation->dispatch_effect_in_flight() || operation->reconciliation_in_flight() ||
       std::any_of(operation->participants.begin(), operation->participants.end(),
                   [](const auto& participant) {
@@ -2882,9 +2182,7 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
   std::lock_guard submission_lock(submission_mutex_);
   const auto valid = validate_operation_intent(intent);
   if (!valid.ok()) return Reply::Err(valid.error());
-  if (intent.participants.size() != 1U ||
-      intent.coordination_policy != OperationCoordinationPolicy::kIndependent ||
-      intent.participants.front().execution_scope)
+  if (intent.participants.front().execution_scope)
     return reject<ResolvedManualControlAvailability>(
         "manual availability requires a current direct target", "manual_handover_intent_invalid");
   const auto found = resolve_registration(intent, 0U);
@@ -2977,9 +2275,7 @@ ResourceAddressedExecutionKernel::resolve_manual_program_handover(
   using Reply = Result<std::optional<ResolvedManualProgramHandover>>;
   const auto valid = validate_operation_intent(intent);
   if (!valid.ok()) return Reply::Err(valid.error());
-  if (intent.participants.size() != 1U ||
-      intent.coordination_policy != OperationCoordinationPolicy::kIndependent ||
-      intent.participants.front().execution_scope) {
+  if (intent.participants.front().execution_scope) {
     return reject<std::optional<ResolvedManualProgramHandover>>(
         "manual handover requires one current direct-control target",
         "manual_handover_intent_invalid");
@@ -3178,7 +2474,6 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
     return reject<void>("Program parent topology is cyclic",
                         "program_execution_capture_nodes_invalid", ErrorCode::kInvalidRequest);
   std::size_t membership_count = 0U;
-  std::set<std::uint32_t> synchronized_nodes;
   for (std::size_t index = 0U; index < capture.table->named_selections.size(); ++index) {
     const auto& selection = capture.table->named_selections[index];
     if (!valid_program_execution_group(selection.group_id) || selection.group_id == "all" ||
@@ -3195,26 +2490,6 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
                           ErrorCode::kInvalidRequest);
     }
     membership_count += selection.node_indices.size();
-    if (selection.execution_policy != ProgramExecutionPolicy::kIndependent) {
-      if (selection.node_indices.size() < 2U) {
-        return reject<void>("coordinated Program selection is too small",
-                            "program_execution_capture_synchronization_invalid",
-                            ErrorCode::kInvalidRequest);
-      }
-      for (const auto node_index : selection.node_indices) {
-        const auto& node = capture.table->nodes[node_index];
-        if (!synchronized_nodes.insert(node_index).second || node.owner_api != "kernel.operation" ||
-            !std::any_of(
-                node.target_effects.begin(), node.target_effects.end(), [](const auto& effect) {
-                  return effect.effectful &&
-                         effect.capability_id == CapabilityId("execution.trajectory.execute");
-                })) {
-          return reject<void>("synchronized selections overlap or contain non-motion",
-                              "program_execution_capture_synchronization_invalid",
-                              ErrorCode::kInvalidRequest);
-        }
-      }
-    }
   }
 
   const auto coordinates_current = [&](const ProgramRunExecutionCaptureDTO& capture) {
@@ -3566,31 +2841,6 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
     return reject<void>("operation repeats an authored node scope",
                         "program_execution_scope_duplicate", ErrorCode::kInvalidRequest);
   }
-  const auto synchronized =
-      std::find_if(capture.table->named_selections.begin(), capture.table->named_selections.end(),
-                   [&](const auto& selection) {
-                     return selection.execution_policy == ProgramExecutionPolicy::kCommonStart &&
-                            selection.node_indices == scoped_node_indices;
-                   });
-  if (intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll) {
-    if (synchronized == capture.table->named_selections.end()) {
-      return reject<void>("coordinated operation is not an exact authored synchronized group",
-                          "program_execution_synchronization_mismatch", ErrorCode::kInvalidRequest);
-    }
-  } else if (std::any_of(capture.table->named_selections.begin(),
-                         capture.table->named_selections.end(), [&](const auto& selection) {
-                           return selection.execution_policy !=
-                                      ProgramExecutionPolicy::kIndependent &&
-                                  std::any_of(scoped_node_indices.begin(),
-                                              scoped_node_indices.end(), [&](const auto index) {
-                                                return std::binary_search(
-                                                    selection.node_indices.begin(),
-                                                    selection.node_indices.end(), index);
-                                              });
-                         })) {
-    return reject<void>("coordinated Program motion cannot be dispatched independently",
-                        "program_execution_synchronization_required", ErrorCode::kInvalidRequest);
-  }
   return Result<void>::Ok();
 }
 
@@ -3824,35 +3074,6 @@ bool ResourceAddressedExecutionKernel::select_program_groups_locked(
                          [](const auto& row, const auto& id) { return row.group_id < id; });
     if (found == table.named_selections.end() || found->group_id != group) return false;
     for (const auto index : found->node_indices) set_node_bit(selected, index);
-  }
-  // Coordinated work is indivisible (the coordinated closure, unchanged):
-  // each round adds at least one node, so it ends within the node count.
-  // Manual handover operations are not in a group Stop's scope (§12 C3).
-  bool widened = true;
-  while (widened) {
-    widened = false;
-    for (const auto& [id, operation] : active_operations_) {
-      (void)id;
-      if (operation->state.program_run_id != run.program_run_id ||
-          operation->intent.coordination_policy != OperationCoordinationPolicy::kCoordinatedAll)
-        continue;
-      const auto& participants = operation->intent.participants;
-      const bool intersects =
-          std::any_of(participants.begin(), participants.end(), [&](const auto& row) {
-            return row.execution_scope.has_value() &&
-                   node_bit(selected,
-                            captured_node_index(table.nodes, row.execution_scope->node_instance_id));
-          });
-      if (!intersects) continue;
-      for (const auto& row : participants) {
-        if (!row.execution_scope.has_value()) continue;
-        const auto index = captured_node_index(table.nodes, row.execution_scope->node_instance_id);
-        if (index < table.nodes.size() && !node_bit(selected, index)) {
-          set_node_bit(selected, index);
-          widened = true;
-        }
-      }
-    }
   }
   return true;
 }
@@ -4119,16 +3340,6 @@ ProgramExecutionSelectionAcceptedDTO ResourceAddressedExecutionKernel::stop_prog
   auto selection = resolve_program_selection_locked(request);
   if (!selection.ok()) return accepted;
   accepted.selected_node_indices = std::move(selection.value());
-  // The closure as it stands now (informational: the Stop's own closure
-  // was computed under the acceptance lock hold).
-  if (select_program_groups_locked(run, request.group_ids)) {
-    for (std::size_t index = 0U; index < run.hold.node_hold.size(); ++index)
-      if (node_bit(run.hold.selected_nodes, index) &&
-          !std::binary_search(accepted.selected_node_indices.begin(),
-                              accepted.selected_node_indices.end(),
-                              static_cast<std::uint32_t>(index)))
-        accepted.widened_node_indices.push_back(static_cast<std::uint32_t>(index));
-  }
   return accepted;
 }
 
@@ -4191,9 +3402,31 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
   // contain a branch already resumed and executing a fresh operation; that
   // work is neither a release target nor a reason to block the remaining
   // held branches.
+  const bool selected_any = !selection.value().empty();
   std::erase_if(selection.value(), [&](const auto index) {
     return run.hold.node_hold[index] == RunNodeHold::kRunning;
   });
+  // OD-420 (D): a Run or Resume naming several groups (or `all`) whose
+  // selected work is all running already succeeds: the running groups are
+  // left undisturbed and nothing is released. One running group alone stays
+  // gated (refused below, as today).
+  const bool several_groups =
+      request.group_ids.size() > 1U ||
+      std::find(request.group_ids.begin(), request.group_ids.end(), "all") !=
+          request.group_ids.end();
+  const bool all_running = selected_any && selection.value().empty() && several_groups;
+  // OD-420 (D), OD-396: in a Run or Resume naming several groups, work whose
+  // Stop is still settling waits (the engine shows "waiting for stop to
+  // settle" and sends its release once the facts show it settled); the held
+  // or never-started work is released now. When only settling work is
+  // selected, the request is refused `stopping` below, as today.
+  if (several_groups) {
+    const auto settling = [&](const std::uint32_t index) {
+      return index < run.hold.stopping.size() && run.hold.stopping[index] > 0U;
+    };
+    if (!std::all_of(selection.value().begin(), selection.value().end(), settling))
+      std::erase_if(selection.value(), settling);
+  }
   const auto& nodes = run.capture->table->nodes;
   for (const auto& child : child_nodes) {
     const auto node = std::lower_bound(
@@ -4211,6 +3444,7 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
   if (auto refusal =
           program_release_refusal_locked(run, selection.value(), expected_hold_revision, false))
     return Result<ProgramExecutionScopeStateDTO>::Err(std::move(*refusal));
+  if (all_running) return Result<ProgramExecutionScopeStateDTO>::Ok(program_execution_scope_locked(run));
   if (selection.value().empty()) {
     return reject<ProgramExecutionScopeStateDTO>("Selected scope is not held",
                                                  "program_selection_not_releasable",
@@ -4322,12 +3556,6 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
     }
     // Like Stop, runtime scale resolves to the operation's current revision;
     // the caller's expected revision is informational.
-    // Shared-start execution is removed: no coordinated operation has a
-    // shared execution clock, so its runtime scaling stays refused.
-    if (active_operation->participants.size() != 1U)
-      return reject<RuntimeScaleAcceptedDTO>(
-          "coordinated runtime scaling requires a released shared execution clock",
-          "coordinated_runtime_scale_not_qualified", ErrorCode::kUnsupportedCapability);
     if (!active_operation->runtime_scale_status.has_value() ||
         std::any_of(active_operation->participants.begin(), active_operation->participants.end(),
                     [](const auto& participant) {
@@ -4441,7 +3669,6 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
                                          control.topology_revision,
                                          control.control_route_id,
                                          qualification.scaling_domain_id,
-                                         qualification.coordinated_barrier_id,
                                          current_participant.resources,
                                          control.active_control_configuration_id,
                                          control.active_control_configuration_generation,
@@ -4512,7 +3739,6 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
         exact.topology_revision == resolved_command.topology_revision &&
         exact.control_route_id == resolved_command.control_route_id &&
         exact.scaling_domain_id == resolved_command.scaling_domain_id &&
-        exact.coordinated_barrier_id == resolved_command.coordinated_barrier_id &&
         exact.resources == resolved_command.resources &&
         exact.active_control_configuration_id == resolved_command.active_control_configuration_id &&
         exact.active_control_configuration_generation ==
@@ -4719,25 +3945,15 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
                        member.active_control_configuration_generation;
           });
     };
-    // A coordinated operation's participants keep their shared scale
-    // (coordinated runtime scaling stays refused); every other participant
-    // of the scope takes the value.
-    std::set<const IResolvedParticipantExecutionEngine*> coordinated_engines;
-    for (const auto& [operation_id, operation] : active_operations_) {
-      if (terminal(operation->state.state) || operation->participants.size() < 2U) continue;
-      for (const auto& participant : operation->participants)
-        coordinated_engines.insert(participant.engine);
-    }
     for (const auto& registration : registrations_) {
       if (registration.engine == nullptr || !matches_scope(registration.binding.value()) ||
-          coordinated_engines.contains(registration.engine) ||
           std::find(setting_targets.begin(), setting_targets.end(), registration.engine) !=
               setting_targets.end())
         continue;
       setting_targets.push_back(registration.engine);
     }
     // Lifetime borrow of these engines until the store calls below return.
-    if (!setting_targets.empty()) ++runtime_scale_effect_calls_in_flight_;
+    if (!setting_targets.empty()) ++runtime_scale_setting_stores_in_flight_;
     // Per-operation speed step, run below on this thread (or by the next
     // reconcile pass when the commit guard is busy): the latest value
     // overwrites a pending one.
@@ -4785,7 +4001,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
   if (!setting_targets.empty()) {
     const ScopeExit release_setting_borrow([&] {
       std::lock_guard state_lock(state_mutex_);
-      --runtime_scale_effect_calls_in_flight_;
+      --runtime_scale_setting_stores_in_flight_;
     });
     for (auto* engine : setting_targets)
       engine->store_runtime_scale_setting(request.scale, value_sequence);
@@ -4928,7 +4144,6 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
       resolved_status.topology_revision == participant.topology_revision &&
       resolved_status.control_route_id == participant.control_route_id &&
       resolved_status.scaling_domain_id == participant.scaling_domain_id &&
-      resolved_status.coordinated_barrier_id == participant.coordinated_barrier_id &&
       resolved_status.resources == participant.resources &&
       resolved_status.active_control_configuration_id ==
           participant.active_control_configuration_id &&

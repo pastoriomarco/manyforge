@@ -61,12 +61,8 @@ function initialCompatibility(program: ProgramAuthoringDocument) {
   };
 }
 
-function independentExecutionGroups(program: ProgramAuthoringDocument): string {
-  return Object.entries(program.execution_groups ?? {})
-    .filter(([, definition]) => definition.execution_policy === 'independent')
-    .map(([name]) => name)
-    .sort()
-    .join(', ');
+function declaredExecutionGroups(program: ProgramAuthoringDocument): string {
+  return Object.keys(program.execution_groups ?? {}).sort().join(', ');
 }
 
 type MotionDefaults = Partial<ProgramMotionValues>;
@@ -95,7 +91,7 @@ export function ProgramSettingsEditor({
     : null;
   const [compatibility, setCompatibility] = useState(() => initialCompatibility(program));
   const [executionGroups, setExecutionGroups] = useState(
-    () => independentExecutionGroups(program),
+    () => declaredExecutionGroups(program),
   );
   const [error, setError] = useState<string | null>(null);
   const [errorTarget, setErrorTarget] = useState('program-settings-requires');
@@ -110,7 +106,7 @@ export function ProgramSettingsEditor({
 
   useEffect(() => {
     setCompatibility(initialCompatibility(program));
-    setExecutionGroups(independentExecutionGroups(program));
+    setExecutionGroups(declaredExecutionGroups(program));
     setError(null);
     setErrorTarget('program-settings-requires');
     setMotion(appliedMotion);
@@ -136,7 +132,7 @@ export function ProgramSettingsEditor({
   const dirty = compatibility.assistant !== original.assistant
     || compatibility.requires !== original.requires
     || compatibility.tags !== original.tags
-    || executionGroups !== independentExecutionGroups(program);
+    || executionGroups !== declaredExecutionGroups(program);
   const settingsDiagnostics = diagnostics.filter((diagnostic) =>
     diagnostic.path.startsWith('program')
     && !diagnostic.path.startsWith('program.parameters')
@@ -159,24 +155,10 @@ export function ProgramSettingsEditor({
       nextCompatibility.assistant = compatibility.assistant;
       if (requires.length > 0) nextCompatibility.requires = requires;
       if (tags.length > 0) nextCompatibility.tags = tags;
-      const preservedDeferredGroups = Object.fromEntries(
-        Object.entries(program.execution_groups ?? {}).filter(
-          ([, definition]) => definition.execution_policy !== 'independent',
-        ).map(([groupId, definition]) => [
-          groupId,
-          { execution_policy: definition.execution_policy },
-        ]),
-      ) as Record<string, JsonValue>;
       onMutate('program_draft_update_settings', {
         program_profile: program.program_profile,
         compatibility: nextCompatibility,
-        execution_groups: {
-          ...preservedDeferredGroups,
-          ...Object.fromEntries(groups.map((group) => [
-            group,
-            { execution_policy: 'independent' },
-          ])),
-        },
+        execution_groups: Object.fromEntries(groups.map((group) => [group, {}])),
       });
       setError(null);
     } catch (caught) {
@@ -310,7 +292,7 @@ export function ProgramSettingsEditor({
             type="button"
             onClick={() => {
               setCompatibility(initialCompatibility(program));
-              setExecutionGroups(independentExecutionGroups(program));
+              setExecutionGroups(declaredExecutionGroups(program));
               setError(null);
               setErrorTarget('program-settings-requires');
             }}
@@ -344,7 +326,7 @@ export function ProgramSettingsEditor({
             value={executionGroups}
             disabled={busy}
             placeholder="group_a, group_b"
-            title="Named groups for Run, Stop, Resume and velocity scaling. Members plan and execute independently. Synchronized policies are added in F2."
+            title="Named groups for Run, Stop, Resume and velocity scaling. Members plan and execute independently."
             onChange={(event) => setExecutionGroups(event.target.value)}
           />
         </label>

@@ -24,7 +24,7 @@ import {
 import { aiModelComponents } from './AiModelComponentForm';
 import { DEFAULT_ASSISTANT_PROFILE_ID, NO_AI_MODEL_FOR_ASSISTANT } from './AssistantComponentForm';
 
-const KINDS: readonly ComponentCatalogKind[] = ['machine', 'robot', 'tool', 'io_device', 'pose_source', 'ai_model', 'sensor', 'assistant'];
+const KINDS: readonly ComponentCatalogKind[] = ['machine', 'robot', 'tool', 'io_device', 'pose_source', 'ai_model', 'sensor', 'assistant', 'simulator'];
 
 /** An absolute ROS topic name (the compiler checks it fully). */
 const ROS_TOPIC = /^\/[A-Za-z0-9_/~{}]*$/;
@@ -71,6 +71,16 @@ function mainRowId(entry: ComponentCatalogEntry): string {
 }
 
 /** Whether the entry places a model in the cell (base position and frame prefix). */
+/** The compiler allows one simulator per Deployment (OD-427). */
+const ONE_SIMULATOR_PER_DEPLOYMENT = 'This Deployment already has a simulator, and it can hold only one.';
+
+function hasSimulator(document: Record<string, JsonValue> | null): boolean {
+  const components = document?.components;
+  return Array.isArray(components) && components.some((row) => (
+    object(object(row)?.configuration)?.runtime_kind === 'simulator'
+  ));
+}
+
 function placed(entry: ComponentCatalogEntry): boolean {
   return entry.kind === 'robot' || (entry.kind === 'machine' && mainRowId(entry) !== entry.componentId);
 }
@@ -172,6 +182,7 @@ function addedComponentRows(
   }
   const aiModels = aiModelComponents(document);
   if (entry.kind === 'assistant' && aiModels.length === 0) return NO_AI_MODEL_FOR_ASSISTANT;
+  if (entry.kind === 'simulator' && hasSimulator(document)) return ONE_SIMULATOR_PER_DEPLOYMENT;
   const renamed = renameComponentRows(entry.components, draft.ids);
   const rows = entry.kind === 'tool' && draft.mountOn !== '' ? withMountRobot(renamed, draft.mountOn) : renamed;
   return rows.map((row) => {
@@ -308,7 +319,7 @@ export function AddComponentPanel({ controller, catalog, catalogError, onAdded }
     return (
       <div className="dactions">
         <button type="button" className="primary-action" disabled={disabled}
-          title={unavailable ?? 'Add a machine, robot, tool, I/O device, pose source, AI model, sensor or AI assistant to the Deployment Draft.'}
+          title={unavailable ?? 'Add a machine, robot, tool, I/O device, pose source, AI model, sensor, AI assistant or simulator to the Deployment Draft.'}
           onClick={() => { setOpen(true); setError(null); }}>Add component</button>
       </div>
     );
@@ -369,6 +380,7 @@ export function AddComponentPanel({ controller, catalog, catalogError, onAdded }
                     {machine !== null ? `${machine.members.length} members`
                         : entry.kind === 'sensor' ? 'sensor model'
                         : entry.kind === 'assistant' ? 'assistant model'
+                        : entry.kind === 'simulator' ? 'simulator model'
                         : `from ${entry.sources[0]}${entry.sources.length > 1 ? ` +${entry.sources.length - 1}` : ''}`}
                   </small>
                 </button>

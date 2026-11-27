@@ -373,6 +373,15 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     return kind != nullptr && kind->is_string() &&
            (kind->as_string() == "sensor" || kind->as_string() == "assistant");
   };
+  // A simulator (`runtime_kind: simulator`, OD-427) owns no model source and
+  // names the lane it simulates.
+  const auto is_simulator = [](const CanonicalValue &component) {
+    const auto *configuration = component.find_object_member("configuration");
+    const auto *kind =
+        configuration ? configuration->find_object_member("runtime_kind")
+                      : nullptr;
+    return kind != nullptr && kind->is_string() && kind->as_string() == "simulator";
+  };
   // A member names its owner; an owner is a row with neither
   // an owner, a model source nor a runtime kind; an I/O member has no model
   // source.
@@ -389,7 +398,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
   };
   const auto has_source = [&](const CanonicalValue &component) {
     return !is_owner(component) && !model_free_profile(component) &&
-           !is_lane_free(component) &&
+           !is_lane_free(component) && !is_simulator(component) &&
            (!is_member(component) ||
             component.find_object_member("model_source") != nullptr);
   };
@@ -516,10 +525,16 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     const bool owner_row = is_owner(component);
     const bool io_member = member_row && !has_source(component);
     const bool lane_free_row = !member_row && is_lane_free(component);
+    const bool simulator_row = !member_row && is_simulator(component);
     if (lane_free_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "target_settings"},
+                     {}, label);
+    else if (simulator_row)
+      require_fields(component,
+                     {"component_id", "component_profile_id", "configuration",
+                      "lane", "target_settings"},
                      {}, label);
     else if (owner_row)
       require_fields(component,
@@ -616,6 +631,28 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                            member(component, "lane", label), label + ".lane"))
                      : std::nullopt,
            owner, role});
+      continue;
+    }
+    if (simulator_row) {
+      // Its model's lane row is its whole configuration: no settings.
+      const auto &configuration = member(component, "configuration", label);
+      require_fields(configuration, {"runtime_kind", "runtime_configuration"},
+                     {"lifecycle_command_timeout_s"}, label + ".configuration");
+      require_lifecycle_budget(configuration, label);
+      if (!object(member(configuration, "runtime_configuration",
+                         label + ".configuration"),
+                  label + ".configuration.runtime_configuration")
+               .empty())
+        fail(label + " is a simulator and requires an empty runtime_configuration");
+      if (!object(member(component, "target_settings", label),
+                  label + ".target_settings")
+               .empty())
+        fail(label + " is a simulator and requires empty target_settings");
+      parsed_components.push_back(
+          {component_id, profile_id, std::nullopt, CanonicalValue(Object{}),
+           configuration, std::nullopt, std::string{}, {}, std::nullopt,
+           portable_identifier(member(component, "lane", label), label + ".lane"),
+           std::nullopt, std::nullopt});
       continue;
     }
     if (lane_free_row) {

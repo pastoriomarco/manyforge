@@ -39,10 +39,10 @@ ScalarProgram(const d::RetainedBundle &bundle,
               const std::optional<d::VerifiedRetainedModelMap> &map,
               const d::ICatalogArtifactSource &catalog) {
   auto root = d::parse_strict_json_model_yaml(R"({
-    "api_version":"manyforge.program.v4",
+    "api_version":"manyforge.program.v5",
     "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "program_profile":"manyforge-cell-v1",
-    "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+    "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
     "blackboard":{"namespaces":[],"keys":[
       {"key":"count","type":"int64","access":"read_write","persistence":"run"},
       {"key":"label","type":"string","access":"read_write","persistence":"run"},
@@ -56,7 +56,7 @@ ScalarProgram(const d::RetainedBundle &bundle,
               V(bundle.value().catalogs.node_environment.content_version)));
   root = replace(root, "program_revision",
                  V(d::detail::compute_content_identity(
-                     root, {"program-revision", "manyforge.program.v4",
+                     root, {"program-revision", "manyforge.program.v5",
                             "program_revision"})));
   return d::verify_program_binding_contract(d::canonical_json(root), bundle, map, catalog);
 }

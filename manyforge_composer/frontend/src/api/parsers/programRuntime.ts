@@ -11,7 +11,13 @@ import type {
   ExpressionCheckResult,
   ExpressionDiagnostic,
   ExpressionValueType,
+  ProgramBlendReason,
+  ProgramBlendReasonCode,
   ProgramCycleStatus,
+  ProgramLookAheadEntry,
+  ProgramLookAheadStopCode,
+  ProgramMotionMark,
+  ProgramNodeTiming,
   ProgramNodeWaitValue,
   ProgramRunStateName,
   ProgramRunStatus,
@@ -75,7 +81,7 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
   ], ['run_end', 'causal_display'], 'programCycleStatus');
   const state = stringAt(record.state, 'programCycleStatus.state');
   if (!['idle_after_reset', 'starting', 'running',
-    'resetting', 'terminal_awaiting_reset', 'recovery_required'].includes(state)) {
+    'resetting', 'terminal_awaiting_reset'].includes(state)) {
     return fail('programCycleStatus.state', 'a supported Program cycle state');
   }
   const parsed: ProgramCycleStatus = {
@@ -194,7 +200,7 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
       : parseProgramRuntimeControlProjection(record.runtime_controls),
   };
   if (parsed.resetOptions !== null && (
-    !['resetting', 'recovery_required'].includes(parsed.state)
+    parsed.state !== 'resetting'
     || parsed.currentCommandKind !== 'program_reset'
   )) {
     return fail('programCycleStatus.reset_options', 'an accepted Reset intent');
@@ -216,10 +222,6 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
       || !(parsed.resetOptions.reloadInitialScene || parsed.resetOptions.resetRobotPosition)
     )) {
       return fail('programCycleStatus.reset_options', 'a selected no-run Reset with no claim or terminal reference');
-    }
-    if (parsed.programRunId === null && parsed.state === 'recovery_required'
-      && parsed.failure?.failed_phase !== parsed.resetPhase) {
-      return fail('programCycleStatus.failure', 'the exact failed phase of the selected no-run Reset');
     }
   }
   if (parsed.run === null) {
@@ -560,7 +562,9 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'capture',
       'details',
       'halt',
+      'look_ahead',
       'message',
+      'motion_marks',
       'node_status_revision',
       'node_running_since_utc_ns',
       'node_statuses',
@@ -578,8 +582,8 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     path,
   );
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_run_status.v6') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v6');
+  if (schemaVersion !== 'manyforge.program_run_status.v7') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v7');
   }
   const state = stringAt(record.state, `${path}.state`) as ProgramRunStateName;
   if (!PROGRAM_RUN_STATES.has(state)) {
@@ -752,7 +756,112 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     halt,
     nodeRunningSinceUtcNs: nodeRunningSinceAt(record.node_running_since_utc_ns, `${path}.node_running_since_utc_ns`),
     nodeWaitValues: nodeWaitValuesAt(record.node_wait_values, `${path}.node_wait_values`),
+    lookAhead: lookAheadAt(record.look_ahead, `${path}.look_ahead`),
+    motionMarks: motionMarksAt(record.motion_marks, `${path}.motion_marks`),
   };
+}
+
+const LOOK_AHEAD_STOP_CODES = new Set<ProgramLookAheadStopCode>([
+  'blocking_node', 'later_motion_depends', 'parallel_boundary',
+  'reaction_scope', 'window_full', 'end_of_branch',
+]);
+
+const BLEND_REASON_CODES = new Set<ProgramBlendReasonCode>([
+  'look_ahead_stopped', 'tree_not_there_yet', 'not_prepared_in_time',
+  'joined_path_in_collision', 'value_changed_too_late', 'speed_changed_before_commit',
+]);
+
+const NODE_TIMINGS = new Set<ProgramNodeTiming>([
+  'stop_here', 'blocking', 'in_flow', 'decide_ahead', 'confirm_at_blend',
+]);
+
+/** Where each robot's look-ahead stops per branch; bounded by the window (at most 5 per robot and branch). */
+function lookAheadAt(value: unknown, path: string): ProgramLookAheadEntry[] {
+  return boundedArrayAt(value, path, 4096).map((item, index) => {
+    const rowPath = `${path}[${index}]`;
+    const row = objectAt(item, rowPath);
+    exactKeysAt(row, ['robot', 'branch', 'stops_at', 'reason'], rowPath);
+    const robot = objectAt(row.robot, `${rowPath}.robot`);
+    exactKeysAt(robot, ['component_id', 'command_target_id'], `${rowPath}.robot`);
+    const reason = objectAt(row.reason, `${rowPath}.reason`);
+    exactKeysAt(reason, ['code', 'node_kind', 'other_timings', 'depends_on'], `${rowPath}.reason`);
+    const code = stringAt(reason.code, `${rowPath}.reason.code`) as ProgramLookAheadStopCode;
+    if (!LOOK_AHEAD_STOP_CODES.has(code)) {
+      return fail(`${rowPath}.reason.code`, 'a supported look-ahead stop reason');
+    }
+    const otherTimings = reason.other_timings === null
+      ? null
+      : boundedArrayAt(reason.other_timings, `${rowPath}.reason.other_timings`, 5).map((timing, at) => {
+        const text = stringAt(timing, `${rowPath}.reason.other_timings[${at}]`) as ProgramNodeTiming;
+        if (!NODE_TIMINGS.has(text)) {
+          return fail(`${rowPath}.reason.other_timings[${at}]`, 'a node timing');
+        }
+        return text;
+      });
+    const dependsOn = nullableStringAt(
+      reason.depends_on,
+      `${rowPath}.reason.depends_on`,
+    ) as ProgramLookAheadEntry['reason']['dependsOn'];
+    if (dependsOn !== null && dependsOn !== 'tool_or_scene'
+      && dependsOn !== 'end_position' && dependsOn !== 'value') {
+      return fail(`${rowPath}.reason.depends_on`, 'tool_or_scene, end_position, value or null');
+    }
+    return {
+      robot: {
+        componentId: nonEmptyStringAt(robot.component_id, `${rowPath}.robot.component_id`),
+        commandTargetId: nonEmptyStringAt(robot.command_target_id, `${rowPath}.robot.command_target_id`),
+      },
+      branch: nonEmptyStringAt(row.branch, `${rowPath}.branch`),
+      stopsAt: nonEmptyStringAt(row.stops_at, `${rowPath}.stops_at`),
+      reason: {
+        code,
+        nodeKind: nullableStringAt(reason.node_kind, `${rowPath}.reason.node_kind`),
+        otherTimings,
+        dependsOn,
+      },
+    };
+  });
+}
+
+function blendReasonAt(value: unknown, path: string): ProgramBlendReason {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['code', 'node_instance_id'], path);
+  const code = stringAt(record.code, `${path}.code`) as ProgramBlendReasonCode;
+  if (!BLEND_REASON_CODES.has(code)) return fail(`${path}.code`, 'a supported blend reason');
+  return {
+    code,
+    nodeInstanceId: nullableStringAt(record.node_instance_id, `${path}.node_instance_id`),
+  };
+}
+
+/** The prepared motions by node instance. */
+function motionMarksAt(value: unknown, path: string): Record<string, ProgramMotionMark> {
+  const entries = Object.entries(objectAt(value, path));
+  if (entries.length > 100_000) return fail(path, 'at most 100000 motion marks');
+  return Object.fromEntries(entries.map(([id, item]) => {
+    const rowPath = `${path}.${id}`;
+    const row = objectAt(item, rowPath);
+    exactKeysAt(row, ['prepared', 'blend', 'last_blend_not_possible'], rowPath);
+    if (row.prepared !== true) return fail(`${rowPath}.prepared`, 'true');
+    let blend: ProgramMotionMark['blend'] = null;
+    if (row.blend !== null) {
+      const blendRecord = objectAt(row.blend, `${rowPath}.blend`);
+      exactKeysAt(blendRecord, ['status', 'reason'], `${rowPath}.blend`);
+      const status = stringAt(blendRecord.status, `${rowPath}.blend.status`);
+      if (status !== 'ready' && status !== 'will_stop_exactly') {
+        return fail(`${rowPath}.blend.status`, 'ready or will_stop_exactly');
+      }
+      blend = { status, reason: blendReasonAt(blendRecord.reason, `${rowPath}.blend.reason`) };
+    }
+    const mark: ProgramMotionMark = {
+      prepared: true,
+      blend,
+      lastBlendNotPossible: row.last_blend_not_possible === null
+        ? null
+        : blendReasonAt(row.last_blend_not_possible, `${rowPath}.last_blend_not_possible`),
+    };
+    return [id, mark];
+  }));
 }
 
 /** When each running node started (UTC nanoseconds), at most 64 nodes. */

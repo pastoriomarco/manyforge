@@ -3141,7 +3141,16 @@ class ProgramRunOwner:
                 },
             )
         faulted = selected & run.scope_node_ids(scope["faulted_node_indices"])
-        if faulted or selected & run.scope_node_ids(scope["stopping_node_indices"]):
+        stopping = selected & run.scope_node_ids(scope["stopping_node_indices"])
+        several = group_id == "all" or (
+            not isinstance(group_id, str) and (len(group_id) > 1 or "all" in group_id)
+        )
+        if held_nodes is None and several and stopping and not faulted and selected - stopping:
+            # OD-420 (D), OD-396: in a Run or Resume naming several groups,
+            # work whose Stop is still settling waits; the others go now.
+            selected = selected - stopping
+            stopping = frozenset()
+        if faulted or stopping:
             raise ProgramRunOwnerError(
                 "selected work is still stopping or faulted",
                 code=(
@@ -3163,8 +3172,15 @@ class ProgramRunOwner:
             # is released with stopped work; only stopped work needs the
             # recovery below.
             held = held | run.scope_node_ids(scope["ready_node_indices"])
+        selected_any = bool(selected)
         selected &= held
         if not selected:
+            # OD-420 (D): a Run or Resume naming several groups (or `all`)
+            # whose selected work is all running already succeeds; the
+            # running groups are left undisturbed. One running group alone
+            # stays gated.
+            if held_nodes is None and selected_any and several:
+                return self.read(program_run_id)
             raise ProgramRunOwnerError(
                 "selected scope is not held", code="selection_not_held"
             )

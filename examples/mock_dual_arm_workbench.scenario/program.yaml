@@ -1,8 +1,8 @@
 {
-  "api_version": "manyforge.program.v4",
+  "api_version": "manyforge.program.v5",
   "catalog": {
-    "api_version": "manyforge.node_catalog.v3",
-    "content_version": "4.0.0"
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.0.0"
   },
   "compatibility": {
     "assistant": "forbidden",
@@ -14,9 +14,7 @@
     ]
   },
   "execution_groups": {
-    "robot_group": {
-      "execution_policy": "independent"
-    }
+    "robot_group": {}
   },
   "forest": [
     {

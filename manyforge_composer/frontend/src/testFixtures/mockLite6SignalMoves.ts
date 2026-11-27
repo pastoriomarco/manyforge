@@ -60,8 +60,8 @@ export function trialEDeployment(
 
 export function trialEProgram(forest: ProgramTreeNode[]): ProgramAuthoringDocument {
   return {
-    api_version: 'manyforge.program.v4', program_profile: 'manyforge-cell-v1',
-    catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '4.0.0' },
+    api_version: 'manyforge.program.v5', program_profile: 'manyforge-cell-v1',
+    catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.0.0' },
     parameters: [],
     blackboard: { namespaces: [], keys: [] },
     schema_version: 'manyforge.composer_authoring_forest.v2', forest, positions: {},

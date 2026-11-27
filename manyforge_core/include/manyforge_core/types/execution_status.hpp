@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <manyforge_core/types/error_code.hpp>
 
@@ -117,6 +118,19 @@ inline const char* to_string(ParticipantEffectKnowledge effect) {
 /// `state` is a working phase (Idle, Planning, Validating, Executing). Once the
 /// execution has ended, `fact` says how; `state` then keeps the phase in which
 /// it ended until retirement returns the participant to Idle.
+/// D27: where an execution ended: the final snapshot's joint positions under
+/// the motion's compiled joint names, and the frames its TCP pose is
+/// computed in (`tcp_frame` in `base_frame`). Memory only.
+struct ParticipantFinalStateDTO final {
+  std::vector<std::string> joint_names;
+  std::vector<double> positions_rad;
+  std::string tcp_frame;
+  std::string base_frame;
+  std::int64_t captured_at_ns{};
+  friend bool operator==(const ParticipantFinalStateDTO&,
+                         const ParticipantFinalStateDTO&) = default;
+};
+
 struct ExecutionStatus {
   ExecutionState state = ExecutionState::kIdle;
 
@@ -137,6 +151,9 @@ struct ExecutionStatus {
 
   /// Present from the end of the current execution until its retirement.
   std::optional<ParticipantExecutionFact> fact;
+
+  /// D27: with `fact`, where a motion execution ended. Last field.
+  std::optional<ParticipantFinalStateDTO> final_state{};
 };
 
 }  // namespace manyforge::core

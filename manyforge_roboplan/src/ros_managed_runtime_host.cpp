@@ -1719,8 +1719,7 @@ AttachProductPickPlacePlanningOwner(Composition &composition) {
           *composition.active_addressed_kernel(),
           *composition.scene_authority_proxy,
           *composition.scene_authority_proxy,
-          *composition.planner_scene_projection,
-          composition.runtime->planning_scene_synchronizer.get());
+          *composition.planner_scene_projection);
 }
 
 void InstallDirectSceneFrameResolver(ManagedProjectionRegistry &projections,
@@ -3925,7 +3924,8 @@ class HostComponentProcess final : public IComponentProcess {
 /// The adapter of one sensor (its `sensors` row), from its build input only:
 /// made by the family its model's adapter row names, with the row's
 /// Deployment settings set over the adapter row (the effective values). A
-/// sensor has no lane (`context.lane` empty).
+/// sensor has no lane (`context.lane` empty). The assistant and a simulator
+/// (OD-427: its model's lane row, no settings) are made the same way.
 [[nodiscard]] ComponentAdapters MakeSensorAdapter(
     const ComponentBuildInput &build) {
   const auto &spec = build.spec;
@@ -5055,11 +5055,10 @@ BuildSingleProductComposition(CompositionBuildInput input) {
   RetainedExecutionHostConfig runtime_config{
       core::CacheConfig{},
       std::move(kernel_config),
-      SimpleSchedulerConfig::from_environment(),
       std::move(selected_initial_joint_positions)};
   auto receiver_scheduler = input.shared_scheduler != nullptr
                                 ? input.shared_scheduler
-                                : std::make_shared<SimpleScheduler>(runtime_config.scheduler);
+                                : std::make_shared<SimpleScheduler>();
   const auto runtime_collision_immediate_query_budget_ns =
       runtime_config.kernel.runtime_collision_immediate_query_budget_ns;
   auto runtime = create_retained_execution_host_participants(
@@ -5684,9 +5683,12 @@ BuildProductComposition(CompositionBuildInput input) {
         if (previous != snapshots.end()) {
           view->component_adapter = previous->second.component_adapter;
           view->adapter_transport_consumers = previous->second.adapter_transport_consumers;
+          view->simulation_requests = previous->second.simulation_requests;
         } else {
           auto made = MakeSensorAdapter(component);
           view->component_adapter = std::move(made.component);
+          // A simulator's clients serve the simulator element (OD-427).
+          view->simulation_requests = std::move(made.simulation_requests);
           if (made.ros_transport_consumer)
             view->adapter_transport_consumers.emplace_back(
                 view->controllable_component_id.value(), std::move(made.ros_transport_consumer));
@@ -7449,8 +7451,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   const auto bootstrap_retained_bundle_id = config.retained_bundle_id;
   const auto bootstrap_graph_revision = config.graph_revision;
   detached_owner_clock = std::make_shared<WallClock>();
-  detached_owner_scheduler = std::make_shared<SimpleScheduler>(
-      SimpleSchedulerConfig::from_environment());
+  detached_owner_scheduler = std::make_shared<SimpleScheduler>();
   // Keep the existing stable scheduling substrate through product exchanges.
   // Its workers, Background included, started with its construction.
   const auto controller_cleanup_scheduler = detached_owner_scheduler;
@@ -7848,8 +7849,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           },
           [] { core::execution_event_change_signal().Notify(); },
           [generic_io_fault, adapter_transport_fault, &installed_generic_io_membership,
-           &installed_adapter_transport_membership, &installed_retained_transport_membership](const std::string &id)
+           &installed_adapter_transport_membership, &installed_retained_transport_membership,
+           line_stalls = execution_composition.engine_line_stalls](const std::string &id)
               -> std::optional<core::Fault> {
+            // O10: a device whose engine-link line is full counts as stalled.
+            if (auto fault = line_stalls->Fault(id)) return fault;
             // Stall snapshots are published independently of owner-held locks.
             // Check every owner of this exact component before asking its adapter.
             const auto stalled = [&](const auto &owner) -> std::optional<core::Fault> {
@@ -8375,6 +8379,17 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     return EnsureAppliedProgramBlackboardContext(
         execution_composition, *stable_kernel_owner, apply_outcome, scope);
   };
+  // O20 (S1.7 (b)): memory only, the composition by try_lock. True while the
+  // installed product's NamedApply is still pending; nullopt while an Apply
+  // holds the composition (not ready yet).
+  execution_composition.program_blackboard_apply_pending =
+      [&execution_composition, apply_outcome]() -> std::optional<bool> {
+    std::shared_lock lock(execution_composition.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return std::nullopt;
+    const auto *product = execution_composition.product();
+    if (product == nullptr || !product->origin_named_apply) return false;
+    return !apply_outcome(*product->origin_named_apply).has_value();
+  };
 
   // Program Reset of Mock arm positions reads the component runtime.
   ConfigureProgramResetPositionAccess(execution_composition,
@@ -8426,6 +8441,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             std::make_shared<const core::ManagerApplyReleaseOutcomeDTO>(*outcome),
             std::memory_order_release);
     }
+    // O20 (S1.7 (b)): a NamedApply's outcome ends a value source's
+    // `program_bb_named_apply_pending` wait; raised after the unlock.
+    core::execution_event_change_signal().Notify();
     // A Manager claim is found by its Apply id; an authoring parent, which
     // has no transaction id, by the release's claim generation.
     std::optional<core::CellAdmissionClaimDTO> claim;
@@ -8590,6 +8608,12 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   const auto apply_on_host = [&](const component_manager::HostApplyRequest &request)
       -> component_manager::HostApplyResult {
     using component_manager::HostApplyOutcome;
+    // OD-414: while this Apply runs, a speed change is refused at once.
+    struct ApplyInProgressMark final {
+      std::atomic<bool> &mark;
+      ~ApplyInProgressMark() { mark.store(false, std::memory_order_release); }
+    } apply_in_progress{execution_composition.apply_in_progress};
+    apply_in_progress.mark.store(true, std::memory_order_release);
     const auto failed = [](core::ErrorDTO error) {
       return component_manager::HostApplyResult{HostApplyOutcome::kFailed, std::move(error)};
     };
@@ -8726,6 +8750,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         if (owner->direct_control_gripper_binding.has_value())
           snapshot.gripper_target = owner->direct_control_gripper_binding->value().command_target_id;
         snapshot.measured_joint_state_lane = owner->measured_joint_state_lane;
+        snapshot.simulation_requests = owner->simulation_requests;
         retained_snapshots.emplace(id, std::move(snapshot));
       }
       std::sort(actual_retained_components.begin(), actual_retained_components.end());

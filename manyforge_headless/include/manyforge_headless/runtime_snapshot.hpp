@@ -177,4 +177,20 @@ private:
   std::string previous_semantic_digest_;
 };
 
+/// One section value as its owner holds it (the Manager's status board).
+struct OwnedSectionValue final {
+  std::uint64_t generation{};
+  std::int64_t observed_at_ns{};
+  manyforge::content_identity::CanonicalValue payload;
+};
+
+/// The runtime snapshot root the section owner itself reads (S1.10): the
+/// Manager's own `manager`, `logical_scene` and `scene_runtime` values in
+/// the shape HeadlessRuntimeSnapshot::root carries them, each present one
+/// fresh (it is the owner's current value), an absent one unavailable. Only
+/// `sections` is filled: the applied-Program projections read nothing else.
+[[nodiscard]] manyforge::content_identity::CanonicalValue OwnerRuntimeRoot(
+    std::uint64_t projection_generation,
+    const std::array<std::optional<OwnedSectionValue>, 3> &sections);
+
 } // namespace manyforge::headless

@@ -176,7 +176,7 @@ def test_operator_alarm_attention_is_published_on_its_own_exchange(
     assert cell_admission.EXECUTION_COMPONENT_SOCKET_FILE == "execution-component.sock"
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v4",
+            "api_version": "manyforge.execution_command.v5",
             "command": command,
             "request": projection,
         }

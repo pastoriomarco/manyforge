@@ -44,8 +44,8 @@ const entry = (id: string, name: string): CatalogEntry => ({
   id, name, category: 'motion', description: name, stability: 'stable',
   kind: 'leaf', childrenMin: 0, childrenMax: 0, parameters: [],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'kernel.operation' },
-  runners: { py_trees: `${id}_v1` }, tags: [],
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'kernel.operation', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: `${id}_v1` }, tags: [],
   minProgramProfile: 'manyforge-cell-v1', blackboard: { reads: [], writes: [] },
   ownerContext: null, outcomes: {}, eventFamily: null,
 });

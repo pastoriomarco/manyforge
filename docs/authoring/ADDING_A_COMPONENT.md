@@ -47,7 +47,16 @@ The kinds:
   (`assistant_profile_id`); see the
   [assistant cookbook](../operations/ASSISTANT_E2E_COOKBOOK.md).
 - **Simulator** (`simulator`, e.g. `manyforge_example_models/models/isaac_sim`):
-  lane rows only. Enable plays the simulation, Disable pauses it.
+  lane rows only (the adapter, the simulator's services and timing). Enable
+  plays the simulation, Disable pauses it; Apply, Load and Prepare all leave
+  it as it is, and an unreachable simulator never blocks them or Execute. At
+  most one per cell. Its Deployment row names its lane and has no settings:
+  `{component_id, component_profile_id, lane, configuration: {runtime_kind:
+  simulator, runtime_configuration: {}}, target_settings: {}}`. The Program's
+  `simulation.*` nodes reach the simulator through it; a Program with such
+  nodes in a Scenario without a simulator component does not start
+  (`program_run_admission_failed`). Upgrade and load adds the Isaac Sim
+  component to a saved Scenario whose Program uses them.
 
 Apply reads the model family row (for a robot or tool) and the descriptor
 itself (its lane rows); a Deployment component selects a model by its `id`

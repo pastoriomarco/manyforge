@@ -175,6 +175,10 @@ jobs:
           - suite: program_runner
             binding: true
             pytest: -c pytest.ini --rootdir . -n auto manyforge_program_runner/tests
+          # The model receiver (S2.6): its stateless model nodes and link loop.
+          - suite: model_receiver
+            binding: true
+            pytest: -c pytest.ini --rootdir . -n auto manyforge_model_receiver/tests
           - suite: composer
             binding: true
             pytest: -n auto manyforge_composer/tests

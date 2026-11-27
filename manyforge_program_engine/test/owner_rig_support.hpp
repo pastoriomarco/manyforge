@@ -1,0 +1,476 @@
+#pragma once
+
+// The run-owner rig (S2.4; the one copy, shared by test_run_owner.cpp and the
+// S2.8 reference ports): a real run of two motion nodes in two groups (arm:
+// `arm_move`, tools: `tool_move`), S2.3's motion actions, a fake link; the
+// host's facts posted by hand. No sleep; fake clock. Options (S2.8): a
+// History sink, the Mock lane, the arm's recovery policy, the composite
+// tree (a Sequence or Fallback, a nested Parallel, a motion in no named
+// group).
+
+#include "engine_test_support.hpp"
+#include "node_action_test_support.hpp"
+
+#include "manyforge_program_engine/history_records.hpp"
+#include "manyforge_program_engine/run_owner.hpp"
+
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace manyforge::program_engine::test {
+namespace {
+
+using Object = CanonicalValue::Object;
+using EngineRun = ::manyforge::program_engine::Run;
+
+[[nodiscard]] CanonicalValue::Object Move() {
+  return {{"target", Target()},
+          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+          {"goal", Pose()},
+          {"preempted_result", Text("failure")}};
+}
+
+[[nodiscard]] KeyDeclaration Outcome(const std::string &id) {
+  return Key(NodeOutcomeKey(id), "string", KeyAccess::kRead, Text(std::string(kNodeOutcomeNone)));
+}
+
+[[nodiscard]] NodeSpec MotionLeaf(const std::string &id) {
+  NodeSpec node;
+  node.node_instance_id = id;
+  node.node_id = "motion.move_to_pose";
+  node.kind = NodeKind::kLeaf;
+  return node;
+}
+
+class Progress final : public CommandProgress {
+ public:
+  void OnStep(const std::uint64_t row, const std::string_view step) override {
+    steps[row].emplace_back(step);
+  }
+  void OnEnded(const std::uint64_t row, std::optional<TypedError> refusal) override {
+    ended[row] = std::move(refusal);
+  }
+  std::map<std::uint64_t, std::vector<std::string>> steps;
+  std::map<std::uint64_t, std::optional<TypedError>> ended;
+};
+
+class StateSink final : public RunStateSink {
+ public:
+  void OnRunChanged(RunId) override { ++changes; }
+  void OnRunEnded(RunId, const RunState state) override { ended = state; }
+  void OnFailureHoldReleased(RunId) override { ++failure_releases; }
+  std::size_t changes{0U};
+  /// S2.8: the failure-hold releases (the cycle's revision advances).
+  std::size_t failure_releases{0U};
+  std::optional<RunState> ended;
+};
+
+const std::vector<std::string> kNodes{"arm_move", "tool_move"};
+
+/// What History receives (P4's records).
+class HistorySink final : public RecordSubmitter {
+ public:
+  void SubmitAttempt(CanonicalValue attempt) noexcept override { attempts.push_back(std::move(attempt)); }
+  void SubmitRunEvent(CanonicalValue event) noexcept override { events.push_back(std::move(event)); }
+  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
+  std::vector<CanonicalValue> attempts;
+  std::vector<CanonicalValue> events;
+  std::vector<CanonicalValue> records;
+};
+
+/// S2.8 options of the rig.
+struct OwnerRigOptions {
+  /// The run's History producer writes into `OwnerRig::records`.
+  bool history{false};
+  /// The run is on the Mock lane (`set_mock_io_run_paused` with a Halt).
+  bool mock_lane{false};
+  /// S2.7: on the Mock lane, whether the rig's moves author Mock rows (their
+  /// requests are then the run's first Mock START, the pause's gate).
+  bool mock_rows{true};
+  /// S2.7: the run's Program-cycle claim generation (node evidence).
+  std::uint64_t claim_generation{0U};
+  RecoveryPolicy arm_policy{RecoveryPolicy::kFail};
+  /// The tool motion's `preempted_result` (`failure` or `success`).
+  std::string tool_preempted_result{"failure"};
+  /// `tool_move` is an `operator.request_choice` holding the `arm` group
+  /// (its answer is written to the key `choice`).
+  bool tool_asks{false};
+  /// S2.8, the composite tree: the composite over the two motions (the
+  /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
+  /// `arm_move` alone (`tool_move` is never entered).
+  enum class Tree : std::uint8_t { kParallelAll, kSequence, kFallback, kRepeat };
+  Tree tree{Tree::kParallelAll};
+  /// A third motion, `free_move`, in no named group (only `all` selects
+  /// it; its hold scope is itself). It is the composite's last child, or,
+  /// with `nested`, the root Sequence's second child after the composite
+  /// (`pair`) of the two motions.
+  bool free_move{false};
+  bool nested{false};
+  RecoveryPolicy free_policy{RecoveryPolicy::kFail};
+  /// The motions' `intervention_stop_scope` (nullopt: arm none, tool
+  /// both, free none).
+  std::optional<std::vector<std::string>> arm_stop_scope;
+  std::optional<std::vector<std::string>> tool_stop_scope;
+  std::optional<std::vector<std::string>> free_stop_scope;
+  /// Nodes whose `operator_stop_policy` is `continue` (the others hold).
+  std::set<std::string> continue_nodes;
+};
+
+struct OwnerRig {
+  explicit OwnerRig(const RecoveryPolicy tool_policy = RecoveryPolicy::kFail,
+                    const bool arm_interrupt_motion = false,
+                    std::map<std::string, std::string, std::less<>> grasp_lost_keys = {},
+                    const bool tool_interrupt_motion = false, const OwnerRigOptions options = {})
+      : rig(Keys(options)),
+        requests(engine.loop) {
+    RunOwnerSetup setup;
+    setup.program_run_id = 7U;
+    setup.node_ids = kNodes;
+    OwnedLeaf arm;
+    arm.node_id = "motion.move_to_pose";
+    arm.groups = {"arm"};
+    arm.hold_scope = "arm_move";
+    arm.motion = true;
+    OwnedLeaf tool = arm;
+    arm.interrupt_motion = arm_interrupt_motion;
+    tool.groups = {"tools"};
+    tool.hold_scope = "tool_move";
+    tool.recovery_policy = tool_policy;
+    tool.interrupt_motion = tool_interrupt_motion;
+    tool.intervention_stop_scope = {"arm", "tools"};
+    if (options.tool_asks) {  // the question is the captured node, no motion
+      tool.node_id = "operator.request_choice";
+      tool.motion = false;
+    }
+    setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
+    setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
+    setup.store = rig.store.get();
+    setup.grasp_lost_keys = std::move(grasp_lost_keys);
+    setup.mock_lane = options.mock_lane;
+    // On the Mock lane the rig's moves author Mock rows: their requests are
+    // the run's first Mock START (the pause gate).
+    for (auto &[id, leaf] : setup.leaves)
+      leaf.mock_script = options.mock_lane && options.mock_rows;
+    setup.claim_generation = options.claim_generation;
+    setup.leaves.at("arm_move").recovery_policy = options.arm_policy;
+    // S2.8: the composite tree's third motion and the options' scopes.
+    nodes = kNodes;
+    if (options.free_move) {
+      nodes.push_back("free_move");
+      setup.node_ids = nodes;
+      OwnedLeaf loose = arm;
+      loose.groups = {};
+      loose.hold_scope = "free_move";
+      loose.interrupt_motion = false;
+      loose.recovery_policy = options.free_policy;
+      loose.mock_script = options.mock_lane;
+      setup.leaves.emplace("free_move", loose);
+    }
+    if (options.arm_stop_scope.has_value())
+      setup.leaves.at("arm_move").intervention_stop_scope = *options.arm_stop_scope;
+    if (options.tool_stop_scope.has_value())
+      setup.leaves.at("tool_move").intervention_stop_scope = *options.tool_stop_scope;
+    if (options.free_stop_scope.has_value() && options.free_move)
+      setup.leaves.at("free_move").intervention_stop_scope = *options.free_stop_scope;
+    for (const auto &node : options.continue_nodes)
+      if (setup.leaves.contains(node))
+        setup.leaves.at(node).stop_policy = StopPolicy::kContinue;
+    if (options.history) {
+      history = std::make_unique<HistoryRecorder>(
+          records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log);
+      setup.history = history.get();
+    }
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    rig.services.held = owner.get();
+    rig.services.after_result = owner.get();
+    rig.services.questions = owner.get();
+    rig.services.waits = owner.get();
+    rig.services.evidence = owner.get();
+    rig.Register("motion.move_to_pose", Move(), "arm_move");
+    if (options.tool_asks) {
+      rig.Register("operator.request_choice",
+                   {{"message", Text("Part present?")},
+                    {"severity", Text("info")},
+                    {"options", Arr({Obj({{"option_id", Text("again")}, {"label", Text("Again")}, {"result", Text("success")}}),
+                                     Obj({{"option_id", Text("stop")}, {"label", Text("Stop")}, {"result", Text("failure")}})})},
+                    {"output_key", Text("choice")},
+                    {"hold_motion", Arr({Text("arm")})}},
+                   "tool_move");
+    } else {
+      rig.Register("motion.move_to_pose", [&options] {
+        CanonicalValue::Object tool = Move();
+        for (auto &[name, value] : tool)
+          if (name == "preempted_result")
+            value = Text(options.tool_preempted_result);
+        return tool;
+      }(), "tool_move");
+    }
+    if (options.free_move)
+      rig.Register("motion.move_to_pose", Move(), "free_move");
+    RunSetup run_setup;
+    run_setup.program_run_id = 7U;
+    run_setup.root = Root(options);
+    run_setup.leaves = rig.factory.get();
+    run_setup.observer = owner.get();
+    run_setup.holds = owner.get();
+    auto opened = engine.loop.OpenRun(std::move(run_setup));
+    EXPECT_TRUE(std::holds_alternative<EngineRun *>(opened));
+    run = std::get<EngineRun *>(opened);
+    owner->Attach(*run);
+    engine.Settle();
+  }
+
+  /// The run's keys: each motion's `node_outcome` (S2.8: `free_move`'s too,
+  /// or its every attempt fails at its outcome reset), the rig's own.
+  [[nodiscard]] static std::vector<KeyDeclaration> Keys(const OwnerRigOptions &options) {
+    std::vector<KeyDeclaration> keys{Outcome("arm_move"), Outcome("tool_move"),
+                                     Key("part_lost", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
+                                     Key("choice", "string")};
+    if (options.free_move)
+      keys.push_back(Outcome("free_move"));
+    return keys;
+  }
+
+  /// S2.8: the tree the options name (OwnerRigOptions::Tree).
+  [[nodiscard]] static NodeSpec Root(const OwnerRigOptions &options) {
+    std::vector<NodeSpec> motions{MotionLeaf("arm_move"), MotionLeaf("tool_move")};
+    if (options.tool_asks)  // the tree's node is the registered question
+      motions[1].node_id = "operator.request_choice";
+    if (options.free_move && !options.nested)
+      motions.push_back(MotionLeaf("free_move"));
+    const std::string id = options.free_move && options.nested ? "pair" : "root";
+    NodeSpec composite;
+    switch (options.tree) {
+      case OwnerRigOptions::Tree::kParallelAll:
+        composite = Parallel(id, "all", std::move(motions));
+        break;
+      case OwnerRigOptions::Tree::kSequence:
+        composite = Sequence(id, std::move(motions));
+        break;
+      case OwnerRigOptions::Tree::kFallback:
+        composite = Fallback(id, std::move(motions));
+        break;
+      case OwnerRigOptions::Tree::kRepeat:
+        composite = Repeat(id, 2, MotionLeaf("arm_move"));
+        break;
+    }
+    if (options.free_move && options.nested)
+      return Sequence("root", {std::move(composite), MotionLeaf("free_move")});
+    return composite;
+  }
+
+  /// The requests sent with this command, in order.
+  [[nodiscard]] std::vector<const el::Request *> Sent(const std::string &command) const {
+    std::vector<const el::Request *> found;
+    for (const auto &request : engine.host.sent)
+      if (request.command == command)
+        found.push_back(&request);
+    return found;
+  }
+  /// The submit of a node's latest attempt.
+  [[nodiscard]] std::uint64_t Submit(const std::string &node) const {
+    std::uint64_t id = 0U;
+    for (const auto &request : engine.host.sent)
+      if (request.command == "submit" && request.node.has_value() && request.node->node_instance_id == node)
+        id = request.request_id;
+    return id;
+  }
+  [[nodiscard]] std::size_t Submits(const std::string &node) const {
+    std::size_t count = 0U;
+    for (const auto &request : engine.host.sent)
+      count += request.command == "submit" && request.node.has_value() && request.node->node_instance_id == node;
+    return count;
+  }
+
+  void Scope(const std::set<std::string> &held, const std::set<std::string> &stopping,
+             const std::uint64_t revision, const std::string &frozen = "none",
+             const std::set<std::string> &faulted = {},
+             const std::map<std::string, std::string> &program_held = {}) {
+    const std::vector<std::string> &order = this->nodes;  // F3's node indices (S2.8: with free_move)
+    const auto indices = [&order](const std::set<std::string> &nodes) {
+      CanonicalValue::Array out;
+      for (std::size_t i = 0U; i < order.size(); ++i)
+        if (nodes.contains(order[i]))
+          out.push_back(IntegerValue(static_cast<std::int64_t>(i)));
+      return CanonicalValue(std::move(out));
+    };
+    // The Kernel's attribution of Program-node Stop holds: [held, requester].
+    const auto index = [&order](const std::string &node) {
+      return IntegerValue(static_cast<std::int64_t>(std::find(order.begin(), order.end(), node) - order.begin()));
+    };
+    CanonicalValue::Array pairs;
+    for (const auto &[held_node, by] : program_held)
+      pairs.push_back(CanonicalValue(CanonicalValue::Array{index(held_node), index(by)}));
+    engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+                    {{"scope", Obj({{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
+                                    {"held_node_indices", indices(held)},
+                                    {"stopping_node_indices", indices(stopping)},
+                                    {"faulted_node_indices", indices(faulted)},
+                                    {"ready_node_indices", CanonicalValue(CanonicalValue::Array{})},
+                                    {"program_held_nodes", CanonicalValue(std::move(pairs))}})},
+                     {"program_run_hold", Obj({{"frozen", Text(frozen)}})}});
+    engine.Settle();
+  }
+
+  /// F4 as the host sends it: the operation with its participants (their
+  /// terminal facts once the Stop's cleanup ended) and the full assessment.
+  void Assessment(const std::uint64_t request, const std::string &state, const std::string &recovery_class,
+                  const bool pending = false, const std::int64_t stop_event = 3,
+                  const std::string &effect = "effect_settled",
+                  const std::string &participant_state = "",
+                  const std::optional<bool> resident = std::nullopt) {
+    Object participant{{"state", Text(participant_state.empty() ? state : participant_state)},
+                       {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})}};
+    if (!pending)
+      participant.emplace_back("terminal_fact", Obj({{"kind", Text("stopped")}, {"effect", Text(effect)}}));
+    Object value{{"operation", Obj({{"state", Text(state)},
+                                    {"stop_event_id", IntegerValue(stop_event)},
+                                    {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
+                                    {"operation_revision", IntegerValue(2)},
+                                    {"participants", CanonicalValue(CanonicalValue::Array{
+                                                         CanonicalValue(std::move(participant))})}})},
+                 {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
+                 {"recovery_assessment",
+                  Obj({{"recovery_class", Text(recovery_class)},
+                       {"status", Text(pending ? "waiting" : "action_required")},
+                       {"reason_code", Text(pending ? "terminal_cleanup_pending" : "")},
+                       {"assessment_revision", IntegerValue(pending ? 1 : 2)}})},
+                 {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}};
+    if (resident.has_value())  // the host's `resident` (false in the last F4)
+      value.emplace_back("resident", CanonicalValue(*resident));
+    engine.PostFact(std::string(el::kFactOperationAssessment),
+                    {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}}, std::move(value));
+    engine.Settle();
+  }
+
+  void Result(const std::uint64_t request, Object value) {
+    el::Result result;
+    result.seq = ++engine.seq;
+    result.request_id = request;
+    result.outcome = std::move(value);
+    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    engine.Settle();
+  }
+  void Refuse(const std::uint64_t request, const std::string &code) {
+    el::Result result;
+    result.seq = ++engine.seq;
+    result.request_id = request;
+    result.outcome = el::LinkError{code, "refused", {}, "kernel"};
+    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    engine.Settle();
+  }
+
+  void Command(const std::uint64_t row, const std::string &kind, Object members) {
+    owner->Post(RunCommand{row, kind, std::move(members)});
+    engine.Settle();
+  }
+
+  /// Answers every O5 attention check sent so far (accepted).
+  void AnswerAttention() {
+    for (const auto *check : Sent("check_program_node_motion_attention"))
+      if (answered.insert(check->request_id).second)
+        engine.Answer(check->request_id);
+    engine.Settle();
+  }
+  std::set<std::uint64_t> answered;
+
+  [[nodiscard]] std::size_t RecordedFor(const std::string &node) const {
+    return static_cast<std::size_t>(std::count_if(owner->recorded().begin(), owner->recorded().end(),
+                                                  [&](const RecordedStop &r) { return r.node_instance_id == node; }));
+  }
+
+  /// S2.8: a failure hold of `node` (pause-for-operator) whose operation
+  /// the owner can recover: F4 of the failed operation (a local failure
+  /// with no effect, `planning_failed`, the given owner actions, closable
+  /// or not), then the failed result; the pause's Stop is answered.
+  void HoldRecoverableFailure(const std::string &node, CanonicalValue::Array allowed,
+                              const bool eligible_close = true) {
+    const std::uint64_t submit = Submit(node);
+    const auto id = IntegerValue(static_cast<std::int64_t>(submit));
+    engine.PostFact(
+        std::string(el::kFactOperationAssessment), {{"request_id", id}},
+        {{"operation", Obj({{"state", Text("failed")},
+                            {"stop_event_id", IntegerValue(0)},
+                            {"operation_id", id},
+                            {"operation_revision", IntegerValue(2)},
+                            {"participants", CanonicalValue(CanonicalValue::Array{Obj(
+                                                 {{"state", Text("failed")},
+                                                  {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})},
+                                                  {"terminal_fact", Obj({{"kind", Text("local_failure")},
+                                                                         {"effect", Text("known_no_effect")}})}})})}})},
+         {"operation_id", id},
+         {"recovery_assessment",
+          Obj({{"recovery_class", Text("planning_failed")},
+               {"status", Text("action_required")},
+               {"execution_state", Text("Failed")},
+               {"eligible_close", CanonicalValue(eligible_close)},
+               {"assessment_revision", IntegerValue(4)},
+               {"control_command_epoch", IntegerValue(1)},
+               {"execution_id", IntegerValue(9)},
+               {"allowed_actions", CanonicalValue(std::move(allowed))}})},
+         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
+    engine.Settle();
+    Result(submit, {{"outcome", Text("failed")},
+                    {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
+                                            {"details", Obj({})}})}});
+    for (const auto *stop : Sent("stop_program_selection"))
+      if (answered.insert(stop->request_id).second)
+        engine.Answer(stop->request_id);
+    engine.Settle();
+  }
+
+  /// S2.8: the host refuses the submits of `nodes` with `code` in one turn,
+  /// so the run takes every failure in the same round: each node under a
+  /// pause-for-operator policy is its own failure hold (R4, OD-411 (7); O18,
+  /// OD-414 (2)), as the runner held two failures at once. Each pause's Stop
+  /// is then answered (its containment confirmed).
+  void FailTogether(const std::vector<std::string> &nodes, const std::string &code = "planning_no_feasible_plan") {
+    for (const auto &node : nodes) {
+      el::Result result;
+      result.seq = ++engine.seq;
+      result.request_id = Submit(node);
+      result.outcome = el::LinkError{code, "refused", {}, "kernel"};
+      engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    }
+    engine.Settle();
+    for (const auto *stop : Sent("stop_program_selection"))
+      if (answered.insert(stop->request_id).second)
+        engine.Answer(stop->request_id);
+    engine.Settle();
+  }
+
+  /// An operator Stop of `nodes`, settled (F3 held+stopping, F4 stopped, the
+  /// submit's result interrupted, F3 settled).
+  void OperatorStop(const std::set<std::string> &nodes, const std::uint64_t revision, const bool pending = false) {
+    Scope(nodes, nodes, revision);
+    for (const auto &node : nodes)
+      Assessment(Submit(node), "stopped", "ordinary_operator_stop", pending);
+    for (const auto &node : nodes)
+      Result(Submit(node), {{"outcome", Text("interrupted")}});
+    Scope(nodes, {}, revision);
+  }
+
+  // The rig (and its store) outlives the loop, whose runs' node actions
+  // release their store watches when they are destroyed.
+  Rig rig;
+  Engine engine;
+  LoopOwnerRequests requests;
+  Progress progress;
+  StateSink sink;
+  HistorySink records;
+  std::unique_ptr<HistoryRecorder> history;
+  std::unique_ptr<RunOwner> owner;
+  EngineRun *run{nullptr};
+  /// The run's node ids in capture order (F3's indices): kNodes, and
+  /// `free_move` with that option (S2.8).
+  std::vector<std::string> nodes{kNodes};
+};
+
+}  // namespace
+}  // namespace manyforge::program_engine::test

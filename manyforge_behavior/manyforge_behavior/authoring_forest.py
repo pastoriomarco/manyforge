@@ -21,7 +21,7 @@ from manyforge_behavior.program_expressions import CheckedExpression
 
 
 AUTHORING_FOREST_VERSION = "manyforge.composer_authoring_forest.v2"
-PROGRAM_API_VERSION = "manyforge.program.v4"
+PROGRAM_API_VERSION = "manyforge.program.v5"
 MAXIMUM_NODES = 100_000
 MAXIMUM_DEPTH = 256
 MAXIMUM_POSITIONS = MAXIMUM_NODES
@@ -383,7 +383,11 @@ def derive_candidate(
                 path="<composer-authoring-candidate>",
             )
         except ProgramValidationError as error:
-            diagnostics.append(_program_diagnostic(str(error)))
+            diagnostic = _program_diagnostic(str(error))
+            if getattr(error, "code", None) == "node_timing_unsupported":
+                # The typed refusal of a `timing` the kind does not accept.
+                diagnostic["code"] = "node_timing_unsupported"
+            diagnostics.append(diagnostic)
 
     deduplicated: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()

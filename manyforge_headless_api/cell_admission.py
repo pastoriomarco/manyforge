@@ -33,7 +33,7 @@ _LOGGER = logging.getLogger(__name__)
 # The operator-alarm attention heartbeat is served on the independent
 # component socket; it never waits behind ordinary traffic.
 EXECUTION_COMPONENT_SOCKET_FILE: Final = "execution-component.sock"
-EXECUTION_COMMAND_VERSION: Final = "manyforge.execution_command.v4"
+EXECUTION_COMMAND_VERSION: Final = "manyforge.execution_command.v5"
 EXECUTION_RESPONSE_VERSION: Final = "manyforge.execution_command_response.v5"
 MAXIMUM_PACKET_BYTES: Final = 1024 * 1024
 MAXIMUM_RESPONSE_BYTES: Final = 4 * 1024 * 1024

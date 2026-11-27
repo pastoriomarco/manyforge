@@ -177,8 +177,9 @@ _LOGGER = logging.getLogger(__name__)
 _NO_GLOBAL_RULES: Final = RuleCatalog(None, 1, "", "", (), ())
 PROGRAM_RUN_INDEX_VERSION: Final = "manyforge.program_run_index.v3"
 # The owner's run status joined with the Runner's in-memory presentation of
-# its running nodes: since when each runs, what each wait last read (v6).
-PROGRAM_RUN_STATUS_VERSION: Final = "manyforge.program_run_status.v6"
+# its running nodes: since when each runs, what each wait last read (v6),
+# plus the look-ahead window and motion marks (v7; empty here).
+PROGRAM_RUN_STATUS_VERSION: Final = "manyforge.program_run_status.v7"
 _MAXIMUM_RUNNING_SINCE: Final = 64
 _MAXIMUM_WAIT_VALUES: Final = 32
 _WAIT_TEXT_BYTES: Final = 256
@@ -2479,6 +2480,9 @@ class ProgramRuntime:
             projected["run_end"] = deepcopy(run_end)
         projected["schema_version"] = PROGRAM_RUN_STATUS_VERSION
         projected.update(self._running_node_facts(projected))
+        # v7: this runner has no look-ahead, so no window and no motion marks.
+        projected["look_ahead"] = []
+        projected["motion_marks"] = {}
         return projected
 
     def _terminalize_failed_start(

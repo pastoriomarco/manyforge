@@ -102,7 +102,7 @@ void AppendStopStreamFacts(CanonicalValue::Object &state,
 [[nodiscard]] CanonicalValue
 OperationTableValue(const core::OperationTableDTO &table);
 
-/// Program execution selection `manyforge.program_execution_selection.v3`.
+/// Program execution selection reply `manyforge.program_execution_selection.v4`.
 [[nodiscard]] CanonicalValue ProgramSelectionAcceptedValue(
     const core::ProgramExecutionSelectionAcceptedDTO &value,
     const std::vector<std::string> &group_ids);

@@ -5885,6 +5885,85 @@ TEST_F(ExecutionKernelTest, Execute_SceneSynchronizationFailureBlocksPlanningAnd
   EXPECT_EQ(execution.execute_count, 0);
 }
 
+// OD-420 (A): the before-planning scene latch (the Manager round trip) is the
+// preparation's first step and runs with no Kernel lock held: a call that
+// takes this participant's lifecycle lock completes while the latch is
+// outstanding. A gate stands in for the Manager; no sleeps.
+class GatedPlanningSceneSynchronizer final : public IPlanningSceneSynchronizer {
+ public:
+  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning() override {
+    std::unique_lock lock(mutex_);
+    entered_ = true;
+    changed_.notify_all();
+    EXPECT_TRUE(changed_.wait_for(lock, std::chrono::seconds(5), [this] { return released_; }));
+    return Result<ProjectionRevisionDTO>::Ok(test_projection_revision());
+  }
+  bool WaitEntered() {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+  }
+  void Release() {
+    {
+      std::lock_guard lock(mutex_);
+      released_ = true;
+    }
+    changed_.notify_all();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool entered_{};
+  bool released_{};
+};
+
+TEST_F(ExecutionKernelTest, Execute_LatchesTheSceneFirstWithNoKernelLockHeld) {
+  auto gate = std::make_shared<GatedPlanningSceneSynchronizer>();
+  auto ports = test_execution_kernel_ports(context_owner);
+  ports.planning_scene_synchronizer = gate;
+  const auto latched_kernel_storage = std::make_unique<ExecutionKernel>(
+      planner_owner, ports, execution_owner, clock_owner, scheduler, cache_owner);
+  ExecutionKernel& latched_kernel = *latched_kernel_storage;
+  configure_authoritative_collision_validation(latched_kernel, collision_world_publisher_owner,
+                                               collision_engine);
+
+  auto prepared = std::async(std::launch::async, [&] {
+    return prepare_and_dispatch(latched_kernel, make_test_request("move_latch_without_lock"));
+  });
+  ASSERT_TRUE(gate->WaitEntered());
+  // The latch is outstanding: nothing is planned yet, and the participant's
+  // lifecycle lock is free (acknowledge_completed takes it and answers).
+  auto probe = std::async(std::launch::async,
+                          [&] { return latched_kernel.acknowledge_completed(0U); });
+  EXPECT_EQ(probe.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(planner.plan_count, 0);
+  gate->Release();
+  const auto result = prepared.get();
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(latched_kernel.wait_for_completion(2'000'000'000));
+  // Planning used the revision the latch returned.
+  EXPECT_EQ(planner.plan_count, 1);
+  EXPECT_EQ(planner.last_request.projection_binding.projection_revision,
+            test_projection_revision());
+  static_cast<void>(probe.get());
+}
+
+// D27: an ended execution's status says where it ended: the final
+// snapshot's joint positions under the motion's compiled joint names, and
+// the frames its TCP pose is computed in (memory only).
+TEST_F(ExecutionKernelTest, AnEndedExecutionCarriesWhereItEnded) {
+  const auto result = prepare_and_dispatch(kernel, make_test_request("move_final_state"));
+  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  const auto status = kernel.get_status();
+  ASSERT_TRUE(status.fact.has_value());
+  ASSERT_TRUE(status.final_state.has_value());
+  EXPECT_FALSE(status.final_state->joint_names.empty());
+  EXPECT_EQ(status.final_state->joint_names.size(), status.final_state->positions_rad.size());
+  EXPECT_FALSE(status.final_state->tcp_frame.empty());
+  EXPECT_EQ(status.final_state->positions_rad, kernel.get_execution_snapshot().joint_positions_rad);
+}
+
 TEST_F(ExecutionKernelTest, Execute_RejectsProjectionChangeAfterSceneSynchronization) {
   auto scene_synchronizer_owner = std::make_shared<MockPlanningSceneSynchronizer>();
   MockPlanningSceneSynchronizer& scene_synchronizer = *scene_synchronizer_owner;
@@ -10626,7 +10705,6 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
                                             ScalingDomainId{"test-scaling"},
                                             EndpointRoleId{"scale-command"},
                                             EndpointRoleId{"scale-state"},
-                                            std::nullopt,
                                             RuntimeScaleAcknowledgementKind::kAppliedState,
                                             4.0,
                                             100'000'000};
@@ -10647,7 +10725,6 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
                                          binding.topology_revision,
                                          binding.control_route_id,
                                          ScalingDomainId{"test-scaling"},
-                                         std::nullopt,
                                          binding.resources,
                                          binding.active_control_configuration_id,
                                          binding.active_control_configuration_generation,
@@ -16722,7 +16799,7 @@ ResolvedPreparedMotionExecutionRequestDTO scale_replacement_request(const std::s
   binding.controller_goal_id = ControllerGoalId{binding.operation_id, 1U, 1U};
   binding.runtime_scale_qualification = RuntimeScaleRouteQualificationDTO{
       binding.control_route_id, ScalingDomainId("scale.test"), EndpointRoleId("scale.command"),
-      EndpointRoleId("scale.state"), {}, RuntimeScaleAcknowledgementKind::kAppliedState,
+      EndpointRoleId("scale.state"), RuntimeScaleAcknowledgementKind::kAppliedState,
       4.0, 100'000'000};
   request.execution_request.cache_mode = CacheMode::kDisable;
   request.execution_request.action_span = make_test_action_span();
@@ -16732,7 +16809,7 @@ ResolvedPreparedMotionExecutionRequestDTO scale_replacement_request(const std::s
       binding.control_domain_id, binding.control_domain_revision, binding.control_binding_id,
       binding.control_binding_revision, binding.controller_goal_id,
       binding.controller_topology_id, binding.topology_revision, binding.control_route_id,
-      ScalingDomainId("scale.test"), {}, binding.resources, binding.active_control_configuration_id,
+      ScalingDomainId("scale.test"), binding.resources, binding.active_control_configuration_id,
       binding.active_control_configuration_generation, RuntimeScaleGeneration(0U),
       RuntimeScaleGeneration(0U), seed, 0U};
   const auto& old = *request.ordinary_stop_plan;

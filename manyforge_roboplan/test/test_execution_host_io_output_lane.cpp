@@ -1,5 +1,7 @@
 // The execution host's output lane: `set_io_output` on a deferred lane of its
-// own, served by the real command surface over its ordinary socket.
+// own, served by the real command surface over its ordinary socket. Also the
+// speed-scaling lane: a speed change never waits behind the composition lock
+// (OD-414).
 #include "execution_host_commands.hpp"
 #include "execution_host_config.hpp"
 #include "execution_host_surface.hpp"
@@ -26,8 +28,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -95,16 +99,18 @@ private:
   std::size_t released_{};
 };
 
-/// One client connection of the ordinary socket: one request, one answer.
+/// One client connection of a host socket (the ordinary one unless named):
+/// one request, one answer.
 class Client final {
 public:
-  Client(const std::filesystem::path &run_root, const std::string &request)
+  Client(const std::filesystem::path &run_root, const std::string &request,
+         const std::string_view socket_file_name = kSocketFileName)
       : descriptor_(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)) {
     if (descriptor_ < 0)
       throw std::runtime_error("create test client socket");
     const timeval bound{static_cast<time_t>(kTestBound.count()), 0};
     ::setsockopt(descriptor_, SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
-    const auto path = (run_root / std::string(kSocketFileName)).string();
+    const auto path = (run_root / std::string(socket_file_name)).string();
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
@@ -145,6 +151,25 @@ std::string ResetRuleActivation() {
   return content_identity::canonical_json(Value(Value::Object{
       {"api_version", Value(std::string(kCommandApiVersion))},
       {"command", Value("reset_rule_activation")}}));
+}
+
+std::string SetRuntimeScale(const double scale) {
+  return content_identity::canonical_json(Value(Value::Object{
+      {"api_version", Value(std::string(kCommandApiVersion))},
+      {"attribution", Value(Value::Object{{"assurance", Value("unverified")},
+                                          {"principal_id", Value(nullptr)},
+                                          {"transport", Value("http")}})},
+      {"command", Value("set_runtime_scale_control")},
+      {"request",
+       Value(Value::Object{
+           {"expected_control_generation", Value(0.0)},
+           {"request_context",
+            Value(Value::Object{{"request_key", Value("c0000000000000000000000000000b01")},
+                                {"source_label", Value("test")}})},
+           {"scale", Value(scale)},
+           {"selector", Value(Value::Object{{"command_target_id", Value("arm")},
+                                            {"component_id", Value("robot")},
+                                            {"program_binding_id", Value("binding")}})}})}}));
 }
 
 bool Succeeded(const std::string &answer) {
@@ -296,6 +321,33 @@ TEST_F(ExecutionHostIoOutputLaneTest,
   // The queued one was not sent: the Kernel refused it when it started.
   EXPECT_TRUE(RefusedWith(queued.Answer(), "cell_latched"));
   EXPECT_EQ(adapter_->Started(), (std::vector<std::string>{"DO0"}));
+}
+
+// OD-414: the speed-scaling lane serves a change from the stable Kernel
+// without the composition lock. Each answer below arrives while the test holds
+// that lock exclusively, as an Apply or a transport recovery does.
+TEST_F(ExecutionHostIoOutputLaneTest,
+       ASpeedChangeIsAnsweredWhileTheCompositionLockIsHeldExclusively) {
+  std::unique_lock held(access_.mutex);
+  Client change(root_, SetRuntimeScale(0.5), kControlSocketFileName);
+  // No physical cell is installed in this fixture.
+  EXPECT_TRUE(RefusedWith(change.Answer(), "execution_owner_not_ready"));
+}
+
+TEST_F(ExecutionHostIoOutputLaneTest, AnApplyRefusesASpeedChangeAtOnce) {
+  access_.apply_in_progress.store(true);
+  std::unique_lock held(access_.mutex);
+  Client change(root_, SetRuntimeScale(0.5), kControlSocketFileName);
+  EXPECT_TRUE(RefusedWith(change.Answer(), "apply_in_progress"));
+  held.unlock();
+  access_.apply_in_progress.store(false);
+}
+
+TEST_F(ExecutionHostIoOutputLaneTest,
+       TheOrdinarySocketRefusesASpeedChangeWithoutTheCompositionLock) {
+  std::unique_lock held(access_.mutex);
+  Client change(root_, SetRuntimeScale(0.5));
+  EXPECT_TRUE(RefusedWith(change.Answer(), "execution_ordinary_command_unsupported"));
 }
 
 } // namespace

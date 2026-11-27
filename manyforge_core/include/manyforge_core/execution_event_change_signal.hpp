@@ -43,6 +43,15 @@ public:
     return generation_;
   }
 
+  /// Waits, with no deadline, until the generation differs from `seen` or
+  /// `stop`; returns the current generation. For a reader that has nothing
+  /// to do on time (the engine link's facts, S1.6: no period drives them).
+  std::uint64_t WaitAfter(const std::uint64_t seen, const std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, stop, [&] { return generation_ != seen; });
+    return generation_;
+  }
+
 private:
   mutable std::mutex mutex_;
   std::condition_variable_any changed_;

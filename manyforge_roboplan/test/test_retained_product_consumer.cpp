@@ -896,8 +896,7 @@ make_motion_operation(const core::RuntimeParticipantBinding &binding,
               core::JointGoalDTO{std::move(source_joint_names),
                                  std::move(goal_positions)},
               {},
-              {}}}},
-      core::OperationCoordinationPolicy::kIndependent};
+              {}}}}};
 }
 
 /// Holds a fence through the gate's ordinary acquisition, at the resource
@@ -3871,7 +3870,6 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   RetainedExecutionHostConfig runtime_config{
       core::CacheConfig{},
       core::ExecutionKernelConfig{},
-      SimpleSchedulerConfig{},
       {0.0, 0.0, 1.57, 0.0, 0.0, 0.0}};
   ManagedKernelAdmissionGate admission_gate;
   auto runtime_input = RetainedExecutionHostInput{
@@ -6015,7 +6013,6 @@ TEST(RetainedProductCrossConsumer,
     RetainedExecutionHostConfig runtime_config{
         core::CacheConfig{},
         core::ExecutionKernelConfig{},
-        SimpleSchedulerConfig{},
         std::vector<double>(physical.value().resources.size(), 0.0)};
     const auto local_runtime_unit_id = control.provider_runtime_unit_id;
     const auto local_runtime_epoch = control.provider_runtime_epoch;
@@ -7494,12 +7491,12 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
   std::vector<std::shared_ptr<const deployment::ProgramBinding>> selected;
   for (const auto* root_instance_id : {"memo_a", "memo_b"}) {
     auto root = deployment::normalize_program_authoring(CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue("manyforge.program.v4")},
+        {"api_version", CanonicalValue("manyforge.program.v5")},
         {"program_revision", CanonicalValue(std::string(kZeroDigest))},
         {"program_profile", CanonicalValue("manyforge-cell-v1")},
         {"catalog",
          CanonicalValue(CanonicalValue::Object{
-             {"api_version", CanonicalValue("manyforge.node_catalog.v3")},
+             {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
              {"content_version",
               CanonicalValue(bundle.value().catalogs.node_environment.content_version)}})},
         {"tree", CanonicalValue(CanonicalValue::Object{
@@ -7545,7 +7542,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
       ASSERT_EQ(deployment::canonical_json(root).size(), deployment::kMaxArtifactEncodedBytes);
     }
     const auto revision = deployment::detail::compute_content_identity(
-        root, {"program-revision", "manyforge.program.v4", "program_revision"});
+        root, {"program-revision", "manyforge.program.v5", "program_revision"});
     auto members = root.as_object();
     for (auto& [name, value] : members)
       if (name == "program_revision") value = CanonicalValue(revision);
@@ -8682,10 +8679,10 @@ public:
           "IO resolver fixture has no real retained model map");
     deployment::FilesystemCatalogArtifactStore catalog(package.path());
     auto root = deployment::parse_strict_json_model_yaml(R"({
-      "api_version":"manyforge.program.v4",
+      "api_version":"manyforge.program.v5",
       "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "program_profile":"manyforge-cell-v1",
-      "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+      "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
       "blackboard":{"namespaces":[],"keys":[]},
       "tree":{"node_id":"io.check_input","instance_id":"check","parameters":{"signal":{"component_id":"device.io","signal_name":"ready"},"expected_value":true},"children":[]}
     })").root();
@@ -8693,7 +8690,7 @@ public:
         V(bundle->value().catalogs.node_environment.content_version)));
     root = deployment::normalize_program_authoring(root);
     const auto revision = deployment::detail::compute_content_identity(
-        root, {"program-revision", "manyforge.program.v4", "program_revision"});
+        root, {"program-revision", "manyforge.program.v5", "program_revision"});
     root = member(root, "program_revision", V(revision));
     program = deployment::verify_program_binding_contract(
         deployment::canonical_json(root), *bundle, *map, catalog);
@@ -8863,10 +8860,10 @@ TEST(RetainedProductConsumerTest, TargetResolutionUsesOnlyExactActivationCatalog
   const core::ProgramTargetReferenceDTO target{component_id, core::CommandTargetId("gripper")};
 
   auto authored = deployment::parse_strict_json_model_yaml(R"({
-    "api_version":"manyforge.program.v4",
+    "api_version":"manyforge.program.v5",
     "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "program_profile":"manyforge-cell-v1",
-    "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+    "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
     "tree":{"node_id":"gripper.check_status","instance_id":"check",
       "parameters":{"target":{"component_id":"lite_gripper","command_target_id":"gripper"},
                     "expected_state":"idle"},"children":[]}
@@ -8877,7 +8874,7 @@ TEST(RetainedProductConsumerTest, TargetResolutionUsesOnlyExactActivationCatalog
   authored = fixture::With(std::move(authored), "catalog", std::move(catalog_selector));
   authored = deployment::normalize_program_authoring(authored);
   const auto revision = deployment::detail::compute_content_identity(
-      authored, {"program-revision", "manyforge.program.v4", "program_revision"});
+      authored, {"program-revision", "manyforge.program.v5", "program_revision"});
   authored = fixture::With(std::move(authored), "program_revision", deployment::CanonicalValue(revision));
   deployment::FilesystemCatalogArtifactStore installed_catalog(installed.path());
   const auto program = deployment::verify_program_binding_contract(
@@ -8999,10 +8996,10 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
   // authored reference gives the gripper target the frame association the
   // resolver reads. The operation below stamps the same entry at run time.
   auto authored = deployment::parse_strict_json_model_yaml(R"({
-    "api_version":"manyforge.program.v4",
+    "api_version":"manyforge.program.v5",
     "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "program_profile":"manyforge-cell-v1",
-    "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+    "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
     "tree":{"node_id":"sequence","instance_id":"root","parameters":{},"children":[
       {"node_id":"motion.move_to_joint_target","instance_id":"move",
       "parameters":{"target":{"component_id":"lite6_robot","command_target_id":"arm"},
@@ -9021,7 +9018,7 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
   authored = fixture::With(std::move(authored), "catalog", std::move(catalog));
   authored = deployment::normalize_program_authoring(authored);
   const auto revision = deployment::detail::compute_content_identity(
-      authored, {"program-revision", "manyforge.program.v4", "program_revision"});
+      authored, {"program-revision", "manyforge.program.v5", "program_revision"});
   authored = fixture::With(std::move(authored), "program_revision", deployment::CanonicalValue(revision));
   deployment::FilesystemCatalogArtifactStore catalogs(package.path());
   const auto program = deployment::verify_program_binding_contract(
@@ -9232,10 +9229,10 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
   const core::ControllableComponentId arm_id("lite6_robot");
   const core::ControllableComponentId tool_id("lite_gripper");
   auto authored = deployment::parse_strict_json_model_yaml(R"({
-    "api_version":"manyforge.program.v4",
+    "api_version":"manyforge.program.v5",
     "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "program_profile":"manyforge-cell-v1",
-    "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+    "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
     "tree":{"node_id":"sequence","instance_id":"root","parameters":{},"children":[
       {"node_id":"motion.move_to_joint_target","instance_id":"move",
       "parameters":{"target":{"component_id":"lite6_robot","command_target_id":"arm"},
@@ -9254,7 +9251,7 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
   authored = fixture::With(std::move(authored), "catalog", std::move(catalog));
   authored = deployment::normalize_program_authoring(authored);
   const auto revision = deployment::detail::compute_content_identity(
-      authored, {"program-revision", "manyforge.program.v4", "program_revision"});
+      authored, {"program-revision", "manyforge.program.v5", "program_revision"});
   authored = fixture::With(std::move(authored), "program_revision", deployment::CanonicalValue(revision));
   deployment::FilesystemCatalogArtifactStore catalogs(package.path());
   const auto program = deployment::verify_program_binding_contract(

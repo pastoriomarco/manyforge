@@ -248,6 +248,18 @@ bool IsPlanningJobState(const std::string &state) {
          state == "failed" || state == "cancelled";
 }
 
+/// A resident row's `recovery_assessment` (v5, OD-396): null, or its
+/// revision, status and reason code.
+bool IsRecoveryAssessmentRow(const CanonicalValue &value) {
+  if (value.is_null()) return true;
+  if (!value.is_object() || value.as_object().size() != 3U) return false;
+  const auto *revision = Member(value, "assessment_revision");
+  const auto *status = Member(value, "status");
+  const auto *reason = Member(value, "reason_code");
+  return Counter(revision).has_value() && status != nullptr && status->is_string() &&
+         !status->as_string().empty() && reason != nullptr && reason->is_string();
+}
+
 void ReadOperations(const CanonicalValue &state, PushedOperationMirror::Table &table) {
   const auto &operations = Required(state, "operations", "operations");
   const auto change = Counter(&Required(operations, "change", "change"));
@@ -265,10 +277,13 @@ void ReadOperations(const CanonicalValue &state, PushedOperationMirror::Table &t
     const auto &control_pending =
         Required(entry, "control_pending", "control_pending");
     const auto &last_control = Required(entry, "last_control", "last_control");
+    const auto &assessment =
+        Required(entry, "recovery_assessment", "recovery_assessment");
     const auto *own_id = Member(operation, "operation_id");
     if (!operation_id || *operation_id < 1 || table.entries.count(*operation_id) ||
         !control_pending.is_bool() ||
         !(last_control.is_null() || last_control.is_object()) ||
+        !IsRecoveryAssessmentRow(assessment) ||
         !(operation.is_null() ||
           (operation.is_object() && own_id != nullptr && own_id->is_number() &&
            own_id->as_number() == static_cast<double>(*operation_id))))
@@ -361,6 +376,19 @@ std::optional<CanonicalValue> PushedOperationMirror::Envelope(
       {"control_pending", *entry.find_object_member("control_pending")},
       {"active_tcp", table->active_tcp},
   });
+}
+
+std::optional<std::uint64_t> PushedOperationMirror::RecoveryAssessmentRevision(
+    std::uint64_t operation_id) const {
+  const auto table = Current();
+  if (table == nullptr)
+    throw GatewayError(std::string(kEventMirrorUnavailable),
+                       "pushed operations table is unavailable");
+  const auto found = table->entries.find(operation_id);
+  if (found == table->entries.end()) return std::nullopt;
+  const auto &assessment = *found->second.find_object_member("recovery_assessment");
+  if (assessment.is_null()) return std::nullopt;
+  return Counter(assessment.find_object_member("assessment_revision"));
 }
 
 std::optional<std::string> PushedOperationMirror::PlanningJobState(
@@ -759,7 +787,7 @@ std::optional<ExecutionEvents::LinkFailure> ExecutionEvents::Open(Link &link) {
   }
   const auto request = canonical_json(CanonicalValue(CanonicalValue::Object{
       {"after_cursor", CanonicalValue(static_cast<double>(link.cursor))},
-      {"api_version", CanonicalValue("manyforge.execution_command.v4")},
+      {"api_version", CanonicalValue("manyforge.execution_command.v5")},
       {"command", CanonicalValue("subscribe_events")},
   }));
   ssize_t sent = -1;

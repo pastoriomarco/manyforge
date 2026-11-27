@@ -33,7 +33,10 @@ class _FakeCell:
         stalled: frozenset[str] = frozenset(),
         faults: dict[str, str] | None = None,
         faults_after_apply: dict[str, str] | None = None,
+        simulators: frozenset[str] = frozenset(),
     ) -> None:
+        # Components that declare `sim_reset` (a simulator, OD-427).
+        self.simulators = simulators
         # Components whose action never finishes: their owner stalls, so
         # they report the owner-stall fault with the action still running.
         self.stalled = stalled
@@ -73,6 +76,8 @@ class _FakeCell:
             row: dict[str, Any] = {"component_id": component_id, "lifecycle": lifecycle}
             if component_id in self.owners:
                 row["owner_id"] = self.owners[component_id]
+            if component_id in self.simulators:
+                row["capabilities"] = ["sim_reset"]
             if component_id in self.faults:
                 row["fault"] = {
                     "code": self.faults[component_id], "message": "exited",
@@ -148,6 +153,28 @@ def test_disable_only_enabled_leaving_components_then_apply_then_prepare() -> No
     # Removed components carry no `lifecycle_after` at all.
     removed = {row["component_id"]: row for row in result["components"]}["plc"]
     assert removed == {"component_id": "plc", "disposition": "remove"}
+
+
+def test_a_simulator_is_neither_disabled_nor_prepared_by_an_apply() -> None:
+    """OD-427, OD-413: a playing simulator that leaves is not paused (nor
+    refused as still enabled), and an arriving one is not prepared, so an
+    unreachable Isaac never fails a Load."""
+    cell = _FakeCell(
+        {"robot": "enabled", "isaac_sim": "enabled"},
+        _impact(robot="replace", isaac_sim="remove", sim="add"),
+        after_apply={"robot": "not_prepared", "isaac_sim": None, "sim": "offline"},
+        simulators=frozenset({"isaac_sim", "sim"}),
+    )
+    result = run_apply(cell)
+    assert cell.calls == [
+        ("preview",),
+        ("disable", "robot"),
+        ("apply",),
+        ("prepare", "robot"),
+    ]
+    assert result["outcome"] == "succeeded" and "error" not in result
+    rows = {row["component_id"]: row.get("lifecycle_after") for row in result["components"]}
+    assert rows["sim"] == "offline"
 
 
 def test_dead_or_faulted_components_are_removed_without_disable() -> None:

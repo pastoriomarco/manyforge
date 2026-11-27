@@ -235,6 +235,16 @@
       "role": "tool_io"
     },
     {
+      "component_id": "isaac_sim",
+      "component_profile_id": "nvidia.isaac_sim",
+      "configuration": {
+        "runtime_configuration": {},
+        "runtime_kind": "simulator"
+      },
+      "lane": "isaac",
+      "target_settings": {}
+    },
+    {
       "component_id": "lite_gripper",
       "component_profile_id": "ufactory.lite_gripper",
       "configuration": {

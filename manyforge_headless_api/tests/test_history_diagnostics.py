@@ -462,7 +462,7 @@ def _trace_client(response):
 
 def test_execution_client_reads_volatile_trace_with_attributed_allowance():
     ok = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "ok": True,
         "command": "read_volatile_motion_trace",
         "trace": _TRACE,
@@ -471,7 +471,7 @@ def test_execution_client_reads_volatile_trace_with_attributed_allowance():
     assert client.read_volatile_motion_trace(4096) is _TRACE
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v4",
+            "api_version": "manyforge.execution_command.v5",
             "command": "read_volatile_motion_trace",
             "allowance_bytes": 4096,
         }
@@ -501,7 +501,7 @@ def _file_trace_client(tmp_path):
         "status": "complete",
     }
     client, sent = _trace_client({
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "ok": True,
         "command": "read_volatile_motion_trace",
         "trace_file": metadata,

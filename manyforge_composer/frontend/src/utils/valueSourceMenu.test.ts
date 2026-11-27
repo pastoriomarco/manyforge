@@ -38,7 +38,7 @@ const entry: CatalogEntry = {
   requiredCapabilities: [{
     capabilityId: 'motion', scope: 'target', effectful: true, targetParameter: 'target_role',
   }],
-  execution: { blocking: true, cancellable: true, ownerApi: 'motion' },
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'motion', timing: null, laterMotionsDepend: null },
   runners: {},
   tags: [],
   minProgramProfile: null,

@@ -9,7 +9,8 @@
     "components/io_device/ufactory.uf850_tool_io/component.yaml",
     "components/machine/ufactory.lite6_machine/component.yaml",
     "components/machine/ufactory.uf850_machine/component.yaml",
-    "components/sensor/manyforge.pointcloud_source/component.yaml"
+    "components/sensor/manyforge.pointcloud_source/component.yaml",
+    "manyforge_example_models/models/isaac_sim/component.yaml"
   ],
   "model_families": [
     {

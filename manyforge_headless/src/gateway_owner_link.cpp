@@ -23,6 +23,8 @@
 
 #include "manyforge_headless/gateway_core.hpp"
 
+#include <manyforge_private_stream/packet_framing.hpp>
+
 namespace manyforge::headless::gateway {
 
 namespace ci = manyforge::content_identity;
@@ -266,6 +268,66 @@ int PinnedRunRoot::Connect(std::string_view leaf,
   return client.release();
 }
 
+namespace {
+
+/// One Manager reply (S1.10): one packet, or continuation packets up to
+/// kMaximumManagerMessageBytes; then the envelope checks.
+template <typename Ended>
+CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
+                                   const std::string_view response_version,
+                                   const std::optional<std::chrono::milliseconds> limit,
+                                   const Ended &ended) {
+  std::string reply;
+  bool over = false;
+  const private_stream::Deadline deadline =
+      limit.has_value()
+          ? private_stream::Deadline(private_stream::FramingClock::now() + *limit)
+          : std::nullopt;
+  switch (private_stream::ReadMessage(client, -1, reply, kMaximumManagerMessageBytes,
+                                      over, deadline)) {
+    case private_stream::PacketRead::kLast:
+      break;
+    case private_stream::PacketRead::kEnd:
+      // The Manager closed the connection before answering (it exited or is
+      // stopping); the command's outcome is unknown.
+      throw GatewayError(facts.unavailable,
+                         "Manager closed the connection before answering");
+    case private_stream::PacketRead::kTimedOut:
+      throw ended("recvmsg", EAGAIN);
+    case private_stream::PacketRead::kTruncated:
+    case private_stream::PacketRead::kMore:
+    case private_stream::PacketRead::kStopped:
+    case private_stream::PacketRead::kFailed:
+      throw ended("recvmsg", errno != 0 ? errno : EPIPE);
+  }
+  if (over)
+    throw GatewayError(facts.response_invalid,
+                       "Manager command response is oversized");
+  const std::string label(facts.label);
+  CanonicalValue response;
+  try {
+    ci::CanonicalJsonParseLimits limits;
+    limits.maximum_bytes = kMaximumManagerMessageBytes;
+    limits.maximum_depth = ci::kMaximumCanonicalJsonDepth;
+    response = ci::parse_canonical_json(reply, limits);
+  } catch (const ci::CanonicalValueError &error) {
+    throw GatewayError(facts.response_invalid,
+                       label + " is not canonical JSON: " + error.what());
+  }
+  if (!response.is_object())
+    throw GatewayError(facts.response_invalid, label + " root must be an object");
+  const auto *version = response.find_object_member("api_version");
+  if (version == nullptr || !version->is_string() ||
+      version->as_string() != response_version)
+    throw GatewayError(facts.response_invalid, label + " version is unsupported");
+  const auto *ok = response.find_object_member("ok");
+  if (ok == nullptr || !ok->is_bool())
+    throw GatewayError(facts.response_invalid, label + " has no boolean result");
+  return response;
+}
+
+}  // namespace
+
 CanonicalValue Exchange(const PinnedRunRoot &root, std::string_view leaf,
                         OwnerProtocol protocol,
                         std::string_view response_version,
@@ -323,6 +385,7 @@ CanonicalValue Exchange(const PinnedRunRoot &root, std::string_view leaf,
 
   // No time limit unless `limit`: the reply, or the owner closing the
   // connection, ends it.
+  if (!host) return ReceiveManagerReply(client.get(), facts, response_version, limit, ended);
   const auto buffer =
       std::make_unique_for_overwrite<char[]>(facts.maximum_response);
   iovec part{buffer.get(), facts.maximum_response};

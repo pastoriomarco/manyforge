@@ -133,7 +133,6 @@ STRONG_STRING_TYPES = (
     "ActivationSetId",
     "ControlRouteId",
     "ScalingDomainId",
-    "CoordinatedScalingBarrierId",
     "ControlDomainId",
     "ControlDomainRevision",
     "ControlBindingId",
@@ -251,7 +250,7 @@ CATALOG_REF_CASES = (
 
 ZERO_DIGEST = "sha256:" + ("0" * 64)
 EMPTY_GRAPH_YAML = f"""\
-api_version: manyforge.cell_graph.v1
+api_version: manyforge.cell_graph.v2
 graph_revision: {ZERO_DIGEST}
 cell_id: cell_a
 runtime_units: []
@@ -773,7 +772,8 @@ def test_every_core_strong_string_has_distinct_immutable_python_type():
         with pytest.raises(TypeError):
             cls()
 
-    assert len(set(STRONG_STRING_TYPES)) == len(STRONG_STRING_TYPES) == 90
+    # 89 since the coordinated scaling barrier's id was removed with its barrier.
+    assert len(set(STRONG_STRING_TYPES)) == len(STRONG_STRING_TYPES) == 89
     assert len({type(value) for value in values}) == len(STRONG_STRING_TYPES)
     assert len(set(values)) == len(STRONG_STRING_TYPES)
     for index, left in enumerate(values):
@@ -1361,7 +1361,7 @@ def test_all_six_graph_records_and_envelope_round_trip_read_only():
     values = _cell_graph()
     graph = values["graph"]
 
-    assert graph.api_version == "manyforge.cell_graph.v1"
+    assert graph.api_version == "manyforge.cell_graph.v2"
     assert graph.graph_revision == core.GraphRevision("sha256:graph")
     assert graph.cell_id == core.CellId("cell/test")
     assert graph.runtime_units == [values["runtime_unit"]]
@@ -1498,16 +1498,12 @@ def test_runtime_scale_route_qualification_preserves_strong_id_types():
         scaling_domain_id=core.ScalingDomainId("scale/arm"),
         command_endpoint_role_id=core.EndpointRoleId("runtime_scale_command"),
         applied_state_endpoint_role_id=core.EndpointRoleId("runtime_scale_state"),
-        coordinated_barrier_id=core.CoordinatedScalingBarrierId("barrier/cell"),
         acknowledgement_kind=core.RuntimeScaleAcknowledgementKind.kAppliedState,
         maximum_slew_per_second=4.0,
         freshness_budget_ns=100_000_000,
     )
 
     assert qualification.scaling_domain_id == core.ScalingDomainId("scale/arm")
-    assert qualification.coordinated_barrier_id == core.CoordinatedScalingBarrierId(
-        "barrier/cell"
-    )
     assert qualification.maximum_slew_per_second == 4.0
     assert qualification.freshness_budget_ns == 100_000_000
 
@@ -1687,7 +1683,7 @@ def test_deployment_trust_phase_failures_map_to_value_error():
     assert type(parse_error.value) is core.ArtifactCodecError
 
     incomplete = core.parse_strict_json_model_yaml(
-        "api_version: manyforge.cell_graph.v1\n"
+        "api_version: manyforge.cell_graph.v2\n"
     )
     with pytest.raises(
         core.CellGraphCodecError, match="missing required field"
@@ -1698,7 +1694,7 @@ def test_deployment_trust_phase_failures_map_to_value_error():
     dangling_runtime = core.decode_cell_graph_candidate(
         core.parse_strict_json_model_yaml(
             f"""\
-api_version: manyforge.cell_graph.v1
+api_version: manyforge.cell_graph.v2
 graph_revision: {ZERO_DIGEST}
 cell_id: cell_a
 runtime_units:
@@ -1918,7 +1914,7 @@ def test_graph_revision_trust_surface_is_staged_narrow_and_immutable():
     computed = core.compute_graph_revision(ready)
     assert isinstance(computed, core.GraphRevisionVerifiedCellGraph)
     assert computed.graph.graph_revision == core.GraphRevision(
-        "sha256:443285fa98d7408c9249b581a8802f498bbe1501486bd579cc674be7a6b2cb34"
+        "sha256:2d577d5da75c945beeb65a0d4b0852d5be0981f1924f6fcfeae4c90b36a40b16"
     )
 
     verification_ready = core.prepare_cell_graph_identity(

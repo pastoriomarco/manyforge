@@ -858,7 +858,7 @@ TEST(SceneRuntimePoseProjector, CarrierStopScopesTheHolderAndEverythingItIsMount
         {},
         false};
   };
-  core::CellGraphDTO graph{"manyforge.cell_graph.v1",
+  core::CellGraphDTO graph{"manyforge.cell_graph.v2",
                            core::GraphRevision("graph-1"),
                            core::CellId("cell"),
                            {},

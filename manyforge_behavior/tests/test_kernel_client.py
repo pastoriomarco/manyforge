@@ -383,9 +383,9 @@ def test_selection_release_is_fenced_on_the_hold_revision(verb) -> None:
 
 
 def test_selection_stop_carries_its_stop_acceptance() -> None:
-    accepted = {"schema_version": "manyforge.program_execution_selection.v3",
+    accepted = {"schema_version": "manyforge.program_execution_selection.v4",
                 "state": {"hold_revision": 2}, "group_ids": ["all"],
-                "selected_node_indices": [0], "widened_node_indices": [],
+                "selected_node_indices": [0],
                 "stop": {"event_id": 3, "replay_status": "accepted_new"}}
 
     class Transport(FakeTransport):

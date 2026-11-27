@@ -1268,7 +1268,7 @@ TEST(ProgramBindingMountedOwnerTest, SelfOrMountedDescendantFollowsAttachments) 
         {}};
   };
   core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision(
           "sha256:0000000000000000000000000000000000000000000000000000000000000000"),
       core::CellId("tool-split-cell"),
@@ -1315,7 +1315,7 @@ TEST(ProgramBindingMountedOwnerTest, FlangeToolAndMissingEndEffectorTcp) {
                                          core::FrameRoleId("cup_center")};
   const auto graph = [&](std::vector<core::ControllableComponentDTO> components,
                          std::vector<core::ComponentAttachmentEdgeDTO> edges) {
-    return core::CellGraphDTO{"manyforge.cell_graph.v1", core::GraphRevision(zero),
+    return core::CellGraphDTO{"manyforge.cell_graph.v2", core::GraphRevision(zero),
                               core::CellId("flange-tool-cell"), {}, {},
                               std::move(components), {}, {}, std::move(edges)};
   };

@@ -1188,6 +1188,17 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_activation_sensor
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  # OD-427: a simulator component (the Isaac Sim model).
+  add_executable(test_activation_simulator test/test_activation_simulator.cpp)
+  target_compile_definitions(test_activation_simulator PRIVATE
+    MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}")
+  target_include_directories(test_activation_simulator PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_activation_simulator PRIVATE
+    manyforge_preparation_support manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_activation_simulator
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_io_signal_catalog test/test_io_signal_catalog.cpp)
   target_include_directories(test_io_signal_catalog PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1291,8 +1302,9 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_program_contract
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS}
       FIXTURES_REQUIRED ProgramCapturePackage)
-  # The prepared activation of the Lite6 pick-and-place Scenario under the cell
-  # the capture tests read, produced by the ordinary activation preparer.
+  # The prepared activations of the Lite6 pick-and-place Scenario under the
+  # cell the capture tests read, and of the Lite6 signal-moves Scenario (its
+  # I/O devices' outputs), produced by the ordinary activation preparer.
   add_test(NAME ProgramCapturePackage
     COMMAND "${CMAKE_COMMAND}" -E env
       "PYTHONPATH=${_MANYFORGE_WORKSPACE_ROOT}/manyforge_behavior:${_MANYFORGE_WORKSPACE_ROOT}"
@@ -1300,7 +1312,8 @@ if(BUILD_TESTING)
       --tool "$<TARGET_FILE:manyforge_prepare_activation>"
       --workspace "${_MANYFORGE_WORKSPACE_ROOT}"
       --package-root "${CMAKE_CURRENT_BINARY_DIR}/program_capture_package"
-      --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell")
+      --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell"
+      --scenario "examples/mock_lite6_signal_moves.scenario=lite6_signal_moves_cell")
   set_tests_properties(ProgramCapturePackage PROPERTIES
     FIXTURES_SETUP ProgramCapturePackage TIMEOUT 120)
 

@@ -59,10 +59,10 @@ _RUN = 1
 def _program(*keys: dict[str, Any]) -> dict[str, Any]:
     environment = build_node_environment()
     document = {
-        "api_version": "manyforge.program.v4",
+        "api_version": "manyforge.program.v5",
         "program_revision": "sha256:" + "0" * 64,
         "program_profile": "manyforge-cell-v1",
-        "catalog": {"api_version": "manyforge.node_catalog.v3",
+        "catalog": {"api_version": "manyforge.node_catalog.v4",
                     "content_version": environment.catalog.content_version},
         "parameters": [],
     }
@@ -80,7 +80,7 @@ def _program(*keys: dict[str, Any]) -> dict[str, Any]:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return document
 
@@ -1022,7 +1022,7 @@ def test_persistent_pose_uses_exact_committed_frame_snapshot(tmp_path, monkeypat
     }
     document["program_revision"] = compute_content_identity(
         document, own_field="program_revision", identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     headless.apply(document)
     original = headless.committed_scenario_activation

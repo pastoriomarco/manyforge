@@ -2726,7 +2726,7 @@ TEST(CellApplicability,
   const auto graph = compute_graph_revision(prepare_cell_graph_identity(
       validate_intrinsic_cell_graph_candidate(
           decode_cell_graph_candidate(parse_strict_json_model_yaml(
-              "{\"api_version\":\"manyforge.cell_graph.v1\","
+              "{\"api_version\":\"manyforge.cell_graph.v2\","
               "\"graph_revision\":\"" +
               std::string(kZeroDigest) +
               "\",\"cell_id\":\"empty_cell\",\"runtime_units\":[],"

@@ -459,7 +459,7 @@ def _parse_manifest(document: dict[str, Any]) -> NodeEnvironmentManifest:
             "node environment executable_registry contains duplicate node/engine rows"
         )
     if any(
-        row.engine_id != "py_trees" or row.executable_package_id not in _QUALIFIED_PACKAGES
+        row.engine_id != "program_engine" or row.executable_package_id not in _QUALIFIED_PACKAGES
         for row in registry
     ):
         raise NodeEnvironmentBuildError(

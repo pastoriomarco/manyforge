@@ -519,8 +519,11 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   struct ExecuteWorkerPlanPhaseResult;
   struct ExecuteWorkerValidationPhaseResult;
 
+  /// `latched_scene` is the before-planning scene latch's revision, taken by
+  /// the caller with no lock held (OD-420 (A)); planning uses it.
   Result<std::uint64_t> execute_impl(const ExecuteRequestDTO& request,
-                                     std::shared_ptr<PreparedMotionSession> prepared_session);
+                                     std::shared_ptr<PreparedMotionSession> prepared_session,
+                                     std::optional<ProjectionRevisionDTO> latched_scene);
   Result<std::uint64_t> prepare_motion_replacement(std::shared_ptr<PreparedMotionSession> session);
   Result<std::uint64_t> prepare_spring_motion_attachment(
       ResolvedPreparedMotionExecutionRequestDTO request);
@@ -717,7 +720,21 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   void clear_runtime_collision_state_projection_unlocked();
   Result<RetainedSceneSnapshotLease> retain_current_scene_snapshot_lease_inventory(
       std::uint64_t exec_id, const std::string& move_id);
+  /// The before-planning scene latch (a Manager round trip, OD-420 (A)):
+  /// called only with no lock held, as the first step of a preparation.
   Result<std::optional<ProjectionRevisionDTO>> synchronize_scene_before_planning();
+  /// D27: the executing motion's joint names and TCP frames (set at
+  /// admission), and where its last execution ended (set at its settlement
+  /// from the final snapshot). Atomic swaps, no lock.
+  struct ExecutingFrames {
+    std::uint64_t execution_id{};
+    std::vector<std::string> joint_names;
+    std::string tcp_frame;
+    std::string base_frame;
+  };
+  std::atomic<std::shared_ptr<const ExecutingFrames>> executing_frames_;
+  std::atomic<std::shared_ptr<const std::pair<std::uint64_t, ParticipantFinalStateDTO>>>
+      settled_final_state_;
   /// Judge per-body freshness (source timestamp against its declared budget)
   /// on the latest published scene. Typed refusal when a source is stale or
   /// the latest scene is unavailable.

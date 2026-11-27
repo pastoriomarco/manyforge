@@ -474,6 +474,9 @@ def _validate_model_free_component(
 # Runtime kinds of lane-free adapter components: their own model (no lane,
 # no model asset): a sensor (e.g. the point-cloud source) or the assistant.
 LANE_FREE_RUNTIME_KINDS = frozenset({"sensor", "assistant"})
+# The runtime kind of a simulator (OD-427): owner-less, no model asset, it
+# names the lane it simulates.
+SIMULATOR_RUNTIME_KIND = "simulator"
 
 
 def _is_lane_free_component(component: dict[str, Any]) -> bool:
@@ -518,6 +521,54 @@ def _validate_lane_free_component(component: dict[str, Any], label: str) -> dict
         "component_profile_id": _require_id(
             component["component_profile_id"], f"{label}.component_profile_id"
         ),
+        "target_settings": {},
+        "configuration": deepcopy(configuration),
+    }
+
+
+def _is_simulator_component(component: dict[str, Any]) -> bool:
+    configuration = component.get("configuration")
+    return (
+        isinstance(configuration, dict)
+        and configuration.get("runtime_kind") == SIMULATOR_RUNTIME_KIND
+    )
+
+
+def _validate_simulator_component(component: dict[str, Any], label: str) -> dict[str, Any]:
+    """A simulator (`kind: simulator` model, OD-427): its model, the lane it
+    simulates (a key of the model's `lanes`, which the compiler checks), no
+    runtime settings, empty target settings and an optional lifecycle time."""
+
+    _require_exact_fields(
+        component,
+        required={
+            "component_id",
+            "component_profile_id",
+            "lane",
+            "target_settings",
+            "configuration",
+        },
+        label=label,
+    )
+    if component["target_settings"] != {}:
+        _fail(f"{label}.target_settings must be empty for a simulator")
+    configuration = _require_object(component["configuration"], f"{label}.configuration")
+    _require_exact_fields(
+        configuration,
+        required={"runtime_kind", "runtime_configuration"},
+        optional={"lifecycle_command_timeout_s"},
+        label=f"{label}.configuration",
+    )
+    if _require_object(
+        configuration["runtime_configuration"], f"{label}.configuration.runtime_configuration"
+    ) != {}:
+        _fail(f"{label}.configuration.runtime_configuration must be empty for a simulator")
+    return {
+        "component_id": _require_id(component["component_id"], f"{label}.component_id"),
+        "component_profile_id": _require_id(
+            component["component_profile_id"], f"{label}.component_profile_id"
+        ),
+        "lane": _require_id(component["lane"], f"{label}.lane"),
         "target_settings": {},
         "configuration": deepcopy(configuration),
     }
@@ -722,10 +773,13 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
         component = _require_object(raw_component, label)
         model_free = _is_model_free_component(component)
         lane_free = _is_lane_free_component(component)
-        if model_free or lane_free or _is_machine_owner(component) or (
+        simulator = _is_simulator_component(component)
+        if model_free or lane_free or simulator or _is_machine_owner(component) or (
             "owner" in component and "model_source" not in component
         ):
-            if lane_free:
+            if simulator:
+                normalized = _validate_simulator_component(component, label)
+            elif lane_free:
                 normalized = _validate_lane_free_component(component, label)
             elif model_free:
                 normalized = _validate_model_free_component(component, label)

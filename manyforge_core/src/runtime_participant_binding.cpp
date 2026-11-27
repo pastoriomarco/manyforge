@@ -63,7 +63,6 @@ template <typename Range, typename Projection>
   const auto& scale = *path.runtime_scale_qualification;
   return scale.control_route_id == path.control_route_id && !scale.scaling_domain_id.empty() &&
          !scale.command_endpoint_role_id.empty() && !scale.applied_state_endpoint_role_id.empty() &&
-         (!scale.coordinated_barrier_id.has_value() || !scale.coordinated_barrier_id->empty()) &&
          std::isfinite(scale.maximum_slew_per_second) && scale.maximum_slew_per_second > 0.0 &&
          scale.freshness_budget_ns > 0 && scale.freshness_budget_ns <= 9007199254740991LL &&
          scale.acknowledgement_kind == RuntimeScaleAcknowledgementKind::kAppliedState;

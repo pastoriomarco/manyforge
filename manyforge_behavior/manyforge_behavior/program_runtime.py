@@ -737,7 +737,7 @@ class ExecutableProgramRun:
             )
             for child in node.children
         )
-        row = self._environment.registry.record(node.node_id, "py_trees")
+        row = self._environment.registry.record(node.node_id, "program_engine")
         built = self._resolver.instantiate(
             row,
             NodeAdapterBuildContext(

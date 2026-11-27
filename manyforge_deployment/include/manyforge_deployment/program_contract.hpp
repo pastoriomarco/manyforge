@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace manyforge::deployment {
 
@@ -30,20 +31,37 @@ public:
     std::string actual_api_version;
     std::string supported_api_version;
   };
+  /// The details of `node_timing_unsupported` (spec 420 §9.2). `timing` is
+  /// the authored spelling, or its canonical JSON when it is not a string;
+  /// `accepted` is the kind's catalog list (at most the five timings).
+  struct NodeTimingUnsupported final {
+    std::string node_id;
+    std::string instance_id;
+    std::string timing;
+    std::vector<std::string> accepted;
+  };
   using std::invalid_argument::invalid_argument;
   ProgramContractError(const std::string &message, std::string code)
       : std::invalid_argument(message), code_(std::move(code)) {}
   ProgramContractError(const std::string &message, UnsupportedFormat format)
       : std::invalid_argument(message), code_("program_format_unsupported"),
         unsupported_format_(std::move(format)) {}
+  ProgramContractError(const std::string &message, NodeTimingUnsupported timing)
+      : std::invalid_argument(message), code_("node_timing_unsupported"),
+        node_timing_unsupported_(std::move(timing)) {}
   [[nodiscard]] const std::string &code() const noexcept { return code_; }
   [[nodiscard]] const std::optional<UnsupportedFormat> &unsupported_format() const noexcept {
     return unsupported_format_;
+  }
+  [[nodiscard]] const std::optional<NodeTimingUnsupported> &
+  node_timing_unsupported() const noexcept {
+    return node_timing_unsupported_;
   }
 
 private:
   std::string code_;
   std::optional<UnsupportedFormat> unsupported_format_;
+  std::optional<NodeTimingUnsupported> node_timing_unsupported_;
 };
 
 /// Reject unsupported versions before normalization or identity checks.

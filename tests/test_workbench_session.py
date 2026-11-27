@@ -554,6 +554,53 @@ def test_classifier_reads_program_journal_schema_from_its_metadata_row(tmp_path,
     assert path.read_bytes() == original
 
 
+# Schema 13, the C++ Program engine's journal (manyforge_program_engine
+# cycle_journal.cpp `kSchemaSql`): R2 dropped the acquire checkpoint, the
+# Reset's release intent and effect claim and the reconciliation latch. A
+# cycle is unresolved by its state, its run, its claim or an in-flight
+# command; an idle cycle with none of them is closed (the v12 "retained
+# reconciliation bit" unknown has no column left to read).
+_PROGRAM_CYCLE_V13 = """
+CREATE TABLE program_cycle_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  schema_version INTEGER NOT NULL CHECK(schema_version=13),
+  records_lost INTEGER NOT NULL DEFAULT 0 CHECK(records_lost IN (0,1)));
+CREATE TABLE program_cycle (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  cycle_generation INTEGER NOT NULL CHECK(cycle_generation>0), state TEXT NOT NULL,
+  program_run_id INTEGER CHECK(program_run_id IS NULL OR program_run_id>0), claim_json TEXT,
+  capture_identities_json TEXT, terminal_reference TEXT, start_settlement_json TEXT,
+  execution_control_revision INTEGER NOT NULL CHECK(execution_control_revision>0),
+  causal_request_key TEXT, current_command_kind TEXT, failure_json TEXT, reset_phase TEXT);
+CREATE TABLE program_cycle_inflight_commands (request_key TEXT NOT NULL PRIMARY KEY,
+  request_kind TEXT NOT NULL, intent_json TEXT NOT NULL, cycle_generation INTEGER NOT NULL);
+CREATE TABLE program_run_history (program_run_id INTEGER PRIMARY KEY CHECK(program_run_id>0),
+  run_revision INTEGER NOT NULL CHECK(run_revision>0), snapshot_json TEXT NOT NULL,
+  terminal INTEGER NOT NULL CHECK(terminal IN (0,1)));
+CREATE TABLE program_persistent_value_requests (request_key TEXT NOT NULL PRIMARY KEY,
+  action TEXT NOT NULL CHECK(action IN ('set','reset','clear')),
+  outcome TEXT NOT NULL CHECK(outcome IN ('applied')), position INTEGER NOT NULL UNIQUE CHECK(position>0));
+"""
+
+
+@pytest.mark.parametrize("condition,expected", [
+    ("idle", "closed"), ("running", "unresolved"), ("inflight", "unresolved"), ("lost", "unknown"),
+])
+def test_classifier_reads_the_engines_schema_13_program_journal(tmp_path, condition, expected):
+    path = tmp_path / "program-cycle.sqlite3"
+    with closing(sqlite3.connect(path)) as database, database:
+        database.executescript(_PROGRAM_CYCLE_V13)
+        database.execute("INSERT INTO program_cycle_metadata VALUES(1, 13, ?)", (1 if condition == "lost" else 0,))
+        database.execute(
+            "INSERT INTO program_cycle(singleton,cycle_generation,state,program_run_id,execution_control_revision) "
+            "VALUES(1,1,?,?,1)",
+            ("running", 7) if condition == "running" else ("idle_after_reset", None))
+        if condition in ("inflight", "lost"):
+            database.execute("INSERT INTO program_cycle_inflight_commands VALUES('k-1','start_run','{}',1)")
+    _, unknown, unresolved, incomplete = sessions.run_session._effect_observations(tmp_path)
+    assert ("program_cycle" in unresolved) is (expected == "unresolved")
+    assert ("program_cycle" in unknown) is (expected == "unknown")
+    assert ("program_cycle" in incomplete) is (condition == "lost")
+
+
 def test_classifier_never_mistakes_uncheckpointed_wal_for_closed_owner_facts(tmp_path):
     from manyforge_program_runner.cycle_journal import ProgramCycleJournal
 

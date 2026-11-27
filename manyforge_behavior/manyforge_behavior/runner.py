@@ -181,7 +181,6 @@ class OrchestratorRunner:
                     },
                 }
             ],
-            "coordination_policy": "independent",
         }
         return self._kernel.execute(intent)
 
@@ -309,7 +308,6 @@ class OrchestratorRunner:
                     },
                 }
             ],
-            "coordination_policy": "independent",
         }
         return self._kernel.execute(intent)
 

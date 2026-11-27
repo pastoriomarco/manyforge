@@ -218,12 +218,45 @@ public:
   Read(std::uint64_t sequence) = 0;
 };
 
+/// The whole retained History a process reads and writes (industrial
+/// execution S1.10b, OD-416 D4): the store in the Manager
+/// (SqliteEventHistoryStore), or Headless's link to it
+/// (RemoteEventHistoryStore, history_link.hpp).
+class IRetainedHistoryStore : public IEventHistoryStore {
+public:
+  /// Bounded newest-first list of failure captures (at most 32 per page).
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue Captures(
+      std::optional<std::uint64_t> before_capture_id, std::size_t limit) = 0;
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue
+  QuerySummaries(const HistorianQuery &query) = 0;
+  /// Apply the export byte budget before decoding full retained records.
+  [[nodiscard]] virtual HistorianPage QueryExport(const HistorianQuery &query) = 0;
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue Discover(
+      const std::string &kind, const std::string &after, std::size_t limit,
+      const std::optional<std::string> &application_start_id = std::nullopt) = 0;
+  virtual void Close() = 0;
+  /// The store owner's writer health (`AsyncHistorianHealthValue`) and disk
+  /// signals (`{queue_full, storage_full}`, OD-215) when the store is another
+  /// process's; nullopt: this process's writer is the store's.
+  [[nodiscard]] virtual std::optional<manyforge::content_identity::CanonicalValue>
+  OwnerHealth() {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<manyforge::content_identity::CanonicalValue>
+  OwnerDiskSignals() {
+    return std::nullopt;
+  }
+  /// The owner's writer was in a loss episode at its last reading (memory;
+  /// read each time the owner's disk signals or health are read).
+  [[nodiscard]] virtual bool OwnerLosing() const { return false; }
+};
+
 /// History store in a directory. Its file is named by its format version,
 /// ``history.v<N>.sqlite3``, and only that file is opened or created; a file
 /// holding another format is refused (``historian_storage_foreign``). Earlier
 /// History files in the directory are listed once at open, never opened, and
 /// reported in the retention document.
-class SqliteEventHistoryStore final : public IEventHistoryStore {
+class SqliteEventHistoryStore final : public IRetainedHistoryStore {
 public:
   /// The current-format History file in ``directory``.
   [[nodiscard]] static std::filesystem::path DatabasePath(
@@ -253,20 +286,20 @@ public:
   [[nodiscard]] HistorianPage Query(const HistorianQuery &query) override;
   /// Bounded newest-first list of failure captures (at most 32 per page).
   [[nodiscard]] manyforge::content_identity::CanonicalValue Captures(
-      std::optional<std::uint64_t> before_capture_id, std::size_t limit);
+      std::optional<std::uint64_t> before_capture_id, std::size_t limit) override;
   [[nodiscard]] manyforge::content_identity::CanonicalValue QuerySummaries(
-      const HistorianQuery& query);
+      const HistorianQuery& query) override;
   /// Apply the export byte budget before decoding full retained records.
-  [[nodiscard]] HistorianPage QueryExport(const HistorianQuery& query);
+  [[nodiscard]] HistorianPage QueryExport(const HistorianQuery& query) override;
   /// A start-scoped kind (``program_run_id`` and the other ids minted
   /// inside a start) lists one start's values (``application_start_id``,
   /// else this store's start) in number order; other kinds span all starts.
   [[nodiscard]] manyforge::content_identity::CanonicalValue Discover(
       const std::string& kind, const std::string& after, std::size_t limit,
-      const std::optional<std::string>& application_start_id = std::nullopt);
+      const std::optional<std::string>& application_start_id = std::nullopt) override;
   [[nodiscard]] std::optional<HistorianStoredEvent>
   Read(std::uint64_t sequence) override;
-  void Close();
+  void Close() override;
 
 private:
   class Impl;

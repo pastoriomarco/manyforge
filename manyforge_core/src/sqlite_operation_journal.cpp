@@ -107,7 +107,6 @@ CREATE TABLE operation_snapshots (
   operation_revision INTEGER NOT NULL,
   program_binding_id TEXT NOT NULL,
   program_run_id INTEGER,
-  coordination_policy TEXT NOT NULL,
   state TEXT NOT NULL,
   updated_at_ns INTEGER NOT NULL,
   stop_event_id INTEGER CHECK (stop_event_id IS NULL OR stop_event_id > 0),
@@ -567,10 +566,6 @@ template <typename StrongId>
   return kind == OperationParticipantPayloadKind::kMotion ? "motion" : "capability_command";
 }
 
-[[nodiscard]] std::string_view CoordinationName(OperationCoordinationPolicy policy) noexcept {
-  return policy == OperationCoordinationPolicy::kIndependent ? "independent" : "coordinated_all";
-}
-
 [[nodiscard]] std::string_view ControlName(OperationControlKind control) {
   switch (control) {
     case OperationControlKind::kReset:
@@ -937,8 +932,6 @@ void AddExecutionScope(CanonicalValue::Object& row,
     participants.emplace_back(std::move(row));
   }
   CanonicalValue::Object result{
-      {"coordination_policy",
-       CanonicalValue(std::string(CoordinationName(intent.coordination_policy)))},
       {"expected_graph_revision", CanonicalValue(intent.expected_graph_revision.value())},
       {"expected_retained_bundle_id", CanonicalValue(intent.expected_retained_bundle_id.value())},
       {"expected_scene_revision", SceneRevisionValue(intent.expected_scene_revision)},
@@ -1050,8 +1043,6 @@ void AddExecutionScope(CanonicalValue::Object& row,
     participants.emplace_back(std::move(row));
   }
   CanonicalValue::Object result{
-      {"coordination_policy",
-       CanonicalValue(std::string(CoordinationName(state.coordination_policy)))},
       {"operation_id", Number(state.operation_id.value(), "operation number")},
       {"operation_revision", Number(state.operation_revision.value(), "operation revision")},
       {"participants", CanonicalValue(std::move(participants))},
@@ -1299,7 +1290,6 @@ void AddExecutionScope(CanonicalValue::Object& row,
          CanonicalValue(participant.controllable_component_id.value())},
         {"controller_goal_id", ControllerGoalIdValue(participant.controller_goal_id)},
         {"controller_topology_id", CanonicalValue(participant.controller_topology_id.value())},
-        {"coordinated_barrier_id", OptionalIdentity(participant.coordinated_barrier_id)},
         {"error", ErrorValue(participant.error)},
         {"participant_id", OperationParticipantIdValue(participant.participant_id)},
         {"resources", StringArray(participant.resources)},
@@ -1328,7 +1318,7 @@ void AddExecutionScope(CanonicalValue::Object& row,
                                          const OperationStateDTO& state,
                                          const RuntimeScaleStatusDTO* scale_status) {
   return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.operation_journal_record.v10")},
+      {"api_version", CanonicalValue("manyforge.operation_journal_record.v11")},
       {"intent", intent},
       {"operation_state", OperationStateValue(state)},
       {"record_kind", CanonicalValue(std::string(record_kind))},
@@ -1496,14 +1486,14 @@ template <typename T>
   Statement upsert(database,
                    "INSERT INTO operation_snapshots("
                    "operation_id,operation_revision,program_binding_id,"
-                   "program_run_id,coordination_policy,state,updated_at_ns,stop_event_id,"
+                   "program_run_id,state,updated_at_ns,stop_event_id,"
                    "runtime_scale_generation,"
-                   "snapshot_sequence,journal_capture_order) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                   "snapshot_sequence,journal_capture_order) VALUES(?,?,?,?,?,?,?,?,?,?) "
                    "ON CONFLICT(operation_id) DO UPDATE SET "
                    "operation_revision=excluded.operation_revision,"
                    "program_binding_id=excluded.program_binding_id,"
                    "program_run_id=excluded.program_run_id,"
-                   "coordination_policy=excluded.coordination_policy,state=excluded.state,"
+                   "state=excluded.state,"
                    "updated_at_ns=excluded.updated_at_ns,stop_event_id=excluded.stop_event_id,"
                    "runtime_scale_generation=excluded.runtime_scale_generation,"
                    "snapshot_sequence=excluded.snapshot_sequence,"
@@ -1513,21 +1503,20 @@ template <typename T>
   upsert.Bind(2, static_cast<std::int64_t>(state.operation_revision.value()));
   upsert.Bind(3, state.program_binding_id.value());
   upsert.Bind(4, state.program_run_id);
-  upsert.Bind(5, CoordinationName(state.coordination_policy));
-  upsert.Bind(6, OperationStateName(state.state));
-  upsert.Bind(7, state.updated_at_ns);
+  upsert.Bind(5, OperationStateName(state.state));
+  upsert.Bind(6, state.updated_at_ns);
   if (state.stop_event_id.has_value()) {
-    upsert.Bind(8, static_cast<std::int64_t>(state.stop_event_id->value()));
+    upsert.Bind(7, static_cast<std::int64_t>(state.stop_event_id->value()));
+  } else {
+    upsert.BindNull(7);
+  }
+  if (state.runtime_scale_generation.has_value()) {
+    upsert.Bind(8, static_cast<std::int64_t>(state.runtime_scale_generation->value()));
   } else {
     upsert.BindNull(8);
   }
-  if (state.runtime_scale_generation.has_value()) {
-    upsert.Bind(9, static_cast<std::int64_t>(state.runtime_scale_generation->value()));
-  } else {
-    upsert.BindNull(9);
-  }
-  upsert.Bind(10, static_cast<std::int64_t>(snapshot_sequence));
-  upsert.Bind(11, static_cast<std::int64_t>(state.journal_capture_order));
+  upsert.Bind(9, static_cast<std::int64_t>(snapshot_sequence));
+  upsert.Bind(10, static_cast<std::int64_t>(state.journal_capture_order));
   Require(!upsert.Step(), "operation_journal_corrupt",
           "operation snapshot upsert returned an unexpected row");
   return sqlite3_changes(database) == 1;
@@ -2341,10 +2330,7 @@ std::uint64_t SqliteOperationJournal::Impl::WriteOperationState(
       state.participants.begin(), state.participants.end(), [](const auto& participant) {
         return participant.payload_kind == OperationParticipantPayloadKind::kMotion;
       }));
-  const bool exact_motion_prepared = reason == "subordinate_motion_prepared";
-  const bool coordinated_prepared = reason == "coordinated_prepare_barrier_complete";
-  const bool prepared_diagnostics_expected =
-      exact_motion_prepared || (coordinated_prepared && motion_participant_count != 0U);
+  const bool prepared_diagnostics_expected = reason == "subordinate_motion_prepared";
   Require(!reason.empty() &&
               (scale_status == nullptr ||
                (scale_status->operation_id == state.operation_id &&

@@ -108,13 +108,28 @@ const std::vector<ManagerCommandSpec> kManagerCommands{
     {"scene_runtime_latch_between_nodes"},
     {"scene_runtime_observer_open"},
     {"scene_runtime_observe"},
-    {"scene_transaction_status"},
     {"scene_pose_query"},
     {"deployment_candidate_preview"},
     {"apply"},
     {"apply_status"},
     {"apply_acknowledge"},
     {"apply_release_for_new"},
+    // The run-start reads (S1.10, O21): the Manager's own state, also read
+    // by the engine on L2.
+    {"applied_binding"},
+    {"applied_program"},
+    {"applied_selection"},
+    {"applied_status"},
+    {"cell_latch"},
+    {"committed_activation"},
+    // S2.6: the model receiver's check of a pose output's frame.
+    {"component_frame_lookup"},
+    {"manager_graph"},
+    {"manager_status"},
+    {"node_environment"},
+    // S2.5: the engine's frame facts source.
+    {"retained_model_map"},
+    {"run_readiness"},
 };
 
 CanonicalValue Text(std::string_view text) {

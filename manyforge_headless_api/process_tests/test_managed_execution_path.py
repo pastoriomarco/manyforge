@@ -422,7 +422,6 @@ def _direct_control_joint_operation(
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
 
@@ -465,7 +464,6 @@ def _direct_control_gripper_operation(
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
 
@@ -878,7 +876,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
     with _managed_cell(monkeypatch) as stack:
         run_root = stack.execution_run_root
         client = HostProbe(run_root, timeout_seconds=5.0)
-        get = {"api_version": "manyforge.execution_command.v4", "command": "cell_admission_get"}
+        get = {"api_version": "manyforge.execution_command.v5", "command": "cell_admission_get"}
         first = client._exchange(get)
         assert client._exchange(get) == first
         _assert_delayed_first_packet(run_root, get, first)
@@ -925,7 +923,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
         assert malformed["error"]["code"] == "execution_command_invalid"
 
         assert client._exchange_on(get, run_root / "execution-control.sock") == {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_control_command_unsupported",
@@ -940,7 +938,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         assert client._exchange_on(get, run_root / "execution-component.sock") == {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_component_command_unsupported",
@@ -953,7 +951,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         assert client._exchange_on(get, run_root / "execution-observation.sock") == {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_observation_command_unsupported",
@@ -964,7 +962,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         wrong_observation_command = client._exchange_on(
-            {"api_version": "manyforge.execution_command.v4", "command": "identity"},
+            {"api_version": "manyforge.execution_command.v5", "command": "identity"},
             run_root / "execution-observation.sock")
         assert wrong_observation_command["ok"] is False
         assert wrong_observation_command["error"]["code"] == (
@@ -1155,13 +1153,13 @@ def test_slow_preview_cannot_delay_the_standard_stop_path(
 def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submission(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Speed changes from both sockets reach the scale lane, never the
-    submission lane that a blocked preview holds.
+    """A speed change on the control socket reaches the scale lane, never the
+    submission lane that a blocked preview holds; the ordinary socket refuses
+    it (OD-414).
 
     The full-lane refusal itself (`execution_runtime_scale_lane_busy` for the
-    ninth waiting request) needs the lane worker held, which only an Apply's
-    exclusive composition section does; a process test cannot hold it, so this
-    checks the routing.
+    ninth waiting request) needs the lane worker held; a process test cannot
+    hold it, so this checks the routing.
     """
 
     marker = tmp_path / "blocked-preview-worker"
@@ -1220,7 +1218,8 @@ def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submis
             assert reached_the_kernel(control), control
             if control["ok"]:
                 assert control["accepted"]["active_operation_id"] is None
-            # Ordinary socket: the same lane, no new refusal.
+            # Ordinary socket: speed changes belong on the control socket
+            # (OD-414); refused at once, never behind the blocked preview.
             ordinary = execution._exchange({
                 "api_version": EXECUTION_COMMAND_VERSION,
                 "attribution": {"transport": "http", "assurance": "unverified",
@@ -1228,7 +1227,8 @@ def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submis
                 "command": "set_runtime_scale_control",
                 "request": request("scale-lane-ordinary", 0.4),
             })
-            assert reached_the_kernel(ordinary), ordinary
+            assert ordinary["ok"] is False, ordinary
+            assert ordinary["error"]["code"] == "execution_ordinary_command_unsupported"
             assert preview_thread.is_alive()
             assert internal.stop_program_run(ProgramRunStopIntentRequest.model_validate({
                 "request_context": _context("scale-lane-stop", "test"),

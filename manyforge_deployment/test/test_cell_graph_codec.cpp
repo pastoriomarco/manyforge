@@ -28,7 +28,7 @@ constexpr std::string_view kRuntimeProfileSchemaRevision =
 constexpr std::string_view kEmptyRuntimeConfigurationSchemaRevision =
     "sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785";
 constexpr std::string_view kEmptyGraphRevisionGolden =
-    "sha256:443285fa98d7408c9249b581a8802f498bbe1501486bd579cc674be7a6b2cb34";
+    "sha256:2d577d5da75c945beeb65a0d4b0852d5be0981f1924f6fcfeae4c90b36a40b16";
 
 static_assert(!std::is_aggregate_v<GraphIdentityReadyCellGraphCandidate>);
 static_assert(
@@ -153,7 +153,7 @@ struct RuntimeUnitSpec final {
 [[nodiscard]] std::string runtime_only_graph(
     const std::vector<RuntimeUnitSpec>& units) {
   std::string result =
-      "api_version: manyforge.cell_graph.v1\n"
+      "api_version: manyforge.cell_graph.v2\n"
       "graph_revision: " +
       std::string(kZeroDigest) +
       "\n"
@@ -187,7 +187,7 @@ struct RuntimeUnitSpec final {
 }
 
 [[nodiscard]] std::string empty_graph(std::string_view cell_id = "cell_a") {
-  return "api_version: manyforge.cell_graph.v1\n"
+  return "api_version: manyforge.cell_graph.v2\n"
          "graph_revision: " +
          std::string(kZeroDigest) +
          "\n"
@@ -249,7 +249,7 @@ struct RuntimeUnitSpec final {
 
   return "component_attachments: []\n"
          "control_bindings: []\n"
-         "api_version: manyforge.cell_graph.v1\n"
+         "api_version: manyforge.cell_graph.v2\n"
          "control_domains: []\n"
          "graph_revision: " +
          std::string(kZeroDigest) +
@@ -263,7 +263,7 @@ struct RuntimeUnitSpec final {
 }
 
 [[nodiscard]] std::string full_graph() {
-  return "api_version: manyforge.cell_graph.v1\n"
+  return "api_version: manyforge.cell_graph.v2\n"
          "graph_revision: " +
          std::string(kZeroDigest) + R"YAML(
 cell_id: full_cell
@@ -374,7 +374,7 @@ component_attachments:
 // Independently authored from the closed graph schema, not emitted by the
 // codec under test. It freezes the complete structural normalization surface.
 constexpr std::string_view kFullGraphNormalizedJsonGolden =
-    "{\"api_version\":\"manyforge.cell_graph.v1\",\"cell_id\":\"full_cell\",\"component_"
+    "{\"api_version\":\"manyforge.cell_graph.v2\",\"cell_id\":\"full_cell\",\"component_"
     "attachments\":["
     "{\"child\":{\"attachment_interface_id\":\"mount\",\"controllable_component_id\":\"tool\"},"
     "\"child_interface_pose_in_parent_interface\":{\"orientation_xyzw\":[0,0,0,1],\"position_m\":"

@@ -79,7 +79,7 @@ def _write_payload(directory: Path, payload: bytes, *, status="complete"):
 
 
 def _client(metadata, *, inline=None):
-    response = {"api_version": "manyforge.execution_command_response.v6", "ok": True,
+    response = {"api_version": "manyforge.execution_command_response.v7", "ok": True,
                 "command": "read_volatile_motion_trace"}
     if metadata is not ...:
         response["trace_file"] = metadata
@@ -122,7 +122,7 @@ def test_inline_trace_above_default_send_buffer_crosses_real_seqpacket(monkeypat
     monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
     trace = _normal_trace()
     trace["goals"][1]["trajectory"]["points"] *= 3000
-    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v6",
+    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v7",
                               "command": "read_volatile_motion_trace", "ok": True,
                               "trace": trace})
     assert 212_992 < len(response) < 400_000
@@ -147,7 +147,7 @@ def test_inline_trace_above_default_send_buffer_crosses_real_seqpacket(monkeypat
             client = _real_client(tmp_path)
             assert client.read_volatile_motion_trace(_MAX_BYTES) == trace
             command = answered.result(timeout=3)
-    assert command == {"api_version": "manyforge.execution_command.v4",
+    assert command == {"api_version": "manyforge.execution_command.v5",
                        "attribution": {"transport": "internal", "assurance": "unverified",
                                        "principal_id": None},
                        "command": "read_volatile_motion_trace",
@@ -161,7 +161,7 @@ def test_large_trace_crosses_real_small_seqpacket_only_as_file_metadata(monkeypa
     payload = rfc8785.dumps(trace)
     assert 212_992 < len(payload) < _MAX_BYTES
     metadata, path = _write_payload(tmp_path, payload)
-    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v6",
+    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v7",
                               "ok": True, "command": "read_volatile_motion_trace",
                               "trace_file": metadata})
     assert len(response) < 1024
@@ -370,7 +370,7 @@ def test_capture_returns_file_metadata_without_reading_the_file(monkeypatch, tmp
                 "file": f"trace-{digest}.json", "bytes": len(payload),
                 "sha256": f"sha256:{digest}", "status": "partial"}
     sent = []
-    response = {"api_version": "manyforge.execution_command_response.v6", "ok": True,
+    response = {"api_version": "manyforge.execution_command_response.v7", "ok": True,
                 "command": "read_volatile_motion_trace", "trace_file": metadata}
     client = ExecutionCommandClient(
         FakeGateway(lambda command: sent.append(command) or response)
@@ -386,7 +386,7 @@ def test_capture_refuses_an_inline_answer_and_keeps_native_refusals_typed():
         _client(..., inline=_normal_trace()).capture_motion_trace_file(_MAX_BYTES)
     assert inline.value.code == "motion_trace_file_invalid"
     client = ExecutionCommandClient(FakeGateway(lambda _command: {
-        "api_version": "manyforge.execution_command_response.v6", "ok": False,
+        "api_version": "manyforge.execution_command_response.v7", "ok": False,
         "error": {"code": "motion_trace_store_full", "message": "store is full",
                   "details": {}}}))
     with pytest.raises(HeadlessApiError) as refused:

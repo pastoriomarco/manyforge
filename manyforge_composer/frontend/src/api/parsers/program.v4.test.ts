@@ -4,10 +4,10 @@ import { parseProgramAuthoringDocument, parseProgramDocument } from './program';
 const reference = { component_id: 'robot', frame_id: '2_BASE' };
 const node = { node_id: 'orchestration.wait', instance_id: 'wait', parameters: {}, children: [] };
 const program = () => ({
-  api_version: 'manyforge.program.v4',
+  api_version: 'manyforge.program.v5',
   program_revision: `sha256:${'a'.repeat(64)}`,
   program_profile: 'manyforge-cell-v1',
-  catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '4.0.0' },
+  catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.0.0' },
   scene: [{
     scene_resource_id: 'table',
     shape: { type: 'box', box_dimensions_m: [1, 1, 1] },
@@ -18,7 +18,7 @@ const program = () => ({
   tree: node,
 });
 
-describe('Program v4 wire contracts', () => {
+describe('Program v5 wire contracts', () => {
   it('reads direct viewer visibility and refuses duplicate or unordered frames', () => {
     const frame = (component_id: string, frame_id: string, visible: boolean) => ({
       frame: { component_id, frame_id }, visible,
@@ -47,7 +47,7 @@ describe('Program v4 wire contracts', () => {
 
   it('refuses v2 and removed Program roles without converting them', () => {
     expect(() => parseProgramDocument({ ...program(), api_version: 'manyforge.program.v2',
-      component_roles: {}, target_roles: {} })).toThrow('manyforge.program.v4');
+      component_roles: {}, target_roles: {} })).toThrow('manyforge.program.v5');
     expect(() => parseProgramDocument({ ...program(), component_roles: {} })).toThrow();
     const oldFrame = { kind: 'component_frame', component_role: 'robot', model_role: 'body', frame_role: 'base' };
     const scene = program().scene;
@@ -73,5 +73,36 @@ describe('Program v4 wire contracts', () => {
     expect(() => parseProgramAuthoringDocument({ ...fields,
       schema_version: 'manyforge.composer_authoring_forest.v1', forest: [tree], positions: {},
     }, 'authoring')).toThrow();
+  });
+
+  it('keeps node timing and the look-ahead settings through strict and forest parsing', () => {
+    const timed = { ...node, timing: 'in_flow' };
+    const settings = { look_ahead_motions: 0, min_background_cycle_s: 0.5 };
+    const parsed = parseProgramDocument({ ...program(), ...settings, tree: timed });
+    expect(parsed.tree.timing).toBe('in_flow');
+    expect(parsed).toMatchObject(settings);
+    expect(parseProgramDocument(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+    const { tree, program_revision, ...fields } = program();
+    void tree;
+    void program_revision;
+    const authoring = parseProgramAuthoringDocument({ ...fields, ...settings,
+      schema_version: 'manyforge.composer_authoring_forest.v2', forest: [timed], positions: {},
+    }, 'authoring');
+    expect(authoring.forest[0].timing).toBe('in_flow');
+    expect(authoring).toMatchObject(settings);
+    const plain = parseProgramDocument(program());
+    expect('timing' in plain.tree || 'look_ahead_motions' in plain
+      || 'min_background_cycle_s' in plain).toBe(false);
+  });
+
+  it.each([
+    ['an unknown timing', { tree: { ...node, timing: 'soon' } }],
+    ['a look-ahead above 5', { look_ahead_motions: 6 }],
+    ['a fractional look-ahead', { look_ahead_motions: 1.5 }],
+    ['a boolean look-ahead', { look_ahead_motions: true }],
+    ['a background cycle below 1 ms', { min_background_cycle_s: 0.0005 }],
+    ['a background cycle above 1 s', { min_background_cycle_s: 2 }],
+  ])('refuses %s', (_name, change) => {
+    expect(() => parseProgramDocument({ ...program(), ...change })).toThrow();
   });
 });

@@ -50,7 +50,7 @@ def _response(query, coordinate_kind="angular_rad"):
     return {
         "ok": True,
         "command": "query_target",
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "target_observation": {
             **query,
             "schema_version": "manyforge.target_observation.v3",
@@ -87,7 +87,7 @@ def test_query_has_one_exact_read_and_preserves_typed_owner_evidence(kind, coord
     assert client.query_target(TargetObservationQuery.model_validate(query)) == response
     assert requests == [
         {
-            "api_version": "manyforge.execution_command.v4",
+            "api_version": "manyforge.execution_command.v5",
             "command": "query_target",
             "query": query,
         }
@@ -173,7 +173,7 @@ def _transform_response(query):
     return {
         "ok": True,
         "command": "query_target",
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "target_observation": {
             **query,
             "schema_version": "manyforge.target_observation.v3",

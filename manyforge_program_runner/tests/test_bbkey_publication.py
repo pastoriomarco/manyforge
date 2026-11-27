@@ -89,7 +89,7 @@ def _program(*extra: dict[str, Any]) -> Program:
         deepcopy(document),
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _CATALOG)
 
@@ -121,7 +121,7 @@ class _Host:
         if self.fail_with is not None:
             raise self.fail_with
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "publish_program_bbkeys",
             "ok": True,
             "status": "accepted",
@@ -683,7 +683,7 @@ def test_kernel_client_sends_the_frame_and_checks_the_ack_sequence() -> None:
         "values": [{"name": "count", "value_type": "int64", "value": "-4"}],
     }
     reply = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "publish_program_bbkeys",
         "ok": True,
         "status": "accepted",
@@ -719,7 +719,7 @@ def test_kernel_client_sends_the_frame_and_checks_the_ack_sequence() -> None:
         assert invalid.value.code == "execution_command_response_invalid"
     # The owner's ErrorDTO keeps its code (a transient retry).
     answer({
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "publish_program_bbkeys",
         "ok": False,
         "error": {"code": "bb_source_not_ready", "message": "installing", "details": {}},
@@ -765,7 +765,7 @@ def _superseded(request: dict[str, Any]) -> dict[str, Any]:
     """The actual reply: the installed replacement, no sequence."""
 
     return {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "publish_program_bbkeys",
         "ok": True,
         "status": "superseded",

@@ -46,7 +46,7 @@ const checkValue: CatalogEntry = {
     { id: 'tolerance', required: false, schema: { type: 'number', minimum: 0 }, schemaHash: 'sha256:t', hasDefault: false },
   ],
   requiredCapabilities: [],
-  execution: { blocking: false, cancellable: false, ownerApi: 'orchestration.blackboard' },
+  execution: { awaitsResult: false, cancellable: false, ownerApi: 'orchestration.blackboard', timing: null, laterMotionsDepend: null },
   runners: {},
   tags: [],
   minProgramProfile: null,

@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .control_protocol import AllowedExecutionCommandDTO
 
-PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v4"
+PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v5"
 # The reply of every runner command route answered at acceptance (OD-214).
 PROGRAM_COMMAND_REPLY_SCHEMA = "manyforge.program_command_reply.v1"
 # Ended command rows the runner keeps (OD-214): one command at a time, so a
@@ -323,7 +323,6 @@ class ProgramCycleStatusDTO(BaseModel):
         "running",
         "resetting",
         "terminal_awaiting_reset",
-        "recovery_required",
     ]
     program_run_id: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)] | None
     cycle_claim_generation: Revision | None
@@ -359,7 +358,7 @@ class ProgramCycleStatusDTO(BaseModel):
             if self.state == "starting":
                 if self.cycle_claim_generation is not None:
                     raise ValueError("starting Program cycle has no claim before its run")
-            elif self.state not in {"resetting", "recovery_required"}:
+            elif self.state != "resetting":
                 raise ValueError("active Program cycle requires its run identity")
             if (self.state == "resetting" or self.reset_options is not None) and not (
                 self.cycle_claim_generation is None
@@ -372,10 +371,6 @@ class ProgramCycleStatusDTO(BaseModel):
                 and (self.reset_options.reload_initial_scene or self.reset_options.reset_robot_position)
             ):
                 raise ValueError("no-run Reset has the wrong state shape")
-            if self.reset_options is not None and self.state == "recovery_required" and (
-                self.failure is None or self.failure.get("failed_phase") != self.reset_phase
-            ):
-                raise ValueError("no-run Reset recovery requires its exact failed phase")
         elif self.cycle_claim_generation is None and self.state == "running":
             raise ValueError("acquired Program cycle requires its claim generation")
         if (
@@ -385,11 +380,9 @@ class ProgramCycleStatusDTO(BaseModel):
             raise ValueError("terminal Program cycle requires its reference")
         if self.state == "resetting" and self.reset_phase is None:
             raise ValueError("Resetting Program cycle requires its phase")
-        if self.state == "recovery_required" and self.failure is None:
-            raise ValueError("recovery-required Program cycle requires failure")
         if self.state == "resetting" and self.reset_options is None:
             raise ValueError("Resetting Program cycle requires accepted options")
-        if self.reset_options is not None and self.state not in {"resetting", "recovery_required"}:
+        if self.reset_options is not None and self.state != "resetting":
             raise ValueError("accepted Reset options have no active Reset occurrence")
         if self.reset_options is not None and (
             (self.reset_phase == "restoring_scene" and not self.reset_options.reload_initial_scene)

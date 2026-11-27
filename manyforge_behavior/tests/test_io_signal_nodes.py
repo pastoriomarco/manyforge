@@ -410,7 +410,7 @@ def _wait_program(edge: str | None, *, timeout_s: float | None = None) -> dict[s
     document["program_revision"] = _A
     document["program_revision"] = compute_content_identity(
         document, own_field="program_revision", identity_domain="program-revision",
-        api_version="manyforge.program.v4")
+        api_version="manyforge.program.v5")
 
     return document
 
@@ -452,7 +452,7 @@ def test_watch_registers_exact_attempt_reads_and_releases_the_exact_token() -> N
     task = port.io_watches.start("io.wait_for_input", identity, _wait_inputs())
     assert task.state is OwnerTaskState.ACTIVE
     assert transport.registrations == [{
-        "schema_version": "manyforge.io_watch_request.v3",
+        "schema_version": "manyforge.io_watch_request.v4",
         "program_binding_id": _A,
         "claim_generation": 5,
         "program_run_id": 1,
@@ -460,6 +460,7 @@ def test_watch_registers_exact_attempt_reads_and_releases_the_exact_token() -> N
         "node_attempt_id": 1,
         "signal": signal("io.1", "di_0"),
         "condition": {"kind": "level", "expected_value": True},
+        "trigger": "level",
     }]
     token = transport.register_io_watch(transport.registrations[0])["registration"]
     transport.watch_state = "matched"
@@ -868,7 +869,7 @@ def _wire_registration(attempt: int) -> dict[str, Any]:
 
 
 def _wire_replies(read: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    api = {"api_version": "manyforge.execution_command_response.v6"}
+    api = {"api_version": "manyforge.execution_command_response.v7"}
     observation = _value("fresh", False)
     observation["receipt_age_ns"] = "1000"
     return {

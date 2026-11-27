@@ -203,7 +203,7 @@ TEST(CanonicalJsonParser, EnforcesByteDepthAndNodeLimitsAndFixedCeilings) {
             1U);
 
   EXPECT_THROW(parse_canonical_json(
-                   "null", CanonicalJsonParseLimits{kMaximumCanonicalJsonBytes + 1U, 1U, 1U}),
+                   "null", CanonicalJsonParseLimits{kMaximumArtifactMessageBytes + 1U, 1U, 1U}),
                CanonicalValueError);
   EXPECT_THROW(parse_canonical_json(
                    "null", CanonicalJsonParseLimits{4U, kMaximumCanonicalJsonDepth + 1U, 1U}),

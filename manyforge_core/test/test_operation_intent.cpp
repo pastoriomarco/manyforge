@@ -39,8 +39,7 @@ using namespace manyforge::core;
                                      CapabilityId("planning.motion.joint_goal"),
                                      ActionSpanDTO{ActionSource::kProgramNode, "attempt.1", ProgramRunNumber(1U),
                                                    "root/move", "attempt.1", ""},
-                                     std::move(motion)}},
-      OperationCoordinationPolicy::kIndependent};
+                                     std::move(motion)}}};
 }
 
 TEST(OperationIntentTest, AcceptsPortableSingleMotionIntent) {
@@ -48,15 +47,23 @@ TEST(OperationIntentTest, AcceptsPortableSingleMotionIntent) {
   ASSERT_TRUE(result.ok()) << result.error().message;
 }
 
-TEST(OperationIntentTest, EveryParticipantActionSpanMustMatchTheOperationRun) {
+TEST(OperationIntentTest, NamesExactlyOneParticipant) {
   auto operation = valid_motion_operation();
-  operation.coordination_policy = OperationCoordinationPolicy::kCoordinatedAll;
   operation.participants.push_back(operation.participants.front());
-  operation.participants.back().action_span->program_run_id = ProgramRunNumber(119U);
+  const auto rejected = validate_operation_intent(operation);
+  ASSERT_FALSE(rejected.ok());
+  EXPECT_EQ(rejected.error().details.at("reason"), "operation_participant_count_invalid");
+  operation.participants.clear();
+  EXPECT_FALSE(validate_operation_intent(operation).ok());
+}
+
+TEST(OperationIntentTest, ActionSpanMustMatchTheOperationRun) {
+  auto operation = valid_motion_operation();
+  operation.participants.front().action_span->program_run_id = ProgramRunNumber(119U);
   const auto rejected = validate_operation_intent(operation);
   ASSERT_FALSE(rejected.ok());
   EXPECT_EQ(rejected.error().details.at("reason"), "operation_action_span_run_mismatch");
-  operation.participants.back().action_span->program_run_id = operation.program_run_id;
+  operation.participants.front().action_span->program_run_id = operation.program_run_id;
   EXPECT_TRUE(validate_operation_intent(operation).ok());
 }
 
@@ -270,7 +277,7 @@ TEST(OperationIntentTest, TcpEndpointTakesTheThreeSelectorFormsWithCompleteIdent
   }
 }
 
-TEST(OperationIntentTest, SetTcpNamesOneRobotAndNeverCurrent) {
+TEST(OperationIntentTest, SetTcpNeverCurrent) {
   auto operation = valid_motion_operation();
   operation.participants.front().payload = SetTcpParticipantIntentDTO{TcpEntryReferenceDTO{
       {ControllableComponentId("robot"), CommandTargetId("arm")},
@@ -282,12 +289,6 @@ TEST(OperationIntentTest, SetTcpNamesOneRobotAndNeverCurrent) {
   operation.participants.front().payload = SetTcpParticipantIntentDTO{CurrentTcpDTO{}};
   EXPECT_EQ(validate_operation_intent(operation).error().details.at("reason"),
             "set_tcp_current_invalid");
-  operation.participants.front().payload =
-      SetTcpParticipantIntentDTO{DefaultTcpOfTargetDTO{{ControllableComponentId("lite_gripper"), CommandTargetId("gripper")}}};
-  operation.coordination_policy = OperationCoordinationPolicy::kCoordinatedAll;
-  operation.participants.push_back(operation.participants.front());
-  EXPECT_EQ(validate_operation_intent(operation).error().details.at("reason"),
-            "set_tcp_shape_invalid");
 }
 
 }  // namespace

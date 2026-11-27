@@ -64,7 +64,7 @@ TEST(ProgramContractFormatTest, RejectsV3BeforeNormalizationWithTypedVersions) {
     EXPECT_EQ(error.code(), "program_format_unsupported");
     ASSERT_TRUE(error.unsupported_format().has_value());
     EXPECT_EQ(error.unsupported_format()->actual_api_version, "manyforge.program.v3");
-    EXPECT_EQ(error.unsupported_format()->supported_api_version, "manyforge.program.v4");
+    EXPECT_EQ(error.unsupported_format()->supported_api_version, "manyforge.program.v5");
   }
 }
 
@@ -114,9 +114,10 @@ make_bundle(const std::filesystem::path &root) {
   return options;
 }
 
-[[nodiscard]] std::shared_ptr<const RetainedBundle> maintained_motion_bundle() {
+[[nodiscard]] std::shared_ptr<const RetainedBundle> maintained_motion_bundle(
+    const std::string &cell = "lite6_pick_place_cell") {
   const std::filesystem::path path(MANYFORGE_PROGRAM_CAPTURE_PACKAGE_ROOT);
-  const manyforge::core::CellId cell_id("lite6_pick_place_cell");
+  const manyforge::core::CellId cell_id(cell);
   const FilesystemVerifiedRetainedBundleSource source(path);
   std::shared_ptr<const RetainedBundle> selected;
   for (const auto &entry :
@@ -719,33 +720,11 @@ selection_node(std::string instance, CanonicalValue groups,
   return with_program_revision(CanonicalValue(std::move(members)));
 }
 
-[[nodiscard]] CanonicalValue synchronized_motion_node(std::string instance,
-                                                      std::string group) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"node_id", CanonicalValue("motion.move_to_joint_target")},
-      {"instance_id", CanonicalValue(std::move(instance))},
-      {"parameters",
-       CanonicalValue(CanonicalValue::Object{
-           {"target", direct_target("lite6_robot", "arm")},
-           {"base_frame", direct_frame("lite6_robot", "base")},
-           {"tcp_endpoint", arm_tcp_selector()},
-           {"goal", CanonicalValue(CanonicalValue::Array{
-                        CanonicalValue(CanonicalValue::Object{
-                            {"joint_name", CanonicalValue("joint1")},
-                            {"position_rad", CanonicalValue(0.0)}})})}})},
-      {"execution_groups", text_array({group})},
-      {"children", CanonicalValue(CanonicalValue::Array{})},
-  });
-}
-
-[[nodiscard]] CanonicalValue execution_group_definitions(
-    std::initializer_list<std::pair<std::string, std::string>> definitions) {
+[[nodiscard]] CanonicalValue
+execution_group_definitions(std::initializer_list<std::string> names) {
   CanonicalValue::Object result;
-  for (const auto &[name, policy] : definitions) {
-    result.emplace_back(name,
-                        CanonicalValue(CanonicalValue::Object{
-                            {"execution_policy", CanonicalValue(policy)}}));
-  }
+  for (const auto &name : names)
+    result.emplace_back(name, CanonicalValue(CanonicalValue::Object{}));
   return CanonicalValue(std::move(result));
 }
 
@@ -1218,9 +1197,9 @@ TEST(ProgramContractTest, CapturesBehaviorStopPolicyDefaultsAndCatalogKinds) {
                       {"whole"})},
                   {"mixed", "whole"})},
               {"whole"}),
-          execution_group_definitions({{"leaf_only", "independent"},
-                                       {"mixed", "independent"},
-                                       {"whole", "independent"}}))),
+          execution_group_definitions({"leaf_only",
+                                       "mixed",
+                                       "whole"}))),
       *bundle);
   const auto &table = contract->execution_table();
   const auto &nodes = table.nodes;
@@ -1280,10 +1259,10 @@ TEST(ProgramContractTest,
                                              {"whole"})},
                    {"whole"})},
               {"mixed", "whole"}),
-          execution_group_definitions({{"branch_whole", "independent"},
-                                       {"child_only", "independent"},
-                                       {"mixed", "independent"},
-                                       {"whole", "independent"}}))),
+          execution_group_definitions({"branch_whole",
+                                       "child_only",
+                                       "mixed",
+                                       "whole"}))),
       *bundle);
   const auto &table = contract->execution_table();
   const auto &nodes = table.nodes;
@@ -1336,9 +1315,9 @@ TEST(ProgramContractTest,
                                  {CanonicalValue(std::move(branch))}))
           .as_object();
   program.emplace_back("execution_groups", execution_group_definitions(
-                                               {{"child_only", "independent"},
-                                                {"mixed", "independent"},
-                                                {"whole", "independent"}}));
+                                               {"child_only",
+                                                "mixed",
+                                                "whole"}));
   const auto contract = verify_maintained_program(
       canonical_json(with_program_revision(CanonicalValue(std::move(program)))),
       *bundle);
@@ -1406,9 +1385,9 @@ TEST(ProgramContractTest,
   auto program_root = with_tree(valid_options(*bundle), tree).as_object();
   program_root.emplace_back(
       "execution_groups",
-      execution_group_definitions({{"all_grippers", "independent"},
-                                   {"robot_a", "independent"},
-                                   {"robot_b", "independent"}}));
+      execution_group_definitions({"all_grippers",
+                                   "robot_a",
+                                   "robot_b"}));
   const auto program =
       with_program_revision(CanonicalValue(std::move(program_root)));
   const auto contract =
@@ -1426,44 +1405,6 @@ TEST(ProgramContractTest,
             (std::vector<std::uint32_t>{2U, 3U, 5U}));
   for (const auto &node : table.nodes)
     EXPECT_TRUE(node.target_effects.empty());
-}
-
-TEST(ProgramContractTest, CapturesOnlyExplicitParallelCoordinatedMotionSets) {
-  const auto bundle = maintained_motion_bundle();
-  auto options = valid_options(*bundle);
-  CanonicalValue parallel(CanonicalValue::Object{
-      {"node_id", CanonicalValue("parallel")},
-      {"instance_id", CanonicalValue("paired_motion")},
-      {"parameters", CanonicalValue(CanonicalValue::Object{
-                         {"success_policy", CanonicalValue("all")}})},
-      {"children", CanonicalValue(CanonicalValue::Array{
-                       synchronized_motion_node("arm_a", "cell_pair"),
-                       synchronized_motion_node("arm_b", "cell_pair")})},
-  });
-  auto root = with_tree(options, std::move(parallel)).as_object();
-  root.emplace_back("execution_groups", execution_group_definitions(
-                                            {{"cell_pair", "common_start"}}));
-  const auto contract = verify_maintained_program(
-      canonical_json(with_program_revision(CanonicalValue(std::move(root)))),
-      *bundle);
-
-  ASSERT_EQ(contract->execution_table().named_selections.size(), 1U);
-  const auto &selection = contract->execution_table().named_selections.front();
-  EXPECT_EQ(selection.group_id, "cell_pair");
-  EXPECT_EQ(selection.execution_policy,
-            manyforge::core::ProgramExecutionPolicy::kCommonStart);
-  ASSERT_EQ(selection.node_indices.size(), 2U);
-  for (const auto index : selection.node_indices) {
-    const auto &node = contract->execution_table().nodes[index];
-    EXPECT_EQ(node.owner_api, "kernel.operation");
-    EXPECT_TRUE(std::any_of(node.target_effects.begin(),
-                            node.target_effects.end(), [](const auto &effect) {
-                              return effect.effectful &&
-                                     effect.capability_id ==
-                                         CapabilityId(
-                                             "execution.trajectory.execute");
-                            }));
-  }
 }
 
 TEST(ProgramContractTest,
@@ -1487,7 +1428,7 @@ TEST(ProgramContractTest,
   grouped_program.emplace_back(
       "execution_groups",
       execution_group_definitions(
-          {{"a", "independent"}, {"z", "independent"}}));
+          {"a", "z"}));
   program = with_program_revision(CanonicalValue(std::move(grouped_program)));
   source = program.as_object();
   mutate_object_member(source, "tree", [](auto &tree) {
@@ -1564,7 +1505,7 @@ TEST(ProgramContractTest, CapturesOnlyCatalogQualifiedNodeTargetAssociations) {
             with_tree(options, std::move(grouped_tree)).as_object();
         grouped_program.emplace_back(
             "execution_groups",
-            execution_group_definitions({{"robot_a", "independent"}}));
+            execution_group_definitions({"robot_a"}));
         return with_program_revision(
             CanonicalValue(std::move(grouped_program)));
       };
@@ -2813,6 +2754,238 @@ TEST(ProgramContractTest, NodeMockSimulationAcceptsCatalogLiteralsAndRefusesDyna
                 std::string::npos) << message;
       EXPECT_EQ(message.find("unknown catalog parameter"), std::string::npos) << message;
     }
+  }
+}
+
+// Spec 420 §9.2: a node `timing` is one its kind accepts, and the verified
+// (normalized) Program omits a timing equal to the kind's default, except on
+// a value write (its default depends on the Deployment, spec 440 §4.6).
+TEST(ProgramContractTest, NodeTimingIsOneTheKindAcceptsAndNeverItsDefault) {
+  ScopedTrustedRoot root;
+  const auto bundle = make_bundle(root.path());
+  const auto options = valid_options(*bundle);
+  const auto with_timing = [](CanonicalValue::Object node, const char *timing) {
+    node.emplace_back("timing", CanonicalValue(timing));
+    return node;
+  };
+  const auto set_count = key_typed_node(
+      "logic.set_value", {{"key", CanonicalValue("count")},
+                          {"value", CanonicalValue(3.0)}});
+  const auto verify = [&](const CanonicalValue &tree) {
+    const auto program = key_typed_program(options, tree);
+    const auto verified =
+        verify_fixture_program(canonical_json(program), *bundle, root.path());
+    EXPECT_EQ(verified->normalized_program_root(), program);
+  };
+  const auto refuses = [&](const CanonicalValue &tree, std::string_view code,
+                           std::initializer_list<std::string_view> fragments) {
+    try {
+      verify(tree);
+      ADD_FAILURE() << "timing was accepted";
+    } catch (const ProgramContractError &error) {
+      EXPECT_EQ(error.code(), code) << error.what();
+      for (const auto fragment : fragments)
+        EXPECT_NE(std::string(error.what()).find(fragment), std::string::npos)
+            << error.what();
+    }
+  };
+
+  // Set value accepts blocking and in_flow; its catalog default in_flow is
+  // kept when authored.
+  verify(CanonicalValue(with_timing(set_count, "blocking")));
+  verify(CanonicalValue(with_timing(set_count, "in_flow")));
+  refuses(CanonicalValue(with_timing(set_count, "stop_here")),
+          "node_timing_unsupported",
+          {"program.tree.typed.timing", "logic.set_value", "instance typed",
+           "'stop_here'", "it accepts: blocking, in_flow"});
+  try {
+    verify(CanonicalValue(with_timing(set_count, "stop_here")));
+    ADD_FAILURE() << "timing was accepted";
+  } catch (const ProgramContractError &error) {
+    ASSERT_TRUE(error.node_timing_unsupported().has_value());
+    const auto &details = *error.node_timing_unsupported();
+    EXPECT_EQ(details.node_id, "logic.set_value");
+    EXPECT_EQ(details.instance_id, "typed");
+    EXPECT_EQ(details.timing, "stop_here");
+    EXPECT_EQ(details.accepted,
+              (std::vector<std::string>{"blocking", "in_flow"}));
+  }
+  // An effect kind's default (Set output: blocking) is not the normalized
+  // form. The refusal precedes reference validation of its signal.
+  const auto set_output = key_typed_node(
+      "io.set_output",
+      {{"signal", CanonicalValue(CanonicalValue::Object{
+                      {"component_id", CanonicalValue("lite6_robot")},
+                      {"signal_name", CanonicalValue("do0")}})},
+       {"value", CanonicalValue(true)}});
+  refuses(CanonicalValue(with_timing(set_output, "blocking")), "",
+          {"program.tree.typed.timing", "is the default of io.set_output"});
+  // A composite declares no timing, so it accepts none.
+  refuses(CanonicalValue(with_timing(
+              selection_node("root", CanonicalValue("inherit"),
+                             {CanonicalValue(set_count)})
+                  .as_object(),
+              "blocking")),
+          "node_timing_unsupported",
+          {"sequence (instance root)", "'blocking'", "it accepts: none"});
+}
+
+// Spec 420 §9.2: the optional Program settings, typed and bounded.
+TEST(ProgramContractTest, ProgramSettingsAreTypedAndBounded) {
+  ScopedTrustedRoot root;
+  const auto bundle = make_bundle(root.path());
+  const auto base = make_program_root(valid_options(*bundle));
+  const auto with_setting = [&](const char *name, CanonicalValue value) {
+    auto members = base.as_object();
+    members.emplace_back(name, std::move(value));
+    return with_program_revision(CanonicalValue(std::move(members)));
+  };
+  for (const double count : {0.0, 2.0, 5.0}) {
+    const auto program = with_setting("look_ahead_motions", CanonicalValue(count));
+    EXPECT_EQ(verify_fixture_program(canonical_json(program), *bundle, root.path())
+                  ->normalized_program_root(),
+              program);
+  }
+  for (const double cycle : {0.001, 0.01, 1.0}) {
+    const auto program =
+        with_setting("min_background_cycle_s", CanonicalValue(cycle));
+    EXPECT_EQ(verify_fixture_program(canonical_json(program), *bundle, root.path())
+                  ->normalized_program_root(),
+              program);
+  }
+  const auto refuses = [&](const char *name, CanonicalValue value) {
+    SCOPED_TRACE(std::string(name) + " = " + canonical_json(value));
+    try {
+      static_cast<void>(verify_fixture_program(
+          canonical_json(with_setting(name, std::move(value))), *bundle,
+          root.path()));
+      ADD_FAILURE() << "setting was accepted";
+    } catch (const ProgramContractError &error) {
+      EXPECT_NE(std::string(error.what()).find(std::string("program.") + name),
+                std::string::npos)
+          << error.what();
+    }
+  };
+  refuses("look_ahead_motions", CanonicalValue(6.0));
+  refuses("look_ahead_motions", CanonicalValue(-1.0));
+  refuses("look_ahead_motions", CanonicalValue(2.5));
+  refuses("look_ahead_motions", CanonicalValue(true));
+  refuses("look_ahead_motions", CanonicalValue("2"));
+  refuses("min_background_cycle_s", CanonicalValue(0.0005));
+  refuses("min_background_cycle_s", CanonicalValue(1.5));
+  refuses("min_background_cycle_s", CanonicalValue(true));
+  refuses("min_background_cycle_s", CanonicalValue("0.01"));
+}
+
+// Spec 420 §9.2: Move until signal and Probe search measure each trigger point
+// from their start; a trigger sets an output of its component.
+TEST(ProgramContractTest, MotionTriggersOnSignalMotionsAreFromStartOnOutputs) {
+  // The pick-and-place cell has no active output (its Lite6 I/O members are
+  // inactive): the signal-moves cell's I/O devices have them.
+  const auto bundle = maintained_motion_bundle("lite6_signal_moves_cell");
+  const auto catalog =
+      manyforge::deployment::ResolveCompiledIoSignalCatalog(bundle->value().cell_graph);
+  ASSERT_TRUE(catalog.ok()) << catalog.error().message;
+  const auto boolean_signal = [&](manyforge::core::IoSignalDirection direction) {
+    const auto found = std::find_if(
+        catalog.value().begin(), catalog.value().end(), [&](const auto &row) {
+          return row.descriptor.direction == direction &&
+                 row.descriptor.value_type ==
+                     manyforge::core::IoSignalValueType::kBoolean;
+        });
+    if (found == catalog.value().end())
+      throw std::logic_error("maintained bundle lacks a boolean signal");
+    return found->descriptor.signal_id;
+  };
+  const auto output = boolean_signal(manyforge::core::IoSignalDirection::kOutput);
+  const auto input = boolean_signal(manyforge::core::IoSignalDirection::kInput);
+  const auto reference = [](const auto &signal) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"component_id",
+         CanonicalValue(signal.controllable_component_id.value())},
+        {"signal_name", CanonicalValue(signal.name)}});
+  };
+  const auto point = [](const char *from) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"from", CanonicalValue(from)}, {"distance_m", CanonicalValue(0.01)}});
+  };
+  const auto trigger = [&](const CanonicalValue &signal, const char *field,
+                           const char *from) {
+    CanonicalValue::Object row{{"signal", signal},
+                               {"value", CanonicalValue(true)},
+                               {"point", point("start")}};
+    if (std::string_view(field) == "point")
+      replace_member(row, "point", point(from));
+    else
+      row.emplace_back(field, point(from));
+    return CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(row))});
+  };
+  const auto program = [&](const std::string &node_id, CanonicalValue triggers) {
+    auto members =
+        automatic_retry_program(*bundle, "motion.move_to_pose").as_object();
+    auto move = conformance_member(members, "tree").as_object();
+    replace_member(move, "node_id", CanonicalValue(node_id));
+    mutate_object_member(move, "parameters", [&](auto &parameters) {
+      if (node_id != "motion.move_to_pose") {
+        mutate_object_member(parameters, "goal", [](auto &goal) {
+          goal.emplace_back("frame_ref",
+                            CanonicalValue(CanonicalValue::Object{
+                                {"kind", CanonicalValue("target_frame")},
+                                {"frame", direct_frame("lite6_robot", "base")}}));
+        });
+        parameters.emplace_back("interrupt_condition", parse_strict_json_model_yaml(
+            R"({"compare":{"operand":{"key":"node_outcome.move"},"op":"==","value":"none"}})").root());
+        parameters.emplace_back("stop_mode", CanonicalValue("spring_back_hold"));
+      }
+      parameters.emplace_back("triggers", std::move(triggers));
+    });
+    replace_member(members, "tree", CanonicalValue(std::move(move)));
+    return with_program_revision(CanonicalValue(std::move(members)));
+  };
+  const auto accepted = [&](const CanonicalValue &root) {
+    const auto verified = verify_maintained_program(canonical_json(root), *bundle);
+    EXPECT_EQ(verified->normalized_program_root(), root);
+    const manyforge::core::ProgramSignalReferenceDTO expected{
+        output.controllable_component_id, output.name};
+    const auto &signals = verified->value().signal_requirements;
+    EXPECT_NE(std::find(signals.begin(), signals.end(), expected), signals.end());
+  };
+
+  for (const std::string node_id :
+       {"motion.move_until_signal", "motion.probe_search"}) {
+    SCOPED_TRACE(node_id);
+    accepted(program(node_id, trigger(reference(output), "point", "start")));
+    for (const char *field :
+         {"point", "point_if_not_blended_in", "point_if_blending_out"}) {
+      SCOPED_TRACE(field);
+      try {
+        static_cast<void>(verify_maintained_program(
+            canonical_json(program(node_id, trigger(reference(output), field, "end"))),
+            *bundle));
+        ADD_FAILURE() << "a from-end trigger point was accepted";
+      } catch (const ProgramContractError &error) {
+        EXPECT_NE(std::string(error.what())
+                      .find(std::string("parameters.triggers[0].") + field +
+                            ".from: must be start"),
+                  std::string::npos)
+            << error.what();
+      }
+    }
+  }
+  // An ordinary move may measure from its end.
+  accepted(program("motion.move_to_pose", trigger(reference(output), "point", "end")));
+  try {
+    static_cast<void>(verify_maintained_program(
+        canonical_json(program("motion.probe_search",
+                               trigger(reference(input), "point", "start"))),
+        *bundle));
+    FAIL() << "a trigger on an input signal was accepted";
+  } catch (const manyforge::deployment::ProgramReferenceValidationRefusal &error) {
+    EXPECT_TRUE(std::any_of(
+        error.diagnostics().begin(), error.diagnostics().end(), [](const auto &row) {
+          return row.code == "signal_direction_mismatch" &&
+                 row.location.path == "/tree/parameters/triggers/0/signal";
+        }));
   }
 }
 

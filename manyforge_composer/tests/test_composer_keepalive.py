@@ -15,7 +15,7 @@ from manyforge_headless_api.tests.test_internal_http_keepalive import (
     client_keep_alive_expiry,
     server_keep_alive,
 )
-from manyforge_program_runner.snapshot_source import ComposerProgramSnapshotSource
+from manyforge_model_receiver.snapshot_source import ComposerProgramSnapshotSource
 
 
 def _composer_server_keep_alive(monkeypatch: pytest.MonkeyPatch) -> int:
@@ -37,7 +37,7 @@ def test_clients_of_composer_expire_idle_connections_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server = _composer_server_keep_alive(monkeypatch)
-    # The Program runner's snapshot capture.
+    # The model receiver's snapshot capture (S2.6).
     snapshot = ComposerProgramSnapshotSource(
         "http://127.0.0.1:9000/api/scene/snapshot/render"
     )

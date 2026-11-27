@@ -122,7 +122,7 @@ def _alarms() -> dict[str, Any]:
 
 def _execution_observation() -> dict[str, Any]:
     return {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "observation",
         "ok": True,
         "observation": {
@@ -185,9 +185,11 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
     digest_b = "sha256:" + "b" * 64
     digest_c = "sha256:" + "c" * 64
     return {
-        "schema_version": "manyforge.program_run_status.v6",
+        "schema_version": "manyforge.program_run_status.v7",
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -422,7 +424,7 @@ def headless_client() -> (
             }
         elif path == "/api/control/state":
             payload = {
-                "schema_version": "manyforge.execution_control_projection.v2",
+                "schema_version": "manyforge.execution_control_projection.v3",
                 "execution_control_revision": 4,
             }
         elif path == "/api/control/commands":
@@ -543,13 +545,13 @@ def headless_client() -> (
             "/api/execution/runtime-scale-control",
         } or path.startswith("/api/execution/operations/"):
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "ok": True,
                 "operation": {"operation_id": 1},
             }
         elif path == "/api/execution/manual-handover":
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "command": "read_manual_handover",
                 "ok": True,
                 "request_key": body["request_context"]["request_key"],
@@ -565,7 +567,7 @@ def headless_client() -> (
             "/api/execution/capability-command-previews",
         }:
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "command": (
                     "preview_motion"
                     if path.endswith("motion-previews")
@@ -659,13 +661,13 @@ def headless_client() -> (
         elif path.startswith("/api/execution/pick-place/plans/job-1"):
             payload = (
                 {
-                    "api_version": "manyforge.execution_command_response.v6",
+                    "api_version": "manyforge.execution_command_response.v7",
                     "command": "release_planning_job",
                     "ok": True,
                 }
                 if path.endswith("/release")
                 else {
-                    "api_version": "manyforge.execution_command_response.v6",
+                    "api_version": "manyforge.execution_command_response.v7",
                     "command": (
                         "cancel_planning_job"
                         if path.endswith("/cancel")
@@ -1647,7 +1649,6 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
     with _composer(client) as composer:
@@ -1661,7 +1662,7 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
     assert response.json()["command"] == command
     if command == "read_manual_handover":
         assert response.json() == {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": command,
             "ok": True,
             "request_key": body["request_context"]["request_key"],
@@ -2450,7 +2451,7 @@ def test_composer_motion_preview_preserves_only_valid_failure_diagnostic(diagnos
     class Client:
         def preview_motion(self, body):
             assert body["participants"][0]["payload"]["motion"]["joint_names"] == ["joint1"]
-            response = {"api_version": "manyforge.execution_command_response.v6", "ok": False,
+            response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
                         "error": {"code": "validation_collision", "message": "collision", "details": {"reason": "contact"}}}
             if diagnostic is not None:
                 response["diagnostic_preview"] = diagnostic

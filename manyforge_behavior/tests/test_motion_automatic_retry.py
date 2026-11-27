@@ -1067,7 +1067,7 @@ def test_program_refuses_a_value_source_on_the_literal_only_motion_settings() ->
             document,
             own_field="program_revision",
             identity_domain="program-revision",
-            api_version="manyforge.program.v4",
+            api_version="manyforge.program.v5",
         )
         with pytest.raises(ProgramValidationError, match=name):
             Program.from_dict(document, catalog)

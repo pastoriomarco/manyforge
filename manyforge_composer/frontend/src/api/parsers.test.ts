@@ -201,6 +201,9 @@ describe('editable Scenario document transport', () => {
       .backupPath).toBe(backupPath);
     expect(parseScenarioUpgradeResponse({ ...check, status: 'current', conversions: [] }).status)
       .toBe('current');
+    const timing = { conversion: 'execution_timing', changes: ['program.yaml: format v4 to v5'] };
+    expect(parseScenarioUpgradeResponse({ ...check, conversions: [timing] }).conversions)
+      .toEqual([timing]);
     for (const patch of [
       { status: 'upgraded' },
       { backup_path: backupPath },
@@ -237,12 +240,12 @@ it('bounds discovery by encoded bytes and requires the exact continuation', () =
 
 function programFixture(): Record<string, unknown> {
   return {
-    api_version: 'manyforge.program.v4',
+    api_version: 'manyforge.program.v5',
     program_revision: `sha256:${'a'.repeat(64)}`,
     program_profile: 'manyforge-cell-v1',
     catalog: {
-      api_version: 'manyforge.node_catalog.v3',
-      content_version: '4.0.0',
+      api_version: 'manyforge.node_catalog.v4',
+      content_version: '5.0.0',
     },
     parameters: [{
       parameter_id: 'duration',
@@ -382,7 +385,7 @@ function programBindingFixture(
     graph_revision: `sha256:${'c'.repeat(64)}`,
     node_environment: {
       catalog_id: 'fixture_catalog',
-      content_version: '4.0.0',
+      content_version: '5.0.0',
       catalog_digest: digest,
       environment_digest: `sha256:${'a'.repeat(64)}`,
     },
@@ -795,9 +798,11 @@ describe('Program product projections', () => {
 
   function runStatus(state = 'running'): Record<string, unknown> {
     return {
-      schema_version: 'manyforge.program_run_status.v6',
+      schema_version: 'manyforge.program_run_status.v7',
       node_running_since_utc_ns: {},
       node_wait_values: {},
+      look_ahead: [],
+      motion_marks: {},
       owner_id: 'program-runner.cell-a',
       run_revision: 3,
       state,
@@ -1280,7 +1285,7 @@ describe('Program product projections', () => {
     expect(status.capture.programRunId).toBe(1);
   });
 
-  it('reads the running nodes\' start times and wait values of a v6 status', () => {
+  it('reads the running nodes\' start times and wait values', () => {
     const idle = parseProgramRunStatus(runStatus());
     expect(idle.nodeRunningSinceUtcNs).toEqual({});
     expect(idle.nodeWaitValues).toEqual({});
@@ -1289,7 +1294,7 @@ describe('Program product projections', () => {
     expect(() => parseProgramRunStatus(missing)).toThrow();
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v5' }))
       .toThrow(/schema_version/);
-    const v6 = parseProgramRunStatus({
+    const v7 = parseProgramRunStatus({
       ...runStatus(),
       node_running_since_utc_ns: { wait: 1_795_514_400_000_000_000, move: '1795514400000000123' },
       node_wait_values: {
@@ -1297,16 +1302,70 @@ describe('Program product projections', () => {
         grip: { kind: 'gripper', component_id: 'gripper', state: 'open' },
       },
     });
-    expect(v6.schemaVersion).toBe('manyforge.program_run_status.v6');
-    expect(v6.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
-    expect(v6.nodeWaitValues).toEqual({
+    expect(v7.schemaVersion).toBe('manyforge.program_run_status.v7');
+    expect(v7.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
+    expect(v7.nodeWaitValues).toEqual({
       wait: { kind: 'key', key: 'cell.count', value: 3, observedAtUtcNs: '1795514400000000500' },
       grip: { kind: 'gripper', componentId: 'gripper', state: 'open' },
     });
     expect(() => parseProgramRunStatus({ ...runStatus(), node_wait_values: { wait: { kind: 'blackboard' } } }))
       .toThrow(/node_wait_values/);
-    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v7' }))
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v8' }))
       .toThrow(/schema_version/);
+  });
+
+  const lookAheadEntry = () => ({
+    robot: { component_id: 'arm', command_target_id: 'arm.manipulator' },
+    branch: 'root',
+    stops_at: 'grip',
+    reason: { code: 'blocking_node', node_kind: 'gripper.command_position',
+      other_timings: ['in_flow'], depends_on: 'tool_or_scene' },
+  });
+  const motionMark = () => ({
+    prepared: true,
+    blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', node_instance_id: 'grip' } },
+    last_blend_not_possible: { code: 'not_prepared_in_time', node_instance_id: null },
+  });
+
+  it('reads the v7 look-ahead and motion marks', () => {
+    const empty = parseProgramRunStatus(runStatus());
+    expect(empty.lookAhead).toEqual([]);
+    expect(empty.motionMarks).toEqual({});
+    const status = parseProgramRunStatus({
+      ...runStatus(), look_ahead: [lookAheadEntry()], motion_marks: { approach: motionMark() },
+    });
+    expect(status.lookAhead).toEqual([{
+      robot: { componentId: 'arm', commandTargetId: 'arm.manipulator' },
+      branch: 'root',
+      stopsAt: 'grip',
+      reason: { code: 'blocking_node', nodeKind: 'gripper.command_position',
+        otherTimings: ['in_flow'], dependsOn: 'tool_or_scene' },
+    }]);
+    expect(status.motionMarks).toEqual({ approach: {
+      prepared: true,
+      blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'grip' } },
+      lastBlendNotPossible: { code: 'not_prepared_in_time', nodeInstanceId: null },
+    } });
+  });
+
+  it('refuses a v6 status and malformed v7 look-ahead or motion marks', () => {
+    const v6 = runStatus();
+    v6.schema_version = 'manyforge.program_run_status.v6';
+    delete v6.look_ahead;
+    delete v6.motion_marks;
+    expect(() => parseProgramRunStatus(v6)).toThrow(/schema_version/);
+    const missing = runStatus();
+    delete missing.look_ahead;
+    expect(() => parseProgramRunStatus(missing)).toThrow();
+    const badReason = lookAheadEntry();
+    badReason.reason.code = 'robot_busy';
+    expect(() => parseProgramRunStatus({ ...runStatus(), look_ahead: [badReason] }))
+      .toThrow(/look_ahead\[0\]\.reason\.code/);
+    expect(() => parseProgramRunStatus({ ...runStatus(),
+      motion_marks: { approach: { ...motionMark(), prepared: false } } })).toThrow(/motion_marks/);
+    expect(() => parseProgramRunStatus({ ...runStatus(), motion_marks: { approach: {
+      ...motionMark(), last_blend_not_possible: { code: 'too_fast', node_instance_id: null } } } }))
+      .toThrow(/last_blend_not_possible\.code/);
   });
 
   it('carries the Stop that froze a halted run, kinds kept as text', () => {
@@ -2000,7 +2059,7 @@ describe('Program product projections', () => {
     expect(parseProgramCycleStatus(input).causalDisplay).toBeNull();
   });
 
-  it('strictly retains selected no-run Reset progress and recovery', () => {
+  it('strictly retains selected no-run Reset progress', () => {
     const input = {
       cycle_generation: 3,
       state: 'resetting', program_run_id: null, cycle_claim_generation: null,
@@ -2018,11 +2077,11 @@ describe('Program product projections', () => {
       expect(parseProgramCycleStatus({ ...input, reset_phase: phase }).resetOptions)
         .toEqual({ reloadInitialScene: true, resetRobotPosition: true, resetStoredValues: false });
     }
-    expect(parseProgramCycleStatus({
+    // Control state v5 has no cycle state `recovery_required` (OD-411 R2).
+    expect(() => parseProgramCycleStatus({
       ...input, state: 'recovery_required', reset_phase: 'restoring_position',
       failure: { failed_phase: 'restoring_position', code: 'position_failed' },
-    })).toMatchObject({ state: 'recovery_required', resetPhase: 'restoring_position',
-      resetOptions: { reloadInitialScene: true, resetRobotPosition: true, resetStoredValues: false } });
+    })).toThrow(/supported Program cycle state/);
     expect(parseProgramCycleStatus({ ...input, reset_options: {
       reload_initial_scene: false, reset_robot_position: true, reset_stored_values: true,
     }, reset_phase: 'restoring_position' }).resetOptions)
@@ -2051,19 +2110,9 @@ describe('Program product projections', () => {
         .resetPhase).toBe(phase);
       const unselected = { reload_initial_scene: !selected.reload_initial_scene,
         reset_robot_position: !selected.reset_robot_position, reset_stored_values: true };
-      for (const state of ['resetting', 'recovery_required']) {
-        expect(() => parseProgramCycleStatus({ ...input, state, reset_phase: phase,
-          reset_options: unselected, failure: { failed_phase: phase } })).toThrow(/phase selected/);
-      }
+      expect(() => parseProgramCycleStatus({ ...input, reset_phase: phase,
+        reset_options: unselected })).toThrow(/phase selected/);
     }
-    for (const failure of [null, {}, { failed_phase: 'releasing' }]) {
-      expect(() => parseProgramCycleStatus({ ...input, state: 'recovery_required',
-        reset_phase: 'restoring_position', failure })).toThrow(/exact failed phase/);
-    }
-    expect(parseProgramCycleStatus({
-      ...input, state: 'recovery_required', current_command_kind: 'program_run',
-      reset_options: null, reset_phase: null,
-    }).resetOptions).toBeNull();
   });
 
   it('parses an ended Program Apply row naming its Manager Apply (OD-214)', () => {
@@ -2420,51 +2469,82 @@ describe('Deployment workspace parser', () => {
 });
 
 describe('parseCatalogResponse', () => {
-  it('accepts the v3 compiler-product identity and entry shape', () => {
-    const parsed = parseCatalogResponse({
-      apiVersion: 'manyforge.node_catalog.v3',
-      contentVersion: '1.0.0',
-      catalogId: 'manyforge_builtin',
-      catalogDigest: 'sha256:catalog',
-      environmentDigest: 'sha256:environment',
-      entries: [
-        {
-          id: 'sequence',
-          name: 'Sequence',
-          category: 'Control Flow',
-          description: 'Runs children in order.',
-          stability: 'stable',
-          kind: 'composite',
-          childrenMin: 1,
-          childrenMax: 64,
-          parameters: [],
-          requiredCapabilities: [],
-          execution: {
-            blocking: false,
-            cancellable: false,
-            ownerApi: 'orchestration.control_flow',
-          },
-          runners: { py_trees: 'sequence_v1' },
-          tags: ['control-flow'],
-          minProgramProfile: null,
-          blackboard: { reads: [], writes: [] },
-          ownerContext: null,
-          outcomes: { success: 'all children succeeded' },
-          eventFamily: null,
-        },
-      ],
-    });
+  const catalogWire = (execution: Record<string, unknown>) => ({
+    apiVersion: 'manyforge.node_catalog.v4',
+    contentVersion: '1.0.0',
+    catalogId: 'manyforge_builtin',
+    catalogDigest: 'sha256:catalog',
+    environmentDigest: 'sha256:environment',
+    entries: [
+      {
+        id: 'sequence',
+        name: 'Sequence',
+        category: 'Control Flow',
+        description: 'Runs children in order.',
+        stability: 'stable',
+        kind: 'composite',
+        childrenMin: 1,
+        childrenMax: 64,
+        parameters: [],
+        requiredCapabilities: [],
+        execution,
+        runners: { program_engine: 'sequence_v1' },
+        tags: ['control-flow'],
+        minProgramProfile: null,
+        blackboard: { reads: [], writes: [] },
+        ownerContext: null,
+        outcomes: { success: 'all children succeeded' },
+        eventFamily: null,
+      },
+    ],
+  });
+  const controlFlowExecution = {
+    awaitsResult: false,
+    cancellable: false,
+    ownerApi: 'orchestration.control_flow',
+    timing: null,
+    laterMotionsDepend: null,
+  };
 
-    expect(parsed.apiVersion).toBe('manyforge.node_catalog.v3');
-    expect(parsed.entries[0]?.execution.ownerApi).toBe(
-      'orchestration.control_flow',
-    );
-    expect(parsed.entries[0]?.runners).toEqual({ py_trees: 'sequence_v1' });
+  it('accepts the v4 compiler-product identity and entry shape', () => {
+    const parsed = parseCatalogResponse(catalogWire(controlFlowExecution));
+
+    expect(parsed.apiVersion).toBe('manyforge.node_catalog.v4');
+    expect(parsed.entries[0]?.execution).toEqual(controlFlowExecution);
+    expect(parsed.entries[0]?.runners).toEqual({ program_engine: 'sequence_v1' });
+  });
+
+  it('keeps the accepted node timings and why later motions depend on the kind', () => {
+    const execution = {
+      ...controlFlowExecution,
+      awaitsResult: true,
+      timing: { accepted: ['blocking', 'in_flow'], default: 'blocking' },
+      laterMotionsDepend: 'tool_or_scene',
+    };
+    expect(parseCatalogResponse(catalogWire(execution)).entries[0]?.execution).toEqual(execution);
+  });
+
+  it.each([
+    ['the old blocking key', { ...controlFlowExecution, awaitsResult: undefined, blocking: false }],
+    ['a default the kind does not accept', {
+      ...controlFlowExecution, timing: { accepted: ['in_flow'], default: 'blocking' },
+    }],
+    ['an empty accepted list', { ...controlFlowExecution, timing: { accepted: [], default: 'blocking' } }],
+    ['an unknown timing', { ...controlFlowExecution, timing: { accepted: ['soon'], default: 'soon' } }],
+    ['an unknown dependency', { ...controlFlowExecution, laterMotionsDepend: 'value' }],
+  ])('refuses a catalog entry with %s', (_name, execution) => {
+    expect(() => parseCatalogResponse(JSON.parse(JSON.stringify(catalogWire(execution))))).toThrow();
+  });
+
+  it('refuses a runner other than the Program engine', () => {
+    const wire = catalogWire(controlFlowExecution);
+    const entries = wire.entries.map((entry) => ({ ...entry, runners: { py_trees: 'sequence_v1' } }));
+    expect(() => parseCatalogResponse({ ...wire, entries })).toThrow('catalog.entries[0].runners');
   });
 
   it('does not accept a historical catalog version', () => {
     expect(() => parseCatalogResponse({ apiVersion: 'v1' })).toThrow(
-      'catalog.apiVersion must be the literal "manyforge.node_catalog.v3"',
+      'catalog.apiVersion must be the literal "manyforge.node_catalog.v4"',
     );
   });
 
@@ -2486,14 +2566,14 @@ describe('parseCatalogResponse', () => {
       ['planning.plan_pick_sequence', 'tool_position'],
       ['planning.plan_place_sequence', 'tool_position'],
     ];
-    const wire = { apiVersion: 'manyforge.node_catalog.v3', contentVersion: '1.0.0',
+    const wire = { apiVersion: 'manyforge.node_catalog.v4', contentVersion: '1.0.0',
       catalogId: 'manyforge_builtin', catalogDigest: 'sha256:catalog', environmentDigest: 'sha256:environment',
       entries: fields.map(([id, field]) => ({
         id, name: id, category: 'gripper', description: '', stability: 'stable', kind: 'leaf',
         childrenMin: 0, childrenMax: 0,
         parameters: [{ id: field, required: true, schema, schemaHash: 'sha256:coordinate-position', hasDefault: false }],
-        requiredCapabilities: [], execution: { blocking: true, cancellable: true, ownerApi: 'execution.kernel' },
-        runners: {}, tags: [], minProgramProfile: null, blackboard: { reads: [], writes: [] },
+        requiredCapabilities: [], execution: { awaitsResult: true, cancellable: true, ownerApi: 'execution.kernel', timing: null, laterMotionsDepend: null },
+        runners: { program_engine: id }, tags: [], minProgramProfile: null, blackboard: { reads: [], writes: [] },
         ownerContext: null, outcomes: {}, eventFamily: null,
       })),
     };
@@ -2570,12 +2650,12 @@ describe('Program workspace parsers', () => {
       expect(() => parseProgramWorkspaceResponse(fixture)).toThrow();
     }
     delete tree.execution_groups;
-    program.execution_groups = { robot_group: { execution_policy: 'independent' } };
-    authoring.execution_groups = { robot_group: { execution_policy: 'independent' } };
+    program.execution_groups = { robot_group: {} };
+    authoring.execution_groups = { robot_group: {} };
     const parsed = parseProgramWorkspaceResponse(fixture);
-    expect(parsed.draft.program?.execution_groups).toEqual({ robot_group: { execution_policy: 'independent' } });
-    expect(parsed.draft.authoring?.execution_groups).toEqual({ robot_group: { execution_policy: 'independent' } });
-    for (const malformed of [null, 'robot_group', [], { all: { execution_policy: 'independent' } }, { robot_group: {} }, { robot_group: { execution_policy: 'unknown' } }]) {
+    expect(parsed.draft.program?.execution_groups).toEqual({ robot_group: {} });
+    expect(parsed.draft.authoring?.execution_groups).toEqual({ robot_group: {} });
+    for (const malformed of [null, 'robot_group', [], { all: {} }, { robot_group: { execution_policy: 'independent' } }]) {
       program.execution_groups = malformed;
       authoring.execution_groups = malformed;
       expect(() => parseProgramWorkspaceResponse(fixture)).toThrow();
@@ -2583,7 +2663,7 @@ describe('Program workspace parsers', () => {
     delete program.execution_groups;
     delete authoring.execution_groups;
     program.api_version = 'manyforge.program.v1';
-    expect(() => parseProgramWorkspaceResponse(fixture)).toThrow('manyforge.program.v4');
+    expect(() => parseProgramWorkspaceResponse(fixture)).toThrow('manyforge.program.v5');
   });
 
   it('keeps Draft, Saved, and unavailable Applied identities distinct', () => {
@@ -2862,7 +2942,7 @@ describe('Program workspace parsers', () => {
       catalog: {},
       executableRegistry: [{
         node_id: 'timer',
-        engine_id: 'py_trees',
+        engine_id: 'program_engine',
         implementation_id: 'timer_v1',
         executable_package_id: 'manyforge_behavior',
       }],
@@ -2875,7 +2955,7 @@ describe('Program workspace parsers', () => {
           adapter_build_qualified: true,
           authoring_available: true,
           binding_available: false,
-          engine_id: 'py_trees',
+          engine_id: 'program_engine',
           executable_package_id: 'manyforge_behavior',
           execution_available: false,
           implementation_id: 'timer_v1',
@@ -4408,7 +4488,7 @@ describe('addressed Robot Control parsers', () => {
       command_target_id: 'arm',
     };
     const status = parseRuntimeScaleControlStatus({
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
       command: 'get_runtime_scale_control',
       ok: true,
       runtime_scale_control: {
@@ -4456,7 +4536,7 @@ describe('addressed Robot Control parsers', () => {
         requested_scale: 0.25,
         selector,
       },
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
       command: 'set_runtime_scale_control',
       ok: true,
     });
@@ -4489,7 +4569,7 @@ describe('addressed Robot Control parsers', () => {
       ...member(command_target_id), component_id, command_target_id,
     });
     const response = {
-      api_version: 'manyforge.execution_command_response.v6', command: 'get_runtime_scale_control', ok: true,
+      api_version: 'manyforge.execution_command_response.v7', command: 'get_runtime_scale_control', ok: true,
       runtime_scale_control: {
         active_control_configuration_generation: null, active_control_configuration_id: null,
         active_operation_id: null, active_operation_revision: null, active_operation_scale_generation: null,
@@ -4516,7 +4596,7 @@ describe('addressed Robot Control parsers', () => {
         replay_status: 'accepted_new', request_key: 'c'.repeat(32), requested_scale: 0.25,
         selector,
       },
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
       command: 'set_runtime_scale_control', ok: true,
     }).selector).toMatchObject({ kind: 'group', programBindingId: 'binding-program-1' });
     expect(() => parseRuntimeScaleControlStatus({
@@ -4798,7 +4878,7 @@ describe('addressed Robot Control parsers', () => {
     };
     const parsedIdentity = parseExecutionIdentity({
       command: 'identity', identity, ok: true,
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
     });
     expect(parsedIdentity.applicationStartId).toBe('owner-1');
     expect(parsedIdentity.controlManagementMode).toBe('component_lifecycle');
@@ -4809,13 +4889,13 @@ describe('addressed Robot Control parsers', () => {
       command: 'identity',
       identity: { ...identity, motion_target_role_id: 'command_target' },
       ok: true,
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
     })).toThrow(/exactly/);
     expect(() => parseExecutionIdentity({
       command: 'identity',
       identity: { ...identity, schema_version: 'manyforge.execution_identity.v2' },
       ok: true,
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
     })).toThrow(/execution_identity.v3/);
 
     const {
@@ -4856,7 +4936,7 @@ describe('addressed Robot Control parsers', () => {
         < JSON.stringify([right.command_target_id, right.operation_capability_id]) ? -1 : 1));
     const eligible = { command_eligible: true, reason: null };
     const targetsV4 = (components: unknown[]) => ({
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
       command: 'targets',
       identity,
       ok: true,
@@ -4901,7 +4981,7 @@ describe('addressed Robot Control parsers', () => {
       observedTargets: unknown[],
       runtimeScaleControl: unknown = runtimeScale,
     ): { control_state: Record<string, unknown> } & Record<string, unknown> => ({
-      api_version: 'manyforge.execution_command_response.v6',
+      api_version: 'manyforge.execution_command_response.v7',
       command: 'control_state',
       control_state: {
         cell_stop_action: response.status.cell_stop_action,
@@ -4936,7 +5016,7 @@ describe('addressed Robot Control parsers', () => {
       const componentIds = [...new Set([...motions, ...grippers]
         .map((row) => row.controllable_component_id as string))].sort();
       return {
-        api_version: 'manyforge.execution_command_response.v6',
+        api_version: 'manyforge.execution_command_response.v7',
         command: 'status',
         ok: true,
         status: {

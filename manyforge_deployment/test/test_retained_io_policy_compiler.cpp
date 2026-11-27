@@ -203,11 +203,11 @@ TEST(RetainedTcpInventoryTest, IncludesRealUnmountedToolWithoutCarryingIt) {
 
 V program_root(const d::RetainedBundle &bundle, bool motion, bool key = true) {
   auto root = parse(
-      R"({"api_version":"manyforge.program.v4",
+      R"({"api_version":"manyforge.program.v5",
     "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "program_profile":"manyforge-cell-v1",
-    "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
-    "execution_groups":{"inspect":{"execution_policy":"independent"}},
+    "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
+    "execution_groups":{"inspect":{}},
     "blackboard":{"namespaces":[],"keys":[{"key":"ready","type":"bool","access":"read_write","persistence":"run","initial":false}]},
     "tree":{"node_id":"sequence","instance_id":"root","parameters":{},"execution_groups":["inspect"],"children":[]}})");
   root = replace(
@@ -218,7 +218,7 @@ V program_root(const d::RetainedBundle &bundle, bool motion, bool key = true) {
     root = replace(root, "blackboard", parse(R"({"namespaces":[],"keys":[]})"));
   if (motion) {
     root = replace(root, "execution_groups", parse(
-        R"({"arm_group":{"execution_policy":"independent"}})"));
+        R"({"arm_group":{}})"));
     root = replace(
         root, "tree",
         parse(
@@ -226,7 +226,7 @@ V program_root(const d::RetainedBundle &bundle, bool motion, bool key = true) {
   }
   root = d::normalize_program_authoring(root);
   const auto revision = d::detail::compute_content_identity(
-      root, {"program-revision", "manyforge.program.v4", "program_revision"});
+      root, {"program-revision", "manyforge.program.v5", "program_revision"});
   return replace(root, "program_revision", V(revision));
 }
 struct Selected final {
@@ -564,7 +564,7 @@ TEST(RetainedIoPolicyCompilerTest,
   authored = replace(authored, "blackboard", replace(board, "keys", V(keys)));
   authored = replace(authored, "program_revision",
                      V(d::detail::compute_content_identity(
-                         authored, {"program-revision", "manyforge.program.v4",
+                         authored, {"program-revision", "manyforge.program.v5",
                                     "program_revision"})));
   d::FilesystemCatalogArtifactStore catalog(root.path);
   EXPECT_THROW(d::verify_program_binding_contract(d::canonical_json(authored),
@@ -838,7 +838,7 @@ V interrupt_key_program(V authored, std::string type,
   authored = d::normalize_program_authoring(authored);
   return replace(authored, "program_revision",
                  V(d::detail::compute_content_identity(
-                     authored, {"program-revision", "manyforge.program.v4",
+                     authored, {"program-revision", "manyforge.program.v5",
                                 "program_revision"})));
 }
 V initial_key_condition(const V &value) {

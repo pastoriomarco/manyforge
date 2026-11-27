@@ -147,6 +147,8 @@ def _reference_status(code: str) -> int:
         "scene_projection_commit_uncertain",
         # A runtime unit launching or preparing (contract 1.3).
         "runtime_unit_launch_in_progress",
+        # Another Apply, Load or New is running; try again (OD-417).
+        "apply_in_progress",
     }:
         return 503
     if (

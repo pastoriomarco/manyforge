@@ -991,7 +991,8 @@ Result<IoWatchRegistrationDTO> ResourceAddressedExecutionKernel::RegisterProgram
   const auto registered = io_signal_service_->RegisterLevelWatch(
       {{request.program_run_id, request.node},
        id,
-       request.expected_value});
+       request.expected_value,
+       request.trigger});
   if (registered.ok()) {
     run.io_watch_scopes.back().registration = registered.value();
   } else {

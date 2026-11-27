@@ -252,6 +252,10 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 
 [[nodiscard]] bool IsSubmissionOrdered(const CommandKind kind) noexcept;
 
+/// Motion preview and pick/place planning: their before-planning scene latch
+/// (a Manager round trip) runs first, with no lock held (OD-420 (A)).
+[[nodiscard]] bool LatchesSceneBeforePlanning(const CommandKind kind) noexcept;
+
 /// Ordinary projections that first read the live Scene revision from Manager.
 /// That round trip waits on Manager (for example during an Apply), so it runs
 /// on the Scene-read lane and never occupies the ordinary lane.

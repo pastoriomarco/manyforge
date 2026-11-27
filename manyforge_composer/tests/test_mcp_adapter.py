@@ -300,7 +300,7 @@ def test_mcp_kernel_diagnostics_pass_the_v4_check_counts_unchanged(tmp_path):
     # OD-217: the Composer proxy and the MCP tool forward the host's v4
     # status reply, per-robot collision-check counts included, as it came.
     reply = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "status",
         "ok": True,
         "status": {

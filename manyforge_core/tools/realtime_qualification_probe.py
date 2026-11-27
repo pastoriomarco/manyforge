@@ -2,10 +2,10 @@
 """Emit realtime architecture qualification evidence.
 
 The probe is intentionally observational. It records the source-level
-architecture contract and the OS realtime properties visible to this process;
-deployment launchers are responsible for requesting SCHED_FIFO/RR, affinity, or
-mlock. If a request is declared through environment variables, this probe marks
-whether the running process actually received it.
+architecture contract and the OS realtime properties visible to this process.
+If a request is declared through environment variables, this probe marks
+whether the running process actually received it. No launcher declares one
+today.
 """
 
 from __future__ import annotations

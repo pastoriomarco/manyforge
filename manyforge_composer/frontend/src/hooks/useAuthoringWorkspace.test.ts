@@ -89,7 +89,7 @@ function snapshotFixture(
         program: (
           programRevision === null
             ? null
-            : { api_version: 'manyforge.program.v4' }
+            : { api_version: 'manyforge.program.v5' }
         ) as unknown as ProgramDocument | null,
         diagnostics: [],
         formulaReferences: { computedKeys: {}, nodes: {} },

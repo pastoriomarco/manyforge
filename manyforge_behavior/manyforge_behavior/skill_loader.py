@@ -103,7 +103,7 @@ def _identified_program(value: dict[str, Any]) -> dict[str, Any]:
         value,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return value
 
@@ -214,7 +214,7 @@ class SkillCatalog:
                 "invalid skill example declarations",
             )
             host = {
-                "api_version": "manyforge.program.v4",
+                "api_version": "manyforge.program.v5",
                 "program_revision": "sha256:" + "0" * 64,
                 "program_profile": "manyforge-cell-v1",
                 "catalog": {

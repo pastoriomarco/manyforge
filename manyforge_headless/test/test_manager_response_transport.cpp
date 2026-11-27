@@ -1,4 +1,4 @@
-#include "../src/manager_response_transport_internal.hpp"
+#include <manyforge_private_stream/packet_framing.hpp>
 
 #include <gtest/gtest.h>
 #include <sys/socket.h>
@@ -13,6 +13,8 @@
 
 namespace manyforge::headless::detail {
 namespace {
+
+using private_stream::AtomicResponseCapacity;
 
 // The Manager raised SO_SNDBUF only on its listener, which an accepted socket
 // never inherits, so a response above the default 212992-byte send buffer

@@ -30,8 +30,8 @@ const viewerReady = new URLSearchParams(location.search).has('viewer') ? (async 
 const entry: CatalogEntry = {
   id: 'test.editor', name: 'Editor', category: 'logic', description: '', stability: 'stable',
   kind: 'leaf', childrenMin: 0, childrenMax: 0, parameters: [], requiredCapabilities: [],
-  execution: { blocking: true, cancellable: false, ownerApi: 'program' },
-  runners: { py_trees: 'test' }, tags: [], minProgramProfile: 'manyforge-cell-v1',
+  execution: { awaitsResult: true, cancellable: false, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'test' }, tags: [], minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] }, ownerContext: null, outcomes: {}, eventFamily: null,
 };
 const node = { node_id: entry.id, instance_id: 'edit', parameters: {}, children: [] };

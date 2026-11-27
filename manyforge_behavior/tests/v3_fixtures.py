@@ -34,7 +34,7 @@ def target_binding(
 
 def program_document(catalog: Any, tree: dict[str, Any]) -> dict[str, Any]:
     return {
-        "api_version": "manyforge.program.v4",
+        "api_version": "manyforge.program.v5",
         "program_profile": "manyforge-cell-v1",
         "catalog": {"api_version": catalog.api_version, "content_version": catalog.content_version},
         "tree": tree,

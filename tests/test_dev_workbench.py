@@ -46,6 +46,12 @@ def _built_native_fixture(
     monkeypatch.setattr(dev_workbench, "_current_ros_backend", lambda _environment: runtime_targets)
     monkeypatch.setattr(dev_workbench, "_current_activation_preparer", lambda: preparer)
     monkeypatch.setattr(dev_workbench, "_current_core_bindings", lambda: extension)
+    # The Program engine beside the Manager (S2.5).
+    engine = extension.parent / "manyforge_program_engine"
+    if not engine.exists():
+        engine.write_bytes(b"current Program engine")
+        engine.chmod(0o755)
+    monkeypatch.setattr(dev_workbench, "PROGRAM_ENGINE_BINARY", engine)
 
 
 class PreparedStartup(Exception):
@@ -56,6 +62,7 @@ _PROCESS_LABELS = {
     "headless": "Headless API",
     "program_runner": "Program runner",
     "composer": "Composer backend",
+    "model": "Model receiver",
 }
 
 
@@ -410,14 +417,13 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
         assert command[command.index("--cell-id") + 1] == "canonical_empty_cell"
     installed = tmp_path / "state/current/installed-targets"
     assert {path.name for path in installed.iterdir()} == {
-        "manyforge_manager_daemon", "manyforge_roboplan_candidate_worker",
-        "manyforge_ros2_control_execution_host",
+        "manyforge_manager_daemon", "manyforge_program_engine",
+        "manyforge_roboplan_candidate_worker", "manyforge_ros2_control_execution_host",
     }
     runner = commands["Program runner"]
     assert runner[runner.index("--cycle-journal-path") + 1] == str(tmp_path / "state/current/program-cycle.sqlite3")
-    assert runner[runner.index("--snapshot-url") + 1] == (
-        "http://127.0.0.1:3/api/scene/snapshot/render"
-    )
+    assert runner[0] == str(installed / "manyforge_program_engine")
+    assert "--snapshot-url" not in runner and "--headless-url" not in runner
     headless = commands["Headless API"]
     assert headless[headless.index("--historian-directory") + 1] == str(tmp_path / "state/history")
     # The disk check's floor (10 GB plus the machine minimum 0), margin and
@@ -432,9 +438,21 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     assert "--projection-root" not in commands["Manager"]
     # Every Python application process starts with the fault handler on.
     for label, module in (("Headless API", "manyforge_headless_api"),
-                          ("Program runner", "manyforge_program_runner"),
-                          ("Composer backend", "manyforge_composer")):
+                          ("Composer backend", "manyforge_composer"),
+                          ("Model receiver", "manyforge_model_receiver")):
         assert commands[label][1:5] == ("-X", "faulthandler", "-m", module)
+    # S2.6: the model receiver's socket, the audit's History socket and the
+    # scene owner's command socket are in the Manager run root; no Headless
+    # on the run path; the snapshot image comes from Composer.
+    model = commands["Model receiver"]
+    assert model[model.index("--manager-run-root") + 1] == str(tmp_path / "state/current/manager-run")
+    assert model[model.index("--snapshot-url") + 1].endswith("/api/scene/snapshot/render")
+    assert "--headless-url" not in model
+    # The Program engine is the C++ executable installed beside the Manager;
+    # it addresses no HTTP URL (S2.5).
+    engine = commands["Program runner"]
+    assert Path(engine[0]).name == "manyforge_program_engine"
+    assert not any(argument.startswith("http") for argument in engine)
     assert not (tmp_path / "state/current/publications").exists()
     manager_command = commands["Manager"]
     assert manager_command[manager_command.index("--execution-state-root") + 1] == str(tmp_path / "state/current/execution-state")
@@ -446,13 +464,14 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     # baseline (spec 3.3, 4.7). No launcher-composed owner ids (spec 12).
     document = prepared["document"]
     assert document["api_version"] == "manyforge.application_processes.v1"
-    # Contract 1.1: only the three roles; Vite stays the launcher's own child.
+    # Contract 1.1: only the listed roles (and the model receiver, S2.6); Vite stays the launcher's own child.
     assert set(document) == {"api_version", "processes"}
     assert all(set(row) == {"role", "argv", "environment", "start"} for row in document["processes"])
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
         ("headless", "immediate"),
         ("program_runner", "immediate"),
         ("composer", "after_baseline"),
+        ("model", "after_baseline"),
     ]
     assert workbench._vite_command == (
         "/usr/bin/node", str(dev_workbench.FRONTEND_ROOT / "node_modules/vite/bin/vite.js"),
@@ -626,7 +645,7 @@ def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
         allowed_roots=[REPOSITORY_ROOT / "examples"],
     )
     assert source.endswith("/examples/sim_ur10e_pick_and_place.scenario")
-    assert captured["program"]["api_version"] == "manyforge.program.v4"
+    assert captured["program"]["api_version"] == "manyforge.program.v5"
     assert captured["model_source_closure"]["components"]
     # The Program's scene meshes resolve against the Scenario project folder.
     meshes = captured["scene_mesh_closure"]["meshes"]
@@ -643,7 +662,7 @@ def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
     assert sorted(
         component["configuration"]["runtime_kind"]
         for component in captured["deployment"]["components"]
-    ) == ["pose_source", "ros2_control", "ros2_control"]
+    ) == ["pose_source", "ros2_control", "ros2_control", "simulator"]
     tool = tmp_path / "preparer"
     tool.write_bytes(b"current preparer")
     calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -788,6 +807,8 @@ def test_ros_build_stages_current_products_and_imports_overlay_before_spawn(
         "--target", "manyforge_ros2_control_execution_host",
         "--target", "manyforge_roboplan_candidate_worker",
         "--target", "manyforge_manager_daemon",
+        # The Program engine, beside the Manager (S2.5).
+        "--target", "manyforge_program_engine",
         "--target", "manyforge_headless_py",
         "--target", "manyforge_core_py",
         "--cmake-arg", "-DMANYFORGE_BUILD_PYTHON_MODULES=ON",
@@ -1359,6 +1380,7 @@ def test_g_owner_start(tmp_path, monkeypatch):
         manager_command[manager_command.index("--application-processes") + 1]).read_text())
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
         ("headless", "immediate"), ("program_runner", "immediate"), ("composer", "after_baseline"),
+        ("model", "after_baseline"),
     ]
     assert workbench._vite_command is None  # No Vite in operator mode.
     commands = {row["role"]: row["argv"] for row in document["processes"]}
@@ -1382,7 +1404,7 @@ def test_g_owner_start(tmp_path, monkeypatch):
     # root; Headless reaches them there. No runner port.
     manager_run = str(tmp_path / "state/current/manager-run")
     runner = commands["program_runner"]
-    assert runner[runner.index("--program-socket-root") + 1] == manager_run
+    assert runner[runner.index("--manager-run-root") + 1] == manager_run
     assert "--port" not in runner
     headless = commands["headless"]
     assert headless[headless.index("--program-runner-socket-root") + 1] == manager_run
@@ -1600,7 +1622,7 @@ def test_build_command_failure_exits_unavailable(monkeypatch: Any, capsys: Any) 
 
 
 @pytest.mark.parametrize("missing", [
-    "manager", "headless", "ros_worker", "ros_host", "ros_overlay",
+    "manager", "engine", "headless", "ros_worker", "ros_host", "ros_overlay",
     "preparer", "generator", "core",
 ])
 def test_serve_refuses_missing_native_artifacts_with_the_build_step(
@@ -1609,6 +1631,7 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
     build = tmp_path / "build"
     artifacts = {
         "manager": (build / "ros-integration/headless/manyforge_manager_daemon", True),
+        "engine": (build / "ros-integration/headless/manyforge_program_engine", True),
         "headless": (build / "ros-integration/headless/manyforge_headless_py.fixture.so", False),
         "ros_worker": (build / "ros-integration/manyforge_roboplan_candidate_worker", True),
         "ros_host": (build / "ros-integration/manyforge_ros2_control_execution_host", True),
@@ -1630,6 +1653,7 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
     monkeypatch.setattr(dev_workbench, "BUILD_ROOT", build)
     monkeypatch.setattr(dev_workbench, "HEADLESS_BUILD", build / "ros-integration/headless")
     monkeypatch.setattr(dev_workbench, "MANAGER_BINARY", artifacts["manager"][0])
+    monkeypatch.setattr(dev_workbench, "PROGRAM_ENGINE_BINARY", artifacts["engine"][0])
     monkeypatch.setattr(dev_workbench, "ACTIVATION_PREPARER", artifacts["preparer"][0])
     monkeypatch.setattr(dev_workbench, "CANONICAL_EMPTY_GENERATOR", artifacts["generator"][0])
     monkeypatch.setattr(dev_workbench, "CORE_PYTHON_BUILD", build / "ros-integration/core-python")
@@ -1689,7 +1713,8 @@ def test_the_program_runner_probe_ends_within_its_second(tmp_path, monkeypatch) 
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     root = tmp_path / "current/manager-run"
     root.mkdir(parents=True, mode=0o700)
-    server = core.ProgramCommandServer(str(root))
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
     server.start()
     try:
         started = time.monotonic()

@@ -832,6 +832,26 @@ describe('DeploymentFocusedEditor', () => {
     } finally { await mounted.unmount(); }
   });
 
+  it('shows the simulator as a component without settings and no robot sections (OD-427)', async () => {
+    const simulatorDocument = {
+      api_version: 'manyforge.deployment_intent.v3',
+      components: [{
+        component_id: 'isaac_sim', component_profile_id: 'nvidia.isaac_sim', lane: 'isaac',
+        target_settings: {},
+        configuration: { runtime_kind: 'simulator', runtime_configuration: {} },
+      }],
+      attachments: [],
+      policies: {},
+    };
+    const mounted = await mountEffective({}, {}, simulatorDocument);
+    try {
+      expect(mounted.find((props) => props['aria-label'] === 'isaac_sim simulator')).toBeTruthy();
+      // No robot or I/O inputs for the simulator.
+      expect(() => mounted.find((props) => props.type === 'number' && props.max === 10000)).toThrow();
+      expect(() => mounted.find((props) => props['aria-label'] === 'isaac_sim topic')).toThrow();
+    } finally { await mounted.unmount(); }
+  });
+
   it('shows Cartesian timing at its default and writes the chosen timing, with Reset to default', async () => {
     const unset = await mountEffective({}, {
       [key('cartesian_timing')]: { value: 'constant_speed', default: 'constant_speed', set: false },

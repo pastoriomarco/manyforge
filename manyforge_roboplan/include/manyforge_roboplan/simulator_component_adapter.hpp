@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <manyforge_core/ports/icomponent_adapter_port.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -38,6 +40,44 @@ class ISimulationControl {
   [[nodiscard]] virtual SimulationCall Set(SimulationState state, std::stop_token stop) = 0;
   /// ResetSimulation.
   [[nodiscard]] virtual SimulationCall Reset(std::stop_token stop) = 0;
+};
+
+/// One entity pose for SetEntityState, as the Program's set entity pose
+/// resolved it (OD-427: the entity and the frame from the Deployment's object
+/// links and the Program Binding); the orientation is normalized.
+struct SimulationEntityState final {
+  std::string entity;
+  std::string frame_id;
+  std::array<double, 3> position{};
+  std::array<double, 4> orientation_xyzw{};
+};
+
+/// One Program simulator request's result as the runner's simulator control
+/// client reported it: success, or its error text (`<Type> service not
+/// available`, `simulation_interfaces response timed out`, `<result>:
+/// <error_message>`).
+struct SimulationRequestResult final {
+  bool success{false};
+  std::string error;
+};
+
+/// The Program's simulator requests (the `simulation.*` nodes, OD-427), on
+/// the clients the simulator component's adapter made when the Scenario was
+/// applied. Each waits for its service up to the response timeout, then for
+/// its response up to it again; nothing withdraws a sent request (a cancel
+/// lets it settle). A request is never resent.
+class ISimulationRequests {
+ public:
+  virtual ~ISimulationRequests() = default;
+  /// ResetSimulation, scope state.
+  [[nodiscard]] virtual SimulationRequestResult RequestReset() = 0;
+  /// SetSimulationState; "already in the target state" is a success.
+  [[nodiscard]] virtual SimulationRequestResult RequestState(SimulationState state) = 0;
+  /// StepSimulation (1 to 1000000 steps, checked by the caller).
+  [[nodiscard]] virtual SimulationRequestResult RequestStep(std::uint64_t steps) = 0;
+  /// SetEntityState.
+  [[nodiscard]] virtual SimulationRequestResult RequestEntityState(
+      const SimulationEntityState &state) = 0;
 };
 
 /// Reasons of a reachable simulator that isn't playing (`prepared`, never a

@@ -85,9 +85,21 @@ def _entry_response(entry: Any, *, catalog: Any) -> dict[str, Any]:
             for requirement in entry.required_capabilities
         ],
         "execution": {
-            "blocking": entry.execution.blocking,
+            "awaitsResult": entry.execution.awaits_result,
             "cancellable": entry.execution.cancellable,
             "ownerApi": entry.execution.owner_api,
+            # The node `timing` values the kind accepts and its default (null
+            # for a kind that accepts none), and why later motions depend on
+            # it (spec 440 §4.6).
+            "timing": (
+                {
+                    "accepted": list(entry.execution.timing_accepted),
+                    "default": entry.execution.timing_default,
+                }
+                if entry.execution.timing_accepted
+                else None
+            ),
+            "laterMotionsDepend": entry.execution.later_motions_depend,
         },
         "runners": dict(entry.runner_implementation_ids),
         "tags": list(entry.tags),

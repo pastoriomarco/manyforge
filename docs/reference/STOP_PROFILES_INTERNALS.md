@@ -184,7 +184,6 @@ Runtime collision and global interrupt rules with `on_trip: stop`:
 collision observation or rule trip
   -> addressed Kernel event sink
   -> deterministic internal operation-scoped Stop
-  -> declared coordination-policy expansion
   -> the same request_stop_locked() path above
 ```
 

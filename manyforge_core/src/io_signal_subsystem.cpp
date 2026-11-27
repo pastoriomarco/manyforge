@@ -91,6 +91,20 @@ struct IoSignalSubsystem::State final {
     IoSignalId signal_id;
     bool expected_value;
     std::optional<IoSignalSampleDTO> matched;
+    IoWatchTrigger trigger{IoWatchTrigger::kLevel};
+    /// Edge: the last fresh value seen since registration (D8).
+    std::optional<bool> last_fresh_value{};
+
+    /// One fresh sample, in arrival order; true when it meets the watch now.
+    /// Memory only; a met watch is kept (never evaluated again).
+    bool Offer(const bool value) {
+      if (matched) return false;
+      const bool met = trigger == IoWatchTrigger::kLevel
+                           ? value == expected_value
+                           : value == expected_value && last_fresh_value == !expected_value;
+      last_fresh_value = value;
+      return met;
+    }
   };
 
   struct BlackboardInput final {
@@ -194,15 +208,24 @@ struct IoSignalSubsystem::State final {
     source.error.reset();
     Append(acquisition.source_id, source, acquisition, std::nullopt);
     const auto now = clock.now();
+    // Each update in order (D8): an edge inside one acquisition is kept, and
+    // the matched sample is the update that met the watch.
     for (const auto& update : acquisition.updates) {
       const auto& signal = signals.at(update.signal_id);
       if (Availability(signal, now) != IoSignalAvailability::kFresh) continue;
       for (auto& [watch_id, registration] : watches) {
         (void)watch_id;
         auto* watch = std::get_if<Watch>(&registration);
-        if (watch && !watch->matched && watch->signal_id == update.signal_id &&
-            watch->expected_value == *update.value)
-          watch->matched = signal.latest;
+        if (!watch || watch->signal_id != update.signal_id || !update.value) continue;
+        if (!watch->Offer(*update.value)) continue;
+        watch->matched = IoSignalSampleDTO{
+            {update.signal_id, acquisition.source_id, acquisition.incarnation,
+             acquisition.source_sequence, update.validity, update.value, update.error,
+             update.source},
+            acquisition.trusted_received_at_ns};
+        // D17: a met watch is pushed (F1) even when no sample's shown value
+        // changed; NotifySampleChanges raises the change signal for it.
+        watch_matched_unnotified = true;
       }
     }
     const IoRuleAcquisitionKeyDTO acquired{acquisition.source_id, acquisition.incarnation,
@@ -609,6 +632,8 @@ struct IoSignalSubsystem::State final {
   using PublishedSample =
       std::tuple<std::optional<std::variant<bool, double>>, IoSignalSampleSource, bool>;
   std::map<IoSignalId, PublishedSample> published_samples;
+  /// A watch was met since the last NotifySampleChanges (D17, F1).
+  bool watch_matched_unnotified{};
 
   /// Raises the event-stream change signal when a sample's value, source or
   /// freshness changed since the last call; the age alone never does.
@@ -629,6 +654,8 @@ struct IoSignalSubsystem::State final {
         changed = true;
       }
     }
+    if (watch_matched_unnotified) changed = true;
+    watch_matched_unnotified = false;
     if (changed) execution_event_change_signal().Notify();
   }
 };
@@ -1400,9 +1427,13 @@ Result<IoWatchRegistrationDTO> IoSignalSubsystem::RegisterLevelWatch(
   IoWatchRegistrationDTO registration{state_->generation,
                                       ++state_->last_watch_id, request.scope};
   auto observation = state_->Observation(found->second, state_->clock.now());
-  State::Watch watch{registration, request.signal_id, request.expected_value, std::nullopt};
+  State::Watch watch{registration, request.signal_id, request.expected_value, std::nullopt,
+                     request.trigger};
+  // The current fresh sample: meets a level watch at once (ordering R7); is
+  // the "before" value of an edge watch.
   if (observation.availability == IoSignalAvailability::kFresh &&
-      observation.latest_sample->publication.value == request.expected_value)
+      observation.latest_sample->publication.value &&
+      watch.Offer(*observation.latest_sample->publication.value))
     watch.matched = observation.latest_sample;
   state_->watches.emplace(registration.registration_id, std::move(watch));
   return Reply::Ok(std::move(registration));

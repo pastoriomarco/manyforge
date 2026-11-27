@@ -297,7 +297,7 @@ def step_node_environment(ctx: Context) -> None:
 def step_program_revisions(ctx: Context) -> None:
     tool = ctx.tool("manyforge_program_revision")
     for path in sorted((ROOT / "examples").glob("*.program.yaml")):
-        if load_data(path.read_bytes()).get("api_version") != "manyforge.program.v4":
+        if load_data(path.read_bytes()).get("api_version") != "manyforge.program.v5":
             continue
         try:
             run(tool, "--check", "--input", path)

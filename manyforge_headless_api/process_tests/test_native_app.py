@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 import json
 import os
 import subprocess
@@ -29,6 +30,23 @@ FIRST_START = "3f9a0000000000a1"
 SECOND_START = "5c2b0000000000b2"
 
 
+# History is the Manager's (S1.10b): this module's native cores reach it on
+# manager-history.sock, served here by the Manager's own History service, one
+# per run root (a later start on the same root replaces it).
+_HISTORY_SERVICES: dict[Path, Any] = {}
+
+
+def _serve_history(manager_run_root: Path, history_directory: Path, start: str) -> None:
+    import manyforge_headless_py
+
+    previous = _HISTORY_SERVICES.pop(manager_run_root, None)
+    if previous is not None:
+        previous.close()
+    _HISTORY_SERVICES[manager_run_root] = manyforge_headless_py.HistoryService(
+        str(manager_run_root), str(history_directory), start
+    )
+
+
 def _config(root: Path, application_start_id: str) -> HeadlessApiConfig:
     artifact_root = root / "artifacts"
     manager_run_root = root / "manager-run"
@@ -38,6 +56,7 @@ def _config(root: Path, application_start_id: str) -> HeadlessApiConfig:
     execution_run_root.mkdir(exist_ok=True)
     history_directory = root / "history"
     history_directory.mkdir(exist_ok=True)
+    _serve_history(manager_run_root, history_directory, application_start_id)
     return HeadlessApiConfig(
         install_root=Path(os.environ["MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT"]),
         artifact_root=artifact_root,

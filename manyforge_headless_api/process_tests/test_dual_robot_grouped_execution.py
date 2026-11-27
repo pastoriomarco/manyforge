@@ -1577,7 +1577,6 @@ def test_grouped_dual_robot_run_scales_stops_and_resumes() -> None:
             accepted = _operation_acceptances(stack, program_run_id)
             intents = [event["payload"]["intent"] for event in accepted]
             assert len({event["operation_id"] for event in accepted}) == 2
-            assert {intent["coordination_policy"] for intent in intents} == {"independent"}
             assert {
                 _participant_target(intent["participants"][0]) for intent in intents
             } == {("lite6_robot", "arm"), ("ur5e_robot", "arm")}
@@ -2309,8 +2308,7 @@ def _deployment_apply_retention_case(stack: ProcessStack, kind: str) -> None:
                     "positions_rad": positions}) | {"base_frame": command["base_frame"],
                     "tcp_endpoint": {"kind": "current"}, "speed_profile": {"velocity_scale": 1.0,
                     "acceleration_scale": 1.0, "max_tcp_linear_speed_mps": None},
-                    "timeouts": {"planning_timeout_s": 2.0, "execution_timeout_s": 10.0}}}],
-            "coordination_policy": "independent"}
+                    "timeouts": {"planning_timeout_s": 2.0, "execution_timeout_s": 10.0}}}]}
         assert headless.preview_motion(intent)["preview_receipt"]["commit_eligible"] is True
 
         workspace = composer.request("GET", "/api/deployment/workspace")

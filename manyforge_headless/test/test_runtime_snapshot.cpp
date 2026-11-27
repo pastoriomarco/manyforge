@@ -39,7 +39,7 @@ CanonicalValue ManagerPayload(const std::string &cell_id,
            {"canonical_empty", CanonicalValue(false)},
            {"cell_graph",
             CanonicalValue(CanonicalValue::Object{
-                {"api_version", CanonicalValue("manyforge.cell_graph.v1")},
+                {"api_version", CanonicalValue("manyforge.cell_graph.v2")},
                 {"cell_id", CanonicalValue(cell_id)},
             })},
            {"graph_revision", CanonicalValue(graph_revision)},

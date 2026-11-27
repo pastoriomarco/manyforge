@@ -100,10 +100,10 @@ protected:
   }
   void BindProgram() {
     auto value = d::parse_strict_json_model_yaml(R"({
-      "api_version":"manyforge.program.v4",
+      "api_version":"manyforge.program.v5",
       "program_revision":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "program_profile":"manyforge-cell-v1",
-      "catalog":{"api_version":"manyforge.node_catalog.v3","content_version":"0.0.0"},
+      "catalog":{"api_version":"manyforge.node_catalog.v4","content_version":"0.0.0"},
         "blackboard":{"namespaces":[],"keys":[{"key":"ready","type":"bool",
         "access":"read_write","persistence":"run","initial":false}]},
       "tree":{"node_id":"sequence","instance_id":"root","parameters":{},"children":[]}})")
@@ -115,7 +115,7 @@ protected:
     value = d::normalize_program_authoring(value);
     value = replace(value, "program_revision",
                     V(d::detail::compute_content_identity(
-                        value, {"program-revision", "manyforge.program.v4",
+                        value, {"program-revision", "manyforge.program.v5",
                                 "program_revision"})));
     if (bundle->value().compiled_products.symbol_role_maps.size() != 1U)
       throw std::logic_error("genuine sole retained model-map product missing");
@@ -501,8 +501,7 @@ c::OperationIntentDTO JointMove(const c::RuntimeParticipantBinding &physical,
               c::TolerancesDTO{1.0e-4, 5.0e-3, 1.0e-2}, c::SpeedProfileDTO{0.5, 0.5, std::nullopt},
               c::TimeoutsDTO{3.0, 5.0}, c::CacheMode::kDefault, c::PlannerOverrideDTO{},
               c::MotionTargetModeDTO::kAbsolute, std::nullopt, std::nullopt,
-              c::JointGoalDTO{std::move(joints), std::move(goal)}, {}, {}}}},
-      c::OperationCoordinationPolicy::kIndependent};
+              c::JointGoalDTO{std::move(joints), std::move(goal)}, {}, {}}}}};
 }
 
 void ExpectToolTcpResolves(const std::filesystem::path &root, std::string_view tree,

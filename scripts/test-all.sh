@@ -703,7 +703,8 @@ run_bridge_tests() {
         FAIL=$((FAIL + 1))
         return
     fi
-    if pytest manyforge_assistant_bridge/tests/ -v; then
+    # The model receiver (S2.6) rides in this lane: same dependencies.
+    if pytest manyforge_assistant_bridge/tests/ manyforge_model_receiver/tests/ -v; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))

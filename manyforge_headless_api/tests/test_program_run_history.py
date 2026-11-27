@@ -1,4 +1,5 @@
-"""Program run events in History: the batch model and the record builder."""
+"""Program run events in History: the batch model and the record builder
+(the one C++ builder, history_records.hpp, through the binding; S1.10b)."""
 
 from __future__ import annotations
 
@@ -10,12 +11,16 @@ import pytest
 
 from manyforge_headless_api.activity_history import SCHEMA_VERSION
 from manyforge_headless_api.models import ProgramNodeAttemptBatchRequest
-from manyforge_headless_api.program_run_history import (
-    program_run_event_record,
-    record_program_run_events,
-    runner_records_lost_record,
-)
+from manyforge_headless_api.native import native_rule
 from manyforge_headless_api.service import HeadlessService
+
+
+def program_run_event_record(entry: dict[str, Any]) -> dict[str, Any]:
+    return native_rule("run_event_activity_record", entry)
+
+
+def runner_records_lost_record(loss: dict[str, Any]) -> dict[str, Any]:
+    return native_rule("records_lost_activity_record", loss)
 
 _DIGEST = "sha256:" + "a" * 64
 _START_KEY = "0123456789abcdef0123456789abcdef"
@@ -140,7 +145,7 @@ def test_an_audit_event_keeps_its_facts_as_bounded_scalars() -> None:
         event="program_operator_choice_answered", outcome="recorded",
         facts={"event_revision": 4, "node_instance_id": "ask_1", "node_attempt_id": 2,
                "option_id": "retry", "label": "Retry", "result": None,
-               "group_ids": ["arm", "gripper"], "large": 2**60, "text": "x" * 5000,
+               "group_ids": ["arm", "gripper"], "text": "x" * 5000,
                "request_key": _START_KEY, "source_label": None}))
     assert (record["subject"], record["outcome"], record["error"]) == (
         "program_operator_choice_answered", "recorded", None)
@@ -150,24 +155,11 @@ def test_an_audit_event_keeps_its_facts_as_bounded_scalars() -> None:
     assert record["caller"] == {"request_key": _START_KEY}
     facts = record["run_event"]
     assert facts["group_ids"] == '["arm","gripper"]'
-    assert facts["large"] == str(2**60)
     assert len(facts["text"]) == 1024
     assert facts["result"] is None and facts["source_label"] is None
     assert "request_key" not in facts
     assert all(value is None or isinstance(value, (bool, int, float, str))
                for value in facts.values())
-
-
-def test_run_events_are_handed_to_the_historian_one_record_each() -> None:
-    records: list[dict[str, Any]] = []
-
-    class _Core:
-        def record_activity(self, record: dict[str, Any]) -> dict[str, Any]:
-            records.append(record)
-            return {"recorded": len(records) == 1}
-
-    assert record_program_run_events(_Core(), [_event(), _event(program_run_id=13)]) == 1
-    assert [record["run_event"]["program_run_id"] for record in records] == [12, 13]
 
 
 _LOSS = {"count": 3, "first_lost_wall": "2026-11-24T10:00:00.125000+00:00",

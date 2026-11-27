@@ -152,10 +152,17 @@ Config(const TemporaryDirectory &directory, std::string application_start_id,
       directory.history_directory(),
       std::string(kCellId),
       "headless-api.cell",
-      std::move(application_start_id),
+      application_start_id,
       RuntimeSnapshotFreshnessPolicy{10'000'000'000LL},
       32U,
       1000U,
+      {},
+      // S1.10b: the core's History is the Manager's; these tests give it a
+      // store of their own in its place.
+      [history = directory.history_directory(), start = application_start_id] {
+        return std::shared_ptr<IRetainedHistoryStore>(
+            std::make_shared<SqliteEventHistoryStore>(history, start, 1000U));
+      },
   };
 }
 
@@ -338,7 +345,7 @@ CanonicalValue OperationJournalPayload(
                                       })
                                     : CanonicalValue(nullptr);
   return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.operation_journal_record.v10")},
+      {"api_version", CanonicalValue("manyforge.operation_journal_record.v11")},
       {"intent", CanonicalValue(CanonicalValue::Object{})},
       {"operation_state",
        CanonicalValue(CanonicalValue::Object{
@@ -565,7 +572,7 @@ CanonicalValue CapturedOperation(const std::string &resource,
                                          error, std::nullopt, resource);
   return JournalField(JournalField(payload, "operation_state",
                               CapturedState(Member(payload, "operation_state"))), "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
 }
 // The operation's state row the Kernel writes after a Stop event row
 // (`state_observed`, intent.transition_reason `stop_accepted`,
@@ -2290,6 +2297,12 @@ TEST(
   TemporaryDirectory directory;
   auto config = Config(directory, "api.epoch.1");
   config.historian_record_retention = 4U;
+  // S1.10b: the store (the Manager's in the product) keeps the retention.
+  config.history_store_for_test = [history = directory.history_directory(),
+                                   start = config.application_start_id] {
+    return std::shared_ptr<IRetainedHistoryStore>(
+        std::make_shared<SqliteEventHistoryStore>(history, start, 4U));
+  };
   HeadlessApiCore core(config, Clocks());
   ManagerStatusFeed manager_status(core);
   std::string old_condition;
@@ -2618,7 +2631,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   };
   const auto action = [&](const std::string &outcome, CanonicalValue failure) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue("component_action")},
         {"subject", CanonicalValue("lite6_arm")},
         {"action", CanonicalValue("enable")},
@@ -2638,7 +2651,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
           .storage()));
   EXPECT_TRUE(std::get<bool>(
       Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
-                 {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+                 {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
                  {"kind", CanonicalValue("apply")},
                  {"subject", CanonicalValue("scenario_load")},
                  {"action", CanonicalValue(nullptr)},
@@ -2713,7 +2726,7 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
   const auto reset = [](const std::string &outcome, CanonicalValue failure,
                         CanonicalValue reset_facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue("program_reset")},
         {"subject", CanonicalValue("program_reset")},
         {"action", CanonicalValue(nullptr)},
@@ -2822,12 +2835,16 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
         {"finished_at_wall", CanonicalValue("2026-11-24T10:00:01.365+00:00")},
         {"duration_ms", std::move(duration_ms)},
         {"scene_operation", CanonicalValue("add_object")},
-        {"scene_resource_id", CanonicalValue("box_1")}});
+        {"scene_resource_id", CanonicalValue("box_1")},
+        // activity_event v3 (S1.10b).
+        {"caused_by", CanonicalValue(nullptr)},
+        {"ended_by", CanonicalValue(nullptr)},
+        {"triggers", CanonicalValue(nullptr)}});
   };
   const auto attempt = [](const std::string &outcome, CanonicalValue failure,
                           CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue("program_node_attempt")},
         {"subject", CanonicalValue("scene.add_object")},
         {"action", CanonicalValue(nullptr)},
@@ -2855,7 +2872,7 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   const auto change = [](const std::string &subject, const std::string &outcome,
                          CanonicalValue failure, CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue("scene_change")},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -2975,7 +2992,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
                          const std::string &facts_name, Object facts,
                          std::optional<CanonicalValue> who = std::nullopt) {
     Object fields{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -3013,7 +3030,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
   };
   // Any kind may name its caller.
   auto component = CanonicalValue(Object{
-      {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+      {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
       {"kind", CanonicalValue("component_action")},
       {"subject", CanonicalValue("lite6_arm")},
       {"action", CanonicalValue("enable")},
@@ -3127,7 +3144,7 @@ TEST(HeadlessApiCore, LostRecordsAndCapturedMotionTracesAreRecordedAsWarnOrInfo)
                          const std::string &outcome, CanonicalValue failure,
                          const std::string &facts_name, Object facts) {
     return CanonicalValue(Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v2")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -3671,7 +3688,7 @@ TEST(HeadlessApiCore, OrderedJournalCapturesPreserveExactInt64HistoryIngress) {
                       .as_object();
     for (auto &[name, value] : fields) {
       if (name == "api_version")
-        value = CanonicalValue("manyforge.operation_journal_record.v10");
+        value = CanonicalValue("manyforge.operation_journal_record.v11");
       if (name == "operation_state") {
         auto state = value.as_object();
         state.emplace_back("journal_capture_order",
@@ -3699,7 +3716,7 @@ TEST(HeadlessApiCore,
                     .as_object();
   for (auto &[name, value] : fields) {
     if (name == "api_version")
-      value = CanonicalValue("manyforge.operation_journal_record.v10");
+      value = CanonicalValue("manyforge.operation_journal_record.v11");
     if (name != "operation_state")
       continue;
     auto state = value.as_object();
@@ -6369,7 +6386,7 @@ TEST(HeadlessApiCore,
   EXPECT_THROW(IngestJournalEvent(core, JournalField(value, "api_version",
                     CanonicalValue("manyforge.operation_journal_record.v7")), 1U), OperatorAlarmError);
   value = JournalField(value, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
   auto mismatch = participants;
   mismatch.front() =
       JournalField(mismatch.front(), "terminal_error", CanonicalValue(nullptr));
@@ -6456,7 +6473,7 @@ CanonicalValue OperationFailureFacts(const std::string &resource,
                        CanonicalValue(std::move(participants)));
   payload = JournalField(payload, "operation_state", state);
   return JournalField(payload, "api_version",
-                      CanonicalValue("manyforge.operation_journal_record.v10"));
+                      CanonicalValue("manyforge.operation_journal_record.v11"));
 }
 
 TEST(HeadlessApiCore,
@@ -6530,7 +6547,7 @@ TEST(HeadlessApiCore,
       participants.front() = CanonicalValue(std::move(fields));
       payload =
           JournalField(payload, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
     }
     if (context == "cleanup" || context == "mismatched") {
       const auto error = CanonicalValue(CanonicalValue::Object{
@@ -6691,7 +6708,7 @@ TEST(HeadlessApiCore,
       }
       payload =
           JournalField(payload, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
       EXPECT_THROW(
           IngestJournalEvent(
               core, JournalField(payload, "operation_state", JournalField(
@@ -6711,7 +6728,7 @@ TEST(HeadlessApiCore, LogicalPreemptionRequiresExactDistinctCapturedActor) {
   auto payload = CapturedOperation("robot.1", CollisionFailure());
   payload =
       JournalField(payload, "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
   const auto state = Member(payload, "operation_state");
   const auto ingest = [&](const CanonicalValue &preemption,
                           const CanonicalValue &captured_state) {
@@ -6803,7 +6820,7 @@ TEST(HeadlessApiCore,
       OperatorAlarmError);
   payload =
       JournalField(payload, "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
   EXPECT_THROW(IngestJournalEvent(
                    core,
                    JournalField(payload, "operation_state",
@@ -6944,7 +6961,7 @@ core::OperationJournalEventDTO NativeCurrentIoRuleEvent(const TemporaryDirectory
       core::OperationRevision(Unsigned(original, "operation_revision")),
       core::ProgramBindingId(Text(original, "program_binding_id")),
       core::ProgramRunNumber(1U),
-      core::OperationCoordinationPolicy::kIndependent, core::OperationStateKind::kCompleted,
+      core::OperationStateKind::kCompleted,
       {participant}, content_identity::parse_nonnegative_int64(Member(original, "updated_at_ns")),
       std::nullopt,
       core::RuntimeScaleGeneration(Unsigned(original, "runtime_scale_generation")),
@@ -6972,7 +6989,7 @@ TEST(HeadlessApiCore, NativeV8IoRuleRecordKeepsTypedProducerEnvelopeAndParticipa
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
   const auto event = NativeCurrentIoRuleEvent(directory);
   const auto payload = content_identity::parse_canonical_json(event.payload_json);
-  ASSERT_EQ(Text(payload, "api_version"), "manyforge.operation_journal_record.v10");
+  ASSERT_EQ(Text(payload, "api_version"), "manyforge.operation_journal_record.v11");
   const auto operation = Unsigned(Member(payload, "operation_state"), "operation_id");
   const auto ingest = [&](const CanonicalValue& value, const std::string& digest) {
     return core.IngestOperationEvent(

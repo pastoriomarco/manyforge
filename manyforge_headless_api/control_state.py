@@ -414,7 +414,6 @@ def build_control_projection(
             ),
             "current_rejection": None,
             "current_failure": failure,
-            "recovery_required": state == "recovery_required",
             "freshness": ingress.freshness_for(revision),
         }
     )

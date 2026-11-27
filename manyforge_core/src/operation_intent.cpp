@@ -254,8 +254,8 @@ Result<void> validate_operation_intent(const OperationIntentDTO& intent) {
     return invalid("operation expected scene revision is invalid",
                    "operation_scene_revision_invalid");
   }
-  if (intent.participants.empty() || intent.participants.size() > kMaxOperationParticipants) {
-    return invalid("operation participant count is outside the fixed bound",
+  if (intent.participants.size() != 1U) {
+    return invalid("an operation names exactly one participant",
                    "operation_participant_count_invalid");
   }
   if (intent.manual_handover) {
@@ -265,19 +265,9 @@ Result<void> validate_operation_intent(const OperationIntentDTO& intent) {
         !context.claim_generation.nonzero() ||
         context.claim_generation.value() > 9007199254740991ULL ||
         context.hold_revision > 9007199254740991ULL ||
-        intent.program_run_id.has_value() || intent.participants.size() != 1U ||
-        intent.coordination_policy != OperationCoordinationPolicy::kIndependent ||
-        intent.participants.front().execution_scope) {
+        intent.program_run_id.has_value() || intent.participants.front().execution_scope) {
       return invalid("manual handover context is invalid", "manual_handover_context_invalid");
     }
-  }
-  const bool set_tcp = std::any_of(
-      intent.participants.begin(), intent.participants.end(), [](const auto& participant) {
-        return std::holds_alternative<SetTcpParticipantIntentDTO>(participant.payload);
-      });
-  if (set_tcp && (intent.participants.size() != 1U ||
-                  intent.coordination_policy != OperationCoordinationPolicy::kIndependent)) {
-    return invalid("Set TCP names exactly one robot", "set_tcp_shape_invalid");
   }
   for (const auto& participant : intent.participants) {
     if (participant.target.component_id.empty() || participant.target.command_target_id.empty() ||

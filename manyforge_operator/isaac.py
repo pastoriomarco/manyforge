@@ -783,7 +783,7 @@ class IsaacLauncher:
                     component_id=component, authority=ReadinessAuthority.OWNER_ISSUED,
                     state=ReadinessState.READY if ready else ReadinessState.UNAVAILABLE,
                     source_schema={"manager": "manyforge.manager_status.v1", "headless": "manyforge.headless_health.v1",
-                                   "program_runner": "manyforge.program_runner_health.v2", "composer": "manyforge.composer_health.v1"}[component],
+                                   "program_runner": "manyforge.program_runner_health.v3", "composer": "manyforge.composer_health.v1"}[component],
                     owner_id=str(payload.get("owner_id", component)),
                     application_start_id=(str(payload["application_start_id"])
                                           if payload.get("application_start_id") is not None else None),

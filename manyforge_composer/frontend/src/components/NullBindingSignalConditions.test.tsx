@@ -17,8 +17,8 @@ afterEach(() => vi.unstubAllGlobals());
 const base: Omit<CatalogEntry, 'id' | 'parameters'> = {
   name: 'Node', category: 'motion', description: 'Node.', stability: 'stable',
   kind: 'leaf', childrenMin: 0, childrenMax: 0, requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'kernel.operation' },
-  runners: { py_trees: 'node_v1' }, tags: ['motion'],
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'kernel.operation', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'node_v1' }, tags: ['motion'],
   minProgramProfile: 'manyforge-cell-v1', blackboard: { reads: [], writes: [] },
   ownerContext: null, outcomes: {}, eventFamily: null,
 };

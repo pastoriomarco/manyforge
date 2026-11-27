@@ -17,6 +17,7 @@
 #include <manyforge_deployment/runtime_contract_capability_declarations.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <manyforge_deployment/site_overlay_resolution.hpp>
+#include <manyforge_deployment/verified_retained_bundle.hpp>
 
 #include <algorithm>
 #include <array>
@@ -3049,6 +3050,31 @@ TEST(RetainedBundleMaterializer,
   EXPECT_THROW(static_cast<void>(detail::RetainedBundleReloadAuthority::reload(
                    canonical_json(reidentify_retained_bundle(
                        CanonicalValue(std::move(fields)))))),
+               RetainedBundleError);
+}
+
+// Industrial execution S2.5: the frame-facts map a process that is not the
+// scene owner builds from the carried bytes of one model's map: one digest
+// check, then the retained-map parser; one changed byte is refused.
+TEST(RetainedBundleMaterializer, FrameFactsMapTakesOnlyTheNamedProductsBytes) {
+  const auto fixture = test::make_lite6_controllable_retention_fixture();
+  const std::string bytes = detail::emit_composed_model_symbol_role_map(
+      fixture.qualified.compiler_ir());
+  const std::string digest = sha256_digest(bytes);
+  const core::RetainedBundleId bundle("sha256:" + std::string(64U, 'b'));
+  const core::ProductId product("cell_composed_model_symbol_role_map");
+  const auto map = RetainedFrameFactsMap::from_scene_owner_read(bundle, product, digest, bytes);
+  EXPECT_FALSE(map.targets().empty());
+  EXPECT_FALSE(map.model_occurrences().empty());
+  std::string changed = bytes;
+  const auto at = changed.find(std::string(test::kLite6ArmTargetId));
+  ASSERT_NE(at, std::string::npos);
+  changed[at] = changed[at] == 'a' ? 'b' : 'a';
+  EXPECT_THROW(static_cast<void>(RetainedFrameFactsMap::from_scene_owner_read(
+                   bundle, product, digest, changed)),
+               RetainedBundleError);
+  EXPECT_THROW(static_cast<void>(RetainedFrameFactsMap::from_scene_owner_read(
+                   bundle, core::ProductId("cell_planning_model"), digest, bytes)),
                RetainedBundleError);
 }
 

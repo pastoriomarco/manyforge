@@ -293,7 +293,7 @@ export interface HeadlessStateAdmission {
   reason: string | null;
 }
 
-const CONTROL_PROTOCOL_VERSION = 'manyforge.execution_control.v5';
+const CONTROL_PROTOCOL_VERSION = 'manyforge.execution_control.v6';
 const EXECUTION_COMMAND_SCHEMA = 'manyforge.execution_command.v2';
 // Starts, resumes and recovery actions are admitted by Composer, which checks
 // the shared Draft (an unapplied Draft refuses Execute/Run/Resume/Retry).
@@ -1931,7 +1931,7 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     const snapshot = this.latest;
     if (snapshot === null) return false;
     const cycle = snapshot.programCycle;
-    if (['starting', 'running', 'resetting', 'recovery_required'].includes(cycle.state)) {
+    if (['starting', 'running', 'resetting'].includes(cycle.state)) {
       return true;
     }
     if (['running', 'intervention_required', 'halting', 'halted', 'stopping',

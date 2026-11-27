@@ -1179,6 +1179,10 @@ PreparedActivationMaterialization materialize_prepared_activation(
   for (auto &prepared :
        prepare_activation_assistant_types(intent, component_profiles))
     io_types.push_back(std::move(prepared));
+  // A simulator: likewise (OD-427).
+  for (auto &prepared :
+       prepare_activation_simulator_types(intent, component_profiles))
+    io_types.push_back(std::move(prepared));
   const auto assistant_profiles =
       resolve_activation_assistant_profiles(workspace_root, intent, component_profiles);
   // A tool generated from a parameter file: its derived type joins the

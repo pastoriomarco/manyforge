@@ -130,13 +130,13 @@ TEST(CanonicalValueTest, RejectsInvalidOrNonNfcStringsAndDuplicateNames) {
 TEST(ContentIdentityTest, ComputesAndVerifiesDomainSeparatedIdentity) {
   const ContentIdentitySpec spec{
       .identity_domain = "graph-revision",
-      .api_version = "manyforge.cell_graph.v1",
+      .api_version = "manyforge.cell_graph.v2",
       .own_field = "graph_revision",
   };
   CanonicalValue value(CanonicalValue::Object{
       {"graph_revision",
        CanonicalValue("sha256:0000000000000000000000000000000000000000000000000000000000000000")},
-      {"api_version", CanonicalValue("manyforge.cell_graph.v1")},
+      {"api_version", CanonicalValue("manyforge.cell_graph.v2")},
       {"cell_id", CanonicalValue("cell_a")},
       {"runtime_units", CanonicalValue(CanonicalValue::Array{})},
       {"model_instances", CanonicalValue(CanonicalValue::Array{})},
@@ -147,7 +147,7 @@ TEST(ContentIdentityTest, ComputesAndVerifiesDomainSeparatedIdentity) {
   });
 
   const std::string identity = compute_content_identity(value, spec);
-  EXPECT_EQ(identity, "sha256:443285fa98d7408c9249b581a8802f498bbe1501486bd579cc674be7a6b2cb34");
+  EXPECT_EQ(identity, "sha256:2d577d5da75c945beeb65a0d4b0852d5be0981f1924f6fcfeae4c90b36a40b16");
   EXPECT_FALSE(verify_content_identity(value, spec));
 
   CanonicalValue::Object matching_members = value.as_object();

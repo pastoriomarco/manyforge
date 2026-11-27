@@ -147,13 +147,13 @@ def _held_owner(behavior: ModuleType):
         "children": children,
     }
     document["execution_groups"] = {
-        group: {"execution_policy": "independent"} for group in ("arm", "tools")
+        group: {} for group in ("arm", "tools")
     }
     document["program_revision"] = behavior.compute_content_identity(
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     program = behavior.Program.from_dict(document, admission.environment.catalog)
     rows = [row.to_dict() for row in behavior.program_node_policies(program)]

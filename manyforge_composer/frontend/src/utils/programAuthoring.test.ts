@@ -52,8 +52,8 @@ const entry: CatalogEntry = {
     parameter('max_tcp_linear_speed_mps', 'number'),
   ],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'kernel.operation' },
-  runners: { py_trees: 'move_v1' },
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'kernel.operation', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'move_v1' },
   tags: [],
   minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] },
@@ -236,9 +236,9 @@ describe('Program parameter binding continuity', () => {
     };
     const selected = tree({ parameters: { target: { component_id: 'robot', command_target_id: 'arm' } } });
     const program: ProgramAuthoringDocument = {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '4.0.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.0.0' },
       blackboard: { namespaces: [], keys: [
         { key: 'selection', type: 'scene_selection_result', access: 'write', persistence: 'run' },
         { key: 'wrong_type', type: 'bool', access: 'write', persistence: 'run' },
@@ -262,9 +262,9 @@ describe('Program parameter binding continuity', () => {
       parameters: { on_grasp_lost: { raise_alarm: false, stop_motion: false, set_key: null, detach: true } },
     });
     const program: ProgramAuthoringDocument = {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '4.0.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.0.0' },
       blackboard: {
         namespaces: [],
         keys: [
@@ -301,10 +301,10 @@ describe('Program parameter binding continuity', () => {
       ],
     };
     const program = {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
       catalog: {
-        api_version: 'manyforge.node_catalog.v3',
+        api_version: 'manyforge.node_catalog.v4',
         content_version: '2.4.0',
       },
       parameters: [
@@ -362,10 +362,10 @@ describe('Program parameter binding continuity', () => {
       parameters: [parameter('velocity_scale', 'number')],
     };
     const program = {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
       catalog: {
-        api_version: 'manyforge.node_catalog.v3',
+        api_version: 'manyforge.node_catalog.v4',
         content_version: '2.4.0',
       },
       parameters: [declaration],
@@ -403,10 +403,10 @@ describe('Program parameter binding continuity', () => {
       translation_tol_m: 0.005,
     };
     const program = {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_profile: 'manyforge-cell-v1',
       catalog: {
-        api_version: 'manyforge.node_catalog.v3',
+        api_version: 'manyforge.node_catalog.v4',
         content_version: '2.4.0',
       },
       parameters: [

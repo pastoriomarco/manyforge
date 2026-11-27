@@ -730,7 +730,7 @@ def projection_stale_capture(out: Path, attempt: str, container: str, activation
     and the cycle status's Scene clear, now and 30 s later."""
     d = out / f"{attempt}-s1"
     d.mkdir(parents=True, exist_ok=True)
-    script = ('for pat in manyforge_manager_daemon "manyforge_headless_api serve" "manyforge_program_runner" '
+    script = ('for pat in manyforge_manager_daemon "manyforge_headless_api serve" "manyforge_program_engine" '
               '"^manyforge_ros2_control_execution_host"; do p=$(pgrep -f "$pat" | head -1); [ -z "$p" ] && continue; '
               'echo "== $pat pid=$p"; for t in /proc/$p/task/*; do echo "$(basename $t) $(cat $t/wchan 2>/dev/null) '
               '$(cut -d" " -f3 $t/stat 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done; done')

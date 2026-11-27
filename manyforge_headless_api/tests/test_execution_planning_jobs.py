@@ -14,7 +14,7 @@ import pytest
 
 from manyforge_headless_api.tests.fake_gateway import fake_client
 
-_RESPONSE = "manyforge.execution_command_response.v6"
+_RESPONSE = "manyforge.execution_command_response.v7"
 
 
 def _job(state: str, **members: Any) -> dict[str, Any]:
@@ -76,7 +76,7 @@ def test_read_cancel_and_release_name_the_job() -> None:
     assert client.cancel_planning_job("job-1")["planning_job"] == job
     client.release_planning_job("job-1")
     assert sent == [
-        {"api_version": "manyforge.execution_command.v4", "command": command,
+        {"api_version": "manyforge.execution_command.v5", "command": command,
          "job_id": "job-1"}
         for command in ("read_planning_job", "cancel_planning_job", "release_planning_job")
     ]

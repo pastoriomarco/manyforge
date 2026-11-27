@@ -2502,17 +2502,7 @@ class ComposerDraftSession:
                 "execution_groups must be an object",
             )
         for group_id, definition in execution_groups.items():
-            if (
-                type(group_id) is not str
-                or type(definition) is not dict
-                or set(definition) != {"execution_policy"}
-                or definition["execution_policy"] not in {
-                    "independent",
-                    "common_start",
-                    "common_start_and_finish",
-                    "sync_offset_traj",
-                }
-            ):
+            if type(group_id) is not str or type(definition) is not dict or definition:
                 _error("draft_arguments_invalid", "execution group definition is invalid")
 
         document["program_profile"] = program_profile

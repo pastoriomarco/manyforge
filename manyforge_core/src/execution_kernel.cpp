@@ -1345,6 +1345,20 @@ bool ExecutionKernel::settle_execution(const std::uint64_t exec_id, const std::s
   schedule_recovery_assessment_refresh("participant_settled");
   auto snapshot = final_snapshot.has_value() ? std::move(*final_snapshot) : get_execution_snapshot();
   snapshot.timestamp_ns = clock_.now();
+  // D27: where this execution ended, from its final snapshot (memory only;
+  // an atomic swap, no lock). Names come from the motion's compiled group,
+  // the order the backend executes; a size mismatch leaves it unknown.
+  if (const auto frames = executing_frames_.load(std::memory_order_acquire);
+      frames != nullptr && frames->execution_id == exec_id &&
+      frames->joint_names.size() == snapshot.joint_positions_rad.size() &&
+      !snapshot.joint_positions_rad.empty()) {
+    settled_final_state_.store(
+        std::make_shared<const std::pair<std::uint64_t, ParticipantFinalStateDTO>>(
+            exec_id, ParticipantFinalStateDTO{frames->joint_names, snapshot.joint_positions_rad,
+                                              frames->tcp_frame, frames->base_frame,
+                                              snapshot.timestamp_ns}),
+        std::memory_order_release);
+  }
   snapshot.execution_id = exec_id;
   snapshot.move_id = move_id;
   snapshot.state = phase;
@@ -4635,10 +4649,18 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
                  {{"reason", "prepared_motion_session_allocation_failed"}}});
   }
   if (session->authority.replacement) return prepare_motion_replacement(std::move(session));
+  // OD-420 (A): the before-planning scene latch is the preparation's first
+  // step, with no lock held (the Manager round trip never runs under
+  // `lifecycle_mutex_` or another lock); planning uses its revision. A latch
+  // refusal (`scene_runtime_pose_observation_missing`, ...) is this Prepare's
+  // failure, so after `accepted` it is the motion's result.
+  auto latched_scene = synchronize_scene_before_planning();
+  if (!latched_scene.ok()) return Result<std::uint64_t>::Err(latched_scene.error());
   // Keep the owner stable while evaluating the request reference. Function
   // argument evaluation order must not allow moving `session` before the
   // request argument is formed.
-  return execute_impl(session->authority.execution_request, session);
+  return execute_impl(session->authority.execution_request, session,
+                      std::move(latched_scene.value()));
 }
 
 Result<void> ExecutionKernel::qualify_spring_motion_replacement(
@@ -4914,7 +4936,12 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
   // execute_impl retains ordinary admission and dispatch gates; its spring-only
   // reuse branch preserves this exact sealed product, projection and identity.
   lifecycle_lock.unlock();
-  const auto activated = execute_impl(*request, candidate);
+  // OD-420 (A): the latch with no lock held, before execute_impl.
+  auto latched_scene = synchronize_scene_before_planning();
+  const auto activated =
+      latched_scene.ok()
+          ? execute_impl(*request, candidate, std::move(latched_scene.value()))
+          : Result<std::uint64_t>::Err(latched_scene.error());
   if (!activated.ok()) {
     std::lock_guard lock(candidate->mutex);
     candidate->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
@@ -6291,7 +6318,8 @@ Result<void> ExecutionKernel::CancelPreparedCapabilityCommand(std::uint64_t) {
 }
 
 Result<uint64_t> ExecutionKernel::execute_impl(
-    const ExecuteRequestDTO& request, std::shared_ptr<PreparedMotionSession> prepared_session) {
+    const ExecuteRequestDTO& request, std::shared_ptr<PreparedMotionSession> prepared_session,
+    std::optional<ProjectionRevisionDTO> latched_scene) {
   EventDeferralScope event_scope(*this);
   MANYFORGE_PRE_EXECUTE_TEST_POINT();
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
@@ -6421,6 +6449,12 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   if (!cold_reuse) next_execution_id_.store(exec_id + 1U, std::memory_order_relaxed);
   auto prev_state = sm_.status().state;
   sm_.set_execution_id(exec_id);
+  // D27: the motion's joint names and TCP frames, for where it ends.
+  executing_frames_.store(std::make_shared<const ExecutingFrames>(ExecutingFrames{
+                              exec_id, request.binding.model_group_binding.compiled_joint_names,
+                              compiled_frame_name(request.binding.tcp_frame),
+                              compiled_frame_name(request.binding.base_frame)}),
+                          std::memory_order_release);
   set_active_request_correlation(request);
   if (request.initial_runtime_scale.has_value()) {
     auto scale_acceptance = set_runtime_scale(*request.initial_runtime_scale);
@@ -6489,10 +6523,8 @@ Result<uint64_t> ExecutionKernel::execute_impl(
     return reject_admission(sync_result.error());
   }
 
-  auto synchronized_scene = synchronize_scene_before_planning();
-  if (!synchronized_scene.ok()) {
-    return reject_admission(synchronized_scene.error());
-  }
+  // OD-420 (A): latched by the caller before any lock was taken.
+  const auto& synchronized_scene = latched_scene;
 
   auto retained_scene_result = [&]() -> Result<RetainedSceneSnapshotLease> {
     if (!cold_reuse) return retain_current_scene_snapshot_lease_inventory(exec_id, request.move_id);
@@ -6512,9 +6544,9 @@ Result<uint64_t> ExecutionKernel::execute_impl(
                                      "Retained planner projection binding is invalid",
                                      {{"reason", "planner_projection_binding_invalid"}}});
   }
-  if (synchronized_scene.value().has_value() &&
+  if (synchronized_scene.has_value() &&
       !ProjectionIsSameOrForwardInLineage(projection_binding.projection_revision,
-                                           *synchronized_scene.value())) {
+                                           *synchronized_scene)) {
     return reject_admission(
         ErrorDTO{kErrorExecutionRejected,
                  "Retained planner projection does not include the synchronized scene",
@@ -7932,6 +7964,11 @@ ExecutionStatus ExecutionKernel::get_status() const {
     }
   }
   status.active_move_id = active_correlation_.move_id();
+  // D27: with the ended execution's fact, where it ended.
+  if (status.fact.has_value())
+    if (const auto settled = settled_final_state_.load(std::memory_order_acquire);
+        settled != nullptr && settled->first == status.execution_id)
+      status.final_state = settled->second;
   return status;
 }
 
@@ -9829,7 +9866,6 @@ namespace {
          command.control_route_id == binding.control_route_id &&
          command.control_route_id == qualification.control_route_id &&
          command.scaling_domain_id == qualification.scaling_domain_id &&
-         command.coordinated_barrier_id == qualification.coordinated_barrier_id &&
          command.resources == binding.resources &&
          command.active_control_configuration_id == binding.active_control_configuration_id &&
          command.active_control_configuration_generation ==
@@ -9870,7 +9906,6 @@ namespace {
                                          command.topology_revision,
                                          command.control_route_id,
                                          command.scaling_domain_id,
-                                         command.coordinated_barrier_id,
                                          command.resources,
                                          command.active_control_configuration_id,
                                          command.active_control_configuration_generation,
@@ -10072,7 +10107,6 @@ Result<ResolvedRuntimeScaleStatusDTO> ExecutionKernel::runtime_scale_status(
                                     command->topology_revision,
                                     command->control_route_id,
                                     command->scaling_domain_id,
-                                    command->coordinated_barrier_id,
                                     command->resources,
                                     command->active_control_configuration_id,
                                     command->active_control_configuration_generation,

@@ -181,12 +181,12 @@ void write_exact_file(const std::filesystem::path &path,
                CanonicalValue(CanonicalValue::Array{pose, next_pose}));
   }
   CanonicalValue::Object root{
-      {"api_version", CanonicalValue("manyforge.program.v4")},
+      {"api_version", CanonicalValue("manyforge.program.v5")},
       {"program_revision", CanonicalValue(std::string(kZeroDigest))},
       {"program_profile", CanonicalValue("manyforge-cell-v1")},
       {"catalog",
        CanonicalValue(CanonicalValue::Object{
-           {"api_version", CanonicalValue("manyforge.node_catalog.v3")},
+           {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
            {"content_version",
             CanonicalValue(
                 bundle.value().catalogs.node_environment.content_version)},
@@ -194,11 +194,9 @@ void write_exact_file(const std::filesystem::path &path,
       {"execution_groups",
        CanonicalValue(CanonicalValue::Object{
            {"selection.a",
-            CanonicalValue(CanonicalValue::Object{
-                {"execution_policy", CanonicalValue("independent")}})},
+            CanonicalValue(CanonicalValue::Object{})},
            {"selection.b",
-            CanonicalValue(CanonicalValue::Object{
-                {"execution_policy", CanonicalValue("independent")}})},
+            CanonicalValue(CanonicalValue::Object{})},
        })},
       {"tree", CanonicalValue(CanonicalValue::Object{
                    {"node_id", CanonicalValue("sequence")},
@@ -228,7 +226,7 @@ void write_exact_file(const std::filesystem::path &path,
   const std::string revision = deployment::detail::compute_content_identity(
       root, deployment::detail::ContentIdentitySpec{
                 .identity_domain = "program-revision",
-                .api_version = "manyforge.program.v4",
+                .api_version = "manyforge.program.v5",
                 .own_field = "program_revision",
             });
   auto members = root.as_object();

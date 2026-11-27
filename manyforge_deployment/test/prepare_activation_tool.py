@@ -1399,12 +1399,15 @@ def _check_generated_tool(
 
 
 def _without_pose_sources(value: dict[str, object], key: str) -> dict[str, object]:
-    """Drop the pose-source components with their object links and streams."""
+    """Drop the pose-source components with their object links and streams,
+    and the simulator (OD-427: an Isaac example's `isaac_sim`), leaving the
+    robots and their tools the variants below rearrange."""
     result = copy.deepcopy(value)
     result[key]["components"] = [
         component for component in result[key]["components"]
         # A machine owner and an inactive member carry no runtime_kind.
-        if component.get("configuration", {}).get("runtime_kind") != "pose_source"
+        if component.get("configuration", {}).get("runtime_kind")
+        not in ("pose_source", "simulator")
     ]
     policies = result[key].get("policies", {})
     policies.pop("scene_pose_sources", None)
@@ -1435,6 +1438,22 @@ def _check_pose_source_preparation(
         row["stream_id"]: row["budget_ns"]
         for row in request["deployment"]["policies"].get("component_streams", [])
     }
+    # OD-427: the Scenario's simulator is a `sensors` row whose adapter row
+    # is its model's Isaac lane row.
+    simulators = [
+        component for component in request["deployment"]["components"]
+        if component.get("configuration", {}).get("runtime_kind") == "simulator"
+    ]
+    if simulators:
+        [simulator] = [row for row in configuration["sensors"]
+                       if row["controllable_component_id"] == simulators[0]["component_id"]]
+        adapter_row = json.loads(simulator["adapter_row"])
+        assert adapter_row["adapter"] == "simulation_interfaces"
+        assert adapter_row["step_service"] == "/step_simulation"
+        assert simulator["settings"] == "{}"
+        [component] = [row for row in graph["controllable_components"]
+                       if row["controllable_component_id"] == simulators[0]["component_id"]]
+        assert component["component_type_id"].startswith("manyforge.simulator.")
     [row] = configuration["pose_sources"]
     assert row["controllable_component_id"] == "isaac_scene_objects"
     assert row["simulation_poll_period_ms"] == authored["simulation"]["poll_period_ms"]
@@ -2097,7 +2116,7 @@ def _observe_manager_ros() -> int:
         return response
 
     # This is the actual installed compiled target, including model source name.
-    status = command({"api_version": "manyforge.execution_command.v4", "command": "targets"})
+    status = command({"api_version": "manyforge.execution_command.v5", "command": "targets"})
     components = {row["controllable_component_id"]: row for row in status["targets"]["components"]}
     if args.component not in components or args.gripper_component not in components:
         raise AssertionError("Installed target components differ from the observed ones")
@@ -2205,8 +2224,8 @@ def _observe_manager_ros() -> int:
                          "participants": [{"target": direct["target"], "required_capability_id": target["operation_capability_id"], "action_span": None,
                                            "payload": {"kind": "capability_command", "command_schema_id": direct["command_schema_id"], "command_schema_revision": direct["command_schema_revision"],
                                                        "command_value": {"kind": "gripper_position", "position": position, "max_effort": None}, "completion_timeout_s": 2.0,
-                                                       "caller_options": [{"option_id": "command_duration_s", "value_s": 0.5}]}}], "coordination_policy": "independent"}
-            envelope = {"api_version": "manyforge.execution_command.v4", "command": "submit", "operation": operation,
+                                                       "caller_options": [{"option_id": "command_duration_s", "value_s": 0.5}]}}]}
+            envelope = {"api_version": "manyforge.execution_command.v5", "command": "submit", "operation": operation,
                         "attribution": {"assurance": "unverified", "principal_id": None, "transport": "http"}}
             refusal = command(envelope, allow_refusal=True)
             # Existing Kernel checks route publication/readback before component eligibility.
@@ -2831,7 +2850,7 @@ def main() -> int:
             raise AssertionError("negative matrix needs an authored direct target")
         program["program_revision"] = compute_content_identity(
             program, own_field="program_revision", identity_domain="program-revision",
-            api_version="manyforge.program.v4")
+            api_version="manyforge.program.v5")
         _rehash_request(foreign)
         _run(
             args,

@@ -15,7 +15,7 @@ namespace manyforge::core {
 
 struct ProgramBindingDTO;
 
-inline constexpr std::string_view kProgramApiVersion = "manyforge.program.v4";
+inline constexpr std::string_view kProgramApiVersion = "manyforge.program.v5";
 inline constexpr std::string_view kProgramProfile = "manyforge-cell-v1";
 inline constexpr std::size_t kMaxProgramContractRoles = 4096U;
 inline constexpr std::size_t kMaxProgramRoleRequirements = 4096U;
@@ -92,34 +92,10 @@ struct ProgramExecutionNodeDTO final {
   friend bool operator==(const ProgramExecutionNodeDTO&, const ProgramExecutionNodeDTO&) = default;
 };
 
-enum class ProgramExecutionPolicy {
-  kIndependent,
-  kCommonStart,
-  kCommonStartAndFinish,
-  kSyncOffsetTrajectory,
-};
-
-[[nodiscard]] constexpr std::string_view to_string(const ProgramExecutionPolicy value) noexcept {
-  switch (value) {
-    case ProgramExecutionPolicy::kIndependent:
-      return "independent";
-    case ProgramExecutionPolicy::kCommonStart:
-      return "common_start";
-    case ProgramExecutionPolicy::kCommonStartAndFinish:
-      return "common_start_and_finish";
-    case ProgramExecutionPolicy::kSyncOffsetTrajectory:
-      return "sync_offset_traj";
-  }
-  return "independent";
-}
-
 struct ProgramExecutionSelectionDTO final {
   std::string group_id;
   // Sorted indices into ProgramExecutionTableDTO::nodes; names are stored once.
   std::vector<std::uint32_t> node_indices;
-  /// One authored execution policy. Only kIndependent is qualified;
-  /// synchronized policies remain explicit and fail before effects.
-  ProgramExecutionPolicy execution_policy{ProgramExecutionPolicy::kIndependent};
 
   friend bool operator==(const ProgramExecutionSelectionDTO&,
                          const ProgramExecutionSelectionDTO&) = default;

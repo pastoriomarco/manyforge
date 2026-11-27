@@ -112,7 +112,7 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         }
     )
     run = {
-        "schema_version": "manyforge.program_run_status.v6",
+        "schema_version": "manyforge.program_run_status.v7",
         "owner_id": "runner",
         "run_revision": 1,
         "capture": capture,
@@ -123,6 +123,8 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         "node_statuses": {"root": "running"},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "active_operation_count": 1,
         "reason_code": None,
         "message": "",
@@ -1365,7 +1367,7 @@ class _Upstream:
         cycle, classification = item
         self.sequence += 1
         return {
-            "schema_version": "manyforge.program_control_state.v4",
+            "schema_version": "manyforge.program_control_state.v5",
             "server_sequence": str(self.sequence),
             **({"event_class": classification} if classification is not None else {}),
             "program_cycle": cycle,

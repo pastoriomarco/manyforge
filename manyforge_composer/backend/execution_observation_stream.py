@@ -101,7 +101,7 @@ def project_execution_observation(
     error = response.get("error")
     if (
         set(response) == {"api_version", "error", "ok"}
-        and response.get("api_version") == "manyforge.execution_command_response.v6"
+        and response.get("api_version") == "manyforge.execution_command_response.v7"
         and response.get("ok") is False
         and isinstance(error, dict)
         and isinstance(error.get("code"), str)
@@ -112,7 +112,7 @@ def project_execution_observation(
         # it is not a malformed envelope.
         raise ExecutionObservationOwnerRefused(error["code"], error["message"])
     if set(response) != {"api_version", "command", "observation", "ok"} or (
-        response.get("api_version") != "manyforge.execution_command_response.v6"
+        response.get("api_version") != "manyforge.execution_command_response.v7"
         or response.get("command") != "observation"
         or response.get("ok") is not True
     ):

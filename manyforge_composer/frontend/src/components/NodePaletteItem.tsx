@@ -103,7 +103,7 @@ export const NodePaletteItem = memo(function NodePaletteItem({
             <div><dt>Kind</dt><dd>{entry.kind}</dd></div>
             <div><dt>Children</dt><dd>{entry.childrenMin}–{entry.childrenMax < 0 ? 'unbounded' : entry.childrenMax}</dd></div>
             <div><dt>Owner API</dt><dd><code>{entry.execution.ownerApi}</code></dd></div>
-            <div><dt>Execution</dt><dd>{entry.execution.blocking ? 'blocking' : 'non-blocking'} · {entry.execution.cancellable ? 'cancellable' : 'not cancellable'}</dd></div>
+            <div><dt>Execution</dt><dd>{entry.execution.awaitsResult ? 'blocking' : 'non-blocking'} · {entry.execution.cancellable ? 'cancellable' : 'not cancellable'}</dd></div>
             <div><dt>Minimum profile</dt><dd>{entry.minProgramProfile ?? 'none'}</dd></div>
             <div>
               <dt>Required capabilities</dt>

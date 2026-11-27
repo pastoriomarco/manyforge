@@ -34,27 +34,12 @@ from .control_protocol import is_stop_command
 from .execution_control import ExecutionControlBusyError
 from .identity import format_request_key, http_request_key, websocket_request_key
 
-SCHEMA_VERSION: Final = "manyforge.activity_event.v2"
+SCHEMA_VERSION: Final = "manyforge.activity_event.v3"
 APPLY_KINDS: Final = frozenset({
     "scenario_load", "scenario_new", "deployment_apply", "deployment_revert",
     "program_apply", "program_revert",
 })
 PROGRAM_RESET_OUTCOMES: Final = frozenset({"succeeded", "refused", "failed", "unknown"})
-PROGRAM_RESET_FIELDS: Final = (
-    "reload_initial_scene", "reset_robot_position", "reset_stored_values",
-    "program_run_id", "program_revision", "applied_record_digest",
-    "scene_revision_id", "scene_content_hash", "cause_code",
-)
-PROGRAM_NODE_ATTEMPT_OUTCOMES: Final = frozenset({
-    "succeeded", "failed", "interrupted", "stopped", "preempted",
-})
-# A node attempt carries its typed error only when it failed or was interrupted.
-PROGRAM_NODE_ATTEMPT_ERROR_OUTCOMES: Final = frozenset({"failed", "interrupted"})
-PROGRAM_NODE_ATTEMPT_FIELDS: Final = (
-    "program_run_id", "node_instance_id", "node_attempt_id", "started_at_wall",
-    "finished_at_ns", "finished_at_wall", "duration_ms", "scene_operation",
-    "scene_resource_id",
-)
 SCENE_CHANGE_OUTCOMES: Final = frozenset({"succeeded", "refused", "failed", "unknown"})
 SCENE_CHANGE_FIELDS: Final = (
     "scene_resource_id", "source_label", "principal_id", "duration_ms",
@@ -219,40 +204,6 @@ def apply_record(
     }
 
 
-def program_reset_record(
-    outcome: str, error: Any, reset: Mapping[str, Any]
-) -> dict[str, Any]:
-    """One Program Reset terminal: its options, the run it reset, the Applied
-    Program it used and the scene revision its verified readback left."""
-
-    typed = _error(error)
-    facts = {name: reset.get(name) for name in PROGRAM_RESET_FIELDS}
-    parts = [_line("Program reset", outcome, typed)]
-    if facts["program_run_id"] is not None:
-        parts.append(f"run {facts['program_run_id']}")
-    if facts["scene_revision_id"] is not None:
-        parts.append(f"reloaded initial scene (scene revision {facts['scene_revision_id']})")
-    elif facts["reload_initial_scene"]:
-        parts.append("reload initial scene")
-    if facts["reset_robot_position"]:
-        parts.append("reset robot position")
-    if facts["reset_stored_values"]:
-        parts.append("reset stored values")
-    if facts["cause_code"] is not None:
-        parts.append(f"cause {facts['cause_code']}")
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "program_reset",
-        "subject": "program_reset",
-        "action": None,
-        "outcome": outcome,
-        "error": typed,
-        "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
-        "reset": facts,
-    }
-
-
 def _duration(duration_ms: float) -> str:
     return f"{duration_ms:.0f} ms" if duration_ms < 1000 else f"{duration_ms / 1000:.2f} s"
 
@@ -260,38 +211,6 @@ def _duration(duration_ms: float) -> str:
 def _scene_target(operation: str | None, resource_id: str | None) -> str:
     return " ".join(part for part in (
         _words(operation) if operation else None, resource_id) if part)
-
-
-def program_node_attempt_record(facts: Mapping[str, Any]) -> dict[str, Any]:
-    """One finished Program node attempt: its run, instance, attempt, start,
-    duration and typed result; for a scene node also the scene operation
-    and object it changed."""
-
-    outcome = facts["outcome"]
-    typed = (
-        _typed_error(facts.get("error"))
-        if outcome in PROGRAM_NODE_ATTEMPT_ERROR_OUTCOMES
-        else None
-    )
-    attempt = {name: facts.get(name) for name in PROGRAM_NODE_ATTEMPT_FIELDS}
-    parts = [
-        _line(f"Node {attempt['node_instance_id']} ({facts['node_id']})", outcome, typed),
-        f"run {attempt['program_run_id']} attempt {attempt['node_attempt_id']}",
-        _duration(attempt["duration_ms"]),
-    ]
-    if target := _scene_target(attempt["scene_operation"], attempt["scene_resource_id"]):
-        parts.append(target)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "program_node_attempt",
-        "subject": facts["node_id"],
-        "action": None,
-        "outcome": outcome,
-        "error": typed,
-        "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
-        "attempt": attempt,
-    }
 
 
 def scene_change_record(
@@ -671,10 +590,6 @@ __all__ = [
     "IO_OUTPUT_OUTCOMES",
     "MAXIMUM_COUNTED_REFUSALS",
     "STOP_ROUTE_COMMANDS",
-    "PROGRAM_NODE_ATTEMPT_ERROR_OUTCOMES",
-    "PROGRAM_NODE_ATTEMPT_FIELDS",
-    "PROGRAM_NODE_ATTEMPT_OUTCOMES",
-    "PROGRAM_RESET_FIELDS",
     "PROGRAM_RESET_OUTCOMES",
     "SCENE_CHANGE_FIELDS",
     "SCENE_CHANGE_OUTCOMES",
@@ -685,8 +600,6 @@ __all__ = [
     "command_finished_record",
     "component_action_record",
     "io_output_record",
-    "program_node_attempt_record",
-    "program_reset_record",
     "record_activity",
     "request_caller",
     "runner_reply_outcome",

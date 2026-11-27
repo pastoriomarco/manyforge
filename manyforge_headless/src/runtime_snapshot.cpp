@@ -813,4 +813,35 @@ HeadlessRuntimeSnapshot RuntimeSnapshotAggregator::Evaluate() {
   };
 }
 
+CanonicalValue OwnerRuntimeRoot(
+    const std::uint64_t projection_generation,
+    const std::array<std::optional<OwnedSectionValue>, 3> &sections) {
+  constexpr std::array<std::size_t, 3> kIndexes{
+      ManagerStatusMirror::kManager, ManagerStatusMirror::kLogicalScene,
+      ManagerStatusMirror::kSceneRuntime};
+  CanonicalValue::Object members;
+  for (std::size_t slot = 0U; slot < kIndexes.size(); ++slot) {
+    const auto index = kIndexes[slot];
+    Section section;
+    if (sections[slot].has_value()) {
+      auto value = std::make_shared<ManagerStatusMirror::Value>();
+      value->generation = sections[slot]->generation;
+      value->observed_at_ns = sections[slot]->observed_at_ns;
+      value->payload = sections[slot]->payload;
+      value->semantic_content_digest =
+          SemanticDigest(kRoles[index], value->payload);
+      section.source = std::move(value);
+      section.freshness = Freshness::kFresh;
+      section.receiver_age_ns = 0U;
+    } else {
+      section.known_gaps.push_back(std::string(kRoles[index].name) +
+                                   "_source_absent");
+    }
+    members.emplace_back(std::string(kRoles[index].name),
+                         ProjectedSection(section, index, projection_generation));
+  }
+  return CanonicalValue(CanonicalValue::Object{
+      {"sections", CanonicalValue(std::move(members))}});
+}
+
 } // namespace manyforge::headless

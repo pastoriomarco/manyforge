@@ -181,11 +181,6 @@ export function nextResetApplyStep(
           },
         };
       }
-      if (cycle.state === 'recovery_required') {
-        const message = cycle.failure?.message;
-        return failed('reset', `Reset did not complete${typeof message === 'string' && message
-          ? `: ${message}` : ''}. Nothing was Applied.`);
-      }
     } else if (cycle.cycleGeneration > phase.reset.cycleGeneration) {
       // Another request settled this cycle: never Apply on its Idle.
       return failed('reset', 'Another request ended the run first. Nothing was Applied; review the state and Apply again.');

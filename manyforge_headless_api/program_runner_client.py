@@ -1,9 +1,13 @@
-"""Headless's link to the independently restartable Program runner.
+"""Headless's link to the Program runner, through the Manager.
 
-A thin adapter over the core's ``ProgramRunnerLink`` (``program-command.sock``
-and ``program-status.sock`` in the runner's socket root): one command per
-call, answered at the command's acceptance (OD-214), and the pushed Program
-control state. All Program-run meaning remains in the runner.
+A thin adapter over the core's ``ProgramRunnerLink`` on the Manager's relay
+of the runner's two sockets (``manager-run.sock`` and
+``manager-run-status.sock`` in the Manager run root; OD-416: the Manager is
+the run owner for run start, Resume and run commands, and relays the run
+status; Stop goes straight to the execution host). One command per call,
+answered at the command's acceptance (OD-214), and the pushed Program control
+state. All Program-run meaning remains in the runner; the Manager checks a
+run start against the applied Program before it relays it.
 
 A command, and the cycle status read that decides whether a command is
 forwarded, wait for the runner's answer with only the connect limited; every
@@ -192,13 +196,18 @@ class ProgramRunnerClient:
         self._read_limit_seconds = timeout_seconds
         if link is None:
             try:
-                link = core.ProgramRunnerLink(str(socket_root), timeout_seconds)
+                link = core.ProgramRunnerLink(
+                    str(socket_root),
+                    timeout_seconds,
+                    command_socket=core.MANAGER_RUN_SOCKET,
+                    status_socket=core.MANAGER_RUN_STATUS_SOCKET,
+                )
             except core.GatewayError as error:
                 raise _client_error(error) from error
         self._link = link
 
     def subscribe_status(self) -> _StatusSubscription:
-        """The pushed Program control state (``program-status.sock``)."""
+        """The pushed Program control state (``manager-run-status.sock``)."""
 
         try:
             subscription = self._link.subscribe_status()

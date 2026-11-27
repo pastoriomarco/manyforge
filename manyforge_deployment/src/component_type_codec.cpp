@@ -771,10 +771,12 @@ void validate_semantics(
   // A machine owner (tag `machine`) has neither: it holds the
   // machine's connection and process, its members the targets. Neither has
   // a sensor (tag `sensor`): it only observes, nor the assistant (tag
-  // `assistant`): it serves the chat.
+  // `assistant`): it serves the chat, nor a simulator (tag `simulator`,
+  // OD-427): it serves the simulation nodes.
   const bool target_less =
       std::any_of(type.tags.begin(), type.tags.end(), [](const auto &tag) {
-        return tag == "machine" || tag == "sensor" || tag == "assistant";
+        return tag == "machine" || tag == "sensor" || tag == "assistant" ||
+               tag == "simulator";
       });
   if (type.model_roles.empty() && type.command_targets.empty() &&
       !target_less) {

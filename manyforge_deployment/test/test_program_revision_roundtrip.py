@@ -32,7 +32,7 @@ def test_native_revision_update_roundtrips_through_strict_loader(tmp_path, group
         document["tree"]["execution_groups"] = groups
         if isinstance(groups, list):
             document["execution_groups"] = {
-                group_id: {"execution_policy": "independent"}
+                group_id: {}
                 for group_id in sorted(groups)
             }
     document["program_revision"] = "sha256:" + "0" * 64

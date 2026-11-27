@@ -1,0 +1,561 @@
+// S2.8: reference tests of manyforge_behavior/tests/test_run_sender.py
+// (PHASE0-TEST-INVENTORY.md, area "Request sending"), ported to the engine's
+// node actions (S2.3) and its run (S2.1). The run sender is gone (D9, D10):
+// every request leaves at the node's entry. Each port keeps its reference's
+// expected result; the mechanism words (queued, withdrawn, off the tick)
+// drop. CHANGED-BY D9/E4: "not yet sent" is "the node is not entered" (a
+// Halt, an operator Stop hold) or "the element held the Start before
+// admission" (not started); nothing is withdrawn or resent. CHANGED-BY D22:
+// the pneumatic command is one request. A fake link answers by hand; no
+// sleep.
+
+#include "ref_request_tree_support.hpp"
+
+namespace manyforge::program_engine::test {
+namespace {
+
+[[nodiscard]] CanonicalValue::Object Write(const bool value = true) {
+  return {{"signal", RefOutputSignal()}, {"value", Flag(value)}};
+}
+
+[[nodiscard]] CanonicalValue::Object Failed(const std::string &code) {
+  return {{"outcome", Text("failed")}, {"error", Obj({{"code", Text(code)}, {"message", Text("no")}})}};
+}
+
+[[nodiscard]] CanonicalValue::Object Succeeded() { return {{"outcome", Text("succeeded")}}; }
+
+[[nodiscard]] std::string OutcomeOf(const ValueStore &store, const std::string &id) {
+  return std::get<CanonicalValue>(store.Read(NodeOutcomeKey(id))).as_string();
+}
+
+void Pneumatic(PermissiveBinding &binding) {
+  binding.gripper.pneumatic = true;
+  binding.gripper.named_positions = {{"open", Linear(0.0)}, {"closed", Linear(1.0)}};
+  binding.gripper.max_position = 1.0;
+}
+
+[[nodiscard]] CanonicalValue::Object Close() {
+  return {{"target", Target("gripper", "jaw")}, {"position", Named("closed")}, {"dwell_while_held", Text("pause")}};
+}
+
+// --- The request, sent (sender tests re-expressed on the node). ---
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_sent_request_cannot_be_withdrawn_and_completes:
+// a sent write ended early is not withdrawn; it completes with its result.
+TEST(RunSenderReference, ASentRequestCannotBeWithdrawnAndCompletes) {
+  Rig rig;
+  auto action = rig.Make("io.set_output", Write());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const EndResult end = action->End(context);
+  ASSERT_FALSE(end.ended());
+  EXPECT_EQ(context.sent.size(), 1U);
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
+  EXPECT_EQ(context.sent.size(), 1U);
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_program_stop_follows_a_start_in_flight_until_its_answer:
+// a start entered before the Program Stop reaches the host before it; an
+// I/O write in flight is never waited for (the Stop leaves at its entry).
+TEST(RunSenderReference, AProgramStopFollowsAStartInFlightAndNeverWaitsForAWrite) {
+  RequestTree tree;
+  const NodeSpec move = tree.Node("m", "motion.move_to_pose", RefMoveParameters());
+  const NodeSpec write = tree.Node("w", "io.set_output", Write());
+  const NodeSpec stop = tree.Node("s", "kernel.cell_stop", {});
+  tree.Open(Parallel("p", "all", {move, write, stop}));
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "set_io_output", "cell_stop"}));
+  tree.Answer(tree.IdOf("cell_stop"), {{"result", Text("stopped")}});
+  ASSERT_NE(tree.FinishedOf("s"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
+  EXPECT_EQ(tree.FinishedOf("w"), nullptr);  // the write is still in flight
+  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
+}
+
+// --- io.set_output and the scene nodes. ---
+
+// KEEP-AS-REFERENCE test_run_sender.py::test_the_node_is_running_until_its_answer
+// (both parameters: io.set_output, scene.add_object).
+TEST(RunSenderReference, TheNodeIsRunningUntilItsAnswer) {
+  {
+    Rig rig;
+    auto action = rig.Make("io.set_output", Write());
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    ASSERT_EQ(context.sent.size(), 1U);
+    EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
+    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
+    EXPECT_EQ(context.sent.size(), 1U);
+  }
+  {
+    Rig rig;
+    auto action = rig.Make("scene.add_object", {{"scene_resource_id", Text("box")},
+                                                {"pose", Pose()},
+                                                {"shape", Obj({{"kind", Text("box")}})}});
+    auto context = rig.Context();
+    context.facts[SceneRevisionFactKey()] = {{"projection_revision", Int(3)}};
+    ASSERT_TRUE(action->Enter(context).running());
+    ASSERT_EQ(context.sent.size(), 1U);
+    EXPECT_EQ(context.Last().command, "scene_commit");
+    EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
+    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
+    EXPECT_EQ(context.sent.size(), 1U);
+  }
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_raised_request_fails_as_before:
+// a request whose transport failed is the node's failure,
+// `owner_request_failed`, and is never sent again.
+TEST(RunSenderReference, ARaisedRequestFailsAsBefore) {
+  Rig rig;
+  auto action = rig.Make("io.set_output", Write());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const LeafStep failed = action->Resume(context, LinkLost{LinkId::kExecutionHost, nullptr});
+  ASSERT_TRUE(failed.failed());
+  EXPECT_EQ(failed.failure()->code, "owner_request_failed");
+  EXPECT_EQ(context.sent.size(), 1U);
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::halt_after_the_write_was_sent_waits_for_its_real_result:
+// the write's result arriving during the Halt is the node's after Execute.
+TEST(RunSenderReference, HaltAfterTheWriteWasSentWaitsForItsRealResult) {
+  RequestTree tree;
+  tree.Open(tree.Node("w", "io.set_output", Write()));
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
+  tree.run->SetHalted(true);
+  tree.Answer(tree.IdOf("set_io_output"), Failed("io_output_write_failed"));
+  EXPECT_EQ(tree.FinishedOf("w"), nullptr);
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  ASSERT_NE(tree.FinishedOf("w"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kFailed);
+  EXPECT_EQ(tree.FinishedOf("w")->code, "io_output_write_failed");
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kFailed);
+  EXPECT_EQ(tree.Commands().size(), 1U);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::halt_before_the_write_was_sent_withdraws_it_execute_sends_it
+// (and halt_withdrawal_by_the_run_is_resent_after_execute): a Halt before
+// the node is entered sends nothing; after Execute it is entered and its one
+// write is sent.
+TEST(RunSenderReference, HaltBeforeTheWriteIsEnteredSendsItOnceAfterExecute) {
+  RequestTree tree;
+  tree.Open(tree.Node("w", "io.set_output", Write()), false);
+  tree.run->SetHalted(true);
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
+  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(tree.Commands().size(), 1U);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::held_before_the_write_was_sent_it_is_never_sent_while_held:
+// a held node is not entered; released, it is entered and sends once.
+TEST(RunSenderReference, HeldBeforeTheWriteIsEnteredItIsNeverSentWhileHeld) {
+  RequestTree tree;
+  tree.holds.held = {"w"};
+  tree.Open(tree.Node("w", "io.set_output", Write()));
+  tree.run->HoldsChanged();
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.holds.held.clear();
+  tree.run->HoldsChanged();
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
+  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::forced_end_before_the_write_was_sent_sends_nothing:
+// a node not entered when the tree ends sends nothing and is not started.
+TEST(RunSenderReference, ForcedEndBeforeTheWriteIsEnteredSendsNothing) {
+  RequestTree tree;
+  tree.holds.held = {"w"};
+  tree.Open(tree.Node("w", "io.set_output", Write()));
+  tree.run->EndTree();
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.run->tree_end().has_value());
+  EXPECT_TRUE(tree.Commands().empty());
+  EXPECT_TRUE(tree.observer.finished.empty());
+}
+
+// --- Set TCP (one immediate step). ---
+
+// KEEP-AS-REFERENCE test_run_sender.py::set_tcp_is_running_until_its_answer_one_tick_later:
+// RUNNING until its answer, one start, then its acknowledgement and success.
+TEST(RunSenderReference, SetTcpIsRunningUntilItsAnswer) {
+  Rig rig;
+  auto action = rig.Make("motion.set_tcp", RefSetTcpParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.sent.size(), 1U);
+  EXPECT_EQ(context.Last().command, "submit");
+  EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
+  EXPECT_EQ(context.sent.size(), 1U);
+  // The step's acknowledgement (bookkeeping after the result, contract §3.2).
+  ASSERT_EQ(rig.after.requests.size(), 1U);
+  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::set_tcp_refusal_keeps_its_kernel_code.
+TEST(RunSenderReference, SetTcpRefusalKeepsItsKernelCode) {
+  Rig rig;
+  auto action = rig.Make("motion.set_tcp", RefSetTcpParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const LeafStep failed = action->Resume(context, RefusalOf(context.LastRef(), "rule_holds"));
+  ASSERT_TRUE(failed.failed());
+  EXPECT_EQ(failed.failure()->code, "rule_holds");
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::set_tcp_halt_after_sent_keeps_halting_until_the_answer:
+// the sent step's answer during the Halt is its result after Execute; one start.
+TEST(RunSenderReference, SetTcpHaltAfterSentEndsWithItsAnswer) {
+  RequestTree tree;
+  tree.Open(tree.Node("t", "motion.set_tcp", RefSetTcpParameters()));
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  tree.run->SetHalted(true);
+  tree.Answer(tree.IdOf("submit"), Succeeded());
+  EXPECT_EQ(tree.FinishedOf("t"), nullptr);
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  ASSERT_NE(tree.FinishedOf("t"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("t")->end, LeafEnd::kSucceeded);
+  EXPECT_EQ(tree.Commands().size(), 1U);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::set_tcp_halt_before_sent_withdraws_then_sends_after_execute.
+TEST(RunSenderReference, SetTcpHaltBeforeEntrySendsAfterExecute) {
+  RequestTree tree;
+  tree.Open(tree.Node("t", "motion.set_tcp", RefSetTcpParameters()), false);
+  tree.run->SetHalted(true);
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  tree.Answer(tree.IdOf("submit"), Succeeded());
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(tree.Commands().size(), 1U);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::set_tcp_held_before_sent_is_not_sent_held_after_sent_completes:
+// held before entry it is not entered; held after its start was sent, the
+// step completes with its real result (and its acknowledgement) while held.
+TEST(RunSenderReference, SetTcpHeldBeforeEntryIsNotSentHeldAfterSentCompletes) {
+  RequestTree tree;
+  tree.holds.held = {"t"};
+  tree.Open(tree.Node("t", "motion.set_tcp", RefSetTcpParameters()));
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.holds.held.clear();
+  tree.run->HoldsChanged();
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  tree.holds.held = {"t"};  // held again, after the start was sent
+  tree.Answer(tree.IdOf("submit"), Succeeded());
+  ASSERT_NE(tree.FinishedOf("t"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("t")->end, LeafEnd::kSucceeded);
+  EXPECT_FALSE(tree.run->tree_end().has_value());  // the held branch does not advance
+  EXPECT_EQ(tree.Commands().size(), 1U);
+  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
+  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::set_tcp_forced_end_before_sent_is_interrupted_after_sent_real_result:
+// ended before entry: nothing sent, not started; ended after its start was
+// sent: the real result (success) once answered, with its acknowledgement.
+TEST(RunSenderReference, SetTcpForcedEndBeforeEntryIsNotStartedAfterSentRealResult) {
+  {
+    RequestTree tree;
+    tree.holds.held = {"t"};
+    tree.Open(tree.Node("t", "motion.set_tcp", RefSetTcpParameters()));
+    tree.run->EndTree();
+    tree.engine.Settle();
+    EXPECT_TRUE(tree.run->tree_end().has_value());
+    EXPECT_TRUE(tree.Commands().empty());
+    EXPECT_TRUE(tree.observer.finished.empty());
+  }
+  {
+    RequestTree tree;
+    tree.Open(tree.Node("t", "motion.set_tcp", RefSetTcpParameters()));
+    tree.run->EndTree();
+    tree.engine.Settle();
+    EXPECT_FALSE(tree.run->tree_end().has_value());  // a sent step completes by itself
+    EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+    tree.Answer(tree.IdOf("submit"), Succeeded());
+    ASSERT_NE(tree.FinishedOf("t"), nullptr);
+    EXPECT_EQ(tree.FinishedOf("t")->end, LeafEnd::kSucceeded);
+    EXPECT_TRUE(tree.FinishedOf("t")->ended_by_parent);
+    EXPECT_TRUE(tree.run->tree_end().has_value());
+    ASSERT_EQ(tree.rig.after.requests.size(), 1U);
+    EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  }
+}
+
+// --- The pneumatic gripper (CHANGED-BY D22: one request to the element). ---
+
+// CHANGED-BY D22 test_run_sender.py::a_failed_valve_write_fails_with_its_code_without_later_writes:
+// the element's one answer carries the valve's failure code; nothing is resent.
+TEST(RunSenderReference, AFailedValveWriteFailsWithItsCode) {
+  Rig rig;
+  Pneumatic(rig.binding);
+  auto action = rig.Make("gripper.command_position", Close());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.sent.size(), 1U);
+  EXPECT_EQ(context.Last().command, "gripper_command");
+  const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), Failed("io_output_write_failed")));
+  ASSERT_TRUE(failed.failed());
+  EXPECT_EQ(failed.failure()->code, "io_output_write_failed");
+  EXPECT_EQ(context.sent.size(), 1U);
+}
+
+// CHANGED-BY D22 test_run_sender.py::halt_before_a_valve_write_was_sent_resends_the_same_valve:
+// a Halt before entry sends nothing; after Execute the one command is sent.
+TEST(RunSenderReference, HaltBeforeThePneumaticCommandIsEnteredSendsItOnceAfterExecute) {
+  RequestTree tree;
+  Pneumatic(tree.rig.binding);
+  tree.Open(tree.Node("g", "gripper.command_position", Close()), false);
+  tree.run->SetHalted(true);
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"gripper_command"}));
+}
+
+// CHANGED-BY D22 test_run_sender.py::forced_end_after_a_valve_write_was_sent_returns_its_failure:
+// ended after the command was sent, the element's failure is the real result.
+TEST(RunSenderReference, ForcedEndAfterThePneumaticCommandWasSentReturnsItsFailure) {
+  Rig rig;
+  Pneumatic(rig.binding);
+  auto action = rig.Make("gripper.command_position", Close());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef command = context.LastRef();
+  ASSERT_FALSE(action->End(context).ended());
+  const LeafStep failed = action->Resume(context, ResultOf(command, Failed("io_output_write_failed")));
+  ASSERT_TRUE(failed.failed());
+  EXPECT_EQ(failed.failure()->code, "io_output_write_failed");
+}
+
+// --- Motion starts. ---
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_branch_stopped_after_its_motion_start_was_sent_cancels_and_drains_it:
+// ended after its start was sent, the motion is cancelled and recorded
+// interrupted; its operation is then acknowledged.
+TEST(RunSenderReference, ABranchStoppedAfterItsMotionStartWasSentCancelsAndDrainsIt) {
+  Rig rig({RefOutcomeKey("n1")});
+  auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  ASSERT_FALSE(action->End(context).ended());
+  ASSERT_EQ(context.sent.size(), 2U);
+  EXPECT_EQ(context.Last().command, "cancel");
+  EXPECT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "none");
+  ASSERT_EQ(rig.after.requests.size(), 1U);
+  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_new_attempt_waits_for_the_stopped_attempts_sent_start:
+// a stopped attempt's sent start is answered before the node's next attempt
+// sends its own (one operation per node).
+TEST(RunSenderReference, ANewAttemptWaitsForTheStoppedAttemptsSentStart) {
+  RequestTree tree;
+  tree.Open(tree.Node("m", "motion.move_to_pose", RefMoveParameters()));
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  tree.holds.held = {"m"};  // an operator Stop holds the node
+  tree.run->HoldsChanged();
+  tree.engine.Settle();
+  EXPECT_EQ(tree.Commands().size(), 1U);  // the first attempt is still at its start
+  tree.Answer(1U, {{"outcome", Text("interrupted")}});
+  EXPECT_EQ(tree.Commands().size(), 1U);
+  tree.holds.held.clear();
+  tree.run->HoldsChanged();
+  tree.engine.Settle();
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "submit"}));
+  EXPECT_EQ(tree.EnteredCount("m"), 2U);
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::halt_after_a_motion_start_was_sent_observes_the_accepted_operation:
+// the accepted operation's result during the Halt is the node's after
+// Execute, and it is acknowledged once.
+TEST(RunSenderReference, HaltAfterAMotionStartWasSentObservesTheAcceptedOperation) {
+  RequestTree tree;
+  tree.Open(tree.Node("m", "motion.move_to_pose", RefMoveParameters()));
+  tree.run->SetHalted(true);
+  tree.Accept(1U);
+  tree.Answer(1U, Succeeded());
+  EXPECT_EQ(tree.FinishedOf("m"), nullptr);
+  EXPECT_TRUE(tree.rig.after.requests.empty());
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  ASSERT_NE(tree.FinishedOf("m"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kSucceeded);
+  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
+  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+}
+
+// CHANGED-BY D1/D2 test_run_sender.py::parallel_motion_starts_reach_the_host_in_tick_order_one_at_a_time:
+// no order is promised between Parallel branches and starts to different
+// robots never wait for each other: both leave before either is answered.
+TEST(RunSenderReference, ParallelMotionStartsNeverWaitForEachOther) {
+  RequestTree tree;
+  const NodeSpec a = tree.Node("a", "motion.move_to_pose", RefMoveParameters("arm1"));
+  const NodeSpec b = tree.Node("b", "motion.move_to_pose", RefMoveParameters("arm2"));
+  tree.Open(Parallel("p", "all", {a, b}));
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "submit"}));
+  tree.Answer(tree.IdOf("submit", "arm2"), Succeeded());
+  tree.Answer(tree.IdOf("submit", "arm1"), Succeeded());
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(tree.rig.after.requests.size(), 2U);
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::a_branch_stopped_before_its_motion_start_was_sent_sends_nothing:
+// a start the element held before admission is not started; ending the
+// tree then sends nothing more (no cancel).
+TEST(RunSenderReference, ABranchStoppedBeforeItsMotionStartWasAdmittedSendsNothing) {
+  RequestTree tree({RefOutcomeKey("m")});
+  tree.Open(tree.Node("m", "motion.move_to_pose", RefMoveParameters()));
+  tree.Refuse(1U, "program_node_stop_fence_active");
+  ASSERT_NE(tree.FinishedOf("m"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kNotStarted);
+  tree.run->EndTree();
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.run->tree_end().has_value());
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  EXPECT_EQ(OutcomeOf(*tree.rig.store, "m"), "none");
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::halt_before_a_motion_start_was_sent_withdraws_it_execute_sends_it.
+TEST(RunSenderReference, HaltBeforeAMotionIsEnteredSendsItsStartAfterExecute) {
+  RequestTree tree;
+  tree.Open(tree.Node("m", "motion.move_to_pose", RefMoveParameters()), false);
+  tree.run->SetHalted(true);
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.Commands().empty());
+  tree.run->SetHalted(false);
+  tree.engine.Settle();
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+  EXPECT_EQ(tree.EnteredCount("m"), 1U);
+}
+
+// --- A Stop between a request and its recorded result. ---
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_stop_while_a_completed_motions_acknowledgement_is_sent_ends_it_with_success
+// (and a_branch_stopped_while_an_acknowledgement_is_sent_ends_on_the_runs_tick):
+// a completed motion is success with its outcome key, its acknowledgement
+// sent; a Stop after it changes nothing and cancels nothing.
+TEST(RunSenderReference, AStopAfterACompletedMotionEndsItWithSuccess) {
+  RequestTree tree({RefOutcomeKey("m")});
+  const NodeSpec move = tree.Node("m", "motion.move_to_pose", RefMoveParameters());
+  const NodeSpec timer = tree.Node("t", "timer", {{"duration_s", Num(1.0)}});
+  tree.Open(Sequence("s", {move, timer}));
+  tree.Answer(1U, Succeeded());
+  tree.run->EndTree();
+  tree.engine.Settle();
+  EXPECT_TRUE(tree.run->tree_end().has_value());
+  ASSERT_NE(tree.FinishedOf("m"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kSucceeded);
+  EXPECT_EQ(OutcomeOf(*tree.rig.store, "m"), "completed");
+  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
+  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::a_stop_while_a_failed_motions_close_is_sent_ends_it_with_its_failure:
+// a failed motion fails with its operation's code and outcome key, and is
+// closed once.
+TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
+  Rig rig({RefOutcomeKey("n1")});
+  auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  // The Kernel lets the failed operation close (v2_owner.py `_close_eligible`).
+  ASSERT_TRUE(action
+                  ->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+                                           {{"recovery_assessment", Obj({{"eligible_close", Flag(true)}})}}))
+                  .running());
+  const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), Failed("planning_failed")));
+  ASSERT_TRUE(failed.failed());
+  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "failed");
+  // Its close (`close_operation`) is the bookkeeping after the result.
+  ASSERT_EQ(rig.after.requests.size(), 1U);
+  EXPECT_EQ(rig.after.requests[0].command, "apply_operation_recovery");
+  EXPECT_EQ(context.sent.size(), 1U);
+}
+
+// CHANGED-BY D17 test_run_sender.py::a_stop_while_an_undecided_failures_read_is_sent_then_interrupts:
+// no read; a motion still RUNNING when the Stop came is cancelled and
+// recorded interrupted, with no outcome written.
+TEST(RunSenderReference, AStopBeforeTheMotionsResultInterruptsIt) {
+  Rig rig({RefOutcomeKey("n1")});
+  auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  ASSERT_FALSE(action->End(context).ended());
+  EXPECT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "none");
+}
+
+// KEEP-AS-REFERENCE test_run_sender.py::test_a_stop_after_a_motion_start_was_sent_and_refused_ends_with_the_refusal
+// (both parameters: rule_holds, priority): the refusal is the node's result
+// with its code and outcome key.
+TEST(RunSenderReference, AStopAfterAMotionStartWasSentAndRefusedEndsWithTheRefusal) {
+  {
+    Rig rig({RefOutcomeKey("n1")});
+    auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef submit = context.LastRef();
+    static_cast<void>(action->End(context));
+    const LeafStep failed = action->Resume(context, RefusalOf(submit, "rule_holds"));
+    ASSERT_TRUE(failed.failed());
+    EXPECT_EQ(failed.failure()->code, "rule_holds");
+    EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "failed");
+  }
+  {
+    Rig rig({RefOutcomeKey("n1")});
+    auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef submit = context.LastRef();
+    static_cast<void>(action->End(context));
+    const LeafStep failed = action->Resume(context, ResultOf(submit, {{"outcome", Text("refused_by_priority")}}));
+    ASSERT_TRUE(failed.failed());
+    EXPECT_EQ(failed.failure()->code, "refused_by_priority");
+    EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "refused_by_priority");
+  }
+}
+
+// CHANGED-BY D9/E4 test_run_sender.py::a_program_stop_withdraws_only_the_queued_starts_it_covers:
+// the Program Stop of one target is one request to that target's element;
+// the run's other requests (a write, another target's start) are neither
+// cancelled nor resent.
+TEST(RunSenderReference, AProgramStopTouchesOnlyItsOwnTarget) {
+  RequestTree tree;
+  const NodeSpec write = tree.Node("w", "io.set_output", Write());
+  const NodeSpec move_b = tree.Node("b", "motion.move_to_pose", RefMoveParameters("arm_b"));
+  const NodeSpec stop_a = tree.Node("s", "kernel.stop_operation", {{"target", Target("arm_a")}});
+  tree.Open(Parallel("p", "all", {write, move_b, stop_a}));
+  EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output", "submit", "stop"}));
+  EXPECT_NE(tree.IdOf("stop", "arm_a"), 0U);
+  tree.Answer(tree.IdOf("stop"), {{"result", Text("stopped")}});
+  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("submit", "arm_b"), Succeeded());
+  EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(tree.Commands().size(), 3U);  // no cancel, nothing resent
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test

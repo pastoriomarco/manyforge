@@ -15,7 +15,6 @@ from manyforge_headless_api.component_model import (
     ComponentModel,
     enable_all_targets,
     group_action_order,
-    latch_summary,
     manual_operation_resident,
     prepare_all_targets,
     parse_component_model,
@@ -103,8 +102,9 @@ def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
         "latched": True, "causes": [{"component_id": "machine", "kind": "stop", "stop": stop}],
     })
     assert model.component_states[0]["stop"] == stop
-    assert "Emergency stop (C2)" in latch_summary(model.cell_latch)
     readiness = _ready(model)
+    assert any(row["code"] == "cell_latched" and "Emergency stop (C2)" in row["message"]
+               for row in readiness["blocked_reasons"])
     assert not readiness["can_execute"]
     assert any(row["code"] == "cell_latched" for row in readiness["blocked_reasons"])
     assert any(row.get("component_id") == "machine" and row["code"] == "component_unhealthy"
@@ -546,12 +546,17 @@ def test_a_program_bound_to_a_component_outside_the_cell_blocks_execute() -> Non
 
 
 def test_latch_summary_counts_every_cause() -> None:
+    def summary(latch: dict[str, Any]) -> str:
+        (reason,) = _ready(_model(cell_latch=latch))["blocked_reasons"]
+        assert reason["code"] == "cell_latched"
+        return reason["message"]
+
     latch = {"latched": True, "causes": [
         {"component_id": "robot", "kind": "fault", "fault": _FAULT},
         {"component_id": "io", "kind": "offline"},
     ]}
-    assert latch_summary(latch) == "2 errors require attention · robot: Robot stopped itself"
-    assert latch_summary({"latched": True, "causes": [
+    assert summary(latch) == "2 errors require attention · robot: Robot stopped itself"
+    assert summary({"latched": True, "causes": [
         {"component_id": "io", "kind": "activity_unknown"}]}) == "io: activity unknown"
 
 

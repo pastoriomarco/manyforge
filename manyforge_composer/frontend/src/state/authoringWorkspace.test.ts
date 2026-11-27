@@ -47,7 +47,7 @@ function workspaceSnapshot(
         authoring: { forest: [] } as unknown as ProgramAuthoringDocument,
         candidateAvailable: true,
         programRevision: `sha256:${'b'.repeat(64)}`,
-        program: { api_version: 'manyforge.program.v4' } as unknown as ProgramDocument,
+        program: { api_version: 'manyforge.program.v5' } as unknown as ProgramDocument,
         diagnostics: [],
         formulaReferences: { computedKeys: {}, nodes: {} },
       },

@@ -867,7 +867,7 @@ export function useRobotControl(
       program_revision: motion.programRevision,
       program_binding_id: motion.programBindingId,
       expected_graph_revision: status.graphRevision, expected_retained_bundle_id: status.retainedBundleId,
-      expected_scene_revision: null, coordination_policy: 'independent',
+      expected_scene_revision: null,
       participants: [{ target: { component_id: motion.controllableComponentId, command_target_id: motion.commandTargetId },
         required_capability_id: motion.operationCapabilityId, action_span: null,
         payload: { kind: 'set_tcp', tcp: { kind: 'entry', target: {

@@ -111,7 +111,6 @@ def _operation() -> dict[str, Any]:
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
 

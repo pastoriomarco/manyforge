@@ -5,7 +5,6 @@
 #include <manyforge_core/pick_place_candidate.hpp>
 #include <manyforge_core/ports/iaddressed_motion_preview.hpp>
 #include <manyforge_core/ports/iplanner_scene_projection.hpp>
-#include <manyforge_core/ports/iplanning_scene_synchronizer.hpp>
 #include <manyforge_core/ports/iscene_authority.hpp>
 #include <manyforge_core/ports/iscene_candidate_preview.hpp>
 #include <optional>
@@ -109,30 +108,34 @@ class AddressedPickPlacePlanningOwner final {
  public:
   AddressedPickPlacePlanningOwner(IAddressedMotionPreviewOwner& motion, ISceneAuthority& scene,
                                   ISceneCandidatePreview& scene_candidates,
-                                  IPlannerSceneProjection& projection,
-                                  IPlanningSceneSynchronizer* planning_scene_synchronizer = nullptr)
+                                  IPlannerSceneProjection& projection)
       : motion_(motion),
         scene_(scene),
         scene_candidates_(scene_candidates),
-        projection_(projection),
-        planning_scene_synchronizer_(planning_scene_synchronizer) {}
+        projection_(projection) {}
 
-  [[nodiscard]] Result<PickPlacePlanningResultDTO> PlanPick(PickSequencePlanningIntentDTO intent,
-                                                            std::stop_token stop_token = {});
+  /// `latched_scene`: the revision the before-planning scene latch returned,
+  /// taken by the caller first, with no lock held (OD-420 (A)); nullopt when
+  /// the cell has no planning-scene synchronizer. Planning uses it: the
+  /// phases expect it, and the current projection must include it.
+  [[nodiscard]] Result<PickPlacePlanningResultDTO> PlanPick(
+      PickSequencePlanningIntentDTO intent, std::stop_token stop_token = {},
+      std::optional<ProjectionRevisionDTO> latched_scene = std::nullopt);
 
-  [[nodiscard]] Result<PickPlacePlanningResultDTO> PlanPlace(PlaceSequencePlanningIntentDTO intent,
-                                                             std::stop_token stop_token = {});
+  [[nodiscard]] Result<PickPlacePlanningResultDTO> PlanPlace(
+      PlaceSequencePlanningIntentDTO intent, std::stop_token stop_token = {},
+      std::optional<ProjectionRevisionDTO> latched_scene = std::nullopt);
 
  private:
   [[nodiscard]] Result<ProjectionRevisionDTO> SynchronizePlanningProjection(
       OperationIntentDTO& approach, OperationIntentDTO& descend, OperationIntentDTO& tool,
-      OperationIntentDTO& retreat, const ProjectionRevisionDTO& predecessor);
+      OperationIntentDTO& retreat, const ProjectionRevisionDTO& predecessor,
+      const std::optional<ProjectionRevisionDTO>& latched_scene);
 
   IAddressedMotionPreviewOwner& motion_;
   ISceneAuthority& scene_;
   ISceneCandidatePreview& scene_candidates_;
   IPlannerSceneProjection& projection_;
-  IPlanningSceneSynchronizer* planning_scene_synchronizer_{};
 };
 
 [[nodiscard]] constexpr std::string_view to_string(PickPlacePlanningStatusDTO status) noexcept {

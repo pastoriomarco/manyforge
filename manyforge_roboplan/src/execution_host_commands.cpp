@@ -724,7 +724,7 @@ DecodeProgramExecutionScope(const CanonicalValue &value,
 DecodeOperation(const CanonicalValue &value,
                 const core::RequestAttributionDTO &attribution) {
   const auto *manual_context = value.find_object_member("manual_handover");
-  RequireExactObjectSize(value, manual_context == nullptr ? 9U : 10U,
+  RequireExactObjectSize(value, manual_context == nullptr ? 8U : 9U,
                          "operation intent");
   std::optional<core::ManualProgramHandoverContextDTO> manual_handover;
   if (manual_context != nullptr &&
@@ -738,18 +738,7 @@ DecodeOperation(const CanonicalValue &value,
   }
   const auto &request = Member(value, "request_context");
   const auto &participant_values = Array(value, "participants");
-  Require(!participant_values.empty() &&
-              participant_values.size() <= core::kMaxOperationParticipants,
-          "operation participant count exceeds its bounds");
-  const auto policy_name = Text(value, "coordination_policy");
-  Require(policy_name == "independent" || policy_name == "coordinated_all",
-          "operation coordination policy is unsupported");
-  const auto policy = policy_name == "independent"
-                          ? core::OperationCoordinationPolicy::kIndependent
-                          : core::OperationCoordinationPolicy::kCoordinatedAll;
-  Require((participant_values.size() == 1U) ==
-              (policy == core::OperationCoordinationPolicy::kIndependent),
-          "operation participant count differs from its coordination policy");
+  Require(participant_values.size() == 1U, "an operation names exactly one participant");
   std::vector<core::OperationParticipantIntentDTO> participants;
   participants.reserve(participant_values.size());
   for (const auto &participant : participant_values) {
@@ -787,7 +776,6 @@ DecodeOperation(const CanonicalValue &value,
       core::RetainedBundleId(Text(value, "expected_retained_bundle_id")),
       std::move(expected_scene),
       std::move(participants),
-      policy,
       attribution,
       std::move(manual_handover)};
   if (result.manual_handover) {
@@ -1111,6 +1099,11 @@ DecodeOperationRecoveryRequest(const CanonicalValue &value) {
   default:
     return false;
   }
+}
+
+[[nodiscard]] bool LatchesSceneBeforePlanning(const CommandKind kind) noexcept {
+  return kind == CommandKind::kPreviewMotion || kind == CommandKind::kPlanPick ||
+         kind == CommandKind::kPlanPlace;
 }
 
 /// Ordinary projections that first read the live Scene revision from Manager.
@@ -1550,9 +1543,13 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
       return decoded;
     }
     const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 8U, "I/O watch request");
-    Require(Text(request, "schema_version") == "manyforge.io_watch_request.v3",
-            "I/O watch request schema is unsupported");
+    RequireExactObjectSize(request, 9U, "I/O watch request");
+    // v4 (S1.7): `trigger` level | edge (D8). An older version is refused.
+    Require(Text(request, "schema_version") == "manyforge.io_watch_request.v4",
+            "I/O watch request schema is unsupported; send manyforge.io_watch_request.v4");
+    const auto trigger_text = Text(request, "trigger");
+    Require(trigger_text == "level" || trigger_text == "edge",
+            "I/O watch trigger must be level or edge");
     const auto& condition = Member(request, "condition");
     RequireExactObjectSize(condition, 2U, "I/O watch condition");
     RequireExactObjectSize(Member(request, "signal"), 2U, "I/O watch signal");
@@ -1568,7 +1565,8 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
         core::ProgramRunNumber(Counter(request, "program_run_id", 1U)), std::move(node),
         {core::ControllableComponentId(Text(Member(request, "signal"), "component_id")),
          Text(Member(request, "signal"), "signal_name")},
-        Boolean(condition, "expected_value")};
+        Boolean(condition, "expected_value"),
+        trigger_text == "edge" ? core::IoWatchTrigger::kEdge : core::IoWatchTrigger::kLevel};
     return decoded;
   }
   if (command == "stop_program_selection" ||

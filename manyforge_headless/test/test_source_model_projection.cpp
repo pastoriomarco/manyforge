@@ -163,7 +163,7 @@ TEST(SourceModelProjection, ComponentRowsNameEachMountParent) {
                                           {}, {}, {}};
   };
   core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision(
           "sha256:0000000000000000000000000000000000000000000000000000000000000000"),
       core::CellId("tool-split-cell"),

@@ -81,7 +81,7 @@ def _identified(document: dict[str, Any]) -> dict[str, Any]:
         result,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return result
 
@@ -1575,7 +1575,7 @@ def test_all_maintained_program_node_forms_execute_through_the_closed_runner() -
             for path in (_ROOT / "examples").glob("*.program.yaml")
             if not path.name.startswith("ur5e_lite6_wall_")
             and path.read_text(encoding="utf-8").startswith(
-                "api_version: manyforge.program.v4\n"
+                "api_version: manyforge.program.v5\n"
             )
         )
     )
@@ -3954,7 +3954,7 @@ def _stop_parity_run(
     if task is not None:
         if group_ids:
             document["execution_groups"] = {
-                name: {"execution_policy": "independent"} for name in group_ids
+                name: {} for name in group_ids
             }
     program = Program.from_dict(_identified(document), _catalog())
     return _fake_port_run(

@@ -12,7 +12,6 @@ namespace {
           OperationRevision(0U),
           ProgramBindingId(std::string{}),
           std::nullopt,
-          OperationCoordinationPolicy::kIndependent,
           OperationStateKind::kResolving,
           {},
           0,
@@ -80,7 +79,7 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
         physical->resources != candidate.participants.front().resources ||
         incumbent->state.stop_event_id || incumbent->pending_control ||
         incumbent->stop_effect_in_flight || incumbent->recovery_effect_in_flight ||
-        incumbent->coordinated_cancellation_in_flight || physical->stop_owns_reconciliation() ||
+        incumbent->pre_dispatch_cancellation_in_flight || physical->stop_owns_reconciliation() ||
         terminal(incumbent->state.state))
       return busy();
     auto target_physical = candidate.participants.front().slot_owner;
@@ -454,7 +453,7 @@ Result<void> ResourceAddressedExecutionKernel::commit_motion_takeover_owner_lock
                              ? ResourceSlotState::kDispatched
                              : ResourceSlotState::kReserved;
   next_row->prepared_dispatch_released = mode == ResourceSlotOwnerTransferMode::kMoving;
-  candidate.coordinated_dispatch_barrier_released = next_row->prepared_dispatch_released;
+  candidate.dispatch_barrier_released = next_row->prepared_dispatch_released;
   candidate.takeover_source.reset();
   candidate.motion_takeover_spring_fallback.reset();
   candidate.pending_motion_takeover = std::move(incumbent.next_motion_takeover);
@@ -877,7 +876,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
     if (source->participants.size() != 1U || source->state.participants.size() != 1U ||
         source->state.state != OperationStateKind::kInterventionRequired ||
         source->state.stop_event_id || source->stop_effect_in_flight || source->pending_control ||
-        source->coordinated_cancellation_in_flight || source->takeover_source ||
+        source->pre_dispatch_cancellation_in_flight || source->takeover_source ||
         source->ordinary_commit_in_flight || source->recovery_effect_in_flight ||
         source->takeover_advance_in_flight || !source->next_motion_takeover.empty() ||
         source->dispatch_effect_in_flight() || source->reconciliation_in_flight() ||
@@ -889,7 +888,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
         candidate.state.stop_event_id || candidate.motion_takeover_spring_fallback ||
         candidate.stop_effect_in_flight ||
         candidate.pending_control || candidate.recovery_effect_in_flight ||
-        candidate.coordinated_cancellation_in_flight ||
+        candidate.pre_dispatch_cancellation_in_flight ||
         candidate.takeover_advance_in_flight || candidate.has_pending_io_rule_response())
       return Result<bool>::Ok(false);
     auto& source_row = source->participants.front();
@@ -1391,6 +1390,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
   OperationNumber candidate_id{0U};
   std::optional<ResolvedPreparedMotionExecutionRequestDTO> authority;
   bool source_closed{};
+  bool superseded_before_prepare{};
   RequestKey close_key{};
   {
     std::lock_guard lock(state_mutex_);
@@ -1409,6 +1409,8 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
     prepared_engine = old.prepared_motion_engine;
     source_id = old.preparation_id;
     source_closed = old.prepared_engine_no_effect_confirmed && source_id == 0U;
+    superseded_before_prepare =
+        old.superseded_before_prepare && source_id == 0U && old.subordinate_id == 0U;
     candidate_id = candidate.state.operation_id;
     authority = candidate.participants.front().takeover_preparation;
     close_key = owned_kernel_request_key(
@@ -1418,7 +1420,13 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
     return reject<void>("unsent takeover lost its local authority",
                         "motion_takeover_owner_missing");
   std::optional<ParticipantExecutionFact> source_fact;
-  if (!source_closed) {
+  if (superseded_before_prepare) {
+    // OD-420 (C): its queued Prepare never ran, so the engine holds nothing
+    // of it: no preparation to cancel or close. Its fact is the one today's
+    // cancel of the unsent preparation reports.
+    source_fact = ParticipantExecutionFact{ParticipantExecutionFactKind::kCancelledBeforeDispatch,
+                                           ParticipantEffectKnowledge::kNoEffect, std::nullopt};
+  } else if (!source_closed) {
     if (source_id == 0U)
       return Result<void>::Ok();  // The original Prepare borrow has not returned.
     auto status = engine->get_status();
@@ -1504,6 +1512,63 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
                                 "motion_takeover_unsent_committed");
     candidate->participants.front().prepare_in_flight = true;
   }
+  commit.release();
+  authority->replacement.reset();
+  // OD-420 (A), (C): the successor's Prepare, whose first step is the
+  // before-planning scene latch (a Manager round trip), runs on the robot's
+  // planning-pool line like a single motion's, outside every lock (also the
+  // caller's composition lock). Its failures are results after `accepted`
+  // (OD-418 (1)). Take-over admission itself stayed synchronous.
+  if (const auto pool = planning_pool_.load(std::memory_order_acquire)) {
+    const auto& target = authority->binding.value();
+    auto work = std::make_shared<ResolvedPreparedMotionExecutionRequestDTO>(std::move(*authority));
+    const bool posted = pool->Post(
+        PlanningPoolElement{target.controllable_component_id, target.command_target_id},
+        [ingress = engine_event_ingress_, candidate_id, engine, prepared_engine, work]() {
+          auto entered = ingress->Enter();
+          if (entered.owner() == nullptr) return;  // the Kernel is closing
+          auto& kernel = *entered.owner();
+          const auto prepared = kernel.prepare_takeover_successor(candidate_id, engine,
+                                                                  prepared_engine, std::move(*work));
+          if (!prepared.ok())
+            static_cast<void>(kernel.fail_pre_dispatch(candidate_id, prepared.error()));
+        });
+    if (posted) return Result<void>::Ok();
+    {
+      std::lock_guard lock(state_mutex_);
+      if (auto* candidate = find_active_operation_locked(candidate_id)) {
+        candidate->participants.front().prepare_in_flight = false;
+        wake_stop_after_preparation_borrow_locked(candidate_id);
+      }
+    }
+    return fail_pre_dispatch(candidate_id,
+                             error(std::string(to_string(ErrorCode::kExecutionRejected)),
+                                   "the execution host's planning pool is closed",
+                                   "planning_pool_closed"));
+  }
+  return prepare_takeover_successor(candidate_id, engine, prepared_engine, std::move(*authority));
+}
+
+Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
+    const OperationNumber& candidate_id, IResolvedParticipantExecutionEngine* engine,
+    IResolvedPreparedParticipantExecutionEngine* prepared_engine,
+    ResolvedPreparedMotionExecutionRequestDTO authority) {
+  {
+    // A Stop that reached the newcomer while its Prepare was queued owns it:
+    // nothing is planned, and the Stop's wait for this borrow ends here (as
+    // `prepare_admitted_motion`).
+    std::lock_guard lock(state_mutex_);
+    auto* candidate = find_active_operation_locked(candidate_id);
+    if (candidate == nullptr || candidate->participants.front().stop_owns_reconciliation() ||
+        candidate->state.stop_event_id.has_value() || terminal(candidate->state.state)) {
+      if (candidate != nullptr) {
+        candidate->participants.front().prepare_in_flight = false;
+        wake_stop_after_preparation_borrow_locked(candidate_id);
+        settle_completed_control_locked(candidate_id);
+      }
+      return Result<void>::Ok();
+    }
+  }
   const ScopeExit release_candidate_borrow([&] {
     std::lock_guard lock(state_mutex_);
     if (auto* candidate = find_active_operation_locked(candidate_id)) {
@@ -1512,14 +1577,12 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
       settle_completed_control_locked(candidate_id);
     }
   });
-  commit.release();
-  authority->replacement.reset();
   const auto prepared = [&]() -> Result<std::uint64_t> {
     try {
-      if (const auto verified = verify_retained_preparation_stop_plans(*authority);
+      if (const auto verified = verify_retained_preparation_stop_plans(authority);
           !verified.ok())
         return Result<std::uint64_t>::Err(verified.error());
-      return prepared_engine->PrepareMotion(std::move(*authority));
+      return prepared_engine->PrepareMotion(std::move(authority));
     } catch (...) {
       return reject<std::uint64_t>("Ordinary successor preparation raised before dispatch",
                                    "motion_takeover_prepare_exception");
@@ -1570,7 +1633,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
       if (!failed.ok()) return Result<void>::Err(failed.error());
       if (!failed.value()) return Result<void>::Ok();
     }
-    return fail_pre_dispatch(candidate_id, nullptr, prepared.error());
+    return fail_pre_dispatch(candidate_id, prepared.error());
   }
   return advance_prepared_motion(candidate_id, engine);
 }

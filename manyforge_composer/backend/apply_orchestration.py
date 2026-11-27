@@ -331,6 +331,14 @@ def _process_exited(state: ComponentState) -> bool:
     return fault is not None and fault["code"] == "fault_process_exited"
 
 
+def _simulator(state: ComponentState) -> bool:
+    """A simulator (`sim_reset`, OD-427): the operator and the Program's
+    simulation nodes control it, never an Apply (OD-413: an unreachable one
+    never blocks Load)."""
+
+    return "sim_reset" in state.get("capabilities", ())
+
+
 def _members_last(states: list[ComponentState]) -> list[ComponentState]:
     """Cell order with every machine member (`owner_id`) after the rest."""
 
@@ -353,7 +361,9 @@ def run_apply(
     its row). Once installed, the Apply stays; every arriving
     component (added, replaced, or retained whose exited process the Apply
     started again) is prepared, owners before members, and a member whose owner's
-    prepare failed is reported ``owner_not_prepared`` without being tried.
+    prepare failed is reported ``owner_not_prepared`` without being tried. A
+    simulator (``sim_reset``) is neither disabled nor prepared: its state is
+    the simulator's own (OD-427, OD-413).
     ``error`` is the first failure. ``error_code`` maps a port's own exception
     to ``(code, message)``; an exception it doesn't map propagates. Removed
     components carry no ``lifecycle_after``. A finished or held run is Reset
@@ -429,7 +439,8 @@ def run_apply(
         }
         attempted: set[str] = set()
         for state in reversed(_members_last(states)):
-            if state["component_id"] in leaving and state["lifecycle"] == "enabled":
+            if (state["component_id"] in leaving and state["lifecycle"] == "enabled"
+                    and not _simulator(state)):
                 attempted.add(state["component_id"])
                 step(states, state["component_id"], "disable")
                 states = ports.components()
@@ -453,6 +464,7 @@ def run_apply(
             if state["component_id"] in leaving
             and state["lifecycle"] == "enabled"
             and not disable_failed(state)
+            and not _simulator(state)
         ]
         if still_enabled:
             for component_id in still_enabled:
@@ -483,7 +495,7 @@ def run_apply(
             unprepared_owners: set[str] = set()
             for state in _members_last(states):
                 component_id = state["component_id"]
-                if component_id not in arriving or state["lifecycle"] in (
+                if component_id not in arriving or _simulator(state) or state["lifecycle"] in (
                     "prepared",
                     "enabled",
                 ):

@@ -11,10 +11,10 @@
 // nothing with it but the same short reads the `events` command already makes.
 //
 // Client -> host, one packet:
-//   {"after_cursor": <int>, "api_version": "manyforge.execution_command.v4",
+//   {"after_cursor": <int>, "api_version": "manyforge.execution_command.v5",
 //    "command": "subscribe_events"}
 // Host -> client, one packet per message, each
-//   {"api_version": "manyforge.execution_event_stream.v4", "type": ...}:
+//   {"api_version": "manyforge.execution_event_stream.v5", "type": ...}:
 //   snapshot  {cursor, reason, state}  first message; events continue
 //             strictly after `cursor`.
 //   event     {event}                one journal row as in an `events` page.
@@ -68,6 +68,14 @@
 // program_run_id|null, state ("accepted"|"planning"|"done"|"failed"|
 // "cancelled")}; never the result, which `read_planning_job` returns. The
 // host raises the change signal after every change of the job table.
+// v5 (OD-396): each `resident` row also carries `recovery_assessment`, null
+// before the operation's recovery assessment was first published, else
+// {assessment_revision, status, reason_code} as `read_recovery_assessment`
+// last published it. When a participant publishes a changed assessment (e.g.
+// at "terminal_cleanup_completed") the Kernel raises the change signal and
+// the next round's state read publishes the operation's assessment (the
+// read's own projection, memory only) before it reads the table, so a
+// recovery waiting for the Stop's cleanup to settle continues on the push.
 // Each round sends a changed state first, then the new rows, then changed
 // progress. The rule-state baseline in `state` is read from Kernel memory:
 // a rule trip that starts and ends between two state reads sends nothing.
@@ -111,7 +119,7 @@
 namespace manyforge::roboplan_backend::host_detail {
 
 inline constexpr std::string_view kEventStreamApiVersion =
-    "manyforge.execution_event_stream.v4";
+    "manyforge.execution_event_stream.v5";
 
 /// The two reads a stream makes. Both may throw; the subscription then ends
 /// with an `error` message and the client reconnects.
@@ -307,7 +315,7 @@ private:
       const auto after = Counter(root, "after_cursor");
       if (!root.is_object() || root.as_object().size() != 3U || api == nullptr ||
           !api->is_string() ||
-          api->as_string() != "manyforge.execution_command.v4" ||
+          api->as_string() != "manyforge.execution_command.v5" ||
           command == nullptr || !command->is_string() ||
           command->as_string() != "subscribe_events" || !after)
         return std::nullopt;

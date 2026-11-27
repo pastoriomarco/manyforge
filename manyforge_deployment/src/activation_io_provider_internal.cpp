@@ -441,4 +441,29 @@ std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
   return result;
 }
 
+std::vector<ActivationPreparedIoType> prepare_activation_simulator_types(
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> profiles) {
+  if (intent.components.size() != profiles.size())
+    throw std::invalid_argument("simulator component profile join differs");
+  std::vector<ActivationPreparedIoType> result;
+  for (std::size_t index = 0; index != profiles.size(); ++index) {
+    const auto &profile = profiles[index];
+    if (profile.runtime_kind != ActivationRuntimeKind::kSimulator)
+      continue;
+    const auto &component = intent.components[index];
+    if (!profile.lane_row)
+      throw std::logic_error("resolved simulator lost its lane row");
+    // Its adapter row is its model's lane row (services and timing); it has
+    // no settings of its own.
+    Object row{{"adapter_row", Value(canonical_json(*profile.lane_row))},
+               {"controllable_component_id", Value(component.component_id)},
+               {"settings", Value(std::string("{}"))}};
+    result.push_back(derived_type(
+        component.component_id, "simulator", Array{}, {},
+        Value(Object{{"sensors", Value(Array{Value(std::move(row))})}})));
+  }
+  return result;
+}
+
 } // namespace manyforge::deployment::detail

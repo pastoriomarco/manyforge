@@ -88,6 +88,16 @@
       "target_settings": {}
     },
     {
+      "component_id": "isaac_sim",
+      "component_profile_id": "nvidia.isaac_sim",
+      "configuration": {
+        "runtime_configuration": {},
+        "runtime_kind": "simulator"
+      },
+      "lane": "isaac",
+      "target_settings": {}
+    },
+    {
       "component_id": "isaac_ur10e_light_robot",
       "component_profile_id": "universal_robots.ur10e",
       "configuration": {

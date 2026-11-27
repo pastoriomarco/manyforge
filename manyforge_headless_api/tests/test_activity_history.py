@@ -15,8 +15,6 @@ from manyforge_headless_api.activity_history import (
     SCHEMA_VERSION,
     apply_record,
     component_action_record,
-    program_node_attempt_record,
-    program_reset_record,
     scene_change_record,
 )
 from manyforge_headless_api.app import create_app
@@ -44,6 +42,17 @@ from manyforge_headless_api.tests.test_execution_event_stream import (
     _message,
 )
 from manyforge_headless_api.tests.test_execution_events import _RecordingCore
+from manyforge_headless_api.native import native_rule
+
+
+def program_node_attempt_record(facts: dict[str, Any]) -> dict[str, Any]:
+    # The one C++ builder (history_records.hpp) through the binding (S1.10b).
+    return native_rule("node_attempt_activity_record", facts)
+
+
+def program_reset_record(outcome: str, error: Any, reset: dict[str, Any]) -> dict[str, Any]:
+    return native_rule(
+        "program_reset_activity_record", {"error": error, "outcome": outcome, "reset": reset})
 
 _APPLICATION_START_ID = "3f9a0000000000a1"
 
@@ -351,6 +360,8 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() ->
             "finished_at_ns": "5000000000",
             "finished_at_wall": "2026-11-24T10:00:01.365+00:00", "duration_ms": 1240.0,
             "scene_operation": None, "scene_resource_id": None,
+            # activity_event v3 (S1.10b).
+            "caused_by": None, "ended_by": None, "triggers": None,
         },
     }
     scene = program_node_attempt_record(_attempt(

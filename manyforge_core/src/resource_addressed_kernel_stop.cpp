@@ -829,8 +829,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
                                                 });
                            });
       case StopSelectorKind::kProgramGroups: {
-        // S1: the run's Program operations whose node is selected (whole
-        // operations; the coordinated closure was applied by the selection).
+        // S1: the run's Program operations whose node is selected.
         if (claim == nullptr || !claim->capture || !claim->capture->table ||
             operation.state.program_run_id != claim->program_run_id)
           return false;
@@ -914,7 +913,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   // an operation again (2bf4744a `resource_addressed_kernel_stop.cpp:793-972`,
   // `has_settled_proof`). The same facts, from the participants' own stop
   // states: nothing of the operation in flight (control, Stop, dispatch,
-  // recovery, coordinated cancellation, preparation borrow, deferred
+  // recovery, pre-dispatch cancellation, preparation borrow, deferred
   // settlement), not Interrupted, its revision unchanged since that Stop's
   // acceptance, no participant failed, and every motion participant (pneumatic
   // non-motion transactions and transferred rows aside) dispatched,
@@ -925,7 +924,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   const auto operation_stop_proven = [](const ActiveOperation& operation) {
     if (!operation.state.stop_event_id.has_value() || operation.pending_control.has_value() ||
         operation.stop_effect_in_flight || operation.dispatch_effect_in_flight() ||
-        operation.recovery_effect_in_flight || operation.coordinated_cancellation_in_flight ||
+        operation.recovery_effect_in_flight || operation.pre_dispatch_cancellation_in_flight ||
         operation.state.state == OperationStateKind::kInterrupted)
       return false;
     bool matched = false;
@@ -2045,36 +2044,13 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                 containing != item.retained_results.rend() ? containing->result.request.stage_index
                                                            : plan.stage_commands.size());
           }
-          const bool all_participants_terminal =
-              std::all_of(operation.state.participants.begin(), operation.state.participants.end(),
-                          [](const auto& candidate) { return terminal(candidate.state); });
-          if (all_participants_terminal) {
-            const bool has_pneumatic_transaction =
-                std::any_of(operation.participants.begin(), operation.participants.end(),
-                            [](const auto& row) { return row.finishes_current_gripper_transaction(); });
-            operation.state.state =
-                (has_pneumatic_transaction || io_source_failed)
-                    ? aggregate_participant_state(operation.state.participants)
-                : std::all_of(operation.state.participants.begin(),
-                              operation.state.participants.end(),
-                              [](const auto& candidate) {
-                                return candidate.state == OperationStateKind::kStopped;
-                              })
-                    ? OperationStateKind::kStopped
-                    : OperationStateKind::kInterventionRequired;
-          } else {
-            // Once the moving rows have settled, ordinary siblings keep their
-            // truthful aggregate state independently of Stop.
-            bool moving_settled = true;
-            for (std::size_t index = 0U; index < operation.participants.size(); ++index) {
-              if (!operation.participants[index].stop_owns_reconciliation()) continue;
-              if (index >= operation.state.participants.size() ||
-                  !terminal(operation.state.participants[index].state))
-                moving_settled = false;
-            }
-            if (moving_settled)
-              operation.state.state = aggregate_participant_state(operation.state.participants);
-          }
+          // The operation's one participant is terminal now.
+          operation.state.state =
+              (participant.finishes_current_gripper_transaction() || io_source_failed)
+                  ? aggregate_participant_state(operation.state.participants)
+              : participant_state.state == OperationStateKind::kStopped
+                  ? OperationStateKind::kStopped
+                  : OperationStateKind::kInterventionRequired;
           operation.state.updated_at_ns = now;
           // P4 (3): the participant's slots go from Stopping to Terminal and
           // stay owned (a backend terminal callback may already have done it).

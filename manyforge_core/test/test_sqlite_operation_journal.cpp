@@ -85,8 +85,7 @@ class ScopedTemporaryDirectory final {
               CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision)),
               GripperPositionCommandValueDTO{LinearPositionDTO{0.02}, LinearEffortDTO{8.0}},
               2.0,
-              {CommandOptionDTO{CommandOptionId("command_duration_s"), 0.5}}}}},
-      OperationCoordinationPolicy::kIndependent};
+              {CommandOptionDTO{CommandOptionId("command_duration_s"), 0.5}}}}}};
 }
 
 [[nodiscard]] OperationStateDTO OperationState(std::uint64_t operation_id, OperationStateKind kind,
@@ -97,7 +96,6 @@ class ScopedTemporaryDirectory final {
       OperationRevision(1U),
       ProgramBindingId("program-binding"),
       ProgramRunNumber(1U),
-      OperationCoordinationPolicy::kIndependent,
       kind,
       {OperationParticipantStateDTO{OperationParticipantId{id, 1U},
                                     ControllerGoalId{id, 1U, 1U},
@@ -128,7 +126,6 @@ class ScopedTemporaryDirectory final {
       OperationRevision(1U),
       ProgramBindingId("program-binding"),
       ProgramRunNumber(1U),
-      OperationCoordinationPolicy::kIndependent,
       OperationStateKind::kPrepared,
       {OperationParticipantStateDTO{OperationParticipantId{id, 1U},
                                     ControllerGoalId{id, 1U, 1U},
@@ -670,7 +667,6 @@ TEST(SqliteOperationJournalTest, TypedControlScaleAndStopRecordsRoundTripAsTermi
             TopologyRevision("topology-revision"),
             ControlRouteId("route.1"),
             ScalingDomainId("scale.1"),
-            std::nullopt,
             participant.resources,
             ActiveControlConfigurationId("configuration.1"),
             ActiveControlConfigurationGeneration(1U),
@@ -735,7 +731,7 @@ TEST(SqliteOperationJournalTest, TypedControlScaleAndStopRecordsRoundTripAsTermi
            .front()
            .front());
   EXPECT_EQ(payload.find_object_member("api_version")->as_string(),
-            "manyforge.operation_journal_record.v10");
+            "manyforge.operation_journal_record.v11");
   const auto* operation_state = payload.find_object_member("operation_state");
   ASSERT_NE(operation_state, nullptr);
   EXPECT_EQ(operation_state->find_object_member("operation_revision")->as_number(), 3.0);
@@ -1219,7 +1215,7 @@ TEST(SqliteOperationJournalTest, CapturedScopeAndFailureAreRecorded) {
     ASSERT_TRUE(events.ok());
     ASSERT_EQ(events.value().events.size(), 2U);
     EXPECT_NE(events.value().events.front().payload_json.find(
-                  "manyforge.operation_journal_record.v10"), std::string::npos);
+                  "manyforge.operation_journal_record.v11"), std::string::npos);
     EXPECT_EQ(events.value().events.front().payload_json.find("automatic_retry_context"),
               std::string::npos);
     EXPECT_NE(events.value().events.back().payload_json.find("planning_failed"),
@@ -1259,7 +1255,7 @@ TEST(SqliteOperationJournalTest, ExactParticipantFactsSurviveCaptureWithoutColum
       const auto& bytes = events.value().events.back().payload_json;
       EXPECT_EQ(bytes.find("terminal_fact") != std::string::npos, effect.has_value());
       if (effect) {
-        EXPECT_NE(bytes.find("manyforge.operation_journal_record.v10"), std::string::npos);
+        EXPECT_NE(bytes.find("manyforge.operation_journal_record.v11"), std::string::npos);
       }
       if (effect) {
         auto mismatch = failed;
@@ -1301,7 +1297,7 @@ TEST(SqliteOperationJournalTest, LogicalPreemptionPersistsWithoutClaimingPhysica
       const auto events = journal.ReadOperationalEvents(0U, 8U);
       ASSERT_TRUE(events.ok());
       EXPECT_NE(events.value().events.back().payload_json.find(
-                    "manyforge.operation_journal_record.v10"), std::string::npos);
+                    "manyforge.operation_journal_record.v11"), std::string::npos);
       EXPECT_EQ(preempted.participants.front().state, OperationStateKind::kExecuting);
       EXPECT_FALSE(preempted.participants.front().terminal_fact);
     }
@@ -1600,7 +1596,7 @@ TEST(SqliteOperationJournalTest, CommonCommandIdentityUsesOneNeutralStoredShape)
               manyforge::content_identity::sha256_digest(event.payload_json));
     const auto payload = manyforge::content_identity::parse_canonical_json(event.payload_json);
     EXPECT_EQ(payload.find_object_member("api_version")->as_string(),
-              "manyforge.operation_journal_record.v10");
+              "manyforge.operation_journal_record.v11");
     const auto& participant = payload.find_object_member("operation_state")
                                   ->find_object_member("participants")->as_array().front();
     ASSERT_NE(participant.find_object_member("command_id"), nullptr);
@@ -1631,7 +1627,7 @@ TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesRealJournalCoalescing) {
     const auto events = journal.ReadOperationalEvents(0U, 8U);
     ASSERT_TRUE(events.ok()); ASSERT_EQ(events.value().events.size(), 2U);
     const auto payload = manyforge::content_identity::parse_canonical_json(events.value().events.back().payload_json);
-    EXPECT_EQ(payload.find_object_member("api_version")->as_string(), "manyforge.operation_journal_record.v10");
+    EXPECT_EQ(payload.find_object_member("api_version")->as_string(), "manyforge.operation_journal_record.v11");
   }
   // After coalescing, the one stored current record still carries the newest
   // rule evidence exactly; read back from the row, not through a reopen.

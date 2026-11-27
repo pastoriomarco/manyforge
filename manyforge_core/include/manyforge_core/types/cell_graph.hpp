@@ -16,7 +16,7 @@
 
 namespace manyforge::core {
 
-inline constexpr std::string_view kCellGraphApiVersion = "manyforge.cell_graph.v1";
+inline constexpr std::string_view kCellGraphApiVersion = "manyforge.cell_graph.v2";
 
 enum class ContainmentGranularity : std::uint8_t {
   kResource = 0,
@@ -102,7 +102,6 @@ struct RuntimeScaleRouteQualificationDTO {
   ScalingDomainId scaling_domain_id;
   EndpointRoleId command_endpoint_role_id;
   EndpointRoleId applied_state_endpoint_role_id;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id;
   RuntimeScaleAcknowledgementKind acknowledgement_kind{
       RuntimeScaleAcknowledgementKind::kAppliedState};
   double maximum_slew_per_second{};

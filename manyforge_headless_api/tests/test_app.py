@@ -318,7 +318,7 @@ def test_execution_projection_refusal_preserves_http_class_and_owner_details(
     details = {"application_start_id": "3f9a0000000000a1"}
 
     envelope = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "ok": False,
         "error": {"code": code, "message": message, "details": details},
     }
@@ -887,6 +887,56 @@ class FakeCore:
 
 
 class FakeManager:
+    """The Manager's surface. Its run-start reads (S1.10, M3) answer from the
+    test's FakeCore (the values the Manager computes from its own state) and
+    the test's execution host; `_service` wires both."""
+
+    core: Any = None
+    execution: Any = None
+    # The Manager's relayed cycle facts for its readiness read: none yet.
+    readiness_cycle: Any = None
+
+    def run_start_read(
+        self, kind: str, members: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        core = self.core
+        if kind == "applied_selection":
+            return core.applied_program_selection()
+        if kind == "applied_status":
+            return core.applied_program_status()
+        if kind == "committed_activation":
+            return core.committed_scenario_activation()
+        if kind in {"manager_status", "manager_graph"}:
+            return _fake_manager_status_read(core.runtime_snapshot(), kind)
+        if kind == "run_readiness":
+            from manyforge_headless_api.component_model import (
+                CycleUnknown,
+                manual_operation_resident,
+                parse_component_model,
+                run_readiness,
+            )
+
+            response = self.execution.component_model()
+            if response.get("ok") is not True:
+                error = response.get("error") or {}
+                raise HeadlessApiError(
+                    str(error.get("code") or "execution_command_response_invalid"),
+                    str(error.get("message") or "component model is unavailable"),
+                )
+            try:
+                status = core.applied_program_status()
+            except HeadlessApiError:
+                status = None
+            return dict(run_readiness(
+                parse_component_model(response),
+                self.readiness_cycle or CycleUnknown("program_control_state_synchronizing"),
+                program_status=status,
+                manual_operation_in_progress=manual_operation_resident(
+                    self.execution.control_state()
+                ),
+            ))
+        raise AssertionError(f"unexpected run-start read {kind}")
+
     def __init__(self) -> None:
         self.requests: list[ManagerApplyRequest] = []
         self.scene_requests: list[tuple[SceneTransactionRequest, str | None]] = []
@@ -1052,7 +1102,7 @@ class FakeExecution:
 
     def observation(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "ok": True,
             "command": "observation",
             "observation": {"schema_version": "manyforge.execution_observation.v5"},
@@ -1282,7 +1332,7 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         graph_revision=digest_a,
     )
     return {
-        "schema_version": "manyforge.program_run_status.v6",
+        "schema_version": "manyforge.program_run_status.v7",
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -1314,6 +1364,8 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         "node_statuses": {"root": "running"},
         "node_running_since_utc_ns": {"root": 1_795_000_000_000_000_000},
         "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "active_operation_count": 1,
         "reason_code": None,
         "message": "",
@@ -1716,6 +1768,59 @@ def test_halted_discard_is_one_public_command_with_exact_inner_settlement() -> N
     assert execution.requests == []
 
 
+def _fake_manager_status_read(runtime: dict[str, Any], kind: str) -> dict[str, Any]:
+    """The Manager's `manager_status` / `manager_graph` reads (S1.10), from a
+    fake runtime snapshot, as the Manager composes them."""
+
+    section = runtime.get("sections", {}).get("manager")
+    payload = section.get("payload") if isinstance(section, dict) else None
+    if not isinstance(payload, dict):
+        raise HeadlessApiError(
+            "manager_source_unavailable",
+            "manager source has no current or last-valid payload",
+        )
+    if payload.get("api_version") != "manyforge.manager_source.v2":
+        raise HeadlessApiError(
+            "manager_source_invalid", "Manager source payload version is unsupported"
+        )
+    active = payload.get("active")
+    if not isinstance(active, dict) or not isinstance(active.get("canonical_empty"), bool):
+        raise HeadlessApiError(
+            "manager_source_invalid",
+            "Manager source active.canonical_empty must be a boolean",
+        )
+    source = {
+        name: section.get(name)
+        for name in (
+            "available", "freshness", "known_gaps", "projection_generation",
+            "receiver_age_ns", "source_content_digest", "source_generation",
+            "source_owner_id",
+        )
+    }
+    status = {
+        "schema_version": "manyforge.manager_status_projection.v2",
+        "source": source,
+        "status": payload,
+    }
+    if kind == "manager_status":
+        return status
+    graph = active.get("cell_graph")
+    if not isinstance(graph, dict):
+        raise HeadlessApiError("manager_source_invalid", "Manager source has no active graph")
+    projection = {
+        "cell_graph": graph,
+        "graph_revision": active.get("graph_revision"),
+        "retained_bundle_id": active.get("retained_bundle_id"),
+        "schema_version": "manyforge.manager_graph_projection.v2",
+        "source": source,
+    }
+    if "component_simulator_dependencies" in active:
+        projection["component_simulator_dependencies"] = active[
+            "component_simulator_dependencies"
+        ]
+    return projection
+
+
 def _service(
     core: FakeCore,
     manager: FakeManager,
@@ -1723,6 +1828,9 @@ def _service(
     program_runner: object | None = None,
     activation_preparer: object | None = None,
 ) -> HeadlessService:
+    if isinstance(manager, FakeManager):
+        manager.core = core
+        manager.execution = execution
     return HeadlessService(
         core,
         manager,
@@ -1797,7 +1905,7 @@ def _preparation_request_body(key: str = "a5" * 16) -> dict[str, Any]:
             "schema_version": "manyforge.activation_scene_mesh_closure.v1",
             "meshes": [],
         },
-        "program": {"api_version": "manyforge.program.v4"},
+        "program": {"api_version": "manyforge.program.v5"},
         "expected_admission_generation": _ADMISSION_GENERATION,
     }
 
@@ -1850,7 +1958,7 @@ def test_activation_preparation_accepts_any_generation_while_idle() -> None:
                 "schema_version": "manyforge.activation_scene_mesh_closure.v1",
                 "meshes": [],
             },
-            "program": {"api_version": "manyforge.program.v4"},
+            "program": {"api_version": "manyforge.program.v5"},
             }
     ]
 
@@ -1980,7 +2088,7 @@ def test_activation_preparation_refuses_removed_parameter_overrides() -> None:
             "schema_version": "manyforge.activation_scene_mesh_closure.v1",
             "meshes": [],
         },
-        "program": {"api_version": "manyforge.program.v4"},
+        "program": {"api_version": "manyforge.program.v5"},
         "typed_parameter_overrides": {},
         "expected_admission_generation": _ADMISSION_GENERATION,
     }
@@ -2160,7 +2268,10 @@ def test_section_reads_are_one_native_snapshot_without_the_committed_activation(
     assert runtime_health == {"complete": snapshot["complete"], "reasons": snapshot["reasons"]}
     assert len(reads) == 5
     core.runtime_snapshot = lambda: {**snapshot, "schema_version": "v0"}  # type: ignore[method-assign]
-    for read in (service.scene, service.manager_status, service.health):
+    # Headless's own snapshot reads refuse an unknown version; the Manager
+    # status is the Manager's own read (S1.10, M3), which Headless does not
+    # take from its snapshot.
+    for read in (service.scene, service.health):
         with pytest.raises(HeadlessApiError) as refused:
             read()
         assert refused.value.code == "headless_runtime_projection_invalid"
@@ -2377,14 +2488,16 @@ def test_node_environment_joins_only_the_exact_applied_runner_offer() -> None:
     }
     assert set(used) == required
     assert all(row["execution_available"] for row in used.values())
-    assert runner.calls == [
-        (
-            "node_availability",
-            {
-                "applied": applied,
-            },
+    # The applied selection's identities only (S1.10).
+    identities = {
+        name: applied.get(name)
+        for name in (
+            "graph_revision", "node_environment_digest", "program_binding_id",
+            "program_revision", "retained_bundle_id", "scenario_id",
         )
-    ]
+    }
+    identities["source"] = {"record_digest": applied["source"]["record_digest"]}
+    assert runner.calls == [("node_availability", {"applied": identities})]
 
 
 def _palette_projection(applied: dict[str, Any], offers: list[str] | None = None) -> dict[str, Any]:
@@ -2555,62 +2668,9 @@ def test_node_environment_rejects_a_stale_runner_applied_identity() -> None:
     assert stale.value.code == "program_node_availability_stale"
 
 
-@pytest.mark.parametrize("canonical_empty", [False, True])
-def test_manager_status_preserves_owner_canonical_empty(
-    canonical_empty: bool,
-) -> None:
-    core = FakeCore()
-    core.manager_payload["active"]["canonical_empty"] = canonical_empty
-    status = _service(core, FakeManager()).manager_status()
-    assert status["status"] == core.manager_payload
-    assert status["status"]["active"]["canonical_empty"] is canonical_empty
-    assert status["source"]["source_generation"] == 2
-
-
-def test_manager_status_refuses_the_previous_source_version() -> None:
-    core = FakeCore()
-    core.manager_payload["api_version"] = "manyforge.manager_source.v1"
-    with pytest.raises(HeadlessApiError) as error:
-        _service(core, FakeManager()).manager_status()
-    assert error.value.code == "manager_source_invalid"
-
-
-def test_manager_status_rejects_missing_canonical_empty() -> None:
-    core = FakeCore()
-    del core.manager_payload["active"]["canonical_empty"]
-    with pytest.raises(HeadlessApiError) as error:
-        _service(core, FakeManager()).manager_status()
-    assert error.value.code == "manager_source_invalid"
-
-
-@pytest.mark.parametrize("canonical_empty", [None, 0, 1, "true", [], {}])
-def test_manager_status_rejects_nonboolean_canonical_empty(
-    canonical_empty: object,
-) -> None:
-    core = FakeCore()
-    core.manager_payload["active"]["canonical_empty"] = canonical_empty
-    with pytest.raises(HeadlessApiError) as error:
-        _service(core, FakeManager()).manager_status()
-    assert error.value.code == "manager_source_invalid"
-
-
-@pytest.mark.parametrize("published", [False, True])
-def test_manager_graph_passes_component_simulator_dependencies_through(
-    published: bool,
-) -> None:
-    core = FakeCore()
-    rows = [
-        {"controllable_component_id": "arm.isaac", "simulator": "isaac"},
-        {"controllable_component_id": "arm.real", "simulator": "none"},
-    ]
-    if published:
-        core.manager_payload["active"]["component_simulator_dependencies"] = rows
-    graph = _service(core, FakeManager()).manager_graph()
-    assert graph["graph_revision"] == "graph.1"
-    if published:
-        assert graph["component_simulator_dependencies"] == rows
-    else:
-        assert "component_simulator_dependencies" not in graph
+# The Manager's manager_status / manager_graph reads (their source version,
+# canonical_empty, simulator dependencies) are tested where they are composed,
+# test_manager_status_projection.cpp (S1.10); Headless serves them unchanged.
 
 
 def test_manager_status_and_diff_preserve_offer_digest_fields() -> None:
@@ -2897,19 +2957,23 @@ def test_non_executable_program_refuses_execute_but_not_manual_control() -> None
 
     A Program whose referenced target was removed is refused by name for
     Execute, while manual control of an installed component is unaffected.
+    The Manager refuses the run start (S1.10, its run-start check); Headless
+    answers with its code, message and producer.
     """
 
-    class NonExecutableCore(FakeCore):
-        def applied_program_selection(self) -> dict[str, Any]:
-            raise HeadlessApiError(
+    class NonExecutableRelay(FakeProgramRunner):
+        def start_run(self, body: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append(("refused_start", copy.deepcopy(body)))
+            raise ProgramRunnerClientError(
                 "program_applied_non_executable",
                 "Applied Program is not executable in the active Deployment: "
                 "target role 'gripper' (component 'lite6_gripper', target "
                 "'gripper') is component_absent",
+                producer="manager",
             )
 
-    core = NonExecutableCore()
-    runner = FakeProgramRunner()
+    core = FakeCore()
+    runner = NonExecutableRelay()
     execution = FakeExecution()
     service = _service(
         core, FakeManager(), execution=execution, program_runner=runner
@@ -2929,6 +2993,7 @@ def test_non_executable_program_refuses_execute_but_not_manual_control() -> None
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "program_applied_non_executable"
     assert "'gripper'" in refused.json()["detail"]["message"]
+    assert refused.json()["detail"]["producer"] == "manager"
     assert [call[0] for call in runner.calls if call[0] == "start"] == []
 
     # Manual control never consults the Applied Program outcome.
@@ -2997,6 +3062,55 @@ def test_program_run_status_carries_its_halt_unchanged() -> None:
         with pytest.raises(HeadlessApiError) as invalid:
             HeadlessService._validate_program_run_snapshot(snapshot)
         assert invalid.value.code == "program_runner_response_invalid"
+
+
+def test_program_run_status_v7_carries_look_ahead_and_motion_marks() -> None:
+    """Run status v7: ``look_ahead`` and ``motion_marks`` are required and
+    pass unchanged; a v6 status (or a malformed member) is refused."""
+
+    snapshot = {
+        **_program_run_snapshot(),
+        "look_ahead": [
+            {
+                "robot": {"component_id": "arm", "command_target_id": "arm.main"},
+                "branch": "root",
+                "stops_at": "close_gripper",
+                "reason": {
+                    "code": "later_motion_depends",
+                    "node_kind": "gripper.close",
+                    "other_timings": None,
+                    "depends_on": "tool_or_scene",
+                },
+            }
+        ],
+        "motion_marks": {
+            "approach": {
+                "prepared": True,
+                "blend": {
+                    "status": "will_stop_exactly",
+                    "reason": {"code": "look_ahead_stopped", "node_instance_id": "close_gripper"},
+                },
+                "last_blend_not_possible": None,
+            }
+        },
+    }
+    expected = copy.deepcopy(snapshot)
+    assert HeadlessService._validate_program_run_snapshot(snapshot) == expected
+    without_marks = {key: value for key, value in snapshot.items() if key != "motion_marks"}
+    for invalid in (
+        {**snapshot, "schema_version": "manyforge.program_run_status.v6"},
+        without_marks,
+        {**snapshot, "look_ahead": {}},
+        {**snapshot, "look_ahead": [{**snapshot["look_ahead"][0], "stops_at": ""}]},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"], "prepared": False}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend_not_possible": {"code": "unknown", "node_instance_id": None}}}},
+    ):
+        with pytest.raises(HeadlessApiError) as refused:
+            HeadlessService._validate_program_run_snapshot(invalid)
+        assert refused.value.code == "program_runner_response_invalid"
 
 
 def test_program_run_status_carries_failure_details_and_origin_unchanged() -> None:
@@ -3088,7 +3202,11 @@ def test_program_run_status_carries_failure_details_and_origin_unchanged() -> No
         )
 
 
-def test_program_run_start_rejects_stale_applied_and_forwards_the_runner_row() -> None:
+def test_program_run_start_is_checked_by_the_manager_and_forwards_the_runner_row() -> None:
+    """S1.10 (OD-416): Headless no longer checks the applied selection; the
+    Manager does before it relays the run start (test_manager_run_relay.cpp),
+    so a stale request reaches the relay and its refusal comes back."""
+
     core = FakeCore()
     core.applied_program = _applied_for_program_run()
     runner = FakeProgramRunner()
@@ -3105,25 +3223,16 @@ def test_program_run_start_rejects_stale_applied_and_forwards_the_runner_row() -
         **_caller(),
         "scenario_id": "cell-pick",
         "source_document_digest": "sha256:" + "6" * 64,
-        "expected_applied_record_digest": "sha256:" + "5" * 64,
+        "expected_applied_record_digest": "sha256:" + "f" * 64,
         "draft_program_revision": core.applied_program["program_revision"],
     }
 
     with client:
-        stale = client.post(
-            "/api/program/runs",
-            json={
-                **body,
-                "expected_applied_record_digest": "sha256:" + "f" * 64,
-            },
-        )
         # OD-214: the runner answers at acceptance; the run it starts (and
         # its capture) is read from the cycle status, so the reply carries
         # no capture to compare. The row is forwarded unchanged.
         accepted = client.post("/api/program/runs", json=body)
 
-    assert stale.status_code == 409
-    assert stale.json()["detail"]["code"] == ("program_run_applied_selection_stale")
     assert [call[0] for call in runner.calls] == ["start"]
     assert accepted.status_code == 200
     assert accepted.json()["command"] == _command_reply(
@@ -4617,8 +4726,8 @@ def test_skills_routes_use_exact_selected_environment_and_never_execute():
                 "base_frame": {"component_id": "robot", "frame_id": "base"},
             },
             "program_context": {
-                "api_version": "manyforge.program.v4", "program_profile": "manyforge-cell-v1",
-                "catalog": {"api_version": "manyforge.node_catalog.v3", "content_version": "4.0.0"},
+                "api_version": "manyforge.program.v5", "program_profile": "manyforge-cell-v1",
+                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.0.0"},
             },
         }
         result = client.post("/api/skills/expand", json=body)
@@ -4933,7 +5042,7 @@ def test_execution_diagnostics_is_explicit_and_status_alias_is_retired() -> None
 
 # OD-217: the host's v4 status reply, with one collision-check row per robot.
 _STATUS_V4_REPLY: dict[str, Any] = {
-    "api_version": "manyforge.execution_command_response.v6",
+    "api_version": "manyforge.execution_command_response.v7",
     "command": "status",
     "ok": True,
     "status": {
@@ -5024,7 +5133,7 @@ def test_execution_observation_websocket_proxies_one_persistent_credited_session
         ) -> dict[str, Any]:
             self.cursors.append(copy.deepcopy(cursor))
             return {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "command": "observation",
                 "observation": {
                     "schema_version": "manyforge.execution_observation.v5",
@@ -5177,7 +5286,6 @@ def test_motion_preview_is_a_thin_non_effectful_execution_route(
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
     with TestClient(app) as client:
@@ -5229,7 +5337,6 @@ def test_manual_cleanup_uses_shared_control_ingress_and_exact_runner(case) -> No
             "expected_graph_revision": "sha256:" + "c" * 64,
             "expected_retained_bundle_id": "sha256:" + "d" * 64,
             "expected_scene_revision": None,
-            "coordination_policy": "independent",
             "manual_handover": {
                 "program_run_id": 2 if case == "wrong_parent" else 1,
                 "claim_generation": 1,
@@ -5324,7 +5431,6 @@ def test_capability_command_preview_is_a_thin_non_effectful_execution_route() ->
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
     with TestClient(app) as client:
@@ -5358,7 +5464,7 @@ def test_execution_missing_reference_is_a_public_not_found() -> None:
 
         def read(self, _operation_id: int) -> dict[str, Any]:
             return {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "ok": False,
                 "error": {
                     "code": "missing_reference",
@@ -6446,7 +6552,7 @@ def test_motion_preview_http_failure_keeps_noncommittable_diagnostic() -> None:
 
     execution = FakeExecution()
     diagnostic = _bounded_diagnostic()
-    failure = {"api_version": "manyforge.execution_command_response.v6", "ok": False,
+    failure = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
                "error": {"code": "validation_collision", "message": "collision", "details": {}},
                "diagnostic_preview": diagnostic}
     execution.preview_motion = lambda _request, **_kwargs: failure
@@ -6469,7 +6575,7 @@ def test_cartesian_diagnostic_failure_details_survive_http() -> None:
 
     execution = FakeExecution()
     failure = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "ok": False,
         "error": {
             "code": "cartesian_incomplete",
@@ -7005,7 +7111,7 @@ def _activation_preparation_body() -> dict[str, Any]:
             "schema_version": "manyforge.activation_scene_mesh_closure.v1",
             "meshes": [],
         },
-        "program": {"api_version": "manyforge.program.v4"},
+        "program": {"api_version": "manyforge.program.v5"},
         "expected_admission_generation": _ADMISSION_GENERATION,
     }
 

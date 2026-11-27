@@ -261,8 +261,6 @@ void register_cell_graph_bindings(py::module_& module) {
                         ScalingDomainId scaling_domain_id,
                         EndpointRoleId command_endpoint_role_id,
                         EndpointRoleId applied_state_endpoint_role_id,
-                        std::optional<CoordinatedScalingBarrierId>
-                            coordinated_barrier_id,
                         RuntimeScaleAcknowledgementKind acknowledgement_kind,
                         double maximum_slew_per_second,
                         std::int64_t freshness_budget_ns) {
@@ -271,7 +269,6 @@ void register_cell_graph_bindings(py::module_& module) {
                  std::move(scaling_domain_id),
                  std::move(command_endpoint_role_id),
                  std::move(applied_state_endpoint_role_id),
-                 std::move(coordinated_barrier_id),
                  acknowledgement_kind,
                  maximum_slew_per_second,
                  freshness_budget_ns};
@@ -279,7 +276,6 @@ void register_cell_graph_bindings(py::module_& module) {
            py::arg("control_route_id"), py::arg("scaling_domain_id"),
            py::arg("command_endpoint_role_id"),
            py::arg("applied_state_endpoint_role_id"),
-           py::arg("coordinated_barrier_id"),
            py::arg("acknowledgement_kind"),
            py::arg("maximum_slew_per_second"),
            py::arg("freshness_budget_ns"))
@@ -292,8 +288,6 @@ void register_cell_graph_bindings(py::module_& module) {
       .def_readonly(
           "applied_state_endpoint_role_id",
           &RuntimeScaleRouteQualificationDTO::applied_state_endpoint_role_id)
-      .def_readonly("coordinated_barrier_id",
-                    &RuntimeScaleRouteQualificationDTO::coordinated_barrier_id)
       .def_readonly("acknowledgement_kind",
                     &RuntimeScaleRouteQualificationDTO::acknowledgement_kind)
       .def_readonly("maximum_slew_per_second",

@@ -1057,8 +1057,7 @@ MotionOperation(const core::RuntimeParticipantBinding &binding,
           value.graph_revision,
           value.retained_bundle_id,
           std::nullopt,
-          std::move(participants),
-          core::OperationCoordinationPolicy::kIndependent};
+          std::move(participants)};
 }
 
 /// Reads the event with `read_stop` until it is complete (every covered

@@ -277,7 +277,7 @@ TEST(CellAdmissionCommandCodec, RejectsUnknownExtraTypeRangeEnumAndOversize) {
                    R"({"api_version":"manyforge.execution_command.v2","command":"cell_admission_get"})"),
                std::invalid_argument);
   EXPECT_FALSE(TryDecodeCellAdmissionCommand(
-                   R"({"api_version":"manyforge.execution_command.v4","command":"status"})")
+                   R"({"api_version":"manyforge.execution_command.v5","command":"status"})")
                    .has_value());
   auto extra = Readiness().as_object();
   extra.emplace_back("unknown", Value(false));

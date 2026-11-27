@@ -513,6 +513,7 @@ std::vector<std::jthread> ExecutionCompositionAccess::replace_current(
                                   ? replacement->cell_model_state_sources
                                   : nullptr);
     SelectHostRobotTcps(std::move(readers), [&] { current = replacement; });
+    physical_cell.store(replacement != nullptr, std::memory_order_release);
     logical_product.reset();
     if (publish_transport_membership) publish_transport_membership(replacement);
     // The selected cell's components are the ones the

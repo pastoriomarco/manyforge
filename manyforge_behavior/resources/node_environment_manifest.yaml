@@ -1,15 +1,15 @@
 {
   "api_version": "manyforge.node_environment_manifest.v1",
   "catalog": {
-    "api_version": "manyforge.node_catalog.v3",
-    "catalog_digest": "sha256:0fee3f75d18fda83a8aa4899158ba04757ef4fd8212d6e9ffcb7fcaf041d5991",
+    "api_version": "manyforge.node_catalog.v4",
+    "catalog_digest": "sha256:2ac629b0759a7becc2cc268f82e2f28285eee1adf46801e7bb9c11cc01b30e26",
     "catalog_id": "manyforge_builtin",
-    "content_version": "4.0.0"
+    "content_version": "5.0.0"
   },
-  "environment_digest": "sha256:8f5c880dd1d990fcaa91016ce827c62f7cd1db8d873166bc9ac4755c41d91abc",
+  "environment_digest": "sha256:84603f1b439861f3c1fce522481f8ae7f7d8a65151d891e02e2deb704669cb4d",
   "executable_packages": [
     {
-      "content_digest": "sha256:cf8c56882ef2c402f99ab8e00f398d0d79c8672b1139556f9c4b23f86b3e9208",
+      "content_digest": "sha256:311d11a3a0143891fd227dbf6fc7e66a776ec50334340c825c79420111f42168",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
       "package_version": "0.4.0"
@@ -17,313 +17,313 @@
   ],
   "executable_registry": [
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "assistant_build_scene_selection_v1",
       "node_id": "assistant.build_scene_selection"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "assistant_query_model_v1",
       "node_id": "assistant.query_model"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "assistant_validate_scene_selection_v1",
       "node_id": "assistant.validate_scene_selection"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "fallback_v1",
       "node_id": "fallback"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "geometry_check_pose_bounds_v1",
       "node_id": "geometry.check_pose_bounds"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "geometry_check_pose_distance_v1",
       "node_id": "geometry.check_pose_distance"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "geometry_offset_pose_v1",
       "node_id": "geometry.offset_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "gripper_check_status_v1",
       "node_id": "gripper.check_status"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "gripper_command_position_v1",
       "node_id": "gripper.command_position"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "gripper_wait_for_status_v1",
       "node_id": "gripper.wait_for_status"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "inverter_v1",
       "node_id": "inverter"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_check_input_v1",
       "node_id": "io.check_input"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_clear_outside_change_v1",
       "node_id": "io.clear_outside_change"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_get_input_v1",
       "node_id": "io.get_input"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_set_output_v1",
       "node_id": "io.set_output"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_wait_for_input_v1",
       "node_id": "io.wait_for_input"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "kernel_cell_stop_v1",
       "node_id": "kernel.cell_stop"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "kernel_reset_operation_v1",
       "node_id": "kernel.reset_operation"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "kernel_stop_operation_v1",
       "node_id": "kernel.stop_operation"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "logic_check_condition_v1",
       "node_id": "logic.check_condition"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "logic_check_value_v1",
       "node_id": "logic.check_value"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "logic_set_value_v1",
       "node_id": "logic.set_value"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "logic_wait_for_value_v1",
       "node_id": "logic.wait_for_value"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "model_get_frame_pose_v1",
       "node_id": "model.get_frame_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_follow_cartesian_path_v1",
       "node_id": "motion.follow_cartesian_path"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_move_to_joint_target_v1",
       "node_id": "motion.move_to_joint_target"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_move_to_pose_v1",
       "node_id": "motion.move_to_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_move_until_signal_v1",
       "node_id": "motion.move_until_signal"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_probe_search_v1",
       "node_id": "motion.probe_search"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_set_tcp_v1",
       "node_id": "motion.set_tcp"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "motion_stop_groups_v1",
       "node_id": "motion.stop_groups"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "operator_request_choice_v1",
       "node_id": "operator.request_choice"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "parallel_v1",
       "node_id": "parallel"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "planning_plan_pick_sequence_v1",
       "node_id": "planning.plan_pick_sequence"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "planning_plan_place_sequence_v1",
       "node_id": "planning.plan_place_sequence"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "recovery_apply_offered_action_v1",
       "node_id": "recovery.apply_offered_action"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "repeat_v1",
       "node_id": "repeat"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "retry_v1",
       "node_id": "retry"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "rules_set_active_v1",
       "node_id": "rules.set_active"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_add_object_v1",
       "node_id": "scene.add_object"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_attach_carried_object_v1",
       "node_id": "scene.attach_carried_object"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_detach_carried_object_v1",
       "node_id": "scene.detach_carried_object"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_get_object_pose_v1",
       "node_id": "scene.get_object_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_remove_object_v1",
       "node_id": "scene.remove_object"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_update_object_pose_v1",
       "node_id": "scene.update_object_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "scene_upsert_object_v1",
       "node_id": "scene.upsert_object"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "sequence_v1",
       "node_id": "sequence"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "simulation_reset_v1",
       "node_id": "simulation.reset"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "simulation_set_entity_pose_v1",
       "node_id": "simulation.set_entity_pose"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "simulation_set_state_v1",
       "node_id": "simulation.set_state"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "simulation_step_v1",
       "node_id": "simulation.step"
     },
     {
-      "engine_id": "py_trees",
+      "engine_id": "program_engine",
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "timer_v1",
       "node_id": "timer"
@@ -346,7 +346,7 @@
       "source_id": "python-module:manyforge_behavior.assistant_program_port"
     },
     {
-      "content_digest": "sha256:216ad41c30370b7140f9373a93ac72def68c70b7d84c0b0bf5fc0342e0d6f53c",
+      "content_digest": "sha256:33f27496a5fdd786d35d39d618d2e6e853e82123d43198f93253a90731dafa00",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.authoring_forest"
     },
@@ -356,7 +356,7 @@
       "source_id": "python-module:manyforge_behavior.canonical_artifact"
     },
     {
-      "content_digest": "sha256:9a8891a8a03e143d6608bfc1132056ca29205ba52f89dfc0111188238659ffd2",
+      "content_digest": "sha256:640415cb2fe8f9419e8b31d94921feb3a02032b4cb014ac2ef29347c36b2ef4d",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog"
     },
@@ -391,7 +391,7 @@
       "source_id": "python-module:manyforge_behavior.deployment"
     },
     {
-      "content_digest": "sha256:072fbf25fdefb24a7b76cc3bea14509383f05ad4caefd5db7b44c1ebbf871876",
+      "content_digest": "sha256:ef0484bb82347ad613ebe0935d7c3deec9834ff842a7e99e8f46d7ce93d31bf9",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.executable_node_resolver"
     },
@@ -456,12 +456,12 @@
       "source_id": "python-module:manyforge_behavior.node_availability"
     },
     {
-      "content_digest": "sha256:3ea5fe3ddf1add541427090ed4eda9343dfd2eca132a05e9223e96821bab05fc",
+      "content_digest": "sha256:1e171f97c4e327394033a1f804fcd51329061a5ed89b45d8ca4eced948645a51",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.node_environment"
     },
     {
-      "content_digest": "sha256:566452d6672bb3f12ad37f9d9b2cff8b19c34a10d969b0d3030074c14f608025",
+      "content_digest": "sha256:67195da02025ba11eb232c3de2640bf0d371c4a596de8c462ef7f65cd2ae7b7e",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.node_registry"
     },
@@ -566,12 +566,12 @@
       "source_id": "python-module:manyforge_behavior.pick_place_templates"
     },
     {
-      "content_digest": "sha256:6032c00354b1ce1cbd654442f6075d3c95fbb598da8979882b870b0f37abe88e",
+      "content_digest": "sha256:358593a32ac1077ec31aa32cdb21773e0894913af8ed6668779fc7c18bc3a317",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.production_ports"
     },
     {
-      "content_digest": "sha256:0b2eec4458d0d2d1c3ef9710e5f78c24e24ba21b5662b407909b13b060fea0fa",
+      "content_digest": "sha256:3a1bf1e293e188ff0aa7c03de957a88063d20cf9bc9ee82fd558ccd17bcadcbd",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program"
     },
@@ -596,12 +596,12 @@
       "source_id": "python-module:manyforge_behavior.program_frame_facts"
     },
     {
-      "content_digest": "sha256:f0bdb3b38498590f3b6e60690429da52a5e57d743839dfe12114f222447a35c2",
+      "content_digest": "sha256:84ccc28c6a2295c877576df7849e0ec5eb3ef52630368c7589d2fe4c4a629be1",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program_run_owner"
     },
     {
-      "content_digest": "sha256:aa1ca02ffa0353ffdb34450fd99ed3c8e73aee3cf141836412fe0665c1ef6228",
+      "content_digest": "sha256:d9e575ee216e215147365f1f13f65afc941fb03e1736a084f1fc324d8c0155b4",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program_runtime"
     },
@@ -646,7 +646,7 @@
       "source_id": "python-module:manyforge_behavior.run_sender"
     },
     {
-      "content_digest": "sha256:ddb8735474c079ad80edea82f7491da02faf3e2d6a788bf4bae0aa2905907290",
+      "content_digest": "sha256:3de105cb68d25245885ca26c54410c41ac64e646c3d5fed94fe191220da228c3",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.runner"
     },
@@ -661,7 +661,7 @@
       "source_id": "python-module:manyforge_behavior.runtime_resources"
     },
     {
-      "content_digest": "sha256:57cf9f2f26d9fe129a9ec6d82ab2f99b9d7656b77f3c8efff3421dc903a51234",
+      "content_digest": "sha256:b415107cc809c3665880ea7fcaaf3a84292bef901c877b206347926890d9880f",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.skill_loader"
     },

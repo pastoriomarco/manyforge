@@ -32,7 +32,7 @@ def _document(*, arm_group: bool = False) -> dict[str, Any]:
     }
     if arm_group:
         document["tree"]["children"][0]["execution_groups"] = ["arm"]
-        document["execution_groups"] = {"arm": {"execution_policy": "independent"}}
+        document["execution_groups"] = {"arm": {}}
     return document
 
 
@@ -41,7 +41,7 @@ def _program(document: dict[str, Any]) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _CATALOG)
 

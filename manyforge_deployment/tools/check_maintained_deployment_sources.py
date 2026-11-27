@@ -942,8 +942,8 @@ def _validate_component_models(
     value: object, root: Path, model_ids: set[str]
 ) -> None:
     """`component_models`: sorted, distinct descriptor paths of machines,
-    model-form I/O devices (an `io_device` with `lanes`), sensors and the
-    assistant, each a distinct id."""
+    model-form I/O devices (an `io_device` with `lanes`), sensors, the
+    assistant and simulators (with `lanes`), each a distinct id."""
     if value is None:
         return
     paths = _array(value, path="$.component_models")
@@ -963,11 +963,12 @@ def _validate_component_models(
         kind = descriptor.get("kind")
         if model_id in model_ids or not (
             kind in ("machine", "sensor", "assistant")
-            or (kind == "io_device" and isinstance(descriptor.get("lanes"), dict))
+            or (kind in ("io_device", "simulator")
+                and isinstance(descriptor.get("lanes"), dict))
         ):
             raise SourceDescriptionError(
-                f"{path} must name one distinct machine, model-form io_device, sensor"
-                " or assistant"
+                f"{path} must name one distinct machine, model-form io_device, sensor,"
+                " assistant or simulator"
             )
         model_ids.add(model_id)
 

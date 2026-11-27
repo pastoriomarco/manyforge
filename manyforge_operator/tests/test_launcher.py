@@ -94,19 +94,22 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     config = _config(tmp_path)
     manager, processes = native_commands(config)
     assert manager.component_id == "manager"
-    # Headless, then the Program runner, then Composer after the first
-    # converged baseline; the Manager stops them in reverse (spec 3.3, 4.7).
+    # Headless, then the Program runner, then Composer and the model
+    # receiver (role model, S2.6, OD-416 D1) after the first converged
+    # baseline; the Manager stops them in reverse (spec 3.3, 4.7).
     assert [process.role for process in processes] == [
         "headless",
         "program_runner",
         "composer",
+        "model",
     ]
     assert [process.start for process in processes] == [
         "immediate",
         "immediate",
         "after_baseline",
+        "after_baseline",
     ]
-    headless, runner, composer = (_unwrapped(process) for process in processes)
+    headless, runner, composer, model = (_unwrapped(process) for process in processes)
     command = " ".join(manager.argv)
     assert "--canonical-empty-admission-filename canonical-empty-admission.json" in command
     assert manager.argv[manager.argv.index("--reconciliation-period-ms") + 1] == "500"
@@ -129,18 +132,20 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
         config.execution_run_root
     )
     assert "--port 9010" in " ".join(headless)
-    # The runner serves its command and status sockets in the Manager run
-    # root; Headless reaches them there.
+    # The Program engine (C++) serves its sockets in the Manager run root,
+    # installed beside the Manager; it addresses no HTTP URL (S2.5).
+    assert runner[0] == str(config.manager_executable.parent / "manyforge_program_engine")
     assert "--port" not in runner
-    assert runner[runner.index("--program-socket-root") + 1] == str(
+    assert runner[runner.index("--manager-run-root") + 1] == str(
         config.manager_run_root
     )
     assert headless[headless.index("--program-runner-socket-root") + 1] == str(
         config.manager_run_root
     )
-    assert runner[runner.index("--snapshot-url") + 1] == (
-        "http://127.0.0.1:9000/api/scene/snapshot/render"
-    )
+    for dropped in ("--headless-url", "--snapshot-url", "--headless-timeout-s",
+                    "--simulation-control-config", "--program-socket-root"):
+        assert dropped not in runner
+    assert not any(argument.startswith("http") for argument in runner)
     expected_liveness = str(config.manager_run_root / "program-runner-liveness.sock")
     assert manager.argv[manager.argv.index("--program-runner-liveness-socket") + 1] == (
         expected_liveness
@@ -160,10 +165,17 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     # Process identities are roles plus the application-start identity, which
     # the Manager appends; no launcher-composed owner ids (spec 12).
     assert "--owner-id" not in headless and "--owner-id" not in runner
-    assert "--application-start-id" not in headless + runner + composer
+    assert "--application-start-id" not in headless + runner + composer + model
+    # The model receiver: the engine's model link and the audit in the
+    # Manager run root, the snapshot image from Composer (S2.6).
+    assert model[model.index("--manager-run-root") + 1] == str(config.manager_run_root)
+    assert model[model.index("--snapshot-url") + 1] == (
+        "http://127.0.0.1:9000/api/scene/snapshot/render"
+    )
+    assert processes[3].environment == {}
     assert "--port 9000" in " ".join(composer)
     assert "--assistant-bridge-url" not in composer
-    every_argv = (manager.argv, headless, runner, composer)
+    every_argv = (manager.argv, headless, runner, composer, model)
     assert not any("manyforge_assistant_bridge" in part for argv in every_argv for part in argv)
     assert all("--apply" not in argv and "--run" not in argv for argv in every_argv)
     # Children inherit the Manager's environment; Headless and Composer read
@@ -218,7 +230,8 @@ def test_native_ordered_roots_make_examples_the_default_browse_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journald
 ):
     config = _config(tmp_path)
-    composer_environment = native_commands(config)[1][-1].environment
+    [composer] = [process for process in native_commands(config)[1] if process.role == "composer"]
+    composer_environment = composer.environment
     for name, value in composer_environment.items():
         monkeypatch.setenv(name, value)
 
@@ -469,8 +482,12 @@ def test_start_waits_on_the_manager_and_keeps_saved_data_across_clean_starts(
     document = json.loads(config.application_processes_document.read_text(encoding="utf-8"))
     assert document["api_version"] == "manyforge.application_processes.v1"
     assert [row["role"] for row in document["processes"]] == [
-        "headless", "program_runner", "composer"]
+        "headless", "program_runner", "composer", "model"]
     assert document["processes"][2]["start"] == "after_baseline"
+    # S2.6: the model receiver starts after the baseline, as Composer does.
+    assert document["processes"][3]["start"] == "after_baseline"
+    assert document["processes"][3]["argv"][-4:-2] == [
+        "--manager-run-root", str(config.manager_run_root)]
     for name in CURRENT_DIRECTORIES:
         assert (config.current_root / name).is_dir()
     # OD-216: the Manager's state reaches the Headless API over its status
@@ -587,9 +604,17 @@ def test_native_python_processes_start_with_faulthandler_and_motion_traces_below
     monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
     config = _config(tmp_path)
     manager, processes = native_commands(config)
+    # The Python processes; the Program engine is C++ (S2.5, OD-416).
+    modules = {"headless": "manyforge_headless_api", "composer": "manyforge_composer",
+               "model": "manyforge_model_receiver"}
+    assert [process.role for process in processes if process.role not in modules] == [
+        "program_runner"
+    ]
     for process in processes:
+        if process.role not in modules:
+            continue
         argv = _unwrapped(process)
-        assert argv[1:5] == ("-X", "faulthandler", "-m", f"manyforge_{'headless_api' if process.role == 'headless' else process.role}")
+        assert argv[1:5] == ("-X", "faulthandler", "-m", modules[process.role])
     # The execution host writes the traces and Headless reads them: both
     # inherit the Manager's environment.
     assert manager.environment["MANYFORGE_MOTION_TRACE_DIR"] == str(
@@ -816,7 +841,8 @@ def test_native_commands_bind_explicit_cell_admission_and_static_inputs(tmp_path
 
     assert "canonical-empty-admission.lite6.json" in manager.argv
     assert "lite6_pick_place_cell" in processes[0].argv
-    assert processes[-1].argv[-2:] == ("--static-dir", str(static_dir))
+    [composer] = [process for process in processes if process.role == "composer"]
+    assert composer.argv[-2:] == ("--static-dir", str(static_dir))
 
 
 @pytest.mark.parametrize(
@@ -839,7 +865,7 @@ def test_native_commands_pass_explicit_composer_static_dir(tmp_path: Path, journ
     static_dir.mkdir()
     (static_dir / "index.html").write_text("<html></html>\n", encoding="utf-8")
     config = replace(_config(tmp_path), composer_static_dir=static_dir)
-    composer = native_commands(config)[1][-1]
+    [composer] = [process for process in native_commands(config)[1] if process.role == "composer"]
     assert composer.argv[-2:] == ("--static-dir", str(static_dir))
 
 
@@ -1108,7 +1134,8 @@ def test_readiness_reads_the_program_runner_over_its_command_socket(tmp_path: Pa
     root.mkdir(parents=True, mode=0o700)
     with pytest.raises(ValueError, match="program_runner_unavailable"):
         launcher._program_runner_health()
-    server = core.ProgramCommandServer(str(root))
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
     server.start()
     try:
         answer = threading.Thread(
@@ -1142,7 +1169,8 @@ def test_the_program_runner_probe_ends_within_its_two_seconds(tmp_path: Path):
     launcher = NativeLauncher(_config(tmp_path))
     root = launcher.config.manager_run_root
     root.mkdir(parents=True, mode=0o700)
-    server = core.ProgramCommandServer(str(root))
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
     server.start()
     try:
         started = time.monotonic()

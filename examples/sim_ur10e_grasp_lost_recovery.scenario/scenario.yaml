@@ -6,12 +6,12 @@
   },
   "description": "Isaac Sim UR10e example of a lost grasp: the cheese-box pose source reports the loss and a node-level Fallback recovers. Run the Program, then drop the part in Isaac to see the recovery.",
   "members": {
-    "deployment.yaml": "sha256:894bfbfad838d4fd3c5d8f5d882fea76fdf99ebd0223dd95fe4407b2fcb4b00a",
-    "program.yaml": "sha256:0af21efcb7bc12413d4703812af031e5ed67958f2bf26a8c560443f7f9d76453"
+    "deployment.yaml": "sha256:887e91bcfb720e59fa0b22246349d1bce13c610984f7b61f8464c5fff75ae844",
+    "program.yaml": "sha256:231e342bfccd426d3e125616e8feb29a0bf351b2a29a1970b2948311edf8caa6"
   },
   "name": "sim_ur10e_grasp_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:a99c42bb66dea9a3eac56d72043ab2c6db4019d602bba6556f38ab4312780af2",
+    "checked_content_digest": "sha256:c315dd774e8821ae2d3b1edabaf50a623a94df6d2fdb6e37623914a77f922dca",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

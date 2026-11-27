@@ -74,8 +74,8 @@ public:
 
   std::vector<ProgramReferenceDiagnostic> run(const CanonicalValue &program) {
     if (!program.is_object() || !member(program, "api_version").is_string() ||
-        member(program, "api_version").as_string() != "manyforge.program.v4")
-      invalid("expected a structurally validated v4 Program");
+        member(program, "api_version").as_string() != "manyforge.program.v5")
+      invalid("expected a structurally validated v5 Program");
     program_ = &program;
     if (const auto *scene = program.find_object_member("scene")) {
       if (!scene->is_array())
@@ -188,8 +188,9 @@ private:
         .first->second;
   }
 
-  void require_input_signal(const CanonicalValue &value,
-                            const ProgramReferenceLocation &location) {
+  void require_signal_direction(
+      const CanonicalValue &value, const ProgramReferenceLocation &location,
+      const core::IoSignalDirection expected = core::IoSignalDirection::kInput) {
     if (!value.is_object()) return;
     const auto *component = value.find_object_member("component_id");
     const auto *signal = value.find_object_member("signal_name");
@@ -198,12 +199,13 @@ private:
     const auto &matches = signal_matches(component->as_string(), signal->as_string());
     if (matches.size() != 1U) return;
     const auto &descriptor = matches.front().descriptor;
-    if (descriptor.direction != core::IoSignalDirection::kInput)
+    const bool input = expected == core::IoSignalDirection::kInput;
+    if (descriptor.direction != expected)
       emit("signal_direction_mismatch", location,
            {{"component_id", text(component->as_string())},
             {"signal_name", text(signal->as_string())},
-            {"expected_direction", text("input")},
-            {"actual_direction", text("output")}});
+            {"expected_direction", text(input ? "input" : "output")},
+            {"actual_direction", text(input ? "output" : "input")}});
   }
 
   void reference(const CanonicalValue *value, std::string_view kind,
@@ -337,7 +339,7 @@ private:
         auto nested = location;
         nested.path += "/compare/operand/signal";
         reference(signal, "signal_reference", nested);
-        require_input_signal(*signal, nested);
+        require_signal_direction(*signal, nested);
         const auto *component = signal->find_object_member("component_id");
         const auto *name = signal->find_object_member("signal_name");
         if (component && component->is_string() && name && name->is_string()) {
@@ -673,7 +675,18 @@ private:
       if (const auto *signal = value->find_object_member("signal")) {
         auto nested = location;
         nested.path += "/signal";
-        require_input_signal(*signal, nested);
+        require_signal_direction(*signal, nested);
+      }
+    }
+    // A motion trigger sets an output of its component (spec 420 §9.2).
+    if (const auto *ref = definition.find_object_member("schema_ref");
+        ref && ref->is_string() &&
+        ref->as_string() == "#/schema_types/motion_trigger" &&
+        value->is_object()) {
+      if (const auto *signal = value->find_object_member("signal")) {
+        auto nested = location;
+        nested.path += "/signal";
+        require_signal_direction(*signal, nested, core::IoSignalDirection::kOutput);
       }
     }
     if (value->is_object()) {

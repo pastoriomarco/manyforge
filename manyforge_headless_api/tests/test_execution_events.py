@@ -61,9 +61,9 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     assert RecoveryPreflightConfirmation.model_validate(confirmation).model_dump(mode="json") == confirmation
     client.component_recover_enable("arm", confirmation)
     assert commands == [
-        {"api_version": "manyforge.execution_command.v4", "command": "component_recovery_preflight",
+        {"api_version": "manyforge.execution_command.v5", "command": "component_recovery_preflight",
          "request": {"component_id": "arm"}},
-        {"api_version": "manyforge.execution_command.v4", "command": "component_action", "request": {
+        {"api_version": "manyforge.execution_command.v5", "command": "component_action", "request": {
             "component_id": "arm", "action": "enable", "recovery_preflight": confirmation}},
     ]
 
@@ -144,7 +144,7 @@ _APPLICATION_START_ID = "3f9a0000000000a1"
 
 def _event(sequence: int) -> dict[str, Any]:
     payload = {
-        "api_version": "manyforge.operation_journal_record.v10",
+        "api_version": "manyforge.operation_journal_record.v11",
         "intent": {},
         "operation_state": {
             "operation_id": 1,
@@ -297,7 +297,7 @@ def test_execution_client_uses_exact_focused_projection_commands(
     def exchange(command: dict[str, Any]) -> dict[str, Any]:
         commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": command["command"],
             "ok": True,
         }
@@ -310,7 +310,7 @@ def test_execution_client_uses_exact_focused_projection_commands(
     client.diagnostics()
 
     assert commands == [
-        {"api_version": "manyforge.execution_command.v4", "command": command}
+        {"api_version": "manyforge.execution_command.v5", "command": command}
         for command in (
             "identity",
             "targets",
@@ -380,7 +380,7 @@ def test_execution_client_projects_scoped_and_cell_wide_stop_commands(
     def control_exchange(command: dict[str, Any]) -> dict[str, Any]:
         control_commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "accepted": {"event_id": len(control_commands)},
             "command": command["command"],
             "ok": True,
@@ -490,7 +490,6 @@ def _direct_motion_request() -> OperationIntentRequest:
                     },
                 }
             ],
-            "coordination_policy": "independent",
         }
     )
 
@@ -540,7 +539,7 @@ def _preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "preview_motion",
         "ok": True,
         "preview_receipt": receipt,
@@ -612,7 +611,7 @@ def _command_preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "preview_capability_command",
         "ok": True,
         "preview_receipt": receipt,
@@ -854,7 +853,7 @@ class _PagedExecution(FollowedEventSource):
 
     def identity(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "identity",
             "ok": True,
             "identity": {"application_start_id": self.application_start_id},
@@ -940,7 +939,7 @@ class _IdleExecution(FollowedEventSource):
         details = {"application_start_id": self.application_start_id}
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -975,7 +974,7 @@ class _RetiringExecution(_PagedExecution):
             return super().identity()
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -1968,7 +1967,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
     client = fake_client(_unanswered)
     request = _direct_motion_request()
     error = {"code": "validation_collision", "message": "collision", "details": {}}
-    response = {"api_version": "manyforge.execution_command_response.v6", "ok": False,
+    response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
                 "error": error, "diagnostic_preview": _bounded_diagnostic()}
     _answer(client, lambda _command: copy.deepcopy(response))
     assert client.preview_motion(request, trusted_principal_id=None) == response
@@ -1988,7 +1987,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
 def test_cartesian_diagnostic_failure_details_survive_execution_client(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     failure = {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "ok": False,
         "error": {
             "code": "cartesian_incomplete",
@@ -2019,7 +2018,7 @@ def test_motion_preview_path_limits_and_oversized_failure_preserves_error(monkey
     request = _direct_motion_request()
     diagnostic = _bounded_diagnostic()
     diagnostic["pairs"][0]["body_b"] = "scene/" + "a" * (48 * 1024) + "/shape/0"
-    failure = {"api_version": "manyforge.execution_command_response.v6", "ok": False,
+    failure = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
                "error": {"code": "validation_collision", "message": "collision", "details": {}},
                "diagnostic_preview": diagnostic}
     _answer(client, lambda _command: copy.deepcopy(failure))

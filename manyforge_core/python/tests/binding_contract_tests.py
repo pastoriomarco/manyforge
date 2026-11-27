@@ -2051,7 +2051,7 @@ def test_cpp_python_field_enum_default_ordering_and_error_parity() -> None:
     if actual_artifact_order != expected_artifact_order:
         _fail("Python source-artifact ordering differs from the frozen C++ ordering")
     parsed_invalid = _callable(module, "parse_strict_json_model_yaml")(
-        '{"api_version":"manyforge.cell_graph.v1"}'
+        '{"api_version":"manyforge.cell_graph.v2"}'
     )
     error_type = getattr(module, "CellGraphCodecError", None)
     if not isinstance(error_type, type) or not issubclass(error_type, ValueError):
@@ -2282,7 +2282,7 @@ def test_concurrent_pure_compiles_are_deterministic() -> None:
 def test_exception_translation_after_released_gil() -> None:
     module = _load_extension()
     parsed = _callable(module, "parse_strict_json_model_yaml")(
-        '{"api_version":"manyforge.cell_graph.v1"}'
+        '{"api_version":"manyforge.cell_graph.v2"}'
     )
     decode = _callable(module, "decode_cell_graph_candidate")
     error_type = getattr(module, "CellGraphCodecError", None)

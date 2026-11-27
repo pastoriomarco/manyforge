@@ -940,7 +940,6 @@ export function ProgramRuntimePanel({
 }: ProgramRuntimePanelProps) {
   const {
     state,
-    cycleState,
     cycleFailure,
     refresh,
     stageManualResult,
@@ -1137,11 +1136,7 @@ export function ProgramRuntimePanel({
         </section>
       )}
 
-      {cycleState === 'recovery_required' && cycleFailure !== null ? (
-        <div className="program-feedback error-state" role="status">
-          <span>{cycleFailureMessage(cycleFailure)}</span>
-        </div>
-      ) : ordinaryMotionHeld ? (
+      {ordinaryMotionHeld ? (
         <div className="program-feedback" role="status">
           <span>Program motion stopped and held. Resume Motion replans from current state.</span>
         </div>
@@ -1348,9 +1343,8 @@ function transportRecoveryFacts(
     ?? (recoveryOffer == null ? null : structuredErrorText(recoveryOffer.reason))
     ?? (state.run?.reason ? structuredErrorText(state.run.reason) : state.run?.message)
     ?? 'Review the backend recovery requirements before continuing.';
-  const programRecovery = cycleState === 'recovery_required'
-    || (state.run?.state === 'intervention_required'
-      && recoveryOffer != null && recoveryOffer.recoveryClass !== 'ordinary_operator_stop');
+  const programRecovery = state.run?.state === 'intervention_required'
+    && recoveryOffer != null && recoveryOffer.recoveryClass !== 'ordinary_operator_stop';
   const resetRequired = cycleState === 'terminal_awaiting_reset';
   return {
     manualRecovery,
@@ -1567,15 +1561,12 @@ export function deriveTransportGuidance({
       title: 'Program recovery required',
       alarmDefinitionIds: ['manyforge.program.operation_failure'],
       message: facts.programRecoveryMessage,
-      // A recovery-required cycle has no owner offers; its way out is Reset.
-      actions: program.cycleState === 'recovery_required'
-        ? (onReset === undefined ? undefined : [programResetAction(onReset)])
-        : [{
-          id: 'review-program-recovery',
-          label: 'Review Program recovery',
-          title: 'Open the Program recovery details and owner-offered actions.',
-          run: onReviewProgramRecovery,
-        }],
+      actions: [{
+        id: 'review-program-recovery',
+        label: 'Review Program recovery',
+        title: 'Open the Program recovery details and owner-offered actions.',
+        run: onReviewProgramRecovery,
+      }],
     });
   } else if (facts.resetRequired) {
     // The run's own end reason names why it ended.
@@ -1688,6 +1679,8 @@ export function executionGroupFallbackMessage(fallback: ExecutionGroupFallback):
 }
 
 const NO_PROGRAM_RUNNING = 'No Program is running.';
+// Speed changes are refused during an Apply (no motion runs then).
+const APPLY_IN_PROGRESS = 'A Manager Apply is in progress.';
 /** With no Program the All column stays: its Stop is Stop all (OP-3). */
 const NO_PROGRAM_SELECTIONS: ProgramExecutionSelectionControls['groups'] = [{
   groupId: 'all',
@@ -2338,9 +2331,7 @@ export function ProgramTransportControls({
       : cellLatch !== null
         ? latchSummary(cellLatch)
         : programRecovery
-          ? (program.cycleState === 'recovery_required'
-            ? 'The Program requires recovery. Reset the Program.'
-            : 'The Program requires recovery. Review the current owner-offered actions.')
+          ? 'The Program requires recovery. Review the current owner-offered actions.'
           : resetRequired ? 'Reset the Program before starting another run.'
             : nativeStatus == null
               ? observationTransport?.phase === 'no_robot_loaded'
@@ -2533,9 +2524,11 @@ export function ProgramTransportControls({
               && program.runnerAllows('runtime_scale')
               && !groupScaleStopAffects(group.groupId)
               && group.state !== 'stopping'
+              && !program.applyInProgress
               && scale?.status?.supported === true
               && scale.status.frozen === false;
-            const scaleReason = scale?.error
+            const scaleReason = (program.applyInProgress ? APPLY_IN_PROGRESS : null)
+              ?? scale?.error
               ?? group.runtimeScaleUnavailableReason
               ?? scale?.status?.reason
               ?? 'The group has no qualified runtime velocity control.';

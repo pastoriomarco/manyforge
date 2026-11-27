@@ -1,7 +1,7 @@
-"""Strict v4 Program authoring and bounded tree helpers.
+"""Strict v5 Program authoring and bounded tree helpers.
 
 The loader validates portable authored meaning against one independently
-verified v3 catalog. It does not restore the former v0 singleton schema,
+verified v4 catalog. It does not restore the former v0 singleton schema,
 runtime factories, deployment-wide capability union, or binding authority.
 """
 
@@ -78,12 +78,12 @@ _MAX_DOCUMENT_TEXT_CHARS: Final = 8 * 1024 * 1024
 # outside ±(2^53−1) is refused at parse, never rounded later.
 MAX_SAFE_INTEGER_LITERAL: Final = 9_007_199_254_740_991
 _MAX_CANONICAL_BYTES: Final = 96 * 1024 * 1024
-_PROGRAM_API_VERSION: Final = "manyforge.program.v4"
+_PROGRAM_API_VERSION: Final = "manyforge.program.v5"
 _MAX_EXECUTION_GROUPS: Final = 4096
 _MAX_RESOLVED_GROUP_MEMBERSHIPS: Final = _MAX_TREE_NODES
 _MAX_RESOLVED_TARGET_EFFECTS: Final = _MAX_TREE_NODES
 _PROGRAM_PROFILE: Final = "manyforge-cell-v1"
-_CATALOG_API_VERSION: Final = "manyforge.node_catalog.v3"
+_CATALOG_API_VERSION: Final = "manyforge.node_catalog.v4"
 _GRASP_LOST_RESPONSE_DEFAULTS: Final = MappingProxyType(
     {
         "raise_alarm": True,
@@ -135,8 +135,9 @@ class ProgramFormatUnsupported(ProgramValidationError):
         }
         super().__init__(
             f"Program format {actual_api_version!r} is unsupported; "
-            f"expected {supported_api_version!r}. "
-            "scripts/convert_scenario_od46.py converts an older Scenario."
+            f"expected {supported_api_version!r}. A Scenario saved by an "
+            "earlier version is converted by Upgrade and load in the "
+            "Composer's Load dialog."
         )
 
 
@@ -175,6 +176,35 @@ class ProgramNodeValidationError(ProgramValidationError):
         self.instance_id = instance_id
         self.node_id = node_id
         self.field = field
+
+
+class ProgramNodeTimingUnsupported(ProgramNodeValidationError):
+    """A node sets a ``timing`` its kind does not accept (spec 420 §9.2)."""
+
+    code: Final = "node_timing_unsupported"  # type: ignore[misc]
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        instance_id: str,
+        node_id: str,
+        timing: Any,
+        accepted: tuple[str, ...],
+    ) -> None:
+        allowed = ", ".join(accepted) if accepted else "none"
+        super().__init__(
+            f"{path}.timing: {node_id} accepts no timing {timing!r}; it accepts: {allowed}",
+            instance_id=instance_id,
+            node_id=node_id,
+            field="timing",
+        )
+        self.details = {
+            "node_id": node_id,
+            "instance_id": instance_id,
+            "timing": timing,
+            "accepted": list(accepted),
+        }
 
 
 def catalog_version_compatible(selected: Any, active: str) -> bool:
@@ -1231,6 +1261,9 @@ class ProgramTreeNode:
     recovery_policy: Mapping[str, Any] | None = None
     operator_stop_policy: str | None = None
     execution_groups: str | tuple[str, ...] = "inherit"
+    # The authored `timing` when it differs from the kind's default; None
+    # means the default (the canonical form omits it, OD-412).
+    timing: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -1250,6 +1283,8 @@ class ProgramTreeNode:
             result["recovery_policy"] = deepcopy(dict(self.recovery_policy))
         if self.operator_stop_policy is not None:
             result["operator_stop_policy"] = self.operator_stop_policy
+        if self.timing is not None:
+            result["timing"] = self.timing
         if self.execution_groups != "inherit":
             result["execution_groups"] = _execution_groups_document(
                 self.execution_groups
@@ -1806,26 +1841,17 @@ def _declare_node_outcome_keys(
     return dict(sorted(keys.items()))
 
 
-_EXECUTION_POLICIES: Final = frozenset(
-    {
-        "independent",
-        "common_start",
-        "common_start_and_finish",
-        "sync_offset_traj",
-    }
-)
+def _parse_execution_group_ids(raw: Any, *, path: str) -> tuple[str, ...]:
+    """The declared execution group IDs; each definition is an empty mapping."""
 
-
-def _parse_execution_group_policies(raw: Any, *, path: str) -> Mapping[str, str]:
     if raw is None:
-        return MappingProxyType({})
+        return ()
     if type(raw) is not dict:
         raise ProgramValidationError(f"{path} must be a mapping")
     if len(raw) > _MAX_EXECUTION_GROUPS:
         raise ProgramValidationError(f"{path} groups exceed the supported limit")
     if list(raw) != sorted(raw):
         raise ProgramValidationError(f"{path} keys must be canonical-sorted")
-    result: dict[str, str] = {}
     for name, definition in raw.items():
         if (
             type(name) is not str
@@ -1834,28 +1860,18 @@ def _parse_execution_group_policies(raw: Any, *, path: str) -> Mapping[str, str]
             or name in {"all", "inherit"}
         ):
             raise ProgramValidationError(f"{path} contains an invalid group ID")
-        if type(definition) is not dict or set(definition) != {"execution_policy"}:
-            raise ProgramValidationError(
-                f"{path}.{name} must contain only execution_policy"
-            )
-        policy = definition["execution_policy"]
-        if type(policy) is not str or policy not in _EXECUTION_POLICIES:
-            raise ProgramValidationError(
-                f"{path}.{name}.execution_policy is unsupported"
-            )
-        result[name] = policy
-    return MappingProxyType(result)
+        if type(definition) is not dict or definition:
+            raise ProgramValidationError(f"{path}.{name} must be an empty mapping")
+    return tuple(raw)
 
 
-def _validate_execution_group_policies(
-    tree: ProgramTreeNode,
-    policies: Mapping[str, str],
-) -> Mapping[str, tuple[str, ...]]:
-    """Validate declarations and coordinated shapes without adding an owner."""
+def _validate_execution_group_declarations(
+    tree: ProgramTreeNode, declared: Collection[str]
+) -> None:
+    """Every authored group is declared, and every declaration is used."""
 
-    selections = _resolve_execution_selections(tree)
-    authored_names = set(selections) - {"all"}
-    declared_names = set(policies)
+    authored_names = set(_resolve_execution_selections(tree)) - {"all"}
+    declared_names = set(declared)
     if authored_names != declared_names:
         missing = sorted(authored_names - declared_names)
         unused = sorted(declared_names - authored_names)
@@ -1865,65 +1881,6 @@ def _validate_execution_group_policies(
         if unused:
             details.append(f"unused declarations {unused}")
         raise ProgramValidationError("execution_groups has " + " and ".join(details))
-    coordinated_names = tuple(
-        name for name, policy in policies.items() if policy != "independent"
-    )
-    if not coordinated_names:
-        return MappingProxyType({})
-    nodes: dict[str, ProgramTreeNode] = {}
-    parents: dict[str, ProgramTreeNode | None] = {}
-    pending = [(tree, None)]
-    while pending:
-        node, parent = pending.pop()
-        nodes[node.instance_id] = node
-        parents[node.instance_id] = parent
-        pending.extend((child, node) for child in reversed(node.children))
-
-    result: dict[str, tuple[str, ...]] = {}
-    already_coordinated: set[str] = set()
-    for group_name in coordinated_names:
-        members = selections.get(group_name)
-        if members is None or len(members) < 2:
-            raise ProgramValidationError(
-                f"execution_groups.{group_name} must select at least two nodes for "
-                f"{policies[group_name]}"
-            )
-        member_nodes = [nodes[instance_id] for instance_id in members]
-        if any(node.node_id not in MOTION_NODE_IDS for node in member_nodes):
-            raise ProgramValidationError(
-                f"execution_groups.{group_name} may contain only ordinary motion nodes "
-                f"for {policies[group_name]}"
-            )
-        if any(
-            not isinstance(node.execution_groups, tuple)
-            or group_name not in node.execution_groups
-            for node in member_nodes
-        ):
-            raise ProgramValidationError(
-                f"execution_groups.{group_name} must be assigned directly to every "
-                "coordinated member"
-            )
-        parent = parents[members[0]]
-        if (
-            parent is None
-            or parent.node_id != "parallel"
-            or parent.parameters.get("success_policy", "all") != "all"
-            # A sourced policy is resolved per attempt and could be `one`.
-            or "success_policy" in parent.value_sources
-            or any(parents[instance_id] is not parent for instance_id in members[1:])
-        ):
-            raise ProgramValidationError(
-                f"execution_groups.{group_name} must contain sibling motions under one "
-                "Success-on-all Parallel for coordinated execution"
-            )
-        overlap = already_coordinated.intersection(members)
-        if overlap:
-            raise ProgramValidationError(
-                "a motion node cannot belong to more than one coordinated execution group"
-            )
-        already_coordinated.update(members)
-        result[group_name] = members
-    return MappingProxyType(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2244,7 +2201,24 @@ _TOP_LEVEL_FIELDS: Final = frozenset(
         "blackboard",
         "execution_groups",
         "tree",
+        "look_ahead_motions",
+        "min_background_cycle_s",
     }
+)
+# The Program settings of format v5 (spec 420 §9.2): constant during a run,
+# not Program parameters. Omission means the default.
+LOOK_AHEAD_MOTIONS_DEFAULT: Final = 2
+LOOK_AHEAD_MOTIONS_MAXIMUM: Final = 5
+MIN_BACKGROUND_CYCLE_S_DEFAULT: Final = 0.01
+MIN_BACKGROUND_CYCLE_S_RANGE: Final = (0.001, 1.0)
+# Motion kinds whose end is their result: a trigger point is measured from
+# their start only (spec 420 §9.2).
+# Value writes (spec 410 §4.11): they declare `in_flow`, and the compiler
+# uses `blocking` where a node rule or a Deployment rule reads the written
+# key, so an authored `timing` on them is never normalized away.
+VALUE_WRITE_NODE_IDS: Final = frozenset({"logic.set_value", "geometry.offset_pose"})
+_START_ONLY_TRIGGER_NODE_IDS: Final = frozenset(
+    {"motion.move_until_signal", "motion.probe_search"}
 )
 _PROGRAM_PARAMETER_TYPES: Final = frozenset(
     {
@@ -4478,6 +4452,7 @@ def _validate_program_tree_node(
                 "value_sources",
                 "recovery_policy",
                 "operator_stop_policy",
+                "timing",
             }
         )
         | (
@@ -4507,9 +4482,10 @@ def _validate_program_tree_node(
                 "is an unsupported lifecycle Program node; use the explicit "
                 "idle-time component-management API",
             )
-        _program_error(f"{path}.node_id", "is absent from the active v3 catalog")
+        _program_error(f"{path}.node_id", "is absent from the active v4 catalog")
     if entry.min_program_profile != _PROGRAM_PROFILE:
         _program_error(path, "requires an unsupported Program profile")
+    timing = _node_timing(node, entry, instance_id=instance_id, path=path)
 
     parameters = _program_mapping(node["parameters"], path=f"{path}.parameters")
     if len(parameters) > _MAX_MAPPING_ITEMS:
@@ -4683,6 +4659,8 @@ def _validate_program_tree_node(
         context=context,
     )
 
+    _validate_motion_triggers(node_id, parameters, path=path)
+
     raw_children = _program_list(node["children"], path=f"{path}.children")
     if len(raw_children) < entry.children_min or len(raw_children) > entry.children_max:
         _program_error(
@@ -4729,7 +4707,86 @@ def _validate_program_tree_node(
         ),
         operator_stop_policy=operator_stop_policy,
         execution_groups=execution_groups,
+        timing=timing,
     )
+
+
+def _node_timing(
+    node: Mapping[str, Any], entry: Any, *, instance_id: str, path: str
+) -> str | None:
+    """The node's authored ``timing``, or None for the kind's default.
+
+    A value the kind does not accept, or any value on a kind that accepts
+    none, is refused with ``node_timing_unsupported``. A value equal to the
+    default is the default: the canonical form omits it (OD-412), except on a
+    value write, whose default depends on the Deployment (spec 440 §4.6).
+    """
+
+    if "timing" not in node:
+        return None
+    timing = node["timing"]
+    accepted = entry.execution.timing_accepted
+    if type(timing) is not str or timing not in accepted:
+        raise ProgramNodeTimingUnsupported(
+            path,
+            instance_id=instance_id,
+            node_id=entry.id,
+            timing=timing,
+            accepted=accepted,
+        )
+    if entry.id in VALUE_WRITE_NODE_IDS:
+        # A value write's default depends on the Deployment (`blocking` where
+        # a rule reads the written key), so its authored value is kept.
+        return timing
+    return None if timing == entry.execution.timing_default else timing
+
+
+def _validate_motion_triggers(
+    node_id: str, parameters: Mapping[str, Any], *, path: str
+) -> None:
+    """Move until signal and Probe search measure trigger points from their
+    start only: where they end is their result (spec 420 §9.2). The schema
+    checks the rest; the signal direction is checked against the Deployment
+    (reference validation)."""
+
+    if node_id not in _START_ONLY_TRIGGER_NODE_IDS:
+        return
+    triggers = parameters.get("triggers")
+    if type(triggers) is not list:
+        return
+    for index, trigger in enumerate(triggers):
+        if type(trigger) is not dict:
+            continue
+        for field_name in ("point", "point_if_not_blended_in", "point_if_blending_out"):
+            point = trigger.get(field_name)
+            if type(point) is dict and point.get("from") == "end":
+                _program_error(
+                    f"{path}.parameters.triggers[{index}].{field_name}.from",
+                    f"must be start: {node_id} ends where its result is",
+                )
+
+
+def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
+    """``look_ahead_motions`` (int64, 0 to 5) and ``min_background_cycle_s``
+    (float64, 1 ms to 1 s), both optional (spec 420 §9.2)."""
+
+    if "look_ahead_motions" in root:
+        value = root["look_ahead_motions"]
+        if type(value) is not int or not 0 <= value <= LOOK_AHEAD_MOTIONS_MAXIMUM:
+            _program_error(
+                f"{source}.look_ahead_motions",
+                f"must be an integer from 0 to {LOOK_AHEAD_MOTIONS_MAXIMUM}",
+            )
+    if "min_background_cycle_s" in root:
+        value = _program_number(
+            root["min_background_cycle_s"], path=f"{source}.min_background_cycle_s"
+        )
+        low, high = MIN_BACKGROUND_CYCLE_S_RANGE
+        if not low <= value <= high:
+            _program_error(
+                f"{source}.min_background_cycle_s",
+                f"must be from {low:g} to {high:g} seconds",
+            )
 
 
 def program_value_declarations(
@@ -4743,7 +4800,7 @@ def program_value_declarations(
     """
 
     root = _program_mapping(dict(document), path=source)
-    direct_references = root.get("api_version") == "manyforge.program.v4"
+    direct_references = root.get("api_version") == "manyforge.program.v5"
     if not direct_references and "component_roles" not in root:
         _program_error(f"{source}.component_roles", "is required")
     component_roles = {} if direct_references else _validate_component_roles(
@@ -4911,7 +4968,7 @@ def _validate_program_document(
     tuple[dict[str, str], ...],
 ]:
     root = _program_mapping(data, path=source)
-    direct_references = api_version == "manyforge.program.v4"
+    direct_references = api_version == "manyforge.program.v5"
     if direct_references:
         require_program_format(root, supported_api_version=api_version)
     root = _select_identity_verified_program_root(
@@ -4956,18 +5013,19 @@ def _validate_program_document(
     ):
         _program_error(
             f"{source}.catalog",
-            "does not select the exact active v3 catalog version",
+            "does not select the exact active v4 catalog version",
         )
     if authoring_load and not catalog_version_compatible(
         catalog_ref["content_version"], catalog.content_version
     ):
         _program_error(
             f"{source}.catalog",
-            "does not select a compatible active v3 catalog version (same "
+            "does not select a compatible active v4 catalog version (same "
             f"major, minor not above {catalog.content_version})",
         )
     if "compatibility" in root:
         _validate_compatibility(root["compatibility"], path=f"{source}.compatibility")
+    _validate_program_settings(root, source=source)
     component_roles = (
         {} if direct_references else _validate_component_roles(
             root["component_roles"], path=f"{source}.component_roles"
@@ -5033,7 +5091,7 @@ def _validate_program_document(
         blackboard_keys=blackboard_keys,
         expressions=expressions,
         direct_references=direct_references,
-        execution_groups_supported=api_version in {_PROGRAM_API_VERSION, "manyforge.program.v4"},
+        execution_groups_supported=api_version in {_PROGRAM_API_VERSION, "manyforge.program.v5"},
     )
     tree = _validate_program_tree(
         root["tree"],
@@ -5042,22 +5100,22 @@ def _validate_program_document(
         node_budget=[_MAX_TREE_NODES],
         context=context,
     )
-    execution_group_policies = _parse_execution_group_policies(
+    execution_group_ids = _parse_execution_group_ids(
         root.get("execution_groups"),
         path=f"{source}.execution_groups",
     )
-    if execution_group_policies and api_version not in {_PROGRAM_API_VERSION, "manyforge.program.v4"}:
+    if execution_group_ids and api_version not in {_PROGRAM_API_VERSION, "manyforge.program.v5"}:
         _program_error(
             f"{source}.execution_groups",
             "is unavailable in the previous Program contract",
         )
-    _validate_execution_group_policies(tree, execution_group_policies)
+    _validate_execution_group_declarations(tree, execution_group_ids)
     _validate_program_stop_groups(
-        tree, execution_group_policies, path=f"{source}.tree"
+        tree, execution_group_ids, path=f"{source}.tree"
     )
     viewer = root.get("viewer")
     if isinstance(viewer, dict) and "hidden_execution_groups" in viewer:
-        declared_groups = set(execution_group_policies) | {"all"}
+        declared_groups = set(execution_group_ids) | {"all"}
         for name in viewer["hidden_execution_groups"]:
             if name not in declared_groups:
                 _program_error(
@@ -5066,11 +5124,8 @@ def _validate_program_document(
                 )
     normalized_root = deepcopy(root)
     normalized_root["tree"] = tree.to_dict()
-    if execution_group_policies:
-        normalized_root["execution_groups"] = {
-            name: {"execution_policy": policy}
-            for name, policy in execution_group_policies.items()
-        }
+    if execution_group_ids:
+        normalized_root["execution_groups"] = {name: {} for name in execution_group_ids}
     else:
         normalized_root.pop("execution_groups", None)
 
@@ -5125,11 +5180,11 @@ def _validate_program_document(
 
 
 class Program:
-    """Validated ``manyforge.program.v4`` authoring artifact.
+    """Validated ``manyforge.program.v5`` authoring artifact.
 
     This loader owns no binding, runtime, filesystem discovery, node factory,
     or deployment-capability union. It validates authored meaning against one
-    already verified v3 catalog; exact retained coordinates remain the binding
+    already verified v4 catalog; exact retained coordinates remain the binding
     phase's responsibility.
     """
 
@@ -5240,12 +5295,16 @@ class Program:
         self.validated_catalog_digest = catalog.catalog_digest
         self.tree = tree
         self.execution_selections = _resolve_execution_selections(tree)
-        self.execution_group_policies = _parse_execution_group_policies(
+        self.execution_group_ids = _parse_execution_group_ids(
             normalized.get("execution_groups"),
             path=f"{source}.execution_groups",
         )
-        self.coordinated_execution_selections = _validate_execution_group_policies(
-            tree, self.execution_group_policies
+        # The Program settings (spec 420 §9.2), with their defaults.
+        self.look_ahead_motions = int(
+            normalized.get("look_ahead_motions", LOOK_AHEAD_MOTIONS_DEFAULT)
+        )
+        self.min_background_cycle_s = float(
+            normalized.get("min_background_cycle_s", MIN_BACKGROUND_CYCLE_S_DEFAULT)
         )
         self.parameters = MappingProxyType(dict(parameters))
         self.blackboard_keys = MappingProxyType(dict(blackboard_keys))
@@ -5353,7 +5412,7 @@ class Program:
             path=path,
             scene_resource_ids=self._scene_resource_ids(),
             target_roles=self._data.get("target_roles", {}),
-            direct_references=self._data.get("api_version") == "manyforge.program.v4",
+            direct_references=self._data.get("api_version") == "manyforge.program.v5",
         )
         if declaration.type == "stored_pose":
             _require_allowed_frame(value, declaration.allowed_frames, path=path)
@@ -5367,7 +5426,7 @@ class Program:
             path=path,
             target_roles=self._data.get("target_roles", {}),
             scene_resource_ids=self._scene_resource_ids(),
-            direct_references=self._data.get("api_version") == "manyforge.program.v4",
+            direct_references=self._data.get("api_version") == "manyforge.program.v5",
         )
         self._validate_captured_frame(value, path=path)
 
@@ -5375,7 +5434,7 @@ class Program:
         return {row["scene_resource_id"] for row in self._data.get("scene", [])}
 
     def to_dict(self) -> dict[str, Any]:
-        """Return one detached exact v4 authoring document."""
+        """Return one detached exact v5 authoring document."""
 
         return deepcopy(self._data)
 
@@ -5423,6 +5482,9 @@ __all__ = [
     "ProgramParameterDeclaration",
     "ProgramTreeNode",
     "ProgramValidationError",
+    "ProgramNodeTimingUnsupported",
+    "LOOK_AHEAD_MOTIONS_DEFAULT",
+    "MIN_BACKGROUND_CYCLE_S_DEFAULT",
     "TreeNode",
     "apply_tree_param_overrides",
     "check_draft_formulas",

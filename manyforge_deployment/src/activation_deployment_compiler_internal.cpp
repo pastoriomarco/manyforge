@@ -2480,15 +2480,16 @@ CanonicalValue compile_activation_deployment(
              "definition");
     }
   };
-  // A machine owner, a sensor and the assistant have no targets and no
-  // target provider binding.
+  // A machine owner, a sensor, the assistant and a simulator have no
+  // targets and no target provider binding.
   const auto target_less = [&](std::string_view component_id) {
     return std::any_of(component_profiles.begin(), component_profiles.end(),
                        [&](const auto &row) {
                          return row.component_id == component_id &&
                                 (row.runtime_kind == ActivationRuntimeKind::kMachine ||
                                  row.runtime_kind == ActivationRuntimeKind::kSensor ||
-                                 row.runtime_kind == ActivationRuntimeKind::kAssistant);
+                                 row.runtime_kind == ActivationRuntimeKind::kAssistant ||
+                                 row.runtime_kind == ActivationRuntimeKind::kSimulator);
                        });
   };
   for (const auto &prepared : io_types) {

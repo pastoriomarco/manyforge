@@ -51,8 +51,8 @@ const sequence: CatalogEntry = {
   childrenMax: -1,
   parameters: [],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'program' },
-  runners: { py_trees: 'sequence_v1' },
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'sequence_v1' },
   tags: ['flow'],
   minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] },
@@ -105,7 +105,7 @@ const environment: NodeEnvironmentResponse = {
   environmentDigest: 'sha256:environment',
   implementations: [sequence, timer].map((entry) => ({
     nodeId: entry.id,
-    engineId: 'py_trees',
+    engineId: 'program_engine',
     implementationId: `${entry.id}_v1`,
     executablePackageId: 'manyforge_behavior',
     authoringAvailable: true,
@@ -125,10 +125,10 @@ function authoringProgram(
   keys: BlackboardKeyDeclaration[] = [],
 ): ProgramAuthoringDocument {
   return {
-    api_version: 'manyforge.program.v4',
+    api_version: 'manyforge.program.v5',
     program_profile: 'manyforge-cell-v1',
     catalog: {
-      api_version: 'manyforge.node_catalog.v3',
+      api_version: 'manyforge.node_catalog.v4',
       content_version: '2.4.0',
     },
     parameters,
@@ -410,7 +410,7 @@ describe('Program authoring panels', () => {
         ...environment.implementations.filter((row) => row.nodeId !== modelQuery.id),
         {
           nodeId: modelQuery.id,
-          engineId: 'py_trees',
+          engineId: 'program_engine',
           implementationId: 'assistant_query_model_v1',
           executablePackageId: 'manyforge_behavior',
           authoringAvailable: true,
@@ -436,7 +436,7 @@ describe('Program authoring panels', () => {
         ...environment.implementations.filter((row) => row.nodeId !== gripperNode.id),
         {
           nodeId: gripperNode.id,
-          engineId: 'py_trees',
+          engineId: 'program_engine',
           implementationId: 'gripper_command_v1',
           executablePackageId: 'manyforge_behavior',
           authoringAvailable: true,
@@ -1601,6 +1601,7 @@ describe('Program authoring panels', () => {
       runnerRefusal: vi.fn(() => null),
       composerRefusalReason: null,
       runnerBusyReason: null,
+      applyInProgress: false,
       refresh: vi.fn(),
       dismissError: vi.fn(),
       run: vi.fn(),
@@ -1632,7 +1633,7 @@ describe('Program authoring panels', () => {
         catalog={{
           status: 'ready',
           data: {
-            apiVersion: 'manyforge.node_catalog.v3',
+            apiVersion: 'manyforge.node_catalog.v4',
             contentVersion: 'v2',
             catalogId: 'test-catalog',
             entries: [sequence, timer],
@@ -1678,10 +1679,10 @@ describe('Program authoring panels', () => {
         programLoaded: true,
         authoring: {
           schema_version: 'manyforge.composer_authoring_forest.v2',
-          api_version: 'manyforge.program.v4',
+          api_version: 'manyforge.program.v5',
           program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
+            api_version: 'manyforge.node_catalog.v4',
             content_version: 'fixture',
           },
           forest: [blockedTree],
@@ -1690,11 +1691,11 @@ describe('Program authoring panels', () => {
         candidateAvailable: true,
         programRevision: `sha256:${'a'.repeat(64)}`,
         program: {
-          api_version: 'manyforge.program.v4',
+          api_version: 'manyforge.program.v5',
           program_revision: `sha256:${'a'.repeat(64)}`,
           program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
+            api_version: 'manyforge.node_catalog.v4',
             content_version: 'fixture',
           },
           tree: blockedTree,
@@ -1787,6 +1788,7 @@ describe('Program authoring panels', () => {
       runnerRefusal: vi.fn(() => null),
       composerRefusalReason: null,
       runnerBusyReason: null,
+      applyInProgress: false,
       refresh: vi.fn(),
       dismissError: vi.fn(),
       run: vi.fn(),
@@ -1832,7 +1834,7 @@ describe('Program authoring panels', () => {
           catalog={{
             status: 'ready',
             data: {
-              apiVersion: 'manyforge.node_catalog.v3',
+              apiVersion: 'manyforge.node_catalog.v4',
               contentVersion: 'fixture',
               catalogId: 'catalog',
               entries: [sequence, timer],

@@ -24,9 +24,9 @@ namespace deployment = manyforge::deployment;
 using content_identity::CanonicalValue;
 
 inline constexpr std::string_view kCommandApiVersion =
-    "manyforge.execution_command.v4";
+    "manyforge.execution_command.v5";
 inline constexpr std::string_view kResponseApiVersion =
-    "manyforge.execution_command_response.v6";
+    "manyforge.execution_command_response.v7";
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";
 inline constexpr std::string_view kControlSocketFileName = "execution-control.sock";
 inline constexpr std::string_view kObservationSocketFileName =
@@ -38,7 +38,7 @@ inline constexpr std::string_view kComponentSocketFileName =
 inline constexpr std::string_view kEventStreamSocketFileName = "execution-events.sock";
 inline constexpr std::string_view kManagerSocketFileName = "manager-command.sock";
 inline constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v4";
+    "manyforge.manager_command.v5";
 inline constexpr std::string_view kManagerResponseApiVersion =
     "manyforge.manager_command_response.v3";
 inline constexpr std::string_view kLockFileName = ".execution-host.lock";
@@ -73,9 +73,6 @@ inline constexpr std::size_t kMaximumPendingDeferredCommands = 8U;
 // answer, ended by the reply, the Manager closing the connection or the
 // host's own drain (the request's stop token).
 inline constexpr int kManagerConnectDeadlineMilliseconds = 5000;
-inline constexpr std::size_t kPlanningSceneSynchronizationAttempts = 32U;
-inline constexpr auto kPlanningSceneSynchronizationRetryDelay =
-    std::chrono::milliseconds(10);
 
 [[nodiscard]] inline constexpr std::string_view SelectedExecutionRuntimeRole() {
   return deployment::ros2_control_execution_runtime_contract::kRuntimeRoleId;

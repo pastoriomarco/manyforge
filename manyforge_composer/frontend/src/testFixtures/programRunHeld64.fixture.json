@@ -1,7 +1,9 @@
 {
-  "schema_version": "manyforge.program_run_status.v6",
+  "schema_version": "manyforge.program_run_status.v7",
   "node_running_since_utc_ns": {},
   "node_wait_values": {},
+  "look_ahead": [],
+  "motion_marks": {},
   "owner_id": "program-runner.development-workbench",
   "run_revision": 3,
   "state": "running",

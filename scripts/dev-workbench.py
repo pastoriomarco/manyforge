@@ -94,6 +94,9 @@ CANONICAL_EMPTY_GENERATOR = (
     DEPLOYMENT_AUTHORING_BUILD / "manyforge_generate_canonical_empty_package"
 )
 MANAGER_BINARY = HEADLESS_BUILD / "manyforge_manager_daemon"
+# The Program engine, built in the same graph and placed beside the Manager
+# (contract 1; S2.5); started by the Manager under the role program_runner.
+PROGRAM_ENGINE_BINARY = HEADLESS_BUILD / "manyforge_program_engine"
 NODE_CATALOG = WORKSPACE / "manyforge_behavior/resources/node_catalog.yaml"
 NODE_ENVIRONMENT_MANIFEST = (
     WORKSPACE / "manyforge_behavior/resources/node_environment_manifest.yaml"
@@ -263,6 +266,7 @@ def _pybind11_cmake_dir() -> str:
 
 def _current_backend() -> Path:
     _built_file(MANAGER_BINARY, "current Manager", executable=True)
+    _built_file(PROGRAM_ENGINE_BINARY, "current Program engine", executable=True)
     return _built_extension(HEADLESS_BUILD, "manyforge_headless_py", "current Headless Python extension")
 
 
@@ -330,6 +334,7 @@ def _ensure_current_ros_backend() -> tuple[Path, Path]:
         "manyforge_ros2_control_execution_host",
         "manyforge_roboplan_candidate_worker",
         "manyforge_manager_daemon",
+        "manyforge_program_engine",
         "manyforge_headless_py",
         "manyforge_core_py",
     )
@@ -516,7 +521,10 @@ def _capture_ros_bootstrap_project(
         derive_candidate,
         validate_invariants,
     )
-    from manyforge_composer.backend.deployment_intent import MODEL_FREE_RUNTIME_KINDS
+    from manyforge_composer.backend.deployment_intent import (
+        MODEL_FREE_RUNTIME_KINDS,
+        SIMULATOR_RUNTIME_KIND,
+    )
     from manyforge_composer.backend.scenario_artifacts import (
         ScenarioArtifactError,
         capture_scenario_artifact,
@@ -541,16 +549,17 @@ def _capture_ros_bootstrap_project(
             for component in (deployment or {}).get("components", [])
             if "runtime_kind" in component.get("configuration", {})
         }
-        # Model-free components (I/O providers, pose sources, AI models) run
-        # inside the same ROS execution host. The activation preparer remains
-        # the real gate; this only refuses what ROS startup cannot run.
+        # Model-free components (I/O providers, pose sources, AI models) and a
+        # simulator (OD-427) run inside the same ROS execution host. The
+        # activation preparer remains the real gate; this only refuses what
+        # ROS startup cannot run.
         if "ros2_control" not in runtime_kinds or not runtime_kinds <= (
-            {"ros2_control"} | MODEL_FREE_RUNTIME_KINDS
+            {"ros2_control", SIMULATOR_RUNTIME_KIND} | MODEL_FREE_RUNTIME_KINDS
         ):
             raise WorkbenchError(
                 "ROS startup requires an intended first Scenario with a "
                 "ros2_control execution component and otherwise only I/O "
-                "provider, pose source or AI model components"
+                "provider, pose source, AI model or simulator components"
             )
         catalog = build_node_environment().catalog
         authoring = scenario["program_draft"]
@@ -1019,6 +1028,9 @@ class Workbench:
         manager = installed / "manyforge_manager_daemon"
         shutil.copy2(MANAGER_BINARY, manager)
         _regular_file(manager, "installed Manager", executable=True)
+        program_engine = installed / "manyforge_program_engine"
+        shutil.copy2(PROGRAM_ENGINE_BINARY, program_engine)
+        _regular_file(program_engine, "installed Program engine", executable=True)
         _stage_runtime_targets(current_runtime_targets, installed)
         manager_socket = paths["manager_run"] / "manager-command.sock"
         runner_socket = paths["manager_run"] / "program-runner-liveness.sock"
@@ -1110,16 +1122,14 @@ class Workbench:
                 "--activation-preparer-activation-root",
                 str(paths["artifacts"]),
             ), {"MANYFORGE_FS_ROOTS": read_roots}),
+            # The Program engine (C++, no HTTP): its sockets are in the
+            # Manager run root and its run-start reads come from the Manager
+            # (contract 1, O13, O21); the simulator nodes are the execution
+            # host's element and the model calls the model receiver's (S2.6).
             ApplicationProcess("program_runner", (
-                sys.executable,
-                "-X",
-                "faulthandler",
-                "-m",
-                "manyforge_program_runner",
-                "--program-socket-root",
+                str(program_engine),
+                "--manager-run-root",
                 str(paths["manager_run"]),
-                "--headless-url",
-                base_url,
                 "--execution-run-root",
                 str(paths["execution_run"]),
                 "--cycle-journal-path",
@@ -1130,9 +1140,6 @@ class Workbench:
                 cell_id,
                 "--persistent-key-register-directory",
                 str(_persistent_key_register_directory()),
-                "--snapshot-url",
-                f"http://127.0.0.1:{self.composer_port}/api/scene/snapshot/render",
-                *self._simulation_control_arguments(),
             )),
             ApplicationProcess(
                 "composer",
@@ -1140,6 +1147,23 @@ class Workbench:
                 composer_environment,
                 START_AFTER_BASELINE,
             ),
+            # The model receiver (role model, S2.6, OD-416 D1): serves the
+            # engine's model nodes on model-receiver.sock (L3) in the Manager
+            # run root, commits each model attempt's audit on
+            # manager-history.sock, reads the scene from the Manager (its
+            # owner reads) and the snapshot image from Composer. Started
+            # after the baseline, as Composer is.
+            ApplicationProcess("model", (
+                sys.executable,
+                "-X",
+                "faulthandler",
+                "-m",
+                "manyforge_model_receiver",
+                "--manager-run-root",
+                str(paths["manager_run"]),
+                "--snapshot-url",
+                f"http://127.0.0.1:{self.composer_port}/api/scene/snapshot/render",
+            ), {}, START_AFTER_BASELINE),
         ]
         if not built_gui:
             # Vite is development tooling, not an application process: the
@@ -1180,6 +1204,16 @@ class Workbench:
                 str(runner_socket),
                 "--application-processes",
                 str(process_list),
+                # The run-start reads and check (S1.10), as Headless reads them.
+                "--artifact-root",
+                str(paths["artifacts"]),
+                "--node-catalog-path",
+                str(self.node_catalog_path),
+                "--node-environment-manifest-path",
+                str(NODE_ENVIRONMENT_MANIFEST),
+                # History is the Manager's (S1.10b): its store's directory.
+                "--historian-directory",
+                str(history_directory),
             ) + self._site_manager_arguments(),
             # The execution host and its component processes inherit them: a
             # point-cloud source sends its clouds to this Composer; the

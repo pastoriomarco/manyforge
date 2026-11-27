@@ -49,11 +49,11 @@ function appliedProgram(): AppliedProgramSelection {
       applicationStartId: '3f9a00000000002a',
     }],
     program: {
-      api_version: 'manyforge.program.v4',
+      api_version: 'manyforge.program.v5',
       program_revision: digest('b'),
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '4.0.0' },
-      execution_groups: { robots: { execution_policy: 'independent' } },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.0.0' },
+      execution_groups: { robots: {} },
       tree: {
         node_id: 'parallel',
         instance_id: 'root',
@@ -264,7 +264,7 @@ describe('hardware-acting node rule', () => {
       .toEqual({ refused: expect.stringContaining('Show All') });
 
     const applied = appliedProgram();
-    applied.program.execution_groups = { tcp: { execution_policy: 'independent' } };
+    applied.program.execution_groups = { tcp: {} };
     applied.program.tree = leaf('set-tcp', 'motion.set_tcp', ['tcp'], 'left-arm');
     expect(appliedExecutionSelectionRows(applied).find((row) => row.groupId === 'tcp'))
       .toMatchObject({

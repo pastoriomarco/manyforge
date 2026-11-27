@@ -955,7 +955,6 @@ struct StopStaticFacts final {
                                        control.topology_revision,
                                        control.control_route_id,
                                        qualification.scaling_domain_id,
-                                       qualification.coordinated_barrier_id,
                                        request.binding.resources,
                                        control.active_control_configuration_id,
                                        control.active_control_configuration_generation,
@@ -1446,7 +1445,6 @@ struct StopStaticFacts final {
           command.topology_revision,
           command.control_route_id,
           command.scaling_domain_id,
-          command.coordinated_barrier_id,
           command.resources,
           command.active_control_configuration_id,
           command.active_control_configuration_generation,
@@ -1559,7 +1557,6 @@ struct ResourceAddressedExecutionKernel::RuntimeScaleControlResolution final {
   ScalingDomainId scaling_domain_id;
   ActiveControlConfigurationId active_control_configuration_id;
   ActiveControlConfigurationGeneration active_control_configuration_generation;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id{};
 
   [[nodiscard]] auto key() const noexcept {
     return std::tie(control_domain_id, control_domain_revision, control_binding_id,
@@ -2054,6 +2051,11 @@ struct ActiveOperationParticipant final {
   ParticipantStopState stop{};
   /// §2.2: the working data of its current Stop attempt.
   StopParticipantWork stop_work{};
+  /// OD-420 (C): a program take-over superseded this motion while its
+  /// Prepare was still queued on the planning pool; the Prepare never ran
+  /// (nothing prepared, nothing sent), and the take-over continues as for a
+  /// superseded unsent motion. Last, after every aggregate-initialized field.
+  bool superseded_before_prepare{};
 };
 
 /// Exact reserved resource set of one operation: the union over its
@@ -2117,7 +2119,7 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   OperationStateDTO state;
   std::optional<PendingOperationControl> pending_control;
   bool stop_effect_in_flight{};
-  bool coordinated_dispatch_barrier_released{};
+  bool dispatch_barrier_released{};
   std::optional<RuntimeScaleStatusDTO> runtime_scale_status;
   /// A refused or mismatched engine acknowledgement, recorded by the host's
   /// next reconcile pass (run_runtime_scale_step).
@@ -2144,7 +2146,7 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   std::shared_ptr<std::mutex> commit_mutex{std::make_shared<std::mutex>()};
   bool ordinary_commit_in_flight{};
   bool recovery_effect_in_flight{};
-  bool coordinated_cancellation_in_flight{};
+  bool pre_dispatch_cancellation_in_flight{};
   std::uint64_t last_capture_order{};
   std::shared_ptr<const ResolvedManualProgramHandover> manual_handover{};
   // Manual Robot Control identity, fixed at admission from the binding's
@@ -2156,6 +2158,12 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   mutable std::vector<KernelRecoveryAssessmentDTO> recovery_assessment_inputs{};
   mutable std::uint64_t recovery_assessment_revision{};
   mutable std::optional<KernelRecoveryAssessmentDTO> published_recovery_assessment{};
+  // OD-396: raised when a participant publishes a changed recovery
+  // assessment; the published one has consumed the inputs up to
+  // `recovery_assessment_inputs_published`. Unequal: the event stream's
+  // reader publishes the operation's assessment again.
+  std::uint64_t recovery_assessment_inputs_changed{};
+  mutable std::uint64_t recovery_assessment_inputs_published{};
   using OperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
   /// Source-owned accepted metadata; neither node presents duplicate physical
   /// ownership to Stop. The next slot is overwritten, never a waiting queue.
@@ -2236,7 +2244,7 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   }
   [[nodiscard]] bool permanent_preparation_no_effect() const noexcept {
     if (!cancelled_pneumatic_preparation_shape() || pending_control || recovery_effect_in_flight ||
-        coordinated_cancellation_in_flight || stop_effect_in_flight)
+        pre_dispatch_cancellation_in_flight || stop_effect_in_flight)
       return false;
     return std::all_of(participants.begin(), participants.end(), [](const auto& row) {
       return row.permanent_preparation_no_effect();
@@ -2321,8 +2329,8 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   /// open. Progress values and observed poses are never part of this proof.
   [[nodiscard]] bool never_dispatched_and_quiescent() const noexcept {
     return !state.stop_event_id.has_value() && !stop_effect_in_flight &&
-           !recovery_effect_in_flight && !coordinated_cancellation_in_flight &&
-           !coordinated_dispatch_barrier_released && !pending_control.has_value() &&
+           !recovery_effect_in_flight && !pre_dispatch_cancellation_in_flight &&
+           !dispatch_barrier_released && !pending_control.has_value() &&
            std::all_of(participants.begin(), participants.end(), [](const auto& participant) {
              return !participant.prepared_dispatch_released &&
                     !participant.dispatch_effect_in_flight && !participant.prepare_in_flight &&
@@ -2351,7 +2359,6 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   /// here so a repeated trigger of the same cause replays exactly (contract
   /// 1.4; `owned_kernel_request_key`).
   std::optional<RequestKey> admission_closed_stop_key{};
-  std::optional<RequestKey> partial_dispatch_stop_key{};
   RevisionRequestKeySlot prepared_dispatch_stop_key{};
   RevisionRequestKeySlot manual_settlement_key{};
   /// Kernel closes of this operation: at (operation revision, assessment
@@ -2889,6 +2896,15 @@ struct ResourceAddressedExecutionKernel::GlobalIoRuleRuntime final {
   // Watched at least once since Load or activation: a missing Program key
   // baseline before that is not a loss (the run publishes its keys first).
   bool watched{};
+  /// F6 (D17): raised at every state change; the change's clock time.
+  std::uint64_t state_sequence{};
+  TimePoint state_changed_at_ns{};
+};
+
+/// A wait on one rule's state (D8), kept at the source once met.
+struct ResourceAddressedExecutionKernel::RuleStateWatch final {
+  IoRuleStateWatchRequestDTO request;
+  std::optional<IoRuleStateFactDTO> matched;
 };
 
 struct ResourceAddressedExecutionKernel::StagedGlobalIoRuleCatalog final {
@@ -3053,6 +3069,19 @@ struct ResourceAddressedExecutionKernel::EngineSubscription final {
   std::string component_id{};
 };
 
+/// A single motion's subordinate Prepare after `accepted` (OD-418 (1)).
+/// The engines are the resolved registration's; they outlive the Kernel's
+/// ingress, which every posted Prepare enters first.
+struct ResourceAddressedExecutionKernel::MotionPrepareContinuation final {
+  OperationNumber operation_id;
+  IResolvedParticipantExecutionEngine* engine{};
+  IResolvedPreparedParticipantExecutionEngine* prepared_motion_engine{};
+  std::vector<IoMotionRulePolicyBindingDTO> io_motion_rule_policies;
+  ResolvedPreparedMotionExecutionRequestDTO request;
+};
+
+/// The asynchronous ingress into the Kernel: engine callbacks and the
+/// motion Prepares posted to the planning pool (OD-418 (1)).
 struct ResourceAddressedExecutionKernel::EngineEventIngress final
     : std::enable_shared_from_this<EngineEventIngress> {
   class Entry final {
@@ -3137,11 +3166,6 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
     auto validation = validate_operation_intent(intent);
     if (!validation.ok()) {
       return Result<RuntimeParticipantExecutionRegistration>::Err(validation.error());
-    }
-    if (intent.participants.size() != 1U ||
-        intent.coordination_policy != OperationCoordinationPolicy::kIndependent) {
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "preview admits one independent participant", "preview_single_participant_only");
     }
     auto resolved = owner_.resolve_registration(intent, 0U);
     if (!resolved.ok()) {

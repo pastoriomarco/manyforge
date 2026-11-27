@@ -112,7 +112,6 @@ enum class StopKind : std::uint8_t {
   kProgramEnd,
   kInternalFault,
   kTakeover,
-  kPartialDispatch,
   kRuntimeCollision,
   kHoldTimeout,
   kOperationReset,
@@ -150,8 +149,6 @@ enum class StopKind : std::uint8_t {
       return "internal_fault";
     case StopKind::kTakeover:
       return "takeover";
-    case StopKind::kPartialDispatch:
-      return "partial_dispatch";
     case StopKind::kRuntimeCollision:
       return "runtime_collision";
     case StopKind::kHoldTimeout:

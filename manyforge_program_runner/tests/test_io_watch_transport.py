@@ -12,7 +12,7 @@ from manyforge_headless_api.models import IoWatchResult, TargetObservationQuery
 from .fake_gateway import RecordingGateway
 
 _A = "sha256:" + "a" * 64
-_API = {"api_version": "manyforge.execution_command_response.v6"}
+_API = {"api_version": "manyforge.execution_command_response.v7"}
 
 
 def _query() -> dict[str, Any]:
@@ -43,7 +43,7 @@ def _value(**overrides: Any) -> dict[str, Any]:
 
 def _request() -> dict[str, Any]:
     return {
-        "schema_version": "manyforge.io_watch_request.v3",
+        "schema_version": "manyforge.io_watch_request.v4",
         "program_binding_id": _A,
         "claim_generation": 5,
         "program_run_id": 1,
@@ -51,6 +51,7 @@ def _request() -> dict[str, Any]:
         "node_attempt_id": 1,
         "signal": {"component_id": "cell_io", "signal_name": "part_present"},
         "condition": {"kind": "level", "expected_value": True},
+        "trigger": "level",
     }
 
 

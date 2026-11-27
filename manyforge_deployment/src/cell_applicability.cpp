@@ -739,8 +739,6 @@ void validate_runtime_scale_qualifications(
         qualification.scaling_domain_id.empty() ||
         qualification.command_endpoint_role_id.empty() ||
         qualification.applied_state_endpoint_role_id.empty() ||
-        (qualification.coordinated_barrier_id.has_value() &&
-         qualification.coordinated_barrier_id->empty()) ||
         !std::isfinite(qualification.maximum_slew_per_second) ||
         qualification.maximum_slew_per_second <= 0.0 ||
         qualification.freshness_budget_ns <= 0 ||

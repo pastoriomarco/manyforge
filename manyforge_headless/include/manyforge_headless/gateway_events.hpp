@@ -5,15 +5,16 @@
 // per-consumer subscriptions and the run wake set.
 //
 // - `ExecutionEvents` keeps one subscription to `execution-events.sock` in the
-//   execution run root (the protocol of `execution_event_stream.v4`): it sends
+//   execution run root (the protocol of `execution_event_stream.v5`): it sends
 //   `subscribe_events {after_cursor}`, validates every message, treats three
 //   seconds without any message as a dead link and reconnects with a backoff
 //   from 0.1 s doubling to 2 s (back to 0.1 s after every delivered message),
 //   resuming strictly after the last delivered cursor.
 // - It keeps the pushed operations table and planning jobs of every `snapshot`
 //   and `state` (`PushedOperationMirror`), wakes the runs that watch an
-//   operation or a planning job a message changed, and hands every message in
-//   order to each subscription.
+//   operation or a planning job a message changed (for an operation also a
+//   change of its published recovery assessment, v5), and hands every message
+//   in order to each subscription.
 // - A subscription is a bounded FIFO and loses nothing. The shared
 //   connection never waits for a consumer: a subscription it finds full (also
 //   for its `disconnected`) gets `disconnected` in place of its backlog and
@@ -58,7 +59,7 @@ namespace manyforge::headless::gateway {
 inline constexpr std::string_view kExecutionEventsSocketFile =
     "execution-events.sock";
 inline constexpr std::string_view kEventStreamApiVersion =
-    "manyforge.execution_event_stream.v4";
+    "manyforge.execution_event_stream.v5";
 inline constexpr std::size_t kMaximumEventStreamMessageBytes =
     4U * 1024U * 1024U;
 
@@ -159,6 +160,12 @@ class PushedOperationMirror {
   /// `execution_event_mirror_unavailable` while the copy is unavailable.
   [[nodiscard]] std::optional<std::string> PlanningJobState(
       std::string_view job_id) const;
+  /// The operation's published recovery-assessment revision (OD-396);
+  /// nullopt while the copy does not list the operation or lists it before
+  /// its first publication. Throws `execution_event_mirror_unavailable`
+  /// while the copy is unavailable.
+  [[nodiscard]] std::optional<std::uint64_t> RecoveryAssessmentRevision(
+      std::uint64_t operation_id) const;
   [[nodiscard]] std::shared_ptr<const Table> Current() const;
 
  private:
@@ -296,6 +303,11 @@ class ExecutionEvents {
   [[nodiscard]] std::optional<std::string> PlanningJobState(
       std::string_view job_id) const {
     return operations_.PlanningJobState(job_id);
+  }
+  /// A change of it wakes the runs that watch the operation.
+  [[nodiscard]] std::optional<std::uint64_t> RecoveryAssessmentRevision(
+      std::uint64_t operation_id) const {
+    return operations_.RecoveryAssessmentRevision(operation_id);
   }
 
  private:

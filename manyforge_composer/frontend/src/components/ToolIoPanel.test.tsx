@@ -404,7 +404,7 @@ describe('ToolIoPanel on a shipped Mock example', () => {
 describe('parseIoSignalResponse', () => {
   const selector = { programBindingId: BINDING_ID, componentId: 'station', signalName: 'part_present' };
   const response = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
-    api_version: 'manyforge.execution_command_response.v6', ok: true, command: 'query_target',
+    api_version: 'manyforge.execution_command_response.v7', ok: true, command: 'query_target',
     target_observation: {
       schema_version: 'manyforge.target_observation.v3', program_binding_id: BINDING_ID,
       signal: { component_id: 'station', signal_name: 'part_present' }, kind: 'io_signal',
@@ -473,7 +473,7 @@ describe('parseMockIoInputReceipt', () => {
     receipt_age_ns: 0, error: null };
   const cursor = { catalog_generation: '1', source_id: 'station_mock', record_sequence: '10' };
   const body = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
-    api_version: 'manyforge.execution_command_response.v6', ok: true, command: 'set_mock_io_input',
+    api_version: 'manyforge.execution_command_response.v7', ok: true, command: 'set_mock_io_input',
     target_observation: {
       schema_version: 'manyforge.target_observation.v3', program_binding_id: BINDING_ID,
       signal: { component_id: 'station', signal_name: 'part_present' }, kind: 'io_signal', evaluated_at_ns: 5000, value,
@@ -558,11 +558,11 @@ describe('execution targets io_signal_bindings', () => {
     schema_version: 'manyforge.execution_identity.v3',
   };
   const targets = (extra: Record<string, unknown>) => ({
-    api_version: 'manyforge.execution_command_response.v6', command: 'targets', ok: true, identity,
+    api_version: 'manyforge.execution_command_response.v7', command: 'targets', ok: true, identity,
     targets: { components: [], schema_version: 'manyforge.execution_targets.v5', ...extra },
   });
   const control = {
-    api_version: 'manyforge.execution_command_response.v6', command: 'control_state', ok: true, identity,
+    api_version: 'manyforge.execution_command_response.v7', command: 'control_state', ok: true, identity,
     control_state: {
       cell_stop_action: { available: true, last_event_id: null, last_completed: null,
         unavailable_reason: null },

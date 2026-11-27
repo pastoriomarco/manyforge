@@ -251,20 +251,45 @@ def _reference_refusal(output: bytes, *, allow_empty: bool = False) -> dict[str,
     )
 
 
-def _format_refusal(output: bytes) -> dict[str, str] | None:
+def _typed_contract_details(code: Any, details: Any) -> dict[str, Any] | None:
+    """The details of a typed native Program-contract refusal, exactly as the
+    contract writes them, or None: `program_format_unsupported`
+    {actual_api_version, supported_api_version} and `node_timing_unsupported`
+    {node_id, instance_id, timing, accepted} (spec 420 §9.2)."""
+
+    if not isinstance(details, dict):
+        return None
+    if code == "program_format_unsupported":
+        if (set(details) != {"actual_api_version", "supported_api_version"}
+                or any(not isinstance(v, str) for v in details.values())):
+            return None
+        return details
+    if code == "node_timing_unsupported":
+        accepted = details.get("accepted")
+        if (set(details) != {"node_id", "instance_id", "timing", "accepted"}
+                or any(not isinstance(details[name], str) for name in ("node_id", "instance_id", "timing"))
+                or not isinstance(accepted, list)
+                or any(not isinstance(value, str) for value in accepted)):
+            return None
+        return details
+    return None
+
+
+_TYPED_CONTRACT_MESSAGES = {
+    "program_format_unsupported": "Program format is unsupported",
+    "node_timing_unsupported": "A node sets a timing its kind does not accept",
+}
+
+
+def _contract_refusal(output: bytes) -> tuple[str, dict[str, Any]] | None:
     try:
         value = json.loads(output.decode("utf-8", errors="strict"))
     except (UnicodeError, ValueError):
         return None
-    if (not isinstance(value, dict) or set(value) != {"code", "details"}
-            or value["code"] != "program_format_unsupported"):
+    if not isinstance(value, dict) or set(value) != {"code", "details"}:
         return None
-    details = value["details"]
-    if (not isinstance(details, dict)
-            or set(details) != {"actual_api_version", "supported_api_version"}
-            or any(not isinstance(v, str) for v in details.values())):
-        return None
-    return details
+    details = _typed_contract_details(value["code"], value["details"])
+    return None if details is None else (value["code"], details)
 
 
 def _validate_raw_reference_program(program: Mapping[str, Any], draft: bool) -> None:
@@ -272,7 +297,7 @@ def _validate_raw_reference_program(program: Mapping[str, Any], draft: bool) -> 
         from manyforge_behavior.authoring_forest import AuthoringForestError, derive_candidate
 
         try:
-            require_program_format(program, supported_api_version="manyforge.program.v4")
+            require_program_format(program, supported_api_version="manyforge.program.v5")
             derive_candidate(dict(program), _program_catalog())
         except ProgramFormatUnsupported as error:
             raise HeadlessApiError(error.code, str(error), details=error.details) from error
@@ -552,7 +577,7 @@ class ActivationPreparer:
         candidate slot does not hold is refused with ``model_sources_unknown``.
         """
         try:
-            require_program_format(program, supported_api_version="manyforge.program.v4")
+            require_program_format(program, supported_api_version="manyforge.program.v5")
         except ProgramFormatUnsupported as error:
             raise HeadlessApiError(error.code, str(error), details=error.details) from error
         try:
@@ -602,8 +627,8 @@ class ActivationPreparer:
             raise HeadlessApiError("activation_preparation_failed", "Candidate materialization failed", details={"preparer_detail": str(error)[:4096]}) from error
         except manyforge_core_py.ProgramContractError as error:
             code = getattr(error, "code", None)
-            details = getattr(error, "details", None)
-            if code == "program_format_unsupported" and isinstance(details, dict):
+            details = _typed_contract_details(code, getattr(error, "details", None))
+            if details is not None:
                 raise HeadlessApiError(code, "Program validation failed", details=details) from error
             raise HeadlessApiError("activation_preparation_failed", "Program validation failed", details={"preparer_detail": str(error)[:4096]}) from error
         except manyforge_core_py.ProgramReferenceValidationIncomplete as error:
@@ -796,7 +821,7 @@ class ActivationPreparer:
             captured_program = request["program"]
             if captured_program is not None:
                 try:
-                    require_program_format(captured_program, supported_api_version="manyforge.program.v4")
+                    require_program_format(captured_program, supported_api_version="manyforge.program.v5")
                 except ProgramFormatUnsupported as error:
                     raise HeadlessApiError(error.code, str(error), details=error.details) from error
             _require_admitted_program({
@@ -834,12 +859,10 @@ class ActivationPreparer:
                 timeout_message="Activation preparation timed out",
             )
             if returncode != 0:
-                format_refusal = _format_refusal(output)
-                if format_refusal is not None:
-                    raise HeadlessApiError(
-                        "program_format_unsupported", "Program format is unsupported",
-                        details=format_refusal,
-                    )
+                contract_refusal = _contract_refusal(output)
+                if contract_refusal is not None:
+                    code, details = contract_refusal
+                    raise HeadlessApiError(code, _TYPED_CONTRACT_MESSAGES[code], details=details)
                 reference_refusal = _reference_refusal(output)
                 if reference_refusal is not None:
                     raise HeadlessApiError(

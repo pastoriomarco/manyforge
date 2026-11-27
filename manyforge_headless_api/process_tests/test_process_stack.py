@@ -246,10 +246,15 @@ class ProcessStack:
         self.history_directory = root / "history"
         self.history_directory.mkdir()
         # ``A`` handed to every application process this stack starts
-        # (contract 1.1). The Manager mints its own; nothing inside the
-        # application compares the two (BS 0), only Headless checks requests.
+        # (contract 1.1). The Manager mints its own; a stack with the Program
+        # engine adopts the Manager's before it starts the engine (the
+        # engine's links compare it), and Headless checks requests.
         self.application_start_id = _application_start_id()
         self.manager_executable = _required_path("MANYFORGE_MANAGER_DAEMON")
+        # The Program engine is built in the Manager's graph and installed
+        # beside it (contract 1; S2.5): the Program runner of this stack.
+        self.program_engine_executable = self.manager_executable.parent / "manyforge_program_engine"
+        self.persistent_key_register_directory = root / "program-runner"
         self.package_root = package_root or _required_path("MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT")
         self.manager_package_root = _required_path("MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT")
         self.manager_admission_filename: str | None = None
@@ -349,6 +354,16 @@ class ProcessStack:
             str(application_processes),
             "--reconciliation-period-ms",
             "20",
+            # The run-start reads and check (S1.10), as Headless reads them.
+            "--artifact-root",
+            str(self.artifact_root),
+            "--node-catalog-path",
+            str(NODE_CATALOG),
+            "--node-environment-manifest-path",
+            str(NODE_ENVIRONMENT_MANIFEST),
+            # History is the Manager's (S1.10b).
+            "--historian-directory",
+            str(self.history_directory),
         ]
         if self.manager_admission_filename is not None:
             command.extend(
@@ -451,30 +466,62 @@ class ProcessStack:
             env=os.environ.copy(),
         )
 
+    def _wait_engine_links(self, timeout_seconds: float = 30.0) -> str:
+        """The Manager's ``A`` once the engine's links are served.
+
+        The engine connects to the execution host's and the Manager's engine
+        sockets at its start, and each link's hello carries the Manager's
+        ``A`` (contract 1; in the product the Manager's supervisor starts it
+        with that ``A``). The Manager's status stream names it in its first
+        frame (the snapshot)."""
+
+        host = self.execution_run_root / "execution-engine.sock"
+        manager = self.manager_run_root / "manager-engine.sock"
+        status = self.manager_run_root / "manager-status.sock"
+        deadline = time.monotonic() + timeout_seconds
+        last_error: Exception | None = None
+        while time.monotonic() < deadline:
+            if self.manager is not None and self.manager.poll() is not None:
+                raise RuntimeError(f"Manager exited with {self.manager.returncode}")
+            if host.is_socket() and manager.is_socket() and status.is_socket():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                        client.settimeout(1.0)
+                        client.connect(str(status))
+                        snapshot = json.loads(client.recv(1024 * 1024))
+                    return str(snapshot["application_start_id"])
+                except (OSError, ValueError, KeyError) as error:
+                    last_error = error
+            time.sleep(0.01)
+        raise RuntimeError(f"the Program engine's links were not served: {last_error}")
+
     def start_program_runner(self) -> None:
         assert self.enable_program_runner
         assert self.program_runner is None
+        self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
+        # The Manager's `A`, for the engine and every process this stack
+        # starts after it (Headless, Composer), as the supervisor hands it.
+        self.application_start_id = self._wait_engine_links()
+        # The engine's arguments, as the launchers give them (orchestrator.py).
         self.program_runner = subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "manyforge_program_runner",
-                "--program-socket-root",
+                str(self.program_engine_executable),
+                "--manager-run-root",
                 str(self.manager_run_root),
-                "--headless-url",
-                self.base_url,
                 "--execution-run-root",
                 str(self.execution_run_root),
                 "--cycle-journal-path",
                 str(self.program_cycle_journal),
+                "--persistent-key-register-directory",
+                str(self.persistent_key_register_directory),
                 "--manager-liveness-socket",
                 str(self.program_runner_liveness_socket),
                 "--cell-id",
                 self.cell_id,
+                # The Manager's supervisor hands the engine its `A`; this
+                # stack starts it itself, with the Manager's.
                 "--application-start-id",
                 self.application_start_id,
-                "--headless-timeout-s",
-                "8",
             ],
             stdout=self.log,
             stderr=subprocess.STDOUT,
@@ -664,7 +711,7 @@ class ProcessStack:
         if self.manager is None or self.manager.poll() is not None:
             self.manager = None
             return
-        request = b'{"api_version":"manyforge.manager_command.v4",' b'"command":"shutdown_runtime"}'
+        request = b'{"api_version":"manyforge.manager_command.v5",' b'"command":"shutdown_runtime"}'
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
                 client.settimeout(1.0)
@@ -2077,7 +2124,7 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             assert selected["program_revision"] == applied["program_revision"], selected
             assert selected["program_binding_id"] == applied["program_binding_id"], selected
             assert selected["program"] is None, selected
-            assert applied["program"]["api_version"] == "manyforge.program.v4", applied
+            assert applied["program"]["api_version"] == "manyforge.program.v5", applied
             assert "component_roles" not in applied["program"], applied
             assert "target_roles" not in applied["program"], applied
             graph = headless.manager_graph()["cell_graph"]

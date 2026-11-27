@@ -1147,8 +1147,9 @@ def create_app(
 
     @app.get("/api/program/readiness")
     def program_readiness() -> dict[str, Any]:
-        """RunReadiness: can_execute, can_resume, blocked_reasons."""
-        return service.run_readiness(control_state_source.held_cycle_facts())
+        """RunReadiness: can_execute, can_resume, blocked_reasons; the
+        Manager's, from its own inputs (S1.10, M3)."""
+        return service.manager.run_start_read("run_readiness")
 
     @app.post("/api/program/readiness")
     def program_runner_readiness(body: RunReadinessRequest) -> dict[str, Any]:

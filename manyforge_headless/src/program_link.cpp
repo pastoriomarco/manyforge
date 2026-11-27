@@ -3,9 +3,9 @@
 
 #include "manyforge_headless/program_link.hpp"
 
-#include "manager_response_transport_internal.hpp"
 #include "manyforge_headless/gateway_core.hpp"
 
+#include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
 
 #include <fcntl.h>
@@ -36,16 +36,19 @@
 namespace manyforge::headless::gateway {
 namespace {
 
+using private_stream::Deadline;
 using private_stream::Fd;
-using Clock = std::chrono::steady_clock;
-/// The end of a wait; none: no time limit.
-using Deadline = std::optional<Clock::time_point>;
+using private_stream::ForEachPacket;
+using private_stream::PacketSize;
+using private_stream::ReadMessage;
+using private_stream::ReadPacket;
+using private_stream::SendMessage;
+using Clock = private_stream::FramingClock;
+using Read = private_stream::PacketRead;
+using Sent = private_stream::MessageSent;
 
 constexpr std::string_view kRunnerProducer = "program_runner";
 constexpr std::string_view kSocketUnavailable = "program_runner_socket_unavailable";
-/// The first byte of every packet of a message but its last (see
-/// program_link.hpp).
-constexpr char kContinued = '\0';
 /// A status reader that takes no frame for this long is dropped (the
 /// WebSocket's former ping timeout); a closed reader ends its writer at once.
 constexpr std::chrono::milliseconds kStatusSendDeadline{20000};
@@ -188,157 +191,6 @@ class BoundSocket final {
   bool bound_{false};
 };
 
-/// poll()'s timeout for `deadline`: -1 without one, else the milliseconds
-/// left, rounded up (0 once passed).
-[[nodiscard]] int PollTimeout(const Deadline &deadline) noexcept {
-  if (!deadline.has_value())
-    return -1;
-  const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-                        *deadline - Clock::now())
-                        .count();
-  return static_cast<int>(std::clamp<long long>(
-      left, 0, std::numeric_limits<int>::max()));
-}
-
-/// The packet size for a connection of `capacity` atomic send bytes.
-[[nodiscard]] std::size_t PacketSize(const std::size_t capacity) noexcept {
-  return std::max<std::size_t>(capacity / 4U, 2U);
-}
-
-/// Calls `send` with each packet of the non-empty message `bytes` (see
-/// program_link.hpp), each at most `packet_size` bytes; stops at the first
-/// false.
-template <typename Send>
-[[nodiscard]] bool ForEachPacket(std::string_view bytes,
-                                 const std::size_t packet_size, Send &&send) {
-  std::string packet;
-  while (bytes.size() > packet_size) {
-    packet.assign(1U, kContinued);
-    packet.append(bytes.substr(0U, packet_size - 1U));
-    if (!send(std::string_view(packet)))
-      return false;
-    bytes.remove_prefix(packet_size - 1U);
-  }
-  return send(bytes);
-}
-
-/// kMore: a packet of the message was read and more follow; kLast: the
-/// message's last packet was read; kEnd: the peer ended its sending (or
-/// closed) first; kTruncated: it did so in the middle of a message.
-enum class Read { kMore, kLast, kEnd, kTruncated, kFailed, kStopped, kTimedOut };
-
-/// Waits until `deadline` for the next packet of `fd`, or for `wake` (-1:
-/// none). Appends its message bytes to `out` unless they would pass `limit`
-/// in all; a packet over the limit is dropped and `over` set.
-[[nodiscard]] Read ReadPacket(const int fd, const int wake, std::string &out,
-                              const std::size_t limit, bool &over,
-                              const Deadline &deadline) {
-  for (;;) {
-    pollfd ready[2]{{fd, POLLIN, 0}, {wake, POLLIN, 0}};
-    const int count = ::poll(ready, wake >= 0 ? 2 : 1, PollTimeout(deadline));
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count < 0)
-      return Read::kFailed;
-    if (wake >= 0 && (ready[1].revents & POLLIN) != 0)
-      return Read::kStopped;
-    if (count == 0)
-      return Read::kTimedOut;
-    if (ready[0].revents == 0)
-      continue;
-    // SEQPACKET: the next packet's real length (0 at the peer's end) and
-    // its first byte.
-    char first = 0;
-    const auto size =
-        ::recv(fd, &first, sizeof(first), MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
-    if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-      continue;
-    if (size < 0)
-      return Read::kFailed;
-    if (size == 0) {
-      static_cast<void>(::recv(fd, &first, sizeof(first), MSG_DONTWAIT));
-      return Read::kEnd;
-    }
-    const bool continued = first == kContinued;
-    const auto length = static_cast<std::size_t>(size);
-    const auto bytes = length - (continued ? 1U : 0U);
-    if (over || bytes > limit - std::min(limit, out.size())) {
-      over = true;
-      // A one-byte read with MSG_TRUNC dequeues the whole packet.
-      if (::recv(fd, &first, sizeof(first), MSG_TRUNC | MSG_DONTWAIT) < 0)
-        return Read::kFailed;
-      return continued ? Read::kMore : Read::kLast;
-    }
-    const auto offset = out.size();
-    out.resize(offset + length);
-    const auto received = ::recv(fd, out.data() + offset, length, MSG_DONTWAIT);
-    if (received != size) {
-      out.resize(offset);
-      return Read::kFailed;
-    }
-    if (continued)
-      out.erase(offset, 1U);
-    return continued ? Read::kMore : Read::kLast;
-  }
-}
-
-/// Reads one whole message into `out` (kLast).
-[[nodiscard]] Read ReadMessage(const int fd, const int wake, std::string &out,
-                               const std::size_t limit, bool &over,
-                               const Deadline &deadline) {
-  for (bool started = false;; started = true) {
-    const auto result = ReadPacket(fd, wake, out, limit, over, deadline);
-    if (result == Read::kEnd && started)
-      return Read::kTruncated;
-    if (result != Read::kMore)
-      return result;
-  }
-}
-
-enum class Sent { kSent, kFailed, kStopped, kTimedOut };
-
-/// Sends the message `bytes` as its packets (see program_link.hpp). Waits for
-/// room until `deadline`; `wake` (-1: none) ends the wait.
-[[nodiscard]] Sent SendMessage(const int fd, const int wake,
-                               const std::string_view bytes,
-                               const std::size_t maximum,
-                               const Deadline &deadline) {
-  const auto capacity = detail::AtomicResponseCapacity(fd, maximum);
-  if (capacity == 0U || bytes.empty())
-    return Sent::kFailed;
-  Sent result = Sent::kSent;
-  static_cast<void>(ForEachPacket(
-      bytes, PacketSize(capacity), [&](const std::string_view packet) {
-        for (;;) {
-          const auto sent = ::send(fd, packet.data(), packet.size(),
-                                   MSG_NOSIGNAL | MSG_DONTWAIT);
-          if (sent == static_cast<ssize_t>(packet.size()))
-            return true;
-          if (sent >= 0 ||
-              (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            result = Sent::kFailed;
-            return false;
-          }
-          pollfd ready[2]{{fd, POLLOUT, 0}, {wake, POLLIN, 0}};
-          const int count =
-              ::poll(ready, wake >= 0 ? 2 : 1, PollTimeout(deadline));
-          if (count < 0 && errno != EINTR) {
-            result = Sent::kFailed;
-            return false;
-          }
-          if (wake >= 0 && (ready[1].revents & POLLIN) != 0) {
-            result = Sent::kStopped;
-            return false;
-          }
-          if (count == 0) {
-            result = Sent::kTimedOut;
-            return false;
-          }
-        }
-      }));
-  return result;
-}
-
 /// Sends one status message as its packets; each packet waits for room at
 /// most kStatusSendDeadline (a reader that takes nothing for that long is
 /// dropped) and `stop` ends the wait.
@@ -399,8 +251,8 @@ struct ProgramCommandServer::State {
     std::string bytes;
   };
 
-  explicit State(std::filesystem::path path)
-      : root(std::move(path)), stop(NewEventFd()) {}
+  State(std::filesystem::path path, const std::string_view name)
+      : root(std::move(path)), socket_name(name), stop(NewEventFd()) {}
 
   /// A connection whose request is still arriving.
   struct Incoming {
@@ -513,6 +365,7 @@ struct ProgramCommandServer::State {
   }
 
   std::filesystem::path root;
+  std::string socket_name;
   Fd stop;
   std::unique_ptr<BoundSocket> socket;
   std::jthread listener;
@@ -525,8 +378,9 @@ struct ProgramCommandServer::State {
   bool closed{false};
 };
 
-ProgramCommandServer::ProgramCommandServer(std::filesystem::path socket_root)
-    : state_(std::make_shared<State>(std::move(socket_root))) {}
+ProgramCommandServer::ProgramCommandServer(std::filesystem::path socket_root,
+                                           const std::string_view socket_name)
+    : state_(std::make_shared<State>(std::move(socket_root), socket_name)) {}
 
 ProgramCommandServer::~ProgramCommandServer() { Close(); }
 
@@ -538,7 +392,7 @@ void ProgramCommandServer::Start() {
     state_->started = true;
   }
   state_->socket =
-      std::make_unique<BoundSocket>(state_->root, kProgramCommandSocketName);
+      std::make_unique<BoundSocket>(state_->root, state_->socket_name);
   state_->listener = std::jthread(
       [state = state_](const std::stop_token token) { state->Listen(token); });
 }
@@ -618,7 +472,8 @@ struct ProgramStatusPublisher::State {
     std::shared_ptr<const Withdrawn> withdrawn;
   };
 
-  explicit State(std::filesystem::path path) : root(std::move(path)) {}
+  State(std::filesystem::path path, const std::string_view name)
+      : root(std::move(path)), socket_name(name) {}
 
   /// Wakes every waiting writer. Takes the lock only to copy the writers'
   /// descriptors; each stays open while its copy is held.
@@ -646,7 +501,7 @@ struct ProgramStatusPublisher::State {
   /// place at once, also when nothing is published.
   void Serve(const int client, const std::stop_token &stop) noexcept {
     try {
-      const auto capacity = detail::AtomicResponseCapacity(
+      const auto capacity = private_stream::AtomicResponseCapacity(
           client, kMaximumProgramStatusMessageBytes);
       if (capacity == 0U)
         return;
@@ -751,6 +606,7 @@ struct ProgramStatusPublisher::State {
   }
 
   std::filesystem::path root;
+  std::string socket_name;
   std::unique_ptr<BoundSocket> socket;
   std::jthread acceptor;
   std::mutex mutex;
@@ -764,8 +620,9 @@ struct ProgramStatusPublisher::State {
   bool closed{false};
 };
 
-ProgramStatusPublisher::ProgramStatusPublisher(std::filesystem::path socket_root)
-    : state_(std::make_shared<State>(std::move(socket_root))) {}
+ProgramStatusPublisher::ProgramStatusPublisher(
+    std::filesystem::path socket_root, const std::string_view socket_name)
+    : state_(std::make_shared<State>(std::move(socket_root), socket_name)) {}
 
 ProgramStatusPublisher::~ProgramStatusPublisher() { Close(); }
 
@@ -777,7 +634,7 @@ void ProgramStatusPublisher::Start() {
     state_->started = true;
   }
   state_->socket =
-      std::make_unique<BoundSocket>(state_->root, kProgramStatusSocketName);
+      std::make_unique<BoundSocket>(state_->root, state_->socket_name);
   state_->acceptor = std::jthread([state = state_](const std::stop_token stop) {
     private_stream::AcceptSubscribers(
         state->socket->get(),
@@ -910,10 +767,13 @@ ProgramRunnerLink::Subscription::Next(const std::chrono::milliseconds timeout) {
 }
 
 ProgramRunnerLink::ProgramRunnerLink(std::filesystem::path socket_root,
-                                     const std::chrono::milliseconds connect_limit)
+                                     const std::chrono::milliseconds connect_limit,
+                                     const std::string_view command_socket,
+                                     const std::string_view status_socket)
     : root_(std::make_unique<PinnedRunRoot>(std::move(socket_root),
                                             "program_runner_unavailable")),
-      connect_limit_(connect_limit) {}
+      connect_limit_(connect_limit), command_socket_(command_socket),
+      status_socket_(status_socket) {}
 
 ProgramRunnerLink::~ProgramRunnerLink() = default;
 
@@ -924,7 +784,7 @@ std::string ProgramRunnerLink::Call(
       limit.has_value() ? Deadline(Clock::now() + *limit) : std::nullopt;
   int raw = -1;
   try {
-    raw = root_->Connect(kProgramCommandSocketName,
+    raw = root_->Connect(command_socket_,
                          limit.has_value() ? std::min(connect_limit_, *limit)
                                            : connect_limit_);
   } catch (const std::exception &) {
@@ -966,11 +826,273 @@ std::unique_ptr<ProgramRunnerLink::Subscription>
 ProgramRunnerLink::SubscribeStatus() const {
   int raw = -1;
   try {
-    raw = root_->Connect(kProgramStatusSocketName, connect_limit_);
+    raw = root_->Connect(status_socket_, connect_limit_);
   } catch (const std::exception &) {
     throw Unavailable("connect_failed");
   }
   return std::make_unique<Subscription>(raw);
+}
+
+
+// ---------------------------------------------------------------------------
+// ProgramRecordsPublisher (P4)
+// ---------------------------------------------------------------------------
+
+struct ProgramRecordsPublisher::State {
+  State(std::filesystem::path path, const std::string_view name)
+      : root(std::move(path)), socket_name(name), stop(NewEventFd()) {}
+
+  /// The acceptor: admits one subscriber at a time and drops it when it
+  /// goes away (it sends nothing: input or a hangup ends it), also when
+  /// nothing is sent. Holds the lock only to read or swap the subscriber.
+  void Accept(const std::stop_token &token) {
+    while (!token.stop_requested()) {
+      std::shared_ptr<const Fd> held;
+      {
+        const std::lock_guard lock(mutex);
+        held = subscriber;
+      }
+      pollfd ready[3]{{socket->get(), POLLIN, 0},
+                      {stop.get(), POLLIN, 0},
+                      {held != nullptr ? held->get() : -1, POLLIN | POLLRDHUP, 0}};
+      const int count = ::poll(ready, 3, -1);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count < 0 || (ready[1].revents & POLLIN) != 0 ||
+          (ready[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        return;
+      if (held != nullptr && ready[2].revents != 0) {
+        const std::lock_guard lock(mutex);
+        if (subscriber == held)
+          subscriber.reset();
+        continue;
+      }
+      if ((ready[0].revents & POLLIN) != 0)
+        Admit(token);
+    }
+  }
+
+  void Admit(const std::stop_token &token) {
+    for (;;) {
+      Fd client(::accept4(socket->get(), nullptr, nullptr,
+                          SOCK_CLOEXEC | SOCK_NONBLOCK));
+      if (client.get() < 0) {
+        if (errno == EINTR || errno == ECONNABORTED)
+          continue;
+        return;  // EAGAIN: none left.
+      }
+      if (!private_stream::PeerIsSameUser(client.get()))
+        continue;
+      bool admitted = false;
+      {
+        const std::lock_guard lock(mutex);
+        if (subscriber == nullptr && !closed) {
+          subscriber = std::make_shared<const Fd>(std::move(client));
+          admitted = true;
+        }
+      }
+      if (!admitted)
+        static_cast<void>(private_stream::SendFrame(
+            client.get(),
+            private_stream::ErrorFrame(
+                kProgramRecordsStreamApiVersion, "program_runner_unavailable",
+                "the Program engine serves one records subscription"),
+            kMaximumProgramLivenessPacketBytes, kStatusSendDeadline, token));
+    }
+  }
+
+  std::filesystem::path root;
+  std::string socket_name;
+  /// Written once at Close: ends the acceptor's poll and a waiting Send.
+  Fd stop;
+  std::unique_ptr<BoundSocket> socket;
+  std::jthread acceptor;
+  mutable std::mutex mutex;
+  std::shared_ptr<const Fd> subscriber;
+  bool started{false};
+  bool closed{false};
+};
+
+ProgramRecordsPublisher::ProgramRecordsPublisher(
+    std::filesystem::path socket_root, const std::string_view socket_name)
+    : state_(std::make_shared<State>(std::move(socket_root), socket_name)) {}
+
+ProgramRecordsPublisher::~ProgramRecordsPublisher() { Close(); }
+
+void ProgramRecordsPublisher::Start() {
+  {
+    const std::lock_guard lock(state_->mutex);
+    if (state_->started || state_->closed)
+      throw std::runtime_error("the Program records publisher starts once");
+    state_->started = true;
+  }
+  state_->socket =
+      std::make_unique<BoundSocket>(state_->root, state_->socket_name);
+  state_->acceptor = std::jthread(
+      [state = state_](const std::stop_token token) { state->Accept(token); });
+}
+
+void ProgramRecordsPublisher::Close() {
+  {
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed)
+      return;
+    state_->closed = true;
+  }
+  Signal(state_->stop.get());
+  if (state_->acceptor.joinable()) {
+    state_->acceptor.request_stop();
+    state_->acceptor.join();
+  }
+  {
+    const std::lock_guard lock(state_->mutex);
+    state_->subscriber.reset();
+  }
+  state_->socket.reset();
+}
+
+bool ProgramRecordsPublisher::Send(const std::string_view message) {
+  if (message.empty() || message.size() > kMaximumProgramRecordMessageBytes)
+    return false;
+  std::shared_ptr<const Fd> held;
+  {
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed)
+      return false;
+    held = state_->subscriber;
+  }
+  if (held == nullptr)
+    return false;
+  // Waits only for room; the peer going away or Close ends the wait.
+  if (SendMessage(held->get(), state_->stop.get(), message,
+                  kMaximumProgramRecordMessageBytes,
+                  std::nullopt) == Sent::kSent)
+    return true;
+  const std::lock_guard lock(state_->mutex);
+  if (state_->subscriber == held)
+    state_->subscriber.reset();
+  return false;
+}
+
+bool ProgramRecordsPublisher::subscribed() const {
+  const std::lock_guard lock(state_->mutex);
+  return state_->subscriber != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// ProgramLivenessServer (P3)
+// ---------------------------------------------------------------------------
+
+struct ProgramLivenessServer::State {
+  State(std::filesystem::path socket_path, Handler on_packet)
+      : path(std::move(socket_path)), handler(std::move(on_packet)),
+        stop(NewEventFd()) {}
+
+  void Serve(const std::stop_token &token) {
+    while (!token.stop_requested()) {
+      pollfd ready[2]{{socket->get(), POLLIN, 0}, {stop.get(), POLLIN, 0}};
+      const int count = ::poll(ready, 2, -1);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count < 0 || (ready[1].revents & POLLIN) != 0 ||
+          (ready[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        return;
+      if ((ready[0].revents & POLLIN) == 0)
+        continue;
+      const Fd client(::accept4(socket->get(), nullptr, nullptr,
+                                SOCK_CLOEXEC | SOCK_NONBLOCK));
+      if (client.get() < 0 || !private_stream::PeerIsSameUser(client.get()))
+        continue;
+      Exchange(client.get());
+    }
+  }
+
+  /// One exchange: waits for the request without a time limit (its arrival,
+  /// the peer closing or Close end the wait), answers it at most once.
+  void Exchange(const int client) {
+    for (;;) {
+      pollfd ready[2]{{client, POLLIN | POLLRDHUP, 0}, {stop.get(), POLLIN, 0}};
+      const int count = ::poll(ready, 2, -1);
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count < 0 || (ready[1].revents & POLLIN) != 0)
+        return;
+      if ((ready[0].revents & POLLIN) != 0)
+        break;
+      if (ready[0].revents != 0)
+        return;  // The peer closed or failed before its request.
+    }
+    // SEQPACKET with MSG_TRUNC: the packet's real length; a longer one is
+    // dropped whole.
+    std::string packet(kMaximumProgramLivenessPacketBytes + 1U, '\0');
+    const auto size = ::recv(client, packet.data(), packet.size(),
+                             MSG_DONTWAIT | MSG_TRUNC);
+    if (size <= 0 ||
+        static_cast<std::size_t>(size) > kMaximumProgramLivenessPacketBytes)
+      return;
+    packet.resize(static_cast<std::size_t>(size));
+    std::optional<std::string> reply;
+    try {
+      reply = handler(packet);
+    } catch (...) {
+      return;  // Refused: no reply (the handler logs its refusals).
+    }
+    if (!reply.has_value() || reply->empty() ||
+        reply->size() > kMaximumProgramLivenessPacketBytes)
+      return;
+    // One packet on a fresh connection: the socket buffer holds it.
+    static_cast<void>(::send(client, reply->data(), reply->size(),
+                             MSG_NOSIGNAL | MSG_DONTWAIT));
+  }
+
+  std::filesystem::path path;
+  Handler handler;
+  Fd stop;
+  std::unique_ptr<BoundSocket> socket;
+  std::jthread server;
+  std::mutex mutex;
+  bool started{false};
+  bool closed{false};
+};
+
+ProgramLivenessServer::ProgramLivenessServer(std::filesystem::path socket_path,
+                                             Handler handler)
+    : state_(std::make_shared<State>(std::move(socket_path), std::move(handler))) {}
+
+ProgramLivenessServer::~ProgramLivenessServer() { Close(); }
+
+void ProgramLivenessServer::Start() {
+  {
+    const std::lock_guard lock(state_->mutex);
+    if (state_->started || state_->closed)
+      throw std::runtime_error("the Program liveness server starts once");
+    state_->started = true;
+  }
+  const auto &path = state_->path;
+  if (!path.is_absolute() || !path.has_filename() ||
+      path.filename() == "." || path.filename() == "..")
+    throw GatewayError(std::string(kSocketUnavailable),
+                       "the Program liveness socket path must be absolute", {},
+                       std::string(kRunnerProducer));
+  state_->socket = std::make_unique<BoundSocket>(path.parent_path(),
+                                                 path.filename().string());
+  state_->server = std::jthread(
+      [state = state_](const std::stop_token token) { state->Serve(token); });
+}
+
+void ProgramLivenessServer::Close() {
+  {
+    const std::lock_guard lock(state_->mutex);
+    if (state_->closed)
+      return;
+    state_->closed = true;
+  }
+  Signal(state_->stop.get());
+  if (state_->server.joinable()) {
+    state_->server.request_stop();
+    state_->server.join();
+  }
+  state_->socket.reset();
 }
 
 }  // namespace manyforge::headless::gateway

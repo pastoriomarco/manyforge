@@ -11,7 +11,7 @@ formats; such changes are listed explicitly.
 
 Upgrading: Load refuses a Scenario saved with 0.3.x and offers **Upgrade and
 load**: after a confirmation that lists the conversions, it converts the
-Scenario folder in place (Program v4, Deployment intent v3, one name and
+Scenario folder in place (Program v5, Deployment intent v3, one name and
 description, the renamed Program profile, no lane labels; see Breaking changes
 and Renamed), keeps the original next to it as
 `<name>.scenario.before-0.4.0-<UTC date and time>` and loads the result. Over
@@ -20,10 +20,91 @@ Scenario needs, `POST /api/scenario-documents/upgrade` runs them. A part that
 cannot be converted is named (`scenario_upgrade_conversion_failed`) and
 nothing changes. For batch use the scripts remain:
 `python3 scripts/convert_scenario_od46.py <Scenario folder>`, then
-`python3 scripts/convert_scenarios_od369.py <Scenario folder>`.
+`python3 scripts/convert_scenarios_od369.py <Scenario folder>`; the last step,
+Program v4 to v5, is done only by Upgrade and load.
 
 ### Breaking changes
 
+- **Execution host command formats.** The execution host's commands are
+  `manyforge.execution_command.v5` and its replies
+  `manyforge.execution_command_response.v7` (component `fault` and `stop`
+  carry `since_utc_ns`, a fault its `details`); cell admission keeps
+  `manyforge.execution_command_response.v5`. An I/O watch request is
+  `manyforge.io_watch_request.v4`, with `trigger`: `level` (met while the
+  value holds) or `edge` (met at the first change to it after registration).
+  The host serves the Program engine's requests on the engine link: motion,
+  servo and pneumatic gripper (`gripper_command`, one request) and I/O
+  requests, watches on inputs and rule states, rules, published values,
+  planning jobs and the run scope (`open_run`, `close_run`, `cancel` by
+  request id); a request it does not serve yet is refused
+  `engine_request_not_available`. A request of an older version is refused
+  with guidance, not converted.
+- **The Program engine's process formats.** The Program runner's role
+  (`program_runner`) is the C++ Program engine `manyforge_program_engine`,
+  started by the Manager from beside its own executable; it addresses no HTTP
+  URL (its `--headless-url`, `--snapshot-url`, `--simulation-control-config`
+  and tick options are gone; `--program-socket-root` is `--manager-run-root`).
+  Its liveness answers are `manyforge.program_runner_liveness.v3` (status
+  `manyforge.program_runner_liveness_status.v3`): the cycle state
+  `recovery_required` and the fault `program_tick_worker_failed` are gone,
+  the engine's internal error is the fault `program_engine_internal_error`
+  (it fences every command until ManyForge restarts), and every answer
+  carries `engine_progress {counter, work_pending}`, from which the Manager
+  flags an engine that has work waiting but makes no progress for 5 s
+  (`program_engine_silent`: new run commands are refused, also after it
+  answers again until a Reset is accepted; reads still pass; running motions
+  continue; Stop always works). The Manager's run-start reads add
+  `applied_program {program_revision}`, `applied_binding
+  {program_binding_id}` and `retained_model_map {retained_bundle_id}` (the
+  active bundle's model-map artifact with its content digest, from which the
+  engine derives the Program frame facts). Its health is
+  `manyforge.program_runner_health.v3`, without the three availability
+  members of ports it no longer has. Its History records go to the Manager on
+  the new records socket `program-records.sock`, as
+  `manyforge.program_records_stream.v1` frames, each carrying one record:
+  `manyforge.program_node_attempt_batch.v3` (an attempt also carries
+  `caused_by`, `ended_by` and `triggers`; outcome
+  `stopped_by_earlier_failure`), the forensic captures, and the new
+  `manyforge.program_reset_outcome.v1` (one per Reset, the former
+  `POST /api/execution/history/program-reset-outcomes` body). New error codes:
+  `program_engine_internal_error`, `program_engine_silent`.
+- **Coordinated multi-robot motion removed (OD-420).** An operation names
+  exactly one participant; `coordination_policy` is gone from the operation
+  request (REST, MCP, execution host), the operation state and the operation
+  journal (`manyforge.operation_journal_record.v11`, journal schema 24). The
+  Stop kind `partial_dispatch` is gone. The selection Stop's reply is
+  `manyforge.program_execution_selection.v4`, without `widened_node_indices`.
+- **Cell graph `manyforge.cell_graph.v2`.** The runtime-scale route
+  qualification has no `coordinated_barrier_id` (OD-426); a v1 cell graph is
+  refused.
+- **Program format v5 and node catalog v4.** Programs are
+  `manyforge.program.v5` and the node catalog is `manyforge.node_catalog.v4`
+  with content `5.0.0`; Load refuses a v4 Program
+  (`program_format_unsupported`) and offers Upgrade and load, which writes v5
+  with every new setting at its default, so the Program behaves as before,
+  and drops a motion group's `execution_policy: independent`; a synchronized
+  group policy is refused (`program_execution_policy_unsupported`). New in the
+  format, not acted on yet: a node's optional `timing` (`stop_here`,
+  `blocking`, `in_flow`, `decide_ahead`, `confirm_at_blend`, each kind
+  accepting the values its catalog entry lists; a value it does not accept is
+  refused with `node_timing_unsupported`; omitted means the kind's default),
+  the motion parameters `blend_zone_m` and `triggers` and the output key
+  `stop_pose_key` of Move until signal and Probe search, and the Program
+  settings `look_ahead_motions` (0 to 5, default 2) and
+  `min_background_cycle_s` (1 ms to 1 s, default 10 ms). In the catalog,
+  `execution.blocking` is renamed `execution.awaits_result` (not aliased),
+  `execution` gains `timing {accepted, default}` and `later_motions_depend`,
+  and the runner key `runners.py_trees` is `runners.program_engine`.
+- **Program execution groups.** A group definition under `execution_groups`
+  is an empty mapping: the `execution_policy` member and the never-supported
+  synchronized policies (`common_start`, `common_start_and_finish`,
+  `sync_offset_traj`) are gone (OD-426). Motion groups still select Run, Stop
+  and Resume.
+- **Run or Resume for several groups while some run.** A Run or Resume for
+  all robots (or several groups) leaves the groups whose motion is running
+  undisturbed and resumes only the held or stopped ones; when every selected
+  group is already running it succeeds and changes nothing. Run or Resume of
+  one running group alone is still refused.
 - **Observability formats.** The session marker is
   `manyforge.workbench_session.v3` (with `application_end` and
   `manager_exit`), the session selection `…selection.v3`, and the
@@ -36,16 +117,27 @@ nothing changes. For batch use the scripts remain:
   by itself (into `previous-runs/`) and says so; one whose container may still
   run is refused with `development_workbench_session_marker_outdated`.
   History retention is `manyforge.historian_retention.v4` (three partitions, each with its own
-  `record_byte_limit`). The control WebSocket is
-  `manyforge.execution_control.v5`: in `component_state` and `cell_latch` a
+  `record_byte_limit`). The Program-cycle journal (`program-cycle.sqlite3`) is schema 13 (was 12):
+  without the acquire checkpoint, the Reset's release intent and effect claim and the reconciliation
+  latch, with request keys as text; the previous-run report reads both. The control WebSocket is
+  `manyforge.execution_control.v6` (v6 because its `shell.program_cycle` carries the control state
+  v5 below): in `component_state` and `cell_latch` a
   component's `fault` and `stop` carry `since_utc_ns`, a fault its `details`
   (a launch fault's `output_tail`); `GET /api/components` returns the same
   rows (a plain list without a format version). History's activity records are
   `manyforge.activity_event.v2` (`program_reset_finished` requires
   `reset_stored_values`; this unreleased v2 also carries the new
   `scene_change_finished` facts, with `manager_start_id` and `sequence`).
-  The Program run status is `manyforge.program_run_status.v6` (`node_running_since_utc_ns`,
-  `node_wait_values`).
+  The Program run status is `manyforge.program_run_status.v7` (`node_running_since_utc_ns`,
+  `node_wait_values`, and the look-ahead cursor data `look_ahead` and
+  `motion_marks`, empty until the look-ahead runs), inside the Program
+  control state `manyforge.program_control_state.v5`, which no longer has the
+  cycle state `recovery_required`; `GET /api/control/state` is
+  `manyforge.execution_control_projection.v3`, without its `recovery_required`
+  flag. The Program engine's status stream is
+  `manyforge.program_status_stream.v2` and its command replies
+  `manyforge.program_command_response.v2` (both carry the bumped control
+  state or run status).
 - **Launcher formats.** The Program runner no longer has an HTTP port (9011);
   Headless and the launcher reach it over local sockets, so a launch
   configuration lists two endpoints (`composer`, `headless`). The formats are
@@ -160,10 +252,15 @@ nothing changes. For batch use the scripts remain:
 - **Removed Headless routes:** `GET /api/scene/runtime-owner`,
   `POST /api/scene/runtime-latch` and `POST /api/scene/transactions/status`;
   the Program runner reads and latches the scene at the Manager directly.
-  The Manager commands are `manyforge.manager_command.v4`
+  The Manager commands are `manyforge.manager_command.v5`
   (`scene_owner_read` takes optional `scene_resource_ids`, the rows to read;
   a scene transaction's `request_context` may name the HTTP request and its
-  transport for History); an earlier command is refused. The replies stay
+  transport for History; the result lookup `scene_transaction_status` is
+  removed, so a lost scene-commit reply is an unknown outcome and the Program
+  node fails without sending it again; the run-start reads `applied_selection`,
+  `applied_status`, `committed_activation`, `manager_graph`, `manager_status`,
+  `cell_latch`, `node_environment` and `run_readiness` are added, answered as
+  `{read, value}`); an earlier command is refused. The replies stay
   `manyforge.manager_command_response.v3`.
 - **Composer `/health` drops `restorationGates`.** The `restorationGates` /
   `restoration_gates` field is removed from Composer `/health`, its 503 reply
@@ -196,6 +293,39 @@ nothing changes. For batch use the scripts remain:
 
 ### Added
 
+- **The model receiver, a new application process (role `model`).** The
+  Program's AI model steps (Query model, Build and Validate scene selection)
+  run in their own Python process, `python -m manyforge_model_receiver`,
+  which the Manager starts after the cell's first baseline, as it starts
+  Composer. It serves the Program engine on `model-receiver.sock` (L3, in the
+  Manager run root) through the C++ engine link (binding
+  `manyforge_headless_py.ModelReceiverLink`), reads the scene from the
+  Manager, takes the snapshot image from Composer, and commits each model
+  attempt's audit record to the Manager's History before it answers. Every
+  request carries its captured contract, so the process keeps no state
+  between requests. The steps behave as before: parse retry, confidence
+  gate, the authored failure policy, the snapshot image, the audit and the
+  author's `timeout_s`. The engine connects to it at the first Run whose
+  Program has an AI model step; if it cannot, that Run is refused
+  `model_receiver_unavailable`. New codes: `model_receiver_unavailable`,
+  `model_receiver_socket_unavailable`, `model_receiver_request_invalid`,
+  `model_receiver_request_oversized`, `model_receiver_response_invalid`,
+  `model_receiver_response_oversized`.
+- **The engine link, new format `manyforge.engine_link.v1`.** The execution
+  host listens on `execution-engine.sock` and the Manager on
+  `manager-engine.sock` (each in its run root) for one kept, ordered
+  connection from the Program engine: canonical JSON frames with request ids
+  and receiver sequence numbers, a hello that names the role and the
+  application start, and the continuation packets of the Program sockets.
+  A closed link is a component fault, with the new codes
+  `execution_owner_connection_lost`, `manager_connection_lost` and
+  `model_receiver_connection_lost`; nothing is re-sent. The Manager serves
+  the scene element on it (scene commits and the scene reads, in arrival
+  order) and pushes the scene revision fact `scene_revision` on every scene
+  change, before the result of the engine's own commit. The one-shot
+  sockets are unchanged, except
+  that a Manager client that connects and sends nothing no longer holds up
+  other clients.
 - **Observability.**
   - A crash of the Manager, the execution host or a candidate worker prints
     the fatal signal and a backtrace before the process ends as before;
@@ -427,10 +557,41 @@ nothing changes. For batch use the scripts remain:
 
 ### Changed
 
+- **Program runs go through the Manager.** Run start, Resume and every other
+  Program command and read reach the Program runner through the Manager
+  (`manager-run.sock`), and the Program status through
+  `manager-run-status.sock`; the Manager is their only client of the runner's
+  sockets. Before it relays a run start the Manager checks the applied
+  Program and the runner's node availability, as Headless did: the refusal
+  codes are unchanged and name the producer `manager`. Stop still goes
+  straight from Headless to the execution host. The REST, WebSocket and MCP
+  interfaces are unchanged. The Manager takes `--artifact-root`,
+  `--node-catalog-path` and `--node-environment-manifest-path` (both
+  launchers pass them). Headless's applied-Program, committed-activation,
+  Manager status and graph and run-readiness reads are the Manager's own
+  (same shapes). A Manager reply larger than one packet is sent as
+  continuation packets, up to 16 MiB.
+- **History is kept by the Manager.** The Manager owns the History store
+  (`--historian-directory`; the file stays `history/history.v<N>.sqlite3`)
+  and serves it on `manager-history.sock`: Headless's records, History
+  queries, History health and the disk signals of the disk check go there,
+  and the Program engine's records reach it from its records socket. The
+  History routes are unchanged; a large History reply comes from the Manager
+  in pages and is answered whole, as before. History records are
+  `manyforge.activity_event.v3`: a Program node attempt also carries
+  `caused_by`, `ended_by` and `triggers`, and its outcome may be
+  `stopped_by_earlier_failure`.
+- **Execution event stream v5 (`manyforge.execution_event_stream.v5`).** Each
+  resident operation in `state.operations.resident` also carries
+  `recovery_assessment`: null before the operation's recovery assessment was
+  first published, else `{assessment_revision, status, reason_code}`. When a
+  participant's assessment changes (for example when a Stop's cleanup ends)
+  the stream pushes the new one, so a Resume that waits for the Stop to settle
+  continues without reading it. A reader of v4 refuses the v5 frames.
 - **Busy refusals answer HTTP 503.** Headless answers a refusal whose code
   ends in `_busy` (for example `execution_submission_lane_busy`) with 503,
-  "try again", instead of 500; the two busy codes that mean a conflict with
-  another operation stay 409.
+  "try again", instead of 500, and so does `apply_in_progress`; the two busy
+  codes that mean a conflict with another operation stay 409.
 - **Program steps are faster.** The Program runner no longer calls Headless
   over HTTP: a C++ core in the runner (Headless uses the same one) sends each
   effect over local sockets, scene reads, commits and the between-node latch
@@ -677,9 +838,15 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   `frame_height_outside_range` are gone. Program nodes are built in only.
   The non-operative example folder `examples/external_nodes/` (OD-406) is
   removed too.
+- **The unused strict real-time profile is removed, with its setting
+  `MANYFORGE_RT_RESOURCE_PROFILE` and the scheduler settings only it read.**
+  Nothing changes for the normal profile; the setting is now ignored.
 
 ### Fixed
 
+- A global I/O rule that holds at the final send check no longer leaves the
+  move stuck Prepared with its robot blocked: the move ends with its typed
+  `rule_holds` refusal, nothing is sent and the robot is free (OD-426).
 - **Apply status while a successful Apply is still settling.** Apply status
   already answered `pending` then, but still showed the finished Apply's phase
   and last progress; both now describe the Apply that is still settling.
@@ -743,6 +910,17 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 - **Two busy refusals have catalog entries.** The execution host's refusals
   `execution_submission_lane_busy` and `execution_scene_read_lane_busy` were
   sent without catalog wording; both codes now have their catalog entries.
+- **A speed change no longer waits for an Apply or a component recovery.**
+  During an Apply it is refused at once, `apply_in_progress` (no motion runs
+  then), and the Motion panel's Velocity slider is disabled with the reason.
+  While a transport recovery or a driver restart reconfigures the cell, the
+  change is taken at once (latest value wins), and a speed change being
+  applied can no longer make an Apply fail. A speed change sent on the
+  execution host's ordinary command socket is refused
+  `execution_ordinary_command_unsupported`; it belongs on the control socket.
+- **The speed you set survives an Apply that rebuilds a robot.** A rebuilt
+  robot's next motion had started at 100%; it now starts at the speed set
+  before the Apply. A robot removed from the cell forgets its speed setting.
 
 ## 0.3.1 – 2026-11-19
 

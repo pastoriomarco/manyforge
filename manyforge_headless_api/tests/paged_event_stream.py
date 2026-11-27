@@ -23,7 +23,7 @@ from typing import Any, Iterator
 
 from manyforge_headless_api.execution import COMPONENT_MODEL_STATE_FIELDS
 
-EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v4"
+EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v5"
 from manyforge_headless_api.native import HeadlessApiError
 
 # One re-read of the fake per period, like a heartbeat round.

@@ -34,6 +34,10 @@ constexpr std::size_t kMaximumIdentityBytes = 128U;
 constexpr std::size_t kMaximumProgramTreeDepth = 256U;
 constexpr std::size_t kMaximumProgramTreeNodes = 100000U;
 constexpr std::size_t kMaximumProgramChildren = 10000U;
+// Ranges of the Program settings (spec 420 §9.2).
+constexpr std::size_t kMaximumLookAheadMotions = 5U;
+constexpr double kMinimumBackgroundCycleS = 0.001;
+constexpr double kMaximumBackgroundCycleS = 1.0;
 
 [[noreturn]] void fail(std::string message) {
   throw ProgramContractError(std::move(message));
@@ -452,22 +456,10 @@ execution_groups(const CanonicalValue::Object &node, std::string_view path) {
   return groups;
 }
 
-[[nodiscard]] core::ProgramExecutionPolicy execution_policy(
-    std::string_view value, std::string_view path) {
-  if (value == "independent")
-    return core::ProgramExecutionPolicy::kIndependent;
-  if (value == "common_start")
-    return core::ProgramExecutionPolicy::kCommonStart;
-  if (value == "common_start_and_finish")
-    return core::ProgramExecutionPolicy::kCommonStartAndFinish;
-  if (value == "sync_offset_traj")
-    return core::ProgramExecutionPolicy::kSyncOffsetTrajectory;
-  fail(std::string(path) + ": unsupported execution policy");
-}
-
-[[nodiscard]] std::map<std::string, core::ProgramExecutionPolicy>
-execution_group_policies(const CanonicalValue::Object &root,
-                         std::string_view path) {
+/// The declared execution groups: each definition is an empty object.
+[[nodiscard]] std::set<std::string>
+execution_group_declarations(const CanonicalValue::Object &root,
+                             std::string_view path) {
   const auto *value = find_member(root, "execution_groups");
   if (value == nullptr)
     return {};
@@ -475,7 +467,7 @@ execution_group_policies(const CanonicalValue::Object &root,
   const auto &definitions = require_object(*value, group_path);
   if (definitions.size() > core::kMaxProgramExecutionGroups)
     fail(group_path + ": exceeds the execution-group bound");
-  std::map<std::string, core::ProgramExecutionPolicy> result;
+  std::set<std::string> result;
   std::string previous;
   for (const auto &[name, definition] : definitions) {
     require_program_local_identity(name, group_path);
@@ -485,14 +477,8 @@ execution_group_policies(const CanonicalValue::Object &root,
       fail(group_path + ": keys must be duplicate-free and canonical-sorted");
     const auto definition_path = child_path(group_path, name);
     const auto &fields = require_object(definition, definition_path);
-    require_fields(fields, {"execution_policy"}, {}, definition_path);
-    result.emplace(
-        name,
-        execution_policy(require_string(
-                             require_member(fields, "execution_policy",
-                                            definition_path),
-                             child_path(definition_path, "execution_policy")),
-                         child_path(definition_path, "execution_policy")));
+    require_fields(fields, {}, {}, definition_path);
+    result.insert(name);
     previous = name;
   }
   return result;
@@ -508,7 +494,7 @@ execution_group_policies(const CanonicalValue::Object &root,
   const auto &node = require_object(value, path);
   require_fields(node, {"node_id", "instance_id", "parameters", "children"},
                  {"metadata", "value_sources", "recovery_policy",
-                  "operator_stop_policy", "execution_groups"},
+                  "operator_stop_policy", "timing", "execution_groups"},
                  path);
   const auto &instance =
       require_string(require_member(node, "instance_id", path),
@@ -571,7 +557,7 @@ void verify_tree(const CanonicalValue &value, std::string_view path,
   const auto &node = require_object(value, path);
   require_fields(node, {"node_id", "instance_id", "parameters", "children"},
                  {"metadata", "value_sources", "recovery_policy",
-                  "operator_stop_policy", "execution_groups"},
+                  "operator_stop_policy", "timing", "execution_groups"},
                  path);
   const std::string &node_id = require_string(
       require_member(node, "node_id", path), child_path(path, "node_id"));
@@ -677,6 +663,24 @@ void verify_optional_top_level_shapes(const CanonicalValue::Object &root) {
   if (const auto *blackboard = find_member(root, "blackboard");
       blackboard != nullptr) {
     (void)require_object(*blackboard, "program.blackboard");
+  }
+  // The Program settings of format v5 (spec 420 §9.2): optional, constant
+  // during a run, not Program parameters.
+  if (const auto *value = find_member(root, "look_ahead_motions")) {
+    const auto *number = std::get_if<double>(&value->storage());
+    if (number == nullptr || *number < 0.0 ||
+        *number > static_cast<double>(kMaximumLookAheadMotions) ||
+        std::trunc(*number) != *number) {
+      fail("program.look_ahead_motions: expected an integer from 0 to 5");
+    }
+  }
+  if (const auto *value = find_member(root, "min_background_cycle_s")) {
+    const auto *number = std::get_if<double>(&value->storage());
+    if (number == nullptr || !(*number >= kMinimumBackgroundCycleS &&
+                               *number <= kMaximumBackgroundCycleS)) {
+      fail("program.min_background_cycle_s: expected a number from 0.001 to "
+           "1 seconds");
+    }
   }
 }
 
@@ -2499,6 +2503,84 @@ void verify_node_outcome_writes(const CanonicalValue::Object &node,
   }
 }
 
+// A node's `timing` (spec 420 §9.2) is one its kind's catalog entry accepts
+// (`execution.timing.accepted`; an entry without `execution.timing` accepts
+// none). A value equal to the kind's default is not the normalized form: the
+// Python validator omits it (OD-412).
+void verify_node_timing(const CanonicalValue::Object &node,
+                        const CanonicalValue::Object &entry,
+                        const std::string &node_id, const std::string &instance,
+                        std::string_view path) {
+  const auto *timing = find_member(node, "timing");
+  if (timing == nullptr)
+    return;
+  const auto &execution =
+      require_object(require_member(entry, "execution", path), path);
+  std::vector<std::string> accepted;
+  const CanonicalValue *default_timing = nullptr;
+  if (const auto *declared = find_member(execution, "timing")) {
+    const auto &fields = require_object(*declared, "catalog.execution.timing");
+    for (const auto &value :
+         require_array(require_member(fields, "accepted", path), path))
+      accepted.push_back(require_string(value, path));
+    default_timing = &require_member(fields, "default", path);
+  }
+  const auto timing_path = child_path(path, "timing");
+  const auto *spelling = std::get_if<std::string>(&timing->storage());
+  if (spelling == nullptr ||
+      std::find(accepted.begin(), accepted.end(), *spelling) == accepted.end()) {
+    std::string allowed;
+    for (const auto &value : accepted)
+      allowed += (allowed.empty() ? "" : ", ") + value;
+    auto authored =
+        spelling != nullptr ? *spelling : canonical_json(*timing);
+    throw ProgramContractError(
+        timing_path + ": " + node_id + " (instance " + instance +
+            ") accepts no timing '" + authored + "'; it accepts: " +
+            (allowed.empty() ? "none" : allowed),
+        ProgramContractError::NodeTimingUnsupported{
+            node_id, instance, std::move(authored), std::move(accepted)});
+  }
+  // A value write's default depends on the Deployment (`blocking` where a
+  // rule reads the written key; spec 440 §4.6), so its authored value stays.
+  if (*timing == *default_timing && node_id != "logic.set_value" &&
+      node_id != "geometry.offset_pose")
+    fail(timing_path + ": '" + *spelling + "' is the default of " + node_id +
+         " and is omitted in the normalized Program");
+}
+
+// Move until signal and Probe search end where their result is: each of their
+// trigger points is measured from their start (spec 420 §9.2).
+void verify_motion_triggers(const CanonicalValue::Object &node,
+                            const std::string &node_id, std::string_view path) {
+  if (node_id != "motion.move_until_signal" &&
+      node_id != "motion.probe_search")
+    return;
+  const auto &parameters =
+      require_object(require_member(node, "parameters", path), path);
+  const auto *triggers = find_member(parameters, "triggers");
+  if (triggers == nullptr)
+    return;
+  const auto triggers_path = child_path(path, "parameters.triggers");
+  const auto &rows = require_array(*triggers, triggers_path);
+  for (std::size_t index = 0U; index < rows.size(); ++index) {
+    const auto row_path = index_path(triggers_path, index);
+    const auto &trigger = require_object(rows[index], row_path);
+    for (const std::string_view field :
+         {"point", "point_if_not_blended_in", "point_if_blending_out"}) {
+      const auto *point = find_member(trigger, field);
+      if (point == nullptr)
+        continue;
+      const auto point_path = child_path(row_path, field);
+      const auto *from =
+          find_member(require_object(*point, point_path), "from");
+      if (from != nullptr && from->is_string() && from->as_string() == "end")
+        fail(child_path(point_path, "from") + ": must be start: " + node_id +
+             " ends where its result is");
+    }
+  }
+}
+
 void verify_catalog_node_semantics(
     const CanonicalValue &tree, const CanonicalValue::Object &root,
     const core::RetainedNodeEnvironmentDTO &environment,
@@ -2513,6 +2595,8 @@ void verify_catalog_node_semantics(
     if (definition == catalog.entries.end())
       fail(path + ": node is absent from the qualified catalog");
     const auto &entry = require_object(definition->second, "catalog.entry");
+    verify_node_timing(node, entry, node_id, instance, path);
+    verify_motion_triggers(node, node_id, path);
     (void)capture_node_references(node, entry, root, path);
     verify_node_outcome_writes(node, entry, path);
     verify_key_typed_parameters(node, entry, root, frames, path);
@@ -2547,7 +2631,7 @@ void verify_catalog_node_semantics(
     const std::vector<RetainedIoSignalConfiguration> &signals,
     CapturedDirectReferences &references,
     TargetAssociations &associations,
-    const std::map<std::string, core::ProgramExecutionPolicy> &group_policies) {
+    const std::set<std::string> &declared_groups) {
   const auto catalog = qualified_program_catalog(environment);
   core::ProgramExecutionTableDTO table;
   table.nodes.reserve(instances.size());
@@ -2555,19 +2639,11 @@ void verify_catalog_node_semantics(
     table.nodes.push_back({core::ProgramNodeInstanceId(instance), {}, {}});
   }
   std::map<std::string, std::vector<std::uint32_t>> selections;
-  struct NodeShape final {
-    std::string node_id;
-    std::string parent_instance_id;
-    std::vector<std::string> direct_groups;
-    bool parallel_success_on_all{};
-  };
-  std::map<std::string, NodeShape> shapes;
   std::size_t membership_count = 0U;
   std::size_t effect_count = 0U;
   const auto visit =
       [&](auto &&self, const CanonicalValue &value,
           const std::vector<std::string> &inherited,
-          const std::string &parent_instance_id,
           const core::ProgramOperatorStopPolicy inherited_stop_policy,
           const std::optional<std::uint32_t> parent_node_index) -> void {
     const auto &node = require_object(value, "program.tree");
@@ -2596,19 +2672,6 @@ void verify_catalog_node_semantics(
     }
     const auto &node_id =
         require_string(require_member(node, "node_id", path), path);
-    bool parallel_success_on_all = false;
-    if (node_id == "parallel") {
-      const auto &parameters =
-          require_object(require_member(node, "parameters", path), path);
-      const auto *policy = find_member(parameters, "success_policy");
-      parallel_success_on_all =
-          policy == nullptr || require_string(*policy, path) == "all";
-    }
-    shapes.emplace(
-        instance,
-        NodeShape{node_id, parent_instance_id,
-                  authored.has_value() ? *authored : std::vector<std::string>{},
-                  parallel_success_on_all});
     const auto definition = catalog.entries.find(node_id);
     if (definition == catalog.entries.end())
       fail(path + ": node is absent from the qualified catalog");
@@ -2682,58 +2745,18 @@ void verify_catalog_node_semantics(
     effect_count += selected->target_effects.size();
     for (const auto &child :
          require_array(require_member(node, "children", path), path)) {
-      self(self, child, groups, instance, stop_policy, index);
+      self(self, child, groups, stop_policy, index);
     }
   };
-  visit(visit, tree, {}, {}, core::ProgramOperatorStopPolicy::kContinue,
+  visit(visit, tree, {}, core::ProgramOperatorStopPolicy::kContinue,
         std::nullopt);
-  std::set<std::uint32_t> coordinated_nodes;
   for (auto &[name, indices] : selections) {
     std::sort(indices.begin(), indices.end());
-    const auto declared = group_policies.find(name);
-    if (declared == group_policies.end())
+    if (!declared_groups.contains(name))
       fail("execution group is used but not declared: " + name);
-    const auto policy = declared->second;
-    if (policy != core::ProgramExecutionPolicy::kIndependent) {
-      if (indices.size() < 2U)
-        fail("coordinated execution group must contain at least two nodes: " +
-             name);
-      std::string parent;
-      for (const auto index : indices) {
-        const auto &instance = table.nodes[index].instance_id.value();
-        const auto shape = shapes.find(instance);
-        if (shape == shapes.end() ||
-            (shape->second.node_id != "motion.move_to_joint_target" &&
-             shape->second.node_id != "motion.move_to_pose" &&
-             shape->second.node_id != "motion.follow_cartesian_path") ||
-            std::find(shape->second.direct_groups.begin(),
-                      shape->second.direct_groups.end(),
-                      name) == shape->second.direct_groups.end()) {
-          fail("coordinated execution group contains a non-motion or "
-               "inherited member: " +
-               name);
-        }
-        if (parent.empty())
-          parent = shape->second.parent_instance_id;
-        else if (parent != shape->second.parent_instance_id)
-          fail("coordinated execution group members are not Parallel "
-               "siblings: " +
-               name);
-        if (!coordinated_nodes.insert(index).second)
-          fail("a motion node belongs to more than one coordinated execution "
-               "group");
-      }
-      const auto parent_shape = shapes.find(parent);
-      if (parent.empty() || parent_shape == shapes.end() ||
-          parent_shape->second.node_id != "parallel" ||
-          !parent_shape->second.parallel_success_on_all)
-        fail("coordinated execution group requires one Success-on-all "
-             "Parallel: " +
-             name);
-    }
-    table.named_selections.push_back({name, std::move(indices), policy});
+    table.named_selections.push_back({name, std::move(indices)});
   }
-  for (const auto &[name, _policy] : group_policies) {
+  for (const auto &name : declared_groups) {
     if (!selections.contains(name))
       fail("execution group is declared but not used: " + name);
   }
@@ -2753,12 +2776,13 @@ extract_contract(const CanonicalValue &root_value,
       root,
       {"api_version", "program_revision", "program_profile", "catalog", "tree"},
       {"compatibility", "viewer", "scene", "parameters", "blackboard",
-       "execution_groups"},
+       "execution_groups", "look_ahead_motions", "min_background_cycle_s"},
       "program");
   if (require_string(require_member(root, "api_version", "program"),
                      "program.api_version") != core::kProgramApiVersion) {
-    fail("program.api_version: expected manyforge.program.v4 (an older "
-         "Program is rewritten with scripts/convert_scenario_od46.py)");
+    fail("program.api_version: expected manyforge.program.v5 (a Scenario "
+         "saved by an earlier version is converted by Upgrade and load in "
+         "the Composer's Load dialog)");
   }
   if (require_string(require_member(root, "program_profile", "program"),
                      "program.program_profile") !=
@@ -2772,7 +2796,7 @@ extract_contract(const CanonicalValue &root_value,
                        "program.catalog");
   if (require_string(require_member(catalog, "api_version", "program.catalog"),
                      "program.catalog.api_version") !=
-          "manyforge.node_catalog.v3" ||
+          "manyforge.node_catalog.v4" ||
       require_string(
           require_member(catalog, "content_version", "program.catalog"),
           "program.catalog.content_version") !=
@@ -2825,7 +2849,7 @@ extract_contract(const CanonicalValue &root_value,
   execution_table = capture_execution_table(
       require_member(root, "tree", "program"), validation_root, instance_ids,
       bundle.catalogs.node_environment, signal_catalog.value(), references, associations,
-      execution_group_policies(root, "program"));
+      execution_group_declarations(root, "program"));
   std::sort(node_policies.begin(), node_policies.end(),
             [](const auto &left, const auto &right) {
               return left.instance_id < right.instance_id;

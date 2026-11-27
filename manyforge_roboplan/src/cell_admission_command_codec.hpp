@@ -10,7 +10,7 @@
 namespace manyforge::roboplan_backend::detail {
 
 inline constexpr std::string_view kCellAdmissionCommandApiVersion =
-    "manyforge.execution_command.v4";
+    "manyforge.execution_command.v5";
 inline constexpr std::string_view kCellAdmissionResponseApiVersion =
     "manyforge.execution_command_response.v5";
 

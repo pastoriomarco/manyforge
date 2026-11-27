@@ -7,11 +7,11 @@
   "description": "Mock Lite6 automatic motion retry after a planning (IK) failure. The goal key starts unreachable; after 1.5 s a parallel branch writes a reachable goal, and a later automatic attempt (automatic_retries 3, delay 1.0 s) re-reads it and succeeds.",
   "members": {
     "deployment.yaml": "sha256:929507995843e09254d4ebe4c9bd8b0b131c3b228e32e674e58cafdfdae79f03",
-    "program.yaml": "sha256:a8fd8837120d041938acabfb5b01fc5a95768b1fe87291c90a973d41c6a9e5a2"
+    "program.yaml": "sha256:ee0167b1ce51d1da69a6ab22de2938a799b2ad89fa14507aacc32d3eb5fd9c5c"
   },
   "name": "mock_lite6_motion_retry",
   "saved_status": {
-    "checked_content_digest": "sha256:9679de88e59fe4723e8c5cac8ea1ff92e2d9381f1944f77e9e800bdfc6bfacf0",
+    "checked_content_digest": "sha256:9706230357382b72beb458181581c99867372a4ea0ccfcf2c6975daecb651a6b",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

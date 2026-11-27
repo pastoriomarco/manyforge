@@ -302,11 +302,22 @@ struct IoWatchScopeDTO final {
   friend bool operator==(const IoWatchScopeDTO&, const IoWatchScopeDTO&) = default;
 };
 
-/// Initial internal slice supports a single-signal level condition only.
+/// How a watch is met (D8, contract §5.3), evaluated as samples arrive and
+/// kept once met until released:
+/// - level: a fresh sample with the expected value, the current one at
+///   registration included;
+/// - edge: the first fresh sample with the expected value after a fresh
+///   sample with the other value seen since registration (the current one at
+///   registration included). A signal at the expected value when the watch
+///   registers, or not fresh then, must first be seen at the other value.
+enum class IoWatchTrigger { kLevel, kEdge };
+
+/// A single-signal boolean condition, level or edge.
 struct IoLevelWatchRequestDTO final {
   IoWatchScopeDTO scope;
   IoSignalId signal_id;
   bool expected_value;
+  IoWatchTrigger trigger{IoWatchTrigger::kLevel};
 };
 
 struct IoWatchRegistrationDTO final {

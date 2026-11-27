@@ -50,7 +50,7 @@ _DIGEST_C = "sha256:" + "c" * 64
 
 def _snapshot(*, state: str = "running") -> dict[str, Any]:
     return {
-        "schema_version": "manyforge.program_run_status.v6",
+        "schema_version": "manyforge.program_run_status.v7",
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -79,6 +79,8 @@ def _snapshot(*, state: str = "running") -> dict[str, Any]:
         "node_statuses": {"root": "running"},
         "node_running_since_utc_ns": {"root": 1_795_000_000_000_000_000},
         "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "active_operation_count": 1,
         "reason_code": None,
         "message": "",
@@ -449,7 +451,7 @@ def test_control_state_stream_is_change_driven(tmp_path) -> None:
     with _served(runtime, tmp_path) as client:
         subscription = client.link.subscribe_status()
         first = subscription.next(5.0)
-        assert first["schema_version"] == "manyforge.program_control_state.v4"
+        assert first["schema_version"] == "manyforge.program_control_state.v5"
         assert first["event_class"] == "critical"
         assert first["server_sequence"] == "1"
         assert first["program_cycle"]["execution_control_revision"] == 1

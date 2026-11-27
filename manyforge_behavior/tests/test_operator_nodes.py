@@ -41,7 +41,7 @@ def _document(node: dict[str, Any]) -> dict[str, Any]:
             {"key": "cell.count", "type": "int64", "access": "read_write", "persistence": "run"},
         ],
     }
-    document["execution_groups"] = {"arm": {"execution_policy": "independent"}}
+    document["execution_groups"] = {"arm": {}}
     document["tree"]["children"][0]["execution_groups"] = ["arm"]
     document["tree"]["children"].append({"children": [], **node})
     return document
@@ -52,7 +52,7 @@ def _program(document: dict[str, Any]) -> Program:
         document,
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, _CATALOG)
 

@@ -439,7 +439,6 @@ export interface DirectControlOperationIntent {
     action_span: null;
     payload: MotionParticipantPayload | CapabilityCommandParticipantPayload;
   }];
-  coordination_policy: 'independent';
   manual_handover?: ManualProgramHandoverContext;
 }
 

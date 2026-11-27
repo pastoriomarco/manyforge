@@ -904,13 +904,25 @@ CanonicalValue OperationTableValue(const core::OperationTableDTO &table) {
     faulted.push_back(OperationTableEntryValue(entry));
   // OD-213: every resident operation with the `read` reply's members but
   // `resident` (true for each) and `active_tcp` (the state's own baseline).
+  // OD-396: and its published recovery assessment's revision, status and
+  // reason code (null before the first publication).
   CanonicalValue::Array resident;
   resident.reserve(table.resident.size());
-  for (const auto &projection : table.resident) {
+  for (const auto &row : table.resident) {
+    const auto &projection = row.projection;
     auto operation = OperationTableStateValue(projection.operation);
     if (content_identity::canonical_json(operation).size() >
         core::kOperationTableMaximumResidentOperationBytes)
       operation = CanonicalValue(nullptr);
+    CanonicalValue assessment(nullptr);
+    if (row.recovery_assessment.has_value())
+      assessment = CanonicalValue(CanonicalValue::Object{
+          {"assessment_revision",
+           CanonicalValue(static_cast<double>(row.recovery_assessment->assessment_revision))},
+          {"reason_code", CanonicalValue(row.recovery_assessment->reason_code)},
+          {"status", CanonicalValue(std::string(core::recovery_assessment_status_name(
+                         row.recovery_assessment->status)))},
+      });
     resident.emplace_back(CanonicalValue::Object{
         {"control_pending", CanonicalValue(projection.control_pending)},
         {"last_control", projection.last_control.has_value()
@@ -919,6 +931,7 @@ CanonicalValue OperationTableValue(const core::OperationTableDTO &table) {
         {"operation", std::move(operation)},
         {"operation_id",
          CanonicalValue(static_cast<double>(projection.operation.operation_id.value()))},
+        {"recovery_assessment", std::move(assessment)},
     });
   }
   return CanonicalValue(CanonicalValue::Object{
@@ -950,7 +963,6 @@ CanonicalValue OperationTableValue(const core::OperationTableDTO &table) {
                     : CanonicalValue(nullptr)},
       {"group_ids", CanonicalValue(std::move(groups))},
       {"selected_node_indices", indices(value.selected_node_indices)},
-      {"widened_node_indices", indices(value.widened_node_indices)},
       {"stop", StopAcceptedValue(value.stop)}});
 }
 
@@ -1434,11 +1446,6 @@ EncodeOperationState(const core::OperationStateDTO &value, const bool for_table)
   }
   CanonicalValue::Object operation_value{
       {"stop_event_id", StopEventIdValue(value.stop_event_id)},
-      {"coordination_policy",
-       CanonicalValue(value.coordination_policy ==
-                              core::OperationCoordinationPolicy::kCoordinatedAll
-                          ? "coordinated_all"
-                          : "independent")},
       {"operation_id", CanonicalValue(static_cast<double>(value.operation_id.value()))},
       {"operation_revision",
        CanonicalValue(static_cast<double>(value.operation_revision.value()))},

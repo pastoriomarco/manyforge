@@ -6,6 +6,19 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <manyforge_core/execution_event_change_signal.hpp>
+
+namespace {
+/// Raises the execution change signal at scope exit when `changed` is set.
+/// Declared before the section's locks, so it runs after their release (no
+/// second lock under them).
+struct ScopeExitNotify final {
+  const bool& changed;
+  ~ScopeExitNotify() {
+    if (changed) manyforge::core::execution_event_change_signal().Notify();
+  }
+};
+}  // namespace
 
 namespace manyforge::core::detail {
 namespace { thread_local AdmissionTimingData* admission_timing = nullptr; }
@@ -386,6 +399,11 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
       !ValidateProgramCycleStatus(*snapshot.program_cycle_status).ok()) {
     return Reject<AuthoringAdmissionDTO>("invalid_request", "readiness_snapshot_invalid");
   }
+  // O20 (S1.7 (b)): a readiness change can end a value source's not-ready
+  // wait (the cycle observed, cycle readiness open); the engine facts read
+  // it at their next cut. Raised after both locks are released.
+  bool changed = false;
+  const ScopeExitNotify notify_after_unlock{changed};
   std::lock_guard transition_lock(liveness_transition_mutex_);
   std::lock_guard lock(mutex_);
   if (snapshot.program_runner_loss &&
@@ -400,6 +418,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
     }
     readiness_ = snapshot;
     generation_ = AdmissionGeneration(generation_.value() + 1U);
+    changed = true;
   }
   return Result<AuthoringAdmissionDTO>::Ok(AdmissionLocked());
 }

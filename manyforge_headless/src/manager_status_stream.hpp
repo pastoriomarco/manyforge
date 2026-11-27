@@ -44,11 +44,11 @@
 // carries the number of the read it was built from, and the board keeps the
 // value of the highest number (OD-302), so a section never goes back.
 
-#include "manager_response_transport_internal.hpp"
 #include "manyforge_headless/source_contract.hpp"
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
 #include <manyforge_scene/logical_scene_owner.hpp>
 
@@ -258,7 +258,7 @@ public:
   void Serve(const int client, const std::stop_token stop) const noexcept {
     try {
       const auto capacity =
-          detail::AtomicResponseCapacity(client, kMaximumFrameBytes);
+          private_stream::AtomicResponseCapacity(client, kMaximumFrameBytes);
       if (capacity == 0U)
         return;
       auto &signal = board_.signal();

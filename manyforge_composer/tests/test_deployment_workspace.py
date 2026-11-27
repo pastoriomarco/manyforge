@@ -2041,7 +2041,6 @@ def test_only_program_start_rejects_unapplied_deployment_before_transport(comman
                                   "motion_interrupt_scopes": [],
                                   "motion": {"kind": "joint_goal", "joint_names": ["joint1"], "positions_rad": [0.1]},
                               }}],
-            "coordination_policy": "independent",
         }
         response = TestClient(app).post("/api/execution/operations", json=body)
         assert response.status_code == (409 if command_kind == "direct_http_refused" else 200), response.text

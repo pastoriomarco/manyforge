@@ -11,10 +11,10 @@ const digest = (fill: string) => `sha256:${fill.repeat(64)}`;
 
 export function heldProgram(): ProgramDocument {
   return {
-    api_version: 'manyforge.program.v4',
+    api_version: 'manyforge.program.v5',
     program_revision: digest('a'),
     program_profile: 'manyforge-cell-v1',
-    catalog: { api_version: 'manyforge.node_catalog.v3', content_version: 'fixture' },
+    catalog: { api_version: 'manyforge.node_catalog.v4', content_version: 'fixture' },
     parameters: [{
       parameter_id: 'approach_height', type: 'float64', default: 0.1,
     }],
@@ -107,6 +107,8 @@ export function heldRun(): ProgramRunStatus {
       programRevision: digest('a'),
       programBindingId: digest('c'),
     },
+    lookAhead: [],
+    motionMarks: {},
   } as unknown as ProgramRunStatus;
 }
 

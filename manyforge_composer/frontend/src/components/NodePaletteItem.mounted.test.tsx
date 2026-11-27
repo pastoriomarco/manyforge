@@ -43,8 +43,8 @@ const entry: CatalogEntry = {
   id: 'sequence', name: 'Sequence', category: 'control_flow', description: 'Run children.',
   stability: 'stable', kind: 'composite', childrenMin: 1, childrenMax: -1,
   parameters: [], requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'program' },
-  runners: { py_trees: 'sequence_v1' }, tags: [], minProgramProfile: null,
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'sequence_v1' }, tags: [], minProgramProfile: null,
   blackboard: { reads: [], writes: [] }, ownerContext: null, outcomes: {}, eventFamily: null,
 };
 

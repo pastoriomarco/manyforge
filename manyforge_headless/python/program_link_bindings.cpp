@@ -274,11 +274,18 @@ py::object NextStatus(ProgramRunnerLink::Subscription &subscription,
 }  // namespace
 
 void RegisterProgramLink(py::module_ &module) {
+  // The Manager's relay of the engine's two sockets (S1.10, M1 and M2).
+  module.attr("MANAGER_RUN_SOCKET") = std::string(kManagerRunSocketName);
+  module.attr("MANAGER_RUN_STATUS_SOCKET") =
+      std::string(kManagerRunStatusSocketName);
   py::class_<ProgramCommandServer>(module, "ProgramCommandServer")
-      .def(py::init([](const std::string &socket_root) {
-             return std::make_unique<ProgramCommandServer>(socket_root);
+      .def(py::init([](const std::string &socket_root,
+                       const std::string &socket_name) {
+             return std::make_unique<ProgramCommandServer>(socket_root,
+                                                           socket_name);
            }),
-           "socket_root"_a)
+           "socket_root"_a,
+           "socket_name"_a = std::string(kProgramCommandSocketName))
       .def("start", &StartServer<ProgramCommandServer>)
       .def("close", &ProgramCommandServer::Close,
            py::call_guard<py::gil_scoped_release>())
@@ -286,10 +293,13 @@ void RegisterProgramLink(py::module_ &module) {
       .def("reply", &SendReply, "token"_a, "reply"_a);
 
   py::class_<ProgramStatusPublisher>(module, "ProgramStatusPublisher")
-      .def(py::init([](const std::string &socket_root) {
-             return std::make_unique<ProgramStatusPublisher>(socket_root);
+      .def(py::init([](const std::string &socket_root,
+                       const std::string &socket_name) {
+             return std::make_unique<ProgramStatusPublisher>(socket_root,
+                                                             socket_name);
            }),
-           "socket_root"_a)
+           "socket_root"_a,
+           "socket_name"_a = std::string(kProgramStatusSocketName))
       .def("start", &StartServer<ProgramStatusPublisher>)
       .def("close", &ProgramStatusPublisher::Close,
            py::call_guard<py::gil_scoped_release>())
@@ -320,15 +330,20 @@ void RegisterProgramLink(py::module_ &module) {
       .def("close", &ProgramRunnerLink::Subscription::Close);
 
   py::class_<ProgramRunnerLink>(module, "ProgramRunnerLink")
-      .def(py::init([](const std::string &socket_root, const double connect_limit_s) {
+      .def(py::init([](const std::string &socket_root, const double connect_limit_s,
+                       const std::string &command_socket,
+                       const std::string &status_socket) {
              try {
                return std::make_unique<ProgramRunnerLink>(
-                   socket_root, Milliseconds(connect_limit_s));
+                   socket_root, Milliseconds(connect_limit_s), command_socket,
+                   status_socket);
              } catch (const GatewayError &error) {
                python::RaiseGatewayError(error);
              }
            }),
-           "socket_root"_a, "connect_limit_s"_a = 10.0)
+           "socket_root"_a, "connect_limit_s"_a = 10.0,
+           "command_socket"_a = std::string(kProgramCommandSocketName),
+           "status_socket"_a = std::string(kProgramStatusSocketName))
       .def("call", &CallRunner, "command"_a, "request"_a,
            "limit_s"_a = py::none())
       .def(

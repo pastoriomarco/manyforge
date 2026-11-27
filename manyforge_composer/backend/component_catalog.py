@@ -87,9 +87,11 @@ _RUNTIME_KINDS = {
     "ai_model": "ai_model",
     "sensor": "sensor",
     "assistant": "assistant",
+    "simulator": "simulator",
 }
 _KIND_ORDER = (
     "robot", "tool", "io_device", "pose_source", "ai_model", "sensor", "assistant",
+    "simulator",
 )
 # Model kinds of lane-free adapter components; each is its runtime_kind.
 _LANE_FREE_KINDS = ("sensor", "assistant")

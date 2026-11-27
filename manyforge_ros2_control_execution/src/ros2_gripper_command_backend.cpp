@@ -261,7 +261,7 @@ void Ros2GripperCommandBackend::advance_pneumatic_locked(
     runtime.progress = 1.0;
     runtime.error.clear();
     runtime.reason_code.clear();
-    ++runtime.revision;
+    note_status_change_locked(runtime);
   } else if (runtime.deadline_at_ns && now >= *runtime.deadline_at_ns) {
     if (runtime.config.transport_kind == "ros_gripper_command" &&
         old_effect_owner_retired(runtime))
@@ -274,7 +274,7 @@ void Ros2GripperCommandBackend::advance_pneumatic_locked(
     runtime.reason_code = ros2_control_fault_reason::kGripperResultTimeout;
     add_unique_evidence(runtime.evidence,
                         "pneumatic_output_delivery_unconfirmed");
-    ++runtime.revision;
+    note_status_change_locked(runtime);
   }
 }
 
@@ -299,7 +299,7 @@ void Ros2GripperCommandBackend::confirm_pneumatic_delivery_locked(
   // Delivery is the complete pneumatic backend transaction.
   runtime.deadline_at_ns.reset();
   add_unique_evidence(runtime.evidence, "pneumatic_output_delivery_confirmed");
-  ++runtime.revision;
+  note_status_change_locked(runtime);
   advance_pneumatic_locked(runtime);
 }
 
@@ -388,6 +388,7 @@ bool Ros2GripperCommandBackend::schedule_gripper_scene_projection_locked(
 void Ros2GripperCommandBackend::on_gripper_scene_projection_complete(
     const std::weak_ptr<GripperRuntime> &weak_runtime,
     const detail::SceneProjectionCompletion &completion) noexcept {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   const auto runtime = weak_runtime.lock();
   if (!runtime) {
     return;
@@ -441,7 +442,7 @@ void Ros2GripperCommandBackend::on_gripper_scene_projection_complete(
           !runtime->executing && runtime->state == "completed";
       break;
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
   }
   if (retry_superseded_terminal) {
     try {
@@ -790,6 +791,7 @@ Ros2GripperCommandBackend::create_ros_entities(
 void Ros2GripperCommandBackend::configure_gripper_action(
     std::string gripper_id, Ros2GripperActionConfig config,
     core::Duration lifecycle_timeout_ns) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   if (lifecycle_timeout_ns <= 0)
     throw std::invalid_argument("gripper lifecycle timeout must be positive");
   if (gripper_id.empty()) {
@@ -924,6 +926,8 @@ void Ros2GripperCommandBackend::configure_gripper_action(
       runtime->late_cancel_engine_identity = replaced_runtime->late_cancel_engine_identity;
       runtime->late_cancel_journal_hook = replaced_runtime->late_cancel_journal_hook;
     }
+    runtime->gripper_id = gripper_id;  // OD-422 (1): the status subject
+    runtime->status_identity = status_identity_;
     grippers_[std::move(gripper_id)] = std::move(runtime);
   }
   if (replaced_runtime) {
@@ -962,7 +966,7 @@ void Ros2GripperCommandBackend::configure_gripper_action(
       replaced_runtime->goal_accepted = false;
       replaced_runtime->cancel_pending = true;
       replaced_runtime->state = "idle";
-      ++replaced_runtime->revision;
+      note_status_change_locked(*replaced_runtime);
     }
     if (lifecycle_handle.has_value()) {
       try {
@@ -1017,6 +1021,7 @@ void Ros2GripperCommandBackend::on_gripper_feedback(
     const std::shared_ptr<GripperRuntime> &runtime, std::uint64_t command_id,
     std::uint64_t generation, GoalHandleGripper::SharedPtr goal_handle,
     const std::shared_ptr<const GripperCommand::Feedback> feedback) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   if (!runtime || !feedback) {
     return;
   }
@@ -1074,7 +1079,7 @@ void Ros2GripperCommandBackend::on_gripper_feedback(
       // (reached_goal) comes with the result.
       feedback_position = *reported_position;
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
   }
   if (lifecycle_handle.has_value()) {
     try {
@@ -1092,7 +1097,7 @@ void Ros2GripperCommandBackend::on_gripper_feedback(
     std::lock_guard<std::mutex> lock(runtime->mutex);
     if (runtime->command_id == command_id && runtime->generation == generation) {
       (void)schedule_gripper_scene_projection_locked(runtime, *feedback_position, false);
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
     }
   }
 }
@@ -1100,6 +1105,7 @@ void Ros2GripperCommandBackend::on_gripper_feedback(
 void Ros2GripperCommandBackend::on_gripper_result(
     const std::shared_ptr<GripperRuntime> &runtime, std::uint64_t command_id,
     std::uint64_t generation, const GoalHandleGripper::WrappedResult &result) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   GoalHandleGripper::SharedPtr retired_goal;
   if (!runtime) {
     return;
@@ -1120,7 +1126,7 @@ void Ros2GripperCommandBackend::on_gripper_result(
           add_unique_evidence(runtime->evidence,
                               "ros_gripper_command_late_result_succeeded");
           if (runtime->evidence.size() != count)
-            ++runtime->revision;
+            note_status_change_locked(*runtime);
         }
         // Preserve the first reported Failure/error.
         return;
@@ -1150,7 +1156,7 @@ void Ros2GripperCommandBackend::on_gripper_result(
                 : ros2_control_fault_reason::kGripperResultFailed;
         add_unique_evidence(runtime->evidence,
                             "pneumatic_output_delivery_unconfirmed");
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       }
     }
     if (previous) {
@@ -1185,7 +1191,7 @@ void Ros2GripperCommandBackend::on_gripper_result(
         if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
           add_unique_evidence(runtime->evidence,
                               "completed_by_natural_completion");
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
         runtime->lifecycle_condition.notify_all();
       }
       return;
@@ -1264,7 +1270,7 @@ void Ros2GripperCommandBackend::on_gripper_result(
           result.code == rclcpp_action::ResultCode::ABORTED ||
           result.code == rclcpp_action::ResultCode::UNKNOWN;
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
   }
   runtime->lifecycle_condition.notify_all();
   if (lifecycle_handle.has_value()) {
@@ -1285,7 +1291,7 @@ void Ros2GripperCommandBackend::on_gripper_result(
         const bool queued = schedule_gripper_scene_projection_locked(
             runtime, *result_position, terminal);
         retry_projection = terminal && !queued;
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       }
     }
     if (retry_projection) {
@@ -1350,6 +1356,7 @@ std::shared_ptr<const void> Ros2GripperCommandBackend::rebuilt_unknown_owner(
 core::Result<void> Ros2GripperCommandBackend::retire_rebuilt_unknown(
     const std::string &id, std::uint64_t command_id, std::uint64_t generation,
     const std::shared_ptr<const void> &expected_owner) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   std::shared_ptr<core::GripperPreparedSessionPin> retired_session;
   std::shared_ptr<GripperRuntime> retired_runtime;
   std::shared_ptr<RosEntities> retired_bundle;
@@ -1453,7 +1460,7 @@ core::Result<void> Ros2GripperCommandBackend::retire_rebuilt_unknown(
       runtime->lifecycle_disable_terminal = true;
       runtime->lifecycle_disable_failed = true;
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
     (void)retire_slot(runtime->ros->owner);
   }
   runtime->lifecycle_condition.notify_all();
@@ -1468,6 +1475,7 @@ core::Result<void> Ros2GripperCommandBackend::retire_rebuilt_unknown(
 
 void Ros2GripperCommandBackend::invalidate_gripper_commands_impl(
     core::GripperInvalidationReason reason) noexcept {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   std::vector<std::shared_ptr<GripperRuntime>> runtimes;
   {
     std::lock_guard<std::mutex> authority_lock(gripper_authority_mutex_);
@@ -1595,7 +1603,7 @@ void Ros2GripperCommandBackend::invalidate_gripper_commands_impl(
       runtime->reason_code.clear();
       runtime->projection_state = core::GripperProjectionState::kNotRequired;
       runtime->projection_reason.clear();
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
     }
     runtime->lifecycle_condition.notify_all();
     if (lifecycle_handle.has_value()) {
@@ -1624,6 +1632,7 @@ void Ros2GripperCommandBackend::dispatch_disable_cancel(
     std::uint64_t generation,
     const std::shared_ptr<core::GripperLateCancelSlot> &slot,
     bool settle_lifecycle_on_accept, bool send_on_calling_thread) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   if (slot && slot->cancel_queued.exchange(true, std::memory_order_acq_rel))
     return;
   struct CancelItem {
@@ -1685,6 +1694,9 @@ void Ros2GripperCommandBackend::dispatch_disable_cancel(
           }
           const auto runtime = weak_runtime.lock();
           if (!runtime) return;
+          // OD-422 (1): a change recorded here is handed over by this
+          // executor thread once the lock below is released.
+          const RuntimeStatusFlush status_flush(runtime);
           std::lock_guard lock(runtime->mutex);
           if (!runtime->lifecycle_disable_pending ||
               runtime->lifecycle_disable_command_id != command_id ||
@@ -1695,7 +1707,7 @@ void Ros2GripperCommandBackend::dispatch_disable_cancel(
             runtime->lifecycle_disable_terminal = true;
             runtime->lifecycle_disable_failed = false;
             runtime->cancel_pending = false;
-            ++runtime->revision;
+            note_status_change_locked(*runtime);
           }
           runtime->lifecycle_condition.notify_all();
         });
@@ -2564,6 +2576,7 @@ core::Result<void> Ros2GripperCommandBackend::validate_gripper_command(
 
 core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
     const core::GripperCommandRequestDTO &request) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   GoalHandleGripper::SharedPtr retired_goal;
   const double max_effort = request.max_effort.value_or(0.0);
   if (request.gripper_id.empty() || !std::isfinite(request.target_position) ||
@@ -2773,7 +2786,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
       runtime->lifecycle_disable_failed = false;
       runtime->lifecycle_condition.notify_all();
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
     return rejected_gripper_command(runtime->reason_code, runtime->error,
                                     command_id, generation);
   };
@@ -2800,7 +2813,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
         runtime->lifecycle_disable_failed = false;
         runtime->lifecycle_condition.notify_all();
       }
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
     }
     return rejected_gripper_command(
         "gripper_command_not_authorized",
@@ -2866,7 +2879,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
     runtime->addressed_identity = request.addressed_identity;
     runtime->generation = generation;
     runtime->send_generation.store(generation, std::memory_order_release);
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
     runtime->progress = 0.0;
     runtime->goal_accepted = false;
     runtime->cancel_pending = false;
@@ -2970,7 +2983,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
         runtime->executing = false;
         runtime->error = "Could not publish the commanded gripper scene position";
         runtime->reason_code = "gripper_projection_failed";
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       }
     } else {
       publish_pneumatic_display(runtime, request.target_position);
@@ -3070,7 +3083,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
             exc.what();
         runtime->reason_code =
             ros2_control_fault_reason::kGripperGoalDispatchFailed;
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
         return rejected_gripper_command(
             ros2_control_fault_reason::kGripperGoalDispatchFailed,
             runtime->error, command_id, generation);
@@ -3091,7 +3104,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
             ros2_control_fault_reason::kGripperGoalDispatchFailed;
         add_unique_evidence(runtime->evidence,
                             "pneumatic_output_delivery_unconfirmed");
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
         return rejected_gripper_command(runtime->reason_code, runtime->error,
                                         command_id, generation);
       }
@@ -3193,6 +3206,8 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
     const auto ros = weak_ros.lock();
     if (!runtime || !ros)
       return;
+    // OD-422 (1): this executor thread hands over what it records here.
+    const RuntimeStatusFlush status_flush(runtime);
     const auto retained_goal = goal_handle ? ros->owner->retain_entity(goal_handle)
                                            : GoalHandleGripper::SharedPtr{};
     GoalHandleGripper::SharedPtr retired_callback_goal;
@@ -3236,7 +3251,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
             runtime->lifecycle_disable_failed = true;
             runtime->lifecycle_disable_terminal = true;
           }
-          ++runtime->revision;
+          note_status_change_locked(*runtime);
         }
         runtime->lifecycle_condition.notify_all();
       } else if (runtime->config.actuation_kind ==
@@ -3254,7 +3269,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
           action_client = ros->action_client;
         }
         runtime->lifecycle_condition.notify_all();
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       } else if (!runtime->executing && !runtime->cancel_pending) {
         // The exact command already ended before this acceptance (e.g. its
         // result deadline failed it). The late goal is only cancelled; the
@@ -3276,12 +3291,12 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
         runtime->reason_code.clear();
         runtime->projection_state = core::GripperProjectionState::kNotRequired;
         runtime->projection_reason.clear();
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       } else {
         runtime->goal_accepted = true;
         retired_callback_goal = std::move(runtime->active_goal_handle);
         runtime->active_goal_handle = retained_goal;
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
       }
     }
     if (lifecycle_handle.has_value()) {
@@ -3374,7 +3389,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
       }
       add_unique_evidence(runtime->evidence,
                           "pneumatic_output_delivery_unconfirmed");
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
       return rejected_gripper_command(runtime->reason_code, runtime->error,
                                       command_id, generation);
     }
@@ -3426,7 +3441,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
           std::string("Failed to dispatch gripper action goal: ") + exc.what();
       runtime->reason_code =
           ros2_control_fault_reason::kGripperGoalDispatchFailed;
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
       return rejected_gripper_command(
           ros2_control_fault_reason::kGripperGoalDispatchFailed,
           "Failed to dispatch gripper action goal: " + std::string(exc.what()),
@@ -3448,7 +3463,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
           ros2_control_fault_reason::kGripperGoalDispatchFailed;
       add_unique_evidence(runtime->evidence,
                           "pneumatic_output_delivery_unconfirmed");
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
       return rejected_gripper_command(runtime->reason_code, runtime->error,
                                       command_id, generation);
     }
@@ -3490,6 +3505,7 @@ Ros2GripperCommandBackend::mark_gripper_grasp_lost_impl(
     const std::string &gripper_id, std::uint64_t expected_command_id,
     std::uint64_t expected_generation, const std::string &evidence_label,
     const std::string &message, const std::string &reason_code) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   if (gripper_id.empty() || evidence_label.empty()) {
     return rejected_gripper_command(
         ros2_control_fault_reason::kGripperInvalidCommand,
@@ -3553,7 +3569,7 @@ Ros2GripperCommandBackend::mark_gripper_grasp_lost_impl(
         message.empty() ? "gripper grasp confirmation was lost" : message;
     runtime->reason_code =
         reason_code.empty() ? "grasp_confirmation_lost" : reason_code;
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
   }
 
   if (lifecycle_handle.has_value()) {
@@ -3599,6 +3615,7 @@ bool Ros2GripperCommandBackend::schedule_gripper_lifecycle(
     handle = scheduler_.schedule(
         deadline_ns,
         [this, runtime, command_id, generation, schedule_generation]() {
+          const StatusFlush status_flush(*this);  // OD-422 (1)
           {
             std::lock_guard<std::mutex> lock(runtime->mutex);
             const bool lifecycle_active =
@@ -3630,7 +3647,7 @@ bool Ros2GripperCommandBackend::schedule_gripper_lifecycle(
           core::GripperActuationKind::kPneumatic) {
         add_unique_evidence(runtime->evidence,
                             "gripper_lifecycle_schedule_failed");
-        ++runtime->revision;
+        note_status_change_locked(*runtime);
         // Existing owner status reads continue the exact clock-based
         // obligation.
         return false;
@@ -3643,7 +3660,7 @@ bool Ros2GripperCommandBackend::schedule_gripper_lifecycle(
       runtime->projection_reason.clear();
       runtime->error = "Gripper lifecycle could not be scheduled";
       runtime->reason_code = ros2_control_fault_reason::kGripperRequestFailed;
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
     }
     return false;
   }
@@ -3675,6 +3692,7 @@ bool Ros2GripperCommandBackend::schedule_gripper_lifecycle(
 void Ros2GripperCommandBackend::advance_gripper_command(
     const std::shared_ptr<GripperRuntime> &runtime, std::uint64_t command_id,
     std::uint64_t generation, std::uint64_t schedule_generation) {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   if (runtime->config.actuation_kind ==
       core::GripperActuationKind::kPneumatic) {
     bool active = false;
@@ -3785,7 +3803,7 @@ void Ros2GripperCommandBackend::advance_gripper_command(
         }
       }
     }
-    ++runtime->revision;
+    note_status_change_locked(*runtime);
     schedule_next = runtime->executing;
     next_deadline_ns = now_ns + 10'000'000;
     if (runtime->executing &&
@@ -3821,7 +3839,7 @@ void Ros2GripperCommandBackend::advance_gripper_command(
           next_deadline_ns = clock_.now() + 20'000'000;
         }
       }
-      ++runtime->revision;
+      note_status_change_locked(*runtime);
     }
   }
   if (ros && ros->action_graph_observer)
@@ -3835,8 +3853,166 @@ void Ros2GripperCommandBackend::advance_gripper_command(
   }
 }
 
+namespace {
+// OD-422 (1): the host's one observer of gripper status changes.
+std::atomic<std::shared_ptr<const Ros2GripperCommandBackend::GripperStatusObserver>> &
+status_observer() {
+  static std::atomic<std::shared_ptr<const Ros2GripperCommandBackend::GripperStatusObserver>>
+      observer;
+  return observer;
+}
+// Nesting of the backend's entry points on this thread: only the outermost
+// flushes, after every lock of the call is released.
+thread_local int status_flush_depth = 0;
+}  // namespace
+
+void Ros2GripperCommandBackend::set_status_observer(
+    std::shared_ptr<const GripperStatusObserver> observer) {
+  status_observer().store(std::move(observer), std::memory_order_release);
+}
+
+void Ros2GripperCommandBackend::set_status_identity(GripperStatusIdentity identity) {
+  status_identity_ = std::make_shared<const GripperStatusIdentity>(std::move(identity));
+  // Grippers configured before it take it too (each under its own mutex).
+  std::vector<std::shared_ptr<GripperRuntime>> runtimes;
+  {
+    std::lock_guard<std::mutex> lock(gripper_map_mutex_);
+    for (const auto &[id, runtime] : grippers_) runtimes.push_back(runtime);
+  }
+  for (const auto &runtime : runtimes) {
+    std::lock_guard<std::mutex> lock(runtime->mutex);
+    runtime->status_identity = status_identity_;
+  }
+}
+
+core::GripperCommandState Ros2GripperCommandBackend::status_state_locked(
+    const GripperRuntime &runtime) {
+  return runtime.projection_state == core::GripperProjectionState::kFailed
+             ? core::GripperCommandState::kFailed
+         : runtime.state == "completed" &&
+                 runtime.projection_state == core::GripperProjectionState::kPending
+             ? core::GripperCommandState::kExecuting
+         : runtime.state == "executing" ? core::GripperCommandState::kExecuting
+         : runtime.state == "completed" ? core::GripperCommandState::kCompleted
+         : runtime.state == "failed"    ? core::GripperCommandState::kFailed
+                                        : core::GripperCommandState::kIdle;
+}
+
+Ros2GripperCommandBackend::GripperStatusChange Ros2GripperCommandBackend::status_change_locked(
+    const GripperRuntime &runtime) {
+  // The status as the status read derives it, memory only.
+  GripperStatusChange change{runtime.status_identity ? *runtime.status_identity
+                                                      : GripperStatusIdentity{},
+                             runtime.gripper_id, status_state_locked(runtime), runtime.revision,
+                             runtime.command_id, runtime.generation, std::nullopt};
+  const auto position = runtime.config.actuation_kind != core::GripperActuationKind::kPneumatic &&
+                                runtime.observed_position.has_value()
+                            ? runtime.observed_position
+                            : runtime.current_position;
+  if (runtime.config.grasp_stall_window && change.state == core::GripperCommandState::kCompleted &&
+      position.has_value())
+    change.grasp_confirmed = *position >= runtime.config.grasp_stall_window->min_position &&
+                             *position <= runtime.config.grasp_stall_window->max_position;
+  return change;
+}
+
+std::vector<Ros2GripperCommandBackend::GripperStatusChange>
+Ros2GripperCommandBackend::current_statuses() const {
+  std::vector<std::shared_ptr<GripperRuntime>> runtimes;
+  {
+    std::lock_guard<std::mutex> lock(gripper_map_mutex_);
+    runtimes.reserve(grippers_.size());
+    for (const auto &[id, runtime] : grippers_) runtimes.push_back(runtime);
+  }
+  std::vector<GripperStatusChange> statuses;
+  statuses.reserve(runtimes.size());
+  for (const auto &runtime : runtimes) {
+    std::lock_guard<std::mutex> lock(runtime->mutex);
+    statuses.push_back(status_change_locked(*runtime));
+  }
+  return statuses;
+}
+
+void Ros2GripperCommandBackend::note_status_change_locked(GripperRuntime &runtime) {
+  // The status revision, as before; then the change, memory only under the
+  // runtime's mutex. A revision that leaves the derived status as it was (a
+  // position sample) adds nothing. Nothing is dropped: the recording
+  // thread drains the ring right after its locks are released.
+  ++runtime.revision;
+  auto change = status_change_locked(runtime);
+  if (!runtime.status_ring.empty()) {
+    const auto &last = runtime.status_ring.back();
+    if (last.state == change.state && last.command_id == change.command_id &&
+        last.generation == change.generation && last.grasp_confirmed == change.grasp_confirmed)
+      return;
+  }
+  runtime.status_ring.push_back(std::move(change));
+}
+
+void Ros2GripperCommandBackend::drain_status_changes(GripperRuntime &runtime) noexcept {
+  // One drainer at a time (`status_draining`): it hands the changes over in
+  // their recording order with no lock held across the observer. A thread
+  // that finds a drain running leaves its changes to it; the drainer looks
+  // again after it stops draining, so none is left behind.
+  try {
+    while (true) {
+      if (runtime.status_draining.exchange(true, std::memory_order_acq_rel)) return;
+      while (true) {
+        std::deque<GripperStatusChange> changes;
+        {
+          std::lock_guard<std::mutex> lock(runtime.mutex);
+          changes.swap(runtime.status_ring);
+        }
+        if (changes.empty()) break;
+        const auto observer = status_observer().load(std::memory_order_acquire);
+        if (observer != nullptr && *observer)
+          (*observer)(std::vector<GripperStatusChange>(std::make_move_iterator(changes.begin()),
+                                                       std::make_move_iterator(changes.end())));
+      }
+      runtime.status_draining.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> lock(runtime.mutex);
+      if (runtime.status_ring.empty()) return;
+    }
+  } catch (...) {
+    runtime.status_draining.store(false, std::memory_order_release);
+  }
+}
+
+void Ros2GripperCommandBackend::flush_status_changes() const noexcept {
+  try {
+    std::vector<std::shared_ptr<GripperRuntime>> runtimes;
+    {
+      std::lock_guard<std::mutex> lock(gripper_map_mutex_);
+      runtimes.reserve(grippers_.size());
+      for (const auto &[id, runtime] : grippers_) runtimes.push_back(runtime);
+    }
+    for (const auto &runtime : runtimes) drain_status_changes(*runtime);
+  } catch (...) {
+  }
+}
+
+Ros2GripperCommandBackend::StatusFlush::StatusFlush(const Ros2GripperCommandBackend &owner) noexcept
+    : backend(owner) {
+  ++status_flush_depth;
+}
+
+Ros2GripperCommandBackend::StatusFlush::~StatusFlush() {
+  if (--status_flush_depth == 0) backend.flush_status_changes();
+}
+
+Ros2GripperCommandBackend::RuntimeStatusFlush::RuntimeStatusFlush(
+    std::shared_ptr<GripperRuntime> owner) noexcept
+    : runtime(std::move(owner)) {
+  ++status_flush_depth;
+}
+
+Ros2GripperCommandBackend::RuntimeStatusFlush::~RuntimeStatusFlush() {
+  if (--status_flush_depth == 0 && runtime != nullptr) drain_status_changes(*runtime);
+}
+
 core::GripperCommandStatusDTO Ros2GripperCommandBackend::get_gripper_status(
     const std::string &gripper_id) const {
+  const StatusFlush status_flush(*this);  // OD-422 (1)
   std::lock_guard<std::mutex> authority_lock(gripper_authority_mutex_);
   std::shared_ptr<GripperRuntime> runtime;
   {
@@ -3857,17 +4033,7 @@ core::GripperCommandStatusDTO Ros2GripperCommandBackend::get_gripper_status(
         runtime->projection_state == core::GripperProjectionState::kPending))
     advance_pneumatic_locked(*runtime);
   core::GripperCommandStatusDTO status;
-  status.state =
-      runtime->projection_state == core::GripperProjectionState::kFailed
-          ? core::GripperCommandState::kFailed
-      : runtime->state == "completed" &&
-              runtime->projection_state ==
-                  core::GripperProjectionState::kPending
-          ? core::GripperCommandState::kExecuting
-      : runtime->state == "executing" ? core::GripperCommandState::kExecuting
-      : runtime->state == "completed" ? core::GripperCommandState::kCompleted
-      : runtime->state == "failed"    ? core::GripperCommandState::kFailed
-                                      : core::GripperCommandState::kIdle;
+  status.state = status_state_locked(*runtime);
   status.gripper_id = gripper_id;
   status.admission_generation = gripper_authority_generation_;
   status.lifecycle_generation = gripper_lifecycle_generation_;

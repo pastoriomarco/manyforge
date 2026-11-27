@@ -18,9 +18,15 @@ std::set<core::ControllableComponentId> referenced_program_components(
   return components;
 }
 
-std::set<core::ProgramFrameReferenceDTO> program_component_frame_names(
+namespace {
+
+// One implementation for both map types the facts are read from: the
+// bundle-backed VerifiedRetainedModelMap and the engine's
+// RetainedFrameFactsMap (targets, frame paths, model occurrences).
+template <typename Map>
+std::set<core::ProgramFrameReferenceDTO> FrameNames(
     const std::set<core::ControllableComponentId>& components,
-    const VerifiedRetainedModelMap& retained_model_map) {
+    const Map& retained_model_map) {
   std::set<core::ProgramFrameReferenceDTO> names;
   for (const auto& target : retained_model_map.targets()) {
     if (!components.contains(target.controllable_component_id)) continue;
@@ -38,9 +44,10 @@ std::set<core::ProgramFrameReferenceDTO> program_component_frame_names(
   return names;
 }
 
-std::vector<core::ProgramFrameBindingDTO> find_program_frame_matches(
+template <typename Map>
+std::vector<core::ProgramFrameBindingDTO> FrameMatches(
     const core::ProgramFrameReferenceDTO& reference,
-    const VerifiedRetainedModelMap& retained_model_map) {
+    const Map& retained_model_map) {
   std::vector<core::ProgramFrameBindingDTO> matches;
   const auto add_frame = [&](const CompositionComponentModelFrame& frame) {
     if (frame.controllable_component_id != reference.component_id) return;
@@ -72,6 +79,49 @@ std::vector<core::ProgramFrameBindingDTO> find_program_frame_matches(
            std::tie(right.model_instance_id, right.model_revision, right.compiled_frame_name);
   });
   return matches;
+}
+
+template <typename Map>
+CanonicalValue Capture(
+    const core::ProgramBindingContractDTO &contract, const Map &model_map,
+    const std::string &record_digest, const std::string &binding_id,
+    const std::string &program_revision, const std::string &bundle_id,
+    const std::string &graph_revision) {
+  const auto components = referenced_program_components(contract);
+  CanonicalValue::Array component_rows;
+  for (const auto &component : components) component_rows.emplace_back(component.value());
+  CanonicalValue::Array frame_rows;
+  for (const auto &reference : FrameNames(components, model_map)) {
+    const auto matches = FrameMatches(reference, model_map);
+    if (matches.empty()) continue;
+    frame_rows.emplace_back(CanonicalValue::Object{
+        {"reference", CanonicalValue(CanonicalValue::Object{
+            {"component_id", CanonicalValue(reference.component_id.value())},
+            {"frame_id", CanonicalValue(reference.frame_id.value())}})},
+        {"match_count", CanonicalValue(matches.size() == 1U ? 1.0 : 2.0)}});
+  }
+  return CanonicalValue(CanonicalValue::Object{
+      {"applied_record_digest", CanonicalValue(record_digest)},
+      {"program_binding_id", CanonicalValue(binding_id)},
+      {"program_revision", CanonicalValue(program_revision)},
+      {"retained_bundle_id", CanonicalValue(bundle_id)},
+      {"graph_revision", CanonicalValue(graph_revision)},
+      {"components", CanonicalValue(std::move(component_rows))},
+      {"frames", CanonicalValue(std::move(frame_rows))}});
+}
+
+}  // namespace
+
+std::set<core::ProgramFrameReferenceDTO> program_component_frame_names(
+    const std::set<core::ControllableComponentId>& components,
+    const VerifiedRetainedModelMap& retained_model_map) {
+  return FrameNames(components, retained_model_map);
+}
+
+std::vector<core::ProgramFrameBindingDTO> find_program_frame_matches(
+    const core::ProgramFrameReferenceDTO& reference,
+    const VerifiedRetainedModelMap& retained_model_map) {
+  return FrameMatches(reference, retained_model_map);
 }
 
 std::vector<core::ProgramCollisionBodyBindingDTO> find_program_collision_body_matches(
@@ -108,33 +158,24 @@ std::vector<core::ProgramCollisionBodyBindingDTO> find_program_collision_body_ma
   return matches;
 }
 
-[[nodiscard]] CanonicalValue CaptureProgramFrameFacts(
+CanonicalValue CaptureProgramFrameFacts(
     const core::ProgramBindingContractDTO &contract,
     const VerifiedRetainedModelMap &model_map,
     const std::string &record_digest, const std::string &binding_id,
     const std::string &program_revision, const std::string &bundle_id,
     const std::string &graph_revision) {
-  const auto components = referenced_program_components(contract);
-  CanonicalValue::Array component_rows;
-  for (const auto &component : components) component_rows.emplace_back(component.value());
-  CanonicalValue::Array frame_rows;
-  for (const auto &reference : program_component_frame_names(components, model_map)) {
-    const auto matches = find_program_frame_matches(reference, model_map);
-    if (matches.empty()) continue;
-    frame_rows.emplace_back(CanonicalValue::Object{
-        {"reference", CanonicalValue(CanonicalValue::Object{
-            {"component_id", CanonicalValue(reference.component_id.value())},
-            {"frame_id", CanonicalValue(reference.frame_id.value())}})},
-        {"match_count", CanonicalValue(matches.size() == 1U ? 1.0 : 2.0)}});
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"applied_record_digest", CanonicalValue(record_digest)},
-      {"program_binding_id", CanonicalValue(binding_id)},
-      {"program_revision", CanonicalValue(program_revision)},
-      {"retained_bundle_id", CanonicalValue(bundle_id)},
-      {"graph_revision", CanonicalValue(graph_revision)},
-      {"components", CanonicalValue(std::move(component_rows))},
-      {"frames", CanonicalValue(std::move(frame_rows))}});
+  return Capture(contract, model_map, record_digest, binding_id, program_revision, bundle_id,
+                 graph_revision);
+}
+
+CanonicalValue CaptureProgramFrameFacts(
+    const core::ProgramBindingContractDTO &contract,
+    const RetainedFrameFactsMap &model_map,
+    const std::string &record_digest, const std::string &binding_id,
+    const std::string &program_revision, const std::string &bundle_id,
+    const std::string &graph_revision) {
+  return Capture(contract, model_map, record_digest, binding_id, program_revision, bundle_id,
+                 graph_revision);
 }
 
 }  // namespace manyforge::deployment

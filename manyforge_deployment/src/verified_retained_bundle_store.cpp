@@ -3112,4 +3112,23 @@ FilesystemVerifiedRetainedViewerModelSource::get_verified(
       urdf_ref, std::move(urdf), std::move(resources));
 }
 
+RetainedFrameFactsMap RetainedFrameFactsMap::from_scene_owner_read(
+    core::RetainedBundleId retained_bundle_id, core::ProductId product_id,
+    const std::string_view content_digest, const std::string_view map_bytes) {
+  // The one check: these are the bytes of the product the scene owner
+  // verified against the active bundle and named by their digest.
+  if (product_id.value() != "cell_composed_model_symbol_role_map" ||
+      sha256_digest(map_bytes) != content_digest)
+    detail::fail_retained_bundle(
+        "carried model map differs from its named product");
+  // The retained-map parser and decoder the bundle-backed reader uses. An
+  // empty map is the scene owner's to refuse (it knows the cell graph); the
+  // digest pins the bytes it accepted.
+  DecodedRetainedModelMap decoded = decode_retained_model_map(
+      detail::parse_and_verify_composed_model_symbol_role_map(map_bytes, true));
+  return RetainedFrameFactsMap(std::move(retained_bundle_id), std::move(product_id),
+                               std::move(decoded.targets), std::move(decoded.frame_paths),
+                               std::move(decoded.model_occurrences));
+}
+
 } // namespace manyforge::deployment

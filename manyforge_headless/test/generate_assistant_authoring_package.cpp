@@ -71,11 +71,11 @@ ProgramBytes(const deployment::RetainedBundle &bundle) {
   constexpr std::string_view kZeroDigest =
       "sha256:0000000000000000000000000000000000000000000000000000000000000000";
   deployment::CanonicalValue root(deployment::CanonicalValue::Object{
-      {"api_version", deployment::CanonicalValue("manyforge.program.v4")},
+      {"api_version", deployment::CanonicalValue("manyforge.program.v5")},
       {"catalog",
        deployment::CanonicalValue(deployment::CanonicalValue::Object{
            {"api_version",
-            deployment::CanonicalValue("manyforge.node_catalog.v3")},
+            deployment::CanonicalValue("manyforge.node_catalog.v4")},
            {"content_version",
             deployment::CanonicalValue(
                 bundle.value().catalogs.node_environment.content_version)},
@@ -109,7 +109,7 @@ ProgramBytes(const deployment::RetainedBundle &bundle) {
   const auto revision = deployment::detail::compute_content_identity(
       root, deployment::detail::ContentIdentitySpec{
                 .identity_domain = "program-revision",
-                .api_version = "manyforge.program.v4",
+                .api_version = "manyforge.program.v5",
                 .own_field = "program_revision",
             });
   auto members = root.as_object();

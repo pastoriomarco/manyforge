@@ -577,7 +577,7 @@ def test_install_failure_after_a_save_write_is_logged_once_and_published(
     assert headless.events == ["acquire", "wake"]
 
     template = json.dumps({
-        "schema_version": "manyforge.execution_control.v5",
+        "schema_version": "manyforge.execution_control.v6",
         "message_kind": "delta",
         "control_session_number": 1,
         "server_sequence": "2",
@@ -1302,7 +1302,6 @@ def test_idle_draft_edit_ignores_kernel_authoring_admission(tmp_path) -> None:
         {"state": "starting"},
         {"state": "resetting"},
         {"state": "terminal_awaiting_reset"},
-        {"state": "recovery_required"},
         HeadlessClientError("headless_http_timeout", "timed out"),
     ],
 )

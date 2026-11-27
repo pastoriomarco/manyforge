@@ -6,6 +6,7 @@
 #include <cmath>
 #include <manyforge_core/pick_place_candidate.hpp>
 #include <manyforge_core/pick_place_planning_owner.hpp>
+#include <manyforge_core/ports/iplanning_scene_synchronizer.hpp>
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
 #include <memory>
 #include <optional>
@@ -373,8 +374,7 @@ class FakeMotionPreviewOwner final : public IAddressedMotionPreviewOwner {
                                                                 {},
                                                                 std::move(runtime_objects),
                                                                 std::nullopt,
-                                                                std::move(collision_rules)}}},
-      OperationCoordinationPolicy::kIndependent};
+                                                                std::move(collision_rules)}}}};
 }
 
 [[nodiscard]] OperationIntentDTO tool_operation(std::string request_id, double position_m) {
@@ -1154,7 +1154,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   FakeSceneCandidatePreview scene(predecessor);
   FakeSceneCandidateProjection projection(predecessor);
   ReplacingPlanningSceneSynchronizer synchronizer(scene, projection, successor, capture_floor);
-  AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection, &synchronizer);
+  AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection);
   auto synthesis = PickCandidateSynthesisIntentDTO{};
   synthesis.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
   synthesis.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
@@ -1176,7 +1176,10 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
                                               std::move(tool),
                                               std::move(retreat)};
 
-  const auto result = owner.PlanPick(request);
+  // OD-420 (A): the caller latches first, with no lock held.
+  const auto latched = synchronizer.SynchronizeBeforePlanning();
+  ASSERT_TRUE(latched.ok());
+  const auto result = owner.PlanPick(request, {}, latched.value());
 
   ASSERT_TRUE(result.ok()) << result.error().message;
   ASSERT_TRUE(result.value().plan.has_value());
@@ -1599,7 +1602,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   FakeSceneCandidatePreview scene(predecessor);
   FakeSceneCandidateProjection projection(predecessor);
   ReplacingPlanningSceneSynchronizer synchronizer(scene, projection, successor, capture_floor);
-  AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection, &synchronizer);
+  AddressedPickPlacePlanningOwner owner(motion, scene, scene, projection);
   auto approach = motion_operation("floor.place.approach", "place.approach",
                                   PoseGoalDTO{Pose3DTO{{0.0, 0.0, 0.3}, {}}});
   auto descend = motion_operation(
@@ -1609,10 +1612,13 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
       "floor.place.retreat", "place.retreat",
       CartesianPathDTO{.waypoints = {Pose3DTO{{0.0, 0.0, 0.2}, {}}, Pose3DTO{{0.0, 0.0, 0.3}, {}}}});
 
+  // OD-420 (A): the caller latches first, with no lock held.
+  const auto latched = synchronizer.SynchronizeBeforePlanning();
+  ASSERT_TRUE(latched.ok());
   const auto result = owner.PlanPlace(PlaceSequencePlanningIntentDTO{
       "floor-place-1", SceneResourceId("workpiece"), ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("frame-role:tcp")},
       std::move(approach), std::move(descend), tool_operation("floor.place.tool", 0.04),
-      std::move(retreat)});
+      std::move(retreat)}, {}, latched.value());
 
   ASSERT_TRUE(result.ok()) << result.error().message;
   ASSERT_TRUE(result.value().plan.has_value());

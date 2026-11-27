@@ -50,7 +50,7 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     payload = catalog.json()
     # rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
     assert len(payload["entries"]) == 52
-    assert payload["apiVersion"] == "manyforge.node_catalog.v3"
+    assert payload["apiVersion"] == "manyforge.node_catalog.v4"
     assert payload["contentVersion"] == NodeCatalog(BUILTIN_CATALOG_PATH).content_version
     assert payload["catalogId"] == "manyforge_builtin"
     assert payload["catalogDigest"].startswith("sha256:")
@@ -70,11 +70,20 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert duration["schema"]["minimum"] == 0.0
     sequence = next(entry for entry in payload["entries"] if entry["id"] == "sequence")
     assert sequence["execution"] == {
-        "blocking": False,
+        "awaitsResult": False,
         "cancellable": False,
         "ownerApi": "orchestration.control_flow",
+        "timing": None,
+        "laterMotionsDepend": None,
     }
-    assert sequence["runners"] == {"py_trees": "sequence_v1"}
+    assert sequence["runners"] == {"program_engine": "sequence_v1"}
+    set_value = next(entry for entry in payload["entries"] if entry["id"] == "logic.set_value")
+    assert set_value["execution"]["timing"] == {
+        "accepted": ["blocking", "in_flow"],
+        "default": "in_flow",
+    }
+    set_tcp = next(entry for entry in payload["entries"] if entry["id"] == "motion.set_tcp")
+    assert set_tcp["execution"]["laterMotionsDepend"] == "tool_or_scene"
     assert "bbReaderParams" not in sequence
     parameter_without_default = next(
         parameter
@@ -135,7 +144,7 @@ def test_program_workspace_is_available_while_effectful_actions_need_headless() 
     loaded = TestClient(create_app(state)).get("/api/program/draft")
     assert loaded.status_code == 200
     assert loaded.json()["program_loaded"] is True
-    assert loaded.json()["program"]["api_version"] == "manyforge.program.v4"
+    assert loaded.json()["program"]["api_version"] == "manyforge.program.v5"
     assert loaded.json()["draft_revision"] == 1
     assert loaded.json()["saved"] is True
     assert loaded.json()["applied"] is False

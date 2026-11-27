@@ -42,8 +42,10 @@ struct ProgramNodeMotionAttentionCheckDTO final {
 
 inline constexpr std::string_view kProgramExecutionScopeSchema =
     "manyforge.program_execution_scope.v4";
+/// The selection Stop's reply. v4: no `widened_node_indices`. Requests keep
+/// `manyforge.program_execution_selection.v3`.
 inline constexpr std::string_view kProgramExecutionSelectionSchema =
-    "manyforge.program_execution_selection.v3";
+    "manyforge.program_execution_selection.v4";
 
 /// Node display state of the scope read (unchanged wire values). Only
 /// `kRunning`, `kReady` and `kHeld` are stored (`RunHoldState::node_hold`);
@@ -155,8 +157,6 @@ struct ProgramExecutionSelectionAcceptedDTO final {
   /// current claim.
   std::optional<ProgramExecutionScopeStateDTO> state;
   std::vector<std::uint32_t> selected_node_indices;
-  /// The selection after the coordinated closure.
-  std::vector<std::uint32_t> widened_node_indices;
   StopAcceptedDTO stop;
 };
 

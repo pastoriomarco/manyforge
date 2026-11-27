@@ -507,7 +507,7 @@ _OCCURRENCE = (
     "node_instance_id", "node_attempt_id", "node_start_index",
 )
 _END = _END_EXAMPLE["request"]
-_RESPONSE = "manyforge.execution_command_response.v6"
+_RESPONSE = "manyforge.execution_command_response.v7"
 _LOST = "lost"
 
 
@@ -536,7 +536,7 @@ class _Host:
         def call(members: Mapping[str, Any] = {}, principal_id: str | None = None):
             del principal_id
             return self._answer({
-                "api_version": "manyforge.execution_command.v4",
+                "api_version": "manyforge.execution_command.v5",
                 "attribution": dict(_INTERNAL),
                 "command": command,
                 **deepcopy(dict(members)),

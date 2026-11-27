@@ -1,0 +1,366 @@
+// S2.8: reference tests of manyforge_behavior/tests/test_mock_simulation_runner.py,
+// the engine's half (O4): on the Mock lane an I/O node's (and an interrupt
+// motion's) input script rides with its one request as today's
+// `start_mock_io_node_simulation` request, a new start index per attempt; a
+// refused start fails the node `mock_simulation_refused` with the start's
+// reason. The host's half (start, END, refusal) is
+// manyforge_roboplan/test/test_ref_test_mock_simulation_runner.cpp; the run's
+// pause state is the run owner's (test_ref_test_program_run_owner.cpp
+// `MockRunPauseFollowsHaltAndResumeButNotTeardown`). The reference's
+// lost-acknowledgement resends drop (D10: one kept connection).
+
+#include "node_action_test_support.hpp"
+#include "owner_rig_support.hpp"
+
+namespace manyforge::program_engine::test {
+namespace {
+
+[[nodiscard]] CanonicalValue Signal(const std::string &name = "ready") {
+  return Obj({{"component_id", Text("io.1")}, {"signal_name", Text(name)}});
+}
+
+/// The reference's `_ROWS`: `ready` changes after 100 ms, `door` has no
+/// change (authored order: ready first).
+[[nodiscard]] CanonicalValue Rows() {
+  return Arr({Obj({{"signal", Signal("ready")},
+                   {"start_value", Flag(false)},
+                   {"change", Obj({{"after_ms", Int(100)}, {"value", Flag(true)}})}}),
+              Obj({{"signal", Signal("door")}, {"start_value", Flag(true)}})});
+}
+
+[[nodiscard]] KeyDeclaration OutcomeKey() {
+  return Key(NodeOutcomeKey("n1"), "string", KeyAccess::kRead, Text(std::string(kNodeOutcomeNone)));
+}
+
+[[nodiscard]] CanonicalValue::Object MotionParameters() {
+  // test_ref_test_motion_automatic_retry.cpp `InterruptParameters`, with rows.
+  return {{"target", Target()},
+          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+          {"goal", Pose()},
+          {"velocity_scale", Num(1.0)},
+          {"acceleration_scale", Num(1.0)},
+          {"joint_position_tol_rad", Num(0.05)},
+          {"translation_tol_m", Num(0.005)},
+          {"rotation_tol_rad", Num(0.05)},
+          {"planning_timeout_s", Num(2.0)},
+          {"execution_timeout_s", Num(10.0)},
+          {"cache_mode", Text("default")},
+          {"automatic_retries", Num(3.0)},
+          {"automatic_retry_delay_s", Num(1.0)},
+          {"preempted_result", Text("failure")},
+          {"stop_mode", Text("soft_on_path")},
+          {"mock_simulation", Rows()}};
+}
+
+/// The node kinds that carry a script (the reference's `_ADAPTERS`).
+struct Kind {
+  std::string node_id;
+  CanonicalValue::Object parameters;
+  std::string command;
+};
+
+[[nodiscard]] std::vector<Kind> Kinds(const CanonicalValue &rows = Rows()) {
+  return {Kind{"io.get_input", {{"signal", Signal()}, {"mock_simulation", rows}}, "query_target"},
+          Kind{"io.wait_for_input",
+               {{"signal", Signal()}, {"expected_value", Flag(true)}, {"mock_simulation", rows}},
+               "register_io_watch"},
+          Kind{"motion.move_until_signal",
+               [&] {
+                 auto parameters = MotionParameters();
+                 for (auto &[name, value] : parameters)
+                   if (name == "mock_simulation")
+                     value = rows;
+                 return parameters;
+               }(),
+               "submit"}};
+}
+
+[[nodiscard]] const CanonicalValue *ScriptOf(const OutgoingRequest &request) {
+  for (const auto &[name, value] : request.members)
+    if (name == "mock_simulation")
+      return &value;
+  return nullptr;
+}
+
+[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, std::string message,
+                                   CanonicalValue::Object details) {
+  el::Result result;
+  result.request_id = ref.request_id;
+  result.outcome = el::LinkError{std::move(code), std::move(message), std::move(details), "kernel"};
+  return LinkFrame{ref.link, result};
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_one_send_per_attempt_before_the_action
+// (the three kinds): one script per attempt, with its request, index "1".
+TEST(MockSimulationReference, OneScriptPerAttemptRidesWithTheRequest) {
+  for (const Kind &kind : Kinds()) {
+    Rig rig({OutcomeKey()});
+    rig.services.mock_lane = true;
+    auto action = rig.Make(kind.node_id, kind.parameters);
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running()) << kind.node_id;
+    ASSERT_EQ(context.sent.size(), 1U) << kind.node_id;
+    EXPECT_EQ(context.Last().command, kind.command);
+    const CanonicalValue *script = ScriptOf(context.Last());
+    ASSERT_NE(script, nullptr) << kind.node_id;
+    EXPECT_EQ(Member(script->as_object(), "node_start_index"), Text("1"));
+    EXPECT_EQ(Member(script->as_object(), "node_attempt_id"), Int(1));
+  }
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_native_port_builds_the_canonical_request_with_a_decimal_index
+// and ::test_start_wire_round_trips_the_frozen_examples (the request's
+// shape): today's eight members; rows in canonical selector order, an
+// omitted change an explicit null.
+TEST(MockSimulationReference, TheScriptIsTodaysStartRequestWithADecimalIndex) {
+  Rig rig;
+  rig.services.mock_lane = true;
+  auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"mock_simulation", Rows()}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const CanonicalValue *script = ScriptOf(context.Last());
+  ASSERT_NE(script, nullptr);
+  const CanonicalValue expected = Obj(
+      {{"schema_version", Text("manyforge.mock_io_node_start.v3")},
+       {"program_binding_id", Text("binding-1")},
+       {"claim_generation", Int(3)},
+       {"program_run_id", Int(7)},
+       {"node_instance_id", Text("n1")},
+       {"node_attempt_id", Int(1)},
+       {"node_start_index", Text("1")},
+       {"signals", Arr({Obj({{"signal", Signal("door")}, {"start_value", Flag(true)}, {"change", CanonicalValue()}}),
+                        Obj({{"signal", Signal("ready")},
+                             {"start_value", Flag(false)},
+                             {"change", Obj({{"after_ms", Int(100)}, {"value", Flag(true)}})}})})}});
+  EXPECT_EQ(*script, expected);
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_an_empty_or_absent_mock_simulation_sends_nothing
+// (the three kinds).
+TEST(MockSimulationReference, AnEmptyOrAbsentScriptSendsNothing) {
+  for (const CanonicalValue &rows : {CanonicalValue(), Arr({})}) {
+    for (const Kind &kind : Kinds(rows)) {
+      Rig rig({OutcomeKey()});
+      rig.services.mock_lane = true;
+      auto action = rig.Make(kind.node_id, kind.parameters);
+      auto context = rig.Context();
+      ASSERT_TRUE(action->Enter(context).running());
+      EXPECT_EQ(ScriptOf(context.Last()), nullptr) << kind.node_id;
+    }
+  }
+}
+
+// test_mock_simulation_runner.py::test_a_missing_port_fails_a_node_with_authored_rows
+// has no production counterpart (the runner's Mock port was wired for every
+// run; only the test fixture lacked it). Off the Mock lane today's host
+// acknowledges a start with every row `inactive` (host_io_signal_runtime.hpp
+// `profile != "mock"`): the rows change nothing, and the engine sends none.
+TEST(MockSimulationReference, AuthoredRowsOffTheMockLaneAreIgnoredAndTheNodeRunsNormally) {
+  Rig rig;  // not the Mock lane
+  auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"mock_simulation", Rows()}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.sent.size(), 1U);
+  EXPECT_EQ(context.Last().command, "query_target");
+  EXPECT_EQ(ScriptOf(context.Last()), nullptr);
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_re_entry_takes_a_new_index
+// (the three kinds), with ::test_operator_retry_takes_a_new_index and
+// ::test_hold_before_admission_release_takes_a_new_index (each a new attempt).
+TEST(MockSimulationReference, ReEntryTakesANewIndex) {
+  for (const Kind &kind : Kinds()) {
+    Rig rig({OutcomeKey()});
+    rig.services.mock_lane = true;
+    auto first = rig.Make(kind.node_id, kind.parameters);
+    auto context = rig.Context();
+    ASSERT_TRUE(first->Enter(context).running());
+    static_cast<void>(first->End(context));
+    auto again = rig.Again();
+    auto next = rig.Context();
+    ASSERT_TRUE(again->Enter(next).running());
+    const CanonicalValue *script = ScriptOf(next.Last());
+    ASSERT_NE(script, nullptr) << kind.node_id;
+    EXPECT_EQ(Member(script->as_object(), "node_start_index"), Text("2")) << kind.node_id;
+  }
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_closed_refusal_fails_the_node_without_acting
+// (the three kinds): the element's `mock_simulation_refused` is the node's
+// failure, with the start's reason; nothing else is sent.
+TEST(MockSimulationReference, AClosedRefusalFailsTheNodeWithoutActing) {
+  for (const Kind &kind : Kinds()) {
+    Rig rig({OutcomeKey()});
+    rig.services.mock_lane = true;
+    auto action = rig.Make(kind.node_id, kind.parameters);
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const LeafStep failed = action->Resume(
+        context, RefusedWith(context.LastRef(), "mock_simulation_refused",
+                             "mock_simulation_stale: Node Mock simulation start conflicts with its current attempt",
+                             {{"reason", Text("mock_simulation_stale")}}));
+    ASSERT_TRUE(failed.failed()) << kind.node_id;
+    EXPECT_EQ(failed.failure()->code, "mock_simulation_refused") << kind.node_id;
+    EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("mock_simulation_stale"));
+    EXPECT_NE(failed.failure()->message.find("mock_simulation_stale"), std::string::npos);
+    EXPECT_EQ(context.sent.size(), 1U) << kind.node_id;
+  }
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_interrupt_motion_has_no_automatic_retry_and_no_double_send
+TEST(MockSimulationReference, AnInterruptMotionHasNoAutomaticRetryAndNoDoubleSend) {
+  Rig rig({OutcomeKey()});
+  rig.services.mock_lane = true;
+  auto action = rig.Make("motion.move_until_signal", MotionParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_TRUE(action
+                  ->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+                                           {{"recovery_assessment",
+                                             Obj({{"eligible_close", Flag(true)},
+                                                  {"retry_eligibility", Obj({{"eligible", Flag(true)},
+                                                                             {"cause", Text("planning_no_effect")}})}})}}))
+                  .running());
+  const LeafStep failed = action->Resume(
+      context, ResultOf(context.LastRef(), {{"outcome", Text("failed")},
+                                            {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                                                    {"message", Text("no plan")}})}}));
+  EXPECT_TRUE(failed.failed());
+  ASSERT_EQ(context.sent.size(), 1U);  // one Start, one script
+  EXPECT_NE(ScriptOf(context.Last()), nullptr);
+}
+
+// OD-423 with O4: the wait's watch registered again after a Halt carries no
+// new script; its release asks the element to keep the attempt's running
+// script (the Halt paused it).
+TEST(MockSimulationReference, AWatchRegisteredAgainAfterAHaltKeepsItsScript) {
+  Rig rig;
+  rig.services.mock_lane = true;
+  auto action = rig.Make("io.wait_for_input",
+                         {{"signal", Signal()}, {"expected_value", Flag(true)}, {"mock_simulation", Rows()}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef(), {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(action->ResumeAfterHalt(context).running());
+  ASSERT_FALSE(rig.after.requests.empty());
+  const OutgoingRequest &release = rig.after.requests.back();
+  EXPECT_EQ(release.command, "release_io_watch");
+  EXPECT_EQ(Member(release.members, "keep_mock_simulation"), Flag(true));
+  ASSERT_EQ(context.sent.size(), 2U);
+  EXPECT_EQ(context.Last().command, "register_io_watch");
+  EXPECT_EQ(ScriptOf(context.Last()), nullptr);
+}
+
+
+// --- The run's pause state (run_owner.cpp `SendMockPause`). ---
+
+struct Pause {
+  std::string run_revision;
+  bool paused{false};
+  std::vector<std::string> held;
+  bool operator==(const Pause &) const = default;
+};
+
+[[nodiscard]] std::vector<Pause> Pauses(const OwnerRig &rig) {
+  std::vector<Pause> pauses;
+  for (const auto *request : rig.Sent("set_mock_io_run_paused")) {
+    const auto &body = Member(request->members, "request").as_object();
+    Pause pause{Member(body, "run_revision").as_string(), Member(body, "paused").as_bool(), {}};
+    for (const auto &id : Member(body, "held_node_instance_ids").as_array())
+      pause.held.push_back(id.as_string());
+    pauses.push_back(std::move(pause));
+  }
+  return pauses;
+}
+
+[[nodiscard]] OwnerRig MockRig() {
+  OwnerRigOptions options;
+  options.mock_lane = true;
+  options.claim_generation = 5U;
+  return OwnerRig(RecoveryPolicy::kFail, false, {}, false, options);
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_the_initial_pause_state_precedes_the_first_start
+// and ::test_run_pause_wire_round_trips_the_frozen_examples (the request):
+// the run's first Mock START is preceded by today's pause request, once.
+TEST(MockSimulationReference, TheInitialPauseStatePrecedesTheFirstStart) {
+  OwnerRig rig = MockRig();
+  const auto sent = rig.engine.host.sent;
+  ASSERT_FALSE(sent.empty());
+  EXPECT_EQ(sent.front().command, "set_mock_io_run_paused");  // before the first START
+  const auto &body = Member(sent.front().members, "request").as_object();
+  std::set<std::string> members;
+  for (const auto &[name, value] : body)
+    members.insert(name);
+  EXPECT_EQ(members, (std::set<std::string>{"schema_version", "program_binding_id", "claim_generation",
+                                            "program_run_id", "run_revision", "paused",
+                                            "held_node_instance_ids"}));
+  EXPECT_EQ(Member(body, "schema_version"), Text("manyforge.mock_io_run_pause.v2"));
+  EXPECT_EQ(Member(body, "claim_generation"), Int(5));
+  EXPECT_EQ(Member(body, "program_run_id"), Int(7));
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}}));
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_the_held_mask_is_every_node_under_a_wholly_held_hold_scope:
+// the mask is every script node the run holds, sorted; it follows the holds.
+TEST(MockSimulationReference, TheHeldMaskIsEveryScriptNodeTheRunHolds) {
+  OwnerRig rig = MockRig();
+  rig.Scope({"tool_move"}, {}, 2U);
+  rig.Scope({"arm_move", "tool_move"}, {}, 3U);
+  rig.Scope({}, {}, 4U);
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}},
+                                             {"2", false, {"tool_move"}},
+                                             {"3", false, {"arm_move", "tool_move"}},
+                                             {"4", false, {}}}));
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_the_snapshot_carries_the_held_mask_and_halt_together:
+// one snapshot carries both causes; a Resume while still held keeps the mask.
+TEST(MockSimulationReference, TheSnapshotCarriesTheHeldMaskAndHaltTogether) {
+  OwnerRig rig = MockRig();
+  rig.Scope({"arm_move"}, {}, 2U);
+  rig.Scope({"arm_move"}, {}, 3U, "halt");
+  rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
+  rig.Scope({"arm_move"}, {}, 4U, "none");
+  rig.Scope({}, {}, 5U, "none");
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}},
+                                             {"2", false, {"arm_move"}},
+                                             {"3", true, {"arm_move"}},
+                                             {"4", false, {"arm_move"}},
+                                             {"5", false, {}}}));
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_lower_pause_revision_is_never_sent:
+// the run revisions only grow, and an unchanged snapshot is never sent again.
+TEST(MockSimulationReference, PauseRevisionsOnlyGrowAndAnUnchangedSnapshotIsNotResent) {
+  OwnerRig rig = MockRig();
+  rig.Scope({}, {}, 2U, "halt");
+  rig.Scope({}, {}, 3U, "halt");  // the same snapshot: nothing sent
+  rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
+  rig.Scope({}, {}, 4U, "none");
+  const auto pauses = Pauses(rig);
+  ASSERT_EQ(pauses.size(), 3U);
+  for (std::size_t i = 1U; i < pauses.size(); ++i)
+    EXPECT_LT(std::stoull(pauses[i - 1].run_revision), std::stoull(pauses[i].run_revision));
+  EXPECT_EQ(pauses[1].paused, true);
+  EXPECT_EQ(pauses[2].paused, false);
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_run_that_never_starts_a_mock_script_makes_no_mock_call:
+// a run whose nodes author no Mock rows halts and resumes with no Mock call.
+TEST(MockSimulationReference, ARunThatNeverStartsAMockScriptMakesNoMockCall) {
+  OwnerRigOptions options;
+  options.mock_lane = true;
+  options.mock_rows = false;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.Scope({}, {}, 2U, "halt");
+  rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
+  rig.Scope({}, {}, 3U, "none");
+  rig.Scope({}, {}, 4U, "program_end");
+  EXPECT_TRUE(rig.Sent("set_mock_io_run_paused").empty());
+  EXPECT_TRUE(rig.Sent("start_mock_io_node_simulation").empty());
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test

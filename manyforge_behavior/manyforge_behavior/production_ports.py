@@ -847,8 +847,6 @@ class _SceneGateway(Protocol):
 
     def scene_commit(self, transaction: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def scene_transaction_status(self, members: Mapping[str, Any]) -> dict[str, Any]: ...
-
     def scene_pose_query(self, members: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def scene_runtime_owner_read(self) -> dict[str, Any]: ...
@@ -901,17 +899,14 @@ class _SharedOperation:
     # (Stop, acknowledgement, reset, held-preparation reset) use it with
     # their fixed part number.
     request_key: bytes
-    member_attempt_ids: frozenset[str]
-    member_task_ids: frozenset[int | str]
+    # The one node attempt and local task the operation serves.
+    attempt_id: str
+    task_id: int | str
     stop_requested: bool = False
     # The acceptance reply's `operations_change` (OD-213): the pushed
     # operations table shows this operation once its `change` reaches it.
     accepted_change: object = field(default=None, compare=False)
     completed_revision: int | None = field(default=None, compare=False)
-    acknowledged_attempt_ids: set[str] = field(default_factory=set, compare=False)
-    recovered_attempt_ids: set[str] = field(default_factory=set, compare=False)
-    recovery_result: Mapping[str, Any] | None = field(default=None, compare=False)
-    recovery_action: str | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -972,7 +967,7 @@ class _UnknownRecovery:
 class _UnknownOperationAdmission:
     request_key: bytes
     intent: Mapping[str, Any]
-    member_task_ids: frozenset[int | str]
+    task_id: int | str
 
 
 @dataclass(slots=True)
@@ -1380,27 +1375,6 @@ class NativeKernelProgramPort:
         self.mock_simulation = _NativeMockSimulationPort(self)
 
     @staticmethod
-    def _validate_execution_group_policies(program: Mapping[str, Any]) -> None:
-        definitions = program.get("execution_groups", {})
-        if not isinstance(definitions, Mapping):
-            raise ProductionPortError("execution group definitions are invalid")
-        for name, raw_definition in definitions.items():
-            if not isinstance(name, str) or not name or not isinstance(raw_definition, Mapping):
-                raise ProductionPortError("execution group definition is invalid")
-            policy = raw_definition.get("execution_policy")
-            if policy == "independent":
-                continue
-            if policy not in {
-                "common_start",
-                "common_start_and_finish",
-                "sync_offset_traj",
-            }:
-                raise ProductionPortError("execution group policy is invalid")
-            raise ProductionPortError(
-                f"execution policy {policy!r} is declared but unavailable until F2"
-            )
-
-    @staticmethod
     def _parse_context(context: ProgramRunPortContext) -> _BoundContext:
         binding = context.program_binding
         rows = binding.get("target_bindings")
@@ -1437,7 +1411,6 @@ class NativeKernelProgramPort:
                 _text(row.get("direction"), field="direction"),
                 _text(row.get("transition_capability"), field="transition_capability"),
                 _text(row.get("signal_descriptor_digest"), field="signal_descriptor_digest"))
-        NativeKernelProgramPort._validate_execution_group_policies(context.program)
         _validate_io_signal_nodes(context.program, signals)
         return _BoundContext(context, targets, signals)
 
@@ -1504,11 +1477,10 @@ class NativeKernelProgramPort:
         # releases the corresponding resident Kernel operation.
         for task in completed:
             assert task.operation is not None
-            for member_task_id in task.operation.member_task_ids:
-                with self._lock:
-                    member = self._tasks.get(member_task_id)
-                if member is not None and member.operation is task.operation:
-                    self._acknowledge_task(member_task_id, member.identity)
+            with self._lock:
+                member = self._tasks.get(task.operation.task_id)
+            if member is not None and member.operation is task.operation:
+                self._acknowledge_task(task.operation.task_id, member.identity)
         with self._lock:
             self._contexts.pop(program_run_id, None)
         self.mock_simulation.release_run(program_run_id)
@@ -1708,7 +1680,6 @@ class NativeKernelProgramPort:
             context,
             request_key=request_key,
             participants=[previewed],
-            coordination_policy="independent",
         )
         return participant, intent
 
@@ -2126,7 +2097,6 @@ class NativeKernelProgramPort:
                     "payload": dict(payload),
                 }
             ],
-            "coordination_policy": "independent",
         }
 
     def _pick_place_intent(
@@ -2670,7 +2640,6 @@ class NativeKernelProgramPort:
             context,
             request_key=request_key,
             participants=[participant],
-            coordination_policy="independent",
         )
         immediate_failure: KernelImmediateStepFailedError | None = None
         try:
@@ -2712,7 +2681,7 @@ class NativeKernelProgramPort:
             unknown = _UnknownOperationAdmission(
                 request_key,
                 deepcopy(operation_intent),
-                frozenset({task_id}),
+                task_id,
             )
             terminal = OwnerTaskSnapshot(
                 task_id=task_id,
@@ -2766,8 +2735,8 @@ class NativeKernelProgramPort:
         shared = _SharedOperation(
             operation_id,
             request_key,
-            frozenset({identity.node_attempt_id}),
-            frozenset({operation_id}),
+            identity.node_attempt_id,
+            operation_id,
             accepted_change=accepted.get("operations_change"),
         )
         task = _OperationTask(
@@ -2805,7 +2774,6 @@ class NativeKernelProgramPort:
         *,
         request_key: bytes,
         participants: Sequence[Mapping[str, Any]],
-        coordination_policy: str,
     ) -> dict[str, Any]:
         return {
             "request_context": {
@@ -2819,7 +2787,6 @@ class NativeKernelProgramPort:
             "expected_retained_bundle_id": context.capture.retained_bundle_id,
             "expected_scene_revision": None,
             "participants": [dict(participant) for participant in participants],
-            "coordination_policy": coordination_policy,
         }
 
     @staticmethod
@@ -2963,7 +2930,7 @@ class NativeKernelProgramPort:
             or operation.get("state") != ExecutionState.CANCELLED_PRE_DISPATCH.value
             or accepted.get("operation_id") != task.operation.operation_id
             or accepted.get("request_key") != intent["request_context"]["request_key"]
-            or task.operation.member_task_ids != frozenset({task.task_id})):
+            or task.operation.task_id != task.task_id):
             raise ProductionPortError("held preparation has no exact original no-effect identity")
         revision = operation.get("operation_revision")
         rows, assignments = operation.get("participants"), accepted.get("participant_assignments")
@@ -3108,7 +3075,7 @@ class NativeKernelProgramPort:
 
         shared = task.operation
         if shared is None:
-            raise ProductionPortError("coordinated operation has not been admitted")
+            raise ProductionPortError("operation has not been admitted")
 
         def read_required() -> OwnerTaskReadRequiredError:
             task_id = task.task_id
@@ -3434,11 +3401,14 @@ class NativeKernelProgramPort:
         with self._lock:
             task.unknown_close = None
             if outcome:
-                for member_task_id in shared.member_task_ids:
-                    member = self._tasks.get(member_task_id)
-                    if member is not None and member.operation is shared:
-                        self._tasks.pop(member_task_id, None)
+                self._forget_shared_task_locked(shared)
         return outcome
+
+    def _forget_shared_task_locked(self, shared: _SharedOperation) -> None:
+        """Drop the operation's local task once its owner work is retired."""
+        member = self._tasks.get(shared.task_id)
+        if member is not None and member.operation is shared:
+            self._tasks.pop(shared.task_id, None)
 
     def _release_preempted_task(self, task_id: int | str, identity: NodeAttemptIdentity) -> None:
         """Forget a logically preempted task: the Kernel owns its handover."""
@@ -3465,39 +3435,19 @@ class NativeKernelProgramPort:
         shared = task.operation
         if shared is None:
             raise ProductionPortError("unadmitted operation has no recovery action")
-        with self._lock:
-            cached = shared.recovery_result
-            cached_action = shared.recovery_action
-        if cached is None:
-            operation, snapshot, _envelope = self._observation(task)
-            result = self._apply_operation_recovery(
-                shared.operation_id,
-                identity,
-                operation,
-                snapshot,
-                action=action,
-                request_id=request_id,
-                reason=reason,
-            )
-            if result.get("accepted") is True:
-                with self._lock:
-                    if shared.recovery_result is None:
-                        shared.recovery_result = dict(result)
-                        shared.recovery_action = action
-        else:
-            if cached_action != action:
-                raise ProductionPortError(
-                    "coordinated operation recovery action changed between members"
-                )
-            result = {**cached, "request_key": request_id}
+        operation, snapshot, _envelope = self._observation(task)
+        result = self._apply_operation_recovery(
+            shared.operation_id,
+            identity,
+            operation,
+            snapshot,
+            action=action,
+            request_id=request_id,
+            reason=reason,
+        )
         if result.get("accepted") is True:
             with self._lock:
-                shared.recovered_attempt_ids.add(identity.node_attempt_id)
-                if shared.recovered_attempt_ids == set(shared.member_attempt_ids):
-                    for member_task_id in shared.member_task_ids:
-                        member = self._tasks.get(member_task_id)
-                        if member is not None and member.operation is shared:
-                            self._tasks.pop(member_task_id, None)
+                self._forget_shared_task_locked(shared)
         return result
 
     def _current_recovery_assessment(
@@ -3635,14 +3585,6 @@ class NativeKernelProgramPort:
             raise ProductionPortError("unadmitted operation cannot be acknowledged")
         with self._lock:
             revision = shared.completed_revision
-            remaining = shared.member_attempt_ids - shared.acknowledged_attempt_ids
-            if identity.node_attempt_id not in remaining:
-                raise ProductionPortError("operation member was already acknowledged")
-            last = len(remaining) == 1
-            if not last:
-                shared.acknowledged_attempt_ids.add(identity.node_attempt_id)
-                self._tasks.pop(task_id, None)
-                return
         if revision is None:
             operation, snapshot, _envelope = self._observation(task)
             if snapshot.state is not OwnerTaskState.SUCCEEDED and not (
@@ -3674,11 +3616,7 @@ class NativeKernelProgramPort:
                 "operation completion is still settling"
             ) from error
         with self._lock:
-            shared.acknowledged_attempt_ids.add(identity.node_attempt_id)
-            for member_task_id in shared.member_task_ids:
-                member = self._tasks.get(member_task_id)
-                if member is not None and member.operation is shared:
-                    self._tasks.pop(member_task_id, None)
+            self._forget_shared_task_locked(shared)
 
     def _observe_scope(self, program_run_id: int) -> ProgramRunScopeSnapshot:
         with self._lock:
@@ -4069,10 +4007,7 @@ class NativeKernelProgramPort:
                         raise ProductionPortError("native operation Reset did not settle")
                     time.sleep(_PROGRAM_RESET_SETTLEMENT_POLL_S)
             with self._lock:
-                for member_task_id in task.operation.member_task_ids:
-                    member = self._tasks.get(member_task_id)
-                    if member is not None and member.operation is task.operation:
-                        self._tasks.pop(member_task_id, None)
+                self._forget_shared_task_locked(task.operation)
 
         with self._lock:
             for task in local_tasks:
@@ -4178,28 +4113,21 @@ class NativeKernelProgramPort:
             operation_id = _operation_number(
                 accepted_value.get("operation_id"), field="accepted.operation_id"
             )
-            member_tasks: list[_OperationTask] = []
             with self._lock:
-                for task_id in unknown.member_task_ids:
-                    member = self._tasks.get(task_id)
-                    if member is None or member.unknown_admission is not unknown:
-                        raise ProductionPortError(
-                            "unknown operation admission task changed during Reset"
-                        )
-                    member_tasks.append(member)
-                shared = _SharedOperation(
+                member = self._tasks.get(unknown.task_id)
+                if member is None or member.unknown_admission is not unknown:
+                    raise ProductionPortError(
+                        "unknown operation admission task changed during Reset"
+                    )
+                member.operation = _SharedOperation(
                     operation_id,
                     unknown.request_key,
-                    frozenset(
-                        member.identity.node_attempt_id for member in member_tasks
-                    ),
-                    unknown.member_task_ids,
+                    member.identity.node_attempt_id,
+                    unknown.task_id,
                     accepted_change=accepted.get("operations_change"),
                 )
-                for member in member_tasks:
-                    member.operation = shared
-                    member.terminal = None
-                    member.unknown_admission = None
+                member.terminal = None
+                member.unknown_admission = None
 
     def _finish_scope_stop(self, program_run_id: int) -> ProgramRunScopeSnapshot:
         """Retire the proved Forced Program End entry at cycle Reset.
@@ -4912,10 +4840,12 @@ class _NativeIoWatchTaskPort:
         try:
             response = owner._kernel.register_io_watch(
                 {
-                    "schema_version": "manyforge.io_watch_request.v3",
+                    "schema_version": "manyforge.io_watch_request.v4",
                     **attempt,
                     "signal": dict(signal_ref),
                     "condition": condition,
+                    # v4: the runner's waits are level watches (D8).
+                    "trigger": "level",
                 }
             )
         except Exception as error:
@@ -5659,13 +5589,6 @@ def _scene_result(value: Mapping[str, Any]) -> dict[str, Any]:
     return dict(value)
 
 
-# The scene transaction attribution of a status lookup: not mutation intent;
-# the form the commit carries (``Gateway.scene_commit``: http, no principal).
-_SCENE_LOOKUP_ATTRIBUTION: Final = {
-    "assurance": "unverified", "principal_id": None, "transport": "http",
-}
-
-
 class HeadlessSceneProgramPort:
     """Stateless scene intents plus captured Program-reference translation.
 
@@ -6139,40 +6062,6 @@ class HeadlessSceneProgramPort:
             if verify_receipt and error.response.get("request_key") != receipt_key:
                 raise SceneOutcomeUnknownError("Scene refusal names another request") from error
             raise
-        except SceneOutcomeUnknownError as error:
-            if program_node_evidence is None:
-                raise
-
-            # Retain this one exact call in its node adapter. A later tick only
-            # reads its result; it never sends the transaction a second time.
-            def observe() -> OwnerInvocationResult | None:
-                try:
-                    response = self._receipt(body)
-                except SceneTransactionRejectedError as rejected:
-                    self._raise_if_stop_prevented_admission(rejected)
-                    return OwnerInvocationResult(
-                        False,
-                        reason_code=rejected.code,
-                        message=_owner_failure_message(rejected),
-                        details=exception_failure_details(rejected),
-                    )
-                if response is None:
-                    return None
-                committed = self._committed_revision(
-                    context, expected_projection_revision, response
-                )
-                return OwnerInvocationResult(
-                    True,
-                    output={"committed_projection_revision": committed},
-                    metadata={
-                        "transaction_sequence": response.get("transaction_sequence"),
-                        "update_status": response.get("update_status"),
-                    },
-                )
-
-            raise OwnerInvocationPendingError(
-                "Scene transaction outcome is unconfirmed", observe
-            ) from error
         if verify_receipt and response.get("request_key") != receipt_key:
             raise SceneOutcomeUnknownError("Scene receipt names another request")
         return self._committed_revision(context, expected_projection_revision, response), response
@@ -6192,18 +6081,6 @@ class HeadlessSceneProgramPort:
                 getattr(error, "code", None), getattr(error, "details", None),
             ) from error
         return _scene_result(reply)
-
-    def _receipt(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The exact result of a sent transaction; absence never permits
-        another submission."""
-
-        reply = self._read(
-            "scene_transaction_status",
-            {"transaction": {**body, "attribution": dict(_SCENE_LOOKUP_ATTRIBUTION)}}
-        )
-        if reply.get("ok") is not True:
-            raise SceneOutcomeUnknownError("Scene result lookup is unavailable")
-        return None if reply["result"] is None else _scene_result(reply["result"])
 
     @staticmethod
     def _raise_if_stop_prevented_admission(error: SceneTransactionRejectedError) -> None:

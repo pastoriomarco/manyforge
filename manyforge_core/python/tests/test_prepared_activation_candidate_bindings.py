@@ -99,7 +99,7 @@ def test_real_candidate_is_immutable_and_preserves_program_format_error() -> Non
     assert raised.value.code == "program_format_unsupported"
     assert raised.value.details == {
         "actual_api_version": "manyforge.program.v2",
-        "supported_api_version": "manyforge.program.v4",
+        "supported_api_version": "manyforge.program.v5",
     }
 
 
@@ -124,7 +124,7 @@ def test_real_candidate_reports_node_parameter_for_unavailable_target_capability
     root = Path(__file__).resolve().parents[3]
     catalog = NodeCatalog(root / "manyforge_behavior/resources/node_catalog.yaml")
     program = {
-        "api_version": "manyforge.program.v4",
+        "api_version": "manyforge.program.v5",
         "program_revision": "sha256:" + "a" * 64,
         "program_profile": "manyforge-cell-v1",
         "catalog": {"api_version": catalog.api_version, "content_version": catalog.content_version},
@@ -134,7 +134,7 @@ def test_real_candidate_reports_node_parameter_for_unavailable_target_capability
     }
     program["program_revision"] = compute_content_identity(
         program, own_field="program_revision", identity_domain="program-revision",
-        api_version="manyforge.program.v4")
+        api_version="manyforge.program.v5")
     refusal = json.loads(_model_free_candidate().validate_program_references(json.dumps(program), False))
     rows = [row for row in refusal["diagnostics"]
             if row["location"]["node_instance_id"] == "set_tcp"

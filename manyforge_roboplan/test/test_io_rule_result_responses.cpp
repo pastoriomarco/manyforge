@@ -100,8 +100,12 @@ TEST(IoRuleResultResponseTest, OperationsTableListsResidentOperationsAsReadWitho
       core::OperationRevision(2U), 5};
   core::OperationTableDTO table;
   table.change = 4U;
-  table.resident.push_back(core::OperationReadProjectionDTO{state, true, std::nullopt, true});
-  table.resident.push_back(core::OperationReadProjectionDTO{large, true, control, false});
+  table.resident.push_back(core::OperationTableResidentDTO{
+      core::OperationReadProjectionDTO{state, true, std::nullopt, true}});
+  table.resident.push_back(core::OperationTableResidentDTO{
+      core::OperationReadProjectionDTO{large, true, control, false},
+      core::OperationTableRecoveryAssessmentDTO{
+          7U, core::RecoveryAssessmentStatus::kWaiting, "terminal_cleanup_pending"}});
   table.resident_total = 3U;
 
   const auto value = OperationTableValue(table);
@@ -110,7 +114,17 @@ TEST(IoRuleResultResponseTest, OperationsTableListsResidentOperationsAsReadWitho
   ASSERT_EQ(resident.size(), 2U);
   EXPECT_EQ(names(resident[0]),
             (std::vector<std::string>{"control_pending", "last_control", "operation",
-                                      "operation_id"}));
+                                      "operation_id", "recovery_assessment"}));
+  // OD-396: null before the first publication, else its revision, status
+  // and reason code.
+  EXPECT_TRUE(resident[0].find_object_member("recovery_assessment")->is_null());
+  const auto &assessment = *resident[1].find_object_member("recovery_assessment");
+  EXPECT_EQ(names(assessment),
+            (std::vector<std::string>{"assessment_revision", "reason_code", "status"}));
+  EXPECT_EQ(assessment.find_object_member("assessment_revision")->as_number(), 7.0);
+  EXPECT_EQ(assessment.find_object_member("status")->as_string(), "waiting");
+  EXPECT_EQ(assessment.find_object_member("reason_code")->as_string(),
+            "terminal_cleanup_pending");
   EXPECT_EQ(resident[0].find_object_member("operation_id")->as_number(),
             static_cast<double>(state.operation_id.value()));
   EXPECT_TRUE(resident[0].find_object_member("control_pending")->as_bool());

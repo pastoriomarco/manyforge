@@ -1,4 +1,6 @@
 #include "manyforge_headless/headless_api_core.hpp"
+#include "manyforge_headless/history_link.hpp"
+#include "manyforge_headless/history_records.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -50,8 +52,6 @@ namespace {
 using content_identity::CanonicalValue;
 
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
-constexpr std::string_view kNodeEnvironmentProjectionIdentityDomain =
-    "manyforge-node-environment-projection-semantic";
 constexpr std::string_view kSourceModelProjectionIdentityDomain =
     "manyforge-source-model-projection-semantic";
 constexpr std::string_view kAssistantModeIndexIdentityDomain =
@@ -93,6 +93,10 @@ HeadlessApiCoreConfig ValidateConfig(HeadlessApiCoreConfig config) {
               !config.application_start_id.empty(),
           "headless_api_configuration_invalid",
           "cell and owner identities are required");
+  Require(!config.history_socket_root.empty() ||
+              static_cast<bool>(config.history_store_for_test),
+          "headless_api_configuration_invalid",
+          "the Manager run root of History is required");
   return config;
 }
 
@@ -399,20 +403,6 @@ CanonicalValue OptionalStringValue(const std::optional<std::string> &value) {
   return value.has_value() ? CanonicalValue(*value) : CanonicalValue(nullptr);
 }
 
-deployment::VerifiedRetainedModelMap LoadActiveProgramModelMap(
-    const deployment::RetainedBundle &bundle,
-    const deployment::FilesystemVerifiedRetainedModelMapSource &source) {
-  Require(bundle.value().compiled_products.symbol_role_maps.size() == 1U,
-          "program_applied_selection_invalid",
-          "active retained bundle must select one exact model map");
-  auto model_map = source.get_verified(deployment::RetainedModelMapQuery{
-      bundle.retained_bundle_id(),
-      bundle.value().compiled_products.symbol_role_maps.front().product_id});
-  Require(model_map.has_value(), "program_applied_selection_invalid",
-          "active retained model map is absent or unverifiable");
-  return std::move(*model_map);
-}
-
 CanonicalValue Number(const std::uint64_t value, const std::string_view label) {
   Require(value <= kMaximumSafeInteger, "headless_value_invalid",
           std::string(label) + " exceeds the I-JSON safe integer range");
@@ -703,96 +693,6 @@ std::string ProductionWallText() {
   return std::string(output.data(), static_cast<std::size_t>(count));
 }
 
-// Registered bounded failure-detail keys. manyforge_headless_api tests check
-// this set against the Python runtime's FAILURE_DETAIL_KEYS.
-const std::set<std::string> kFailureDetailKeys{
-    "component_id",     "input_problem",  "path",
-    "reason",           "reference",      "reference_id",   "reference_type",
-    "required_action",  "retryable",      "rule_id",
-    "source_kind",      "source_reference"};
-
-// Closed failure `details`/`origin` of a run record. Values pass through
-// unchanged; this only rejects shapes outside their bounds.
-void ValidateFailureDetailsAndOrigin(const CanonicalValue &details,
-                                     const CanonicalValue &origin,
-                                     const std::string &code) {
-  if (!details.is_null()) {
-    Require(details.is_object() && !details.as_object().empty() &&
-                details.as_object().size() <= 16U &&
-                content_identity::canonical_json(details).size() <= 2048U,
-            code, "Failure details are empty or exceed their bounds");
-    for (const auto &[key, value] : details.as_object()) {
-      Require(kFailureDetailKeys.contains(key), code,
-              "Failure detail key is not registered");
-      if (key == "reference") {
-        const auto *kind_value = details.find_object_member("reference_type");
-        const auto *kind = kind_value == nullptr ? nullptr : std::get_if<std::string>(&kind_value->storage());
-        const std::string_view member = kind == nullptr ? std::string_view{} :
-            *kind == "target" ? "command_target_id" :
-            *kind == "signal" ? "signal_name" :
-            *kind == "frame" ? "frame_id" :
-            *kind == "collision_body" ? "collision_body_id" : "";
-        Require(!member.empty() && value.is_object() && value.as_object().size() == 2U,
-                code, "Failure reference shape is invalid");
-        const auto *component_value = value.find_object_member("component_id");
-        const auto *identity_value = value.find_object_member(member);
-        const auto *component = component_value == nullptr ? nullptr : std::get_if<std::string>(&component_value->storage());
-        const auto *identity = identity_value == nullptr ? nullptr : std::get_if<std::string>(&identity_value->storage());
-        const auto portable = [](const std::string &text, bool first_lower) {
-          if (text.empty() || text.size() > 128U) return false;
-          const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
-          const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
-          const auto digit = [](char c) { return c >= '0' && c <= '9'; };
-          if (!(lower(text.front()) || (!first_lower && (upper(text.front()) || digit(text.front()))))) return false;
-          return std::all_of(text.begin() + 1, text.end(), [&](char c) {
-            return lower(c) || digit(c) || (!first_lower && upper(c)) || c == '_' || c == '.' || c == '-';
-          });
-        };
-        Require(component != nullptr && identity != nullptr && portable(*component, true) &&
-                    (member == "signal_name"
-                         ? !identity->empty() && identity->size() <= 512U && identity->find('\0') == std::string::npos
-                         : portable(*identity, false)),
-                code, "Failure reference identity is invalid");
-        continue;
-      }
-      const auto *text = std::get_if<std::string>(&value.storage());
-      Require(!value.is_object() && !value.is_array() &&
-                  (text == nullptr || text->size() <= 256U),
-              code, "Failure detail value is not a bounded scalar");
-    }
-  }
-  if (origin.is_null()) {
-    Require(details.is_null(), code,
-            "Failure details require a failure origin");
-    return;
-  }
-  Require(origin.is_object() && origin.as_object().size() == 3U, code,
-          "Failure origin fields are invalid");
-  const auto *kind_member = origin.find_object_member("kind");
-  const auto *kind = kind_member == nullptr
-                         ? nullptr
-                         : std::get_if<std::string>(&kind_member->storage());
-  const auto identity =
-      [&](const std::string_view name) -> const std::string * {
-    const auto *member = origin.find_object_member(name);
-    Require(member != nullptr, code, "Failure origin fields are invalid");
-    if (member->is_null()) {
-      return nullptr;
-    }
-    const auto *text = std::get_if<std::string>(&member->storage());
-    Require(text != nullptr && !text->empty() && text->size() <= 256U, code,
-            "Failure origin identity is invalid");
-    return text;
-  };
-  const auto *node = identity("node_instance_id");
-  const auto *owner_api = identity("owner_api");
-  Require(kind != nullptr &&
-              ((*kind == "program_node" && node != nullptr &&
-                owner_api == nullptr) ||
-               (*kind == "owner" && node != nullptr) ||
-               (*kind == "program_runner" && owner_api == nullptr)),
-          code, "Failure origin kind is invalid");
-}
 
 } // namespace
 
@@ -905,23 +805,23 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
           std::make_unique<PackageRootDescriptor>(config_.install_root)),
       retained_bundle_source_(package_root_descriptor_->root(),
                               config_.artifact_root),
-      program_repository_(config_.artifact_root),
-      binding_repository_(config_.artifact_root),
+      // Traversal stays anchored through the retained procfd root.
+      applied_projection_(AppliedProgramProjectionConfig{
+          package_root_descriptor_->root(), config_.artifact_root,
+          config_.node_catalog_path, config_.node_environment_manifest_path,
+          config_.cell_id, config_.owner_id, config_.application_start_id}),
       retained_model_map_source_(package_root_descriptor_->root(),
                                  config_.artifact_root),
-      // This reader validates the final path component with symlink_status;
-      // "." keeps that component directory-valued while traversal remains
-      // anchored through the retained procfd root.
-      node_environment_projection_(package_root_descriptor_->root() / ".",
-                                   config_.node_catalog_path,
-                                   config_.node_environment_manifest_path),
       source_model_projection_(package_root_descriptor_->root(),
                                config_.artifact_root),
       viewer_model_source_(package_root_descriptor_->root(),
                            config_.artifact_root),
-      history_store_(std::make_shared<SqliteEventHistoryStore>(
-          config_.historian_directory, config_.application_start_id,
-          config_.historian_record_retention)),
+      // History is the Manager's (S1.10b, OD-416 D4).
+      history_store_(config_.history_store_for_test
+                         ? config_.history_store_for_test()
+                         : std::shared_ptr<IRetainedHistoryStore>(
+                               std::make_shared<RemoteEventHistoryStore>(
+                                   config_.history_socket_root))),
       historian_(history_store_, config_.historian_queue_capacity),
       manager_status_(config_.cell_id,
                       config_.freshness_policy.manager_silence_ns,
@@ -1575,6 +1475,18 @@ CanonicalValue HeadlessApiCore::HistoryDiskSignals() {
   // a core call that may be writing to a stalled disk. History's own lock is
   // never held across a write.
   const auto signals = historian_.DiskSignals();
+  // S1.10b: the store's owner reports its own; this process's queue still
+  // counts (a record its queue drops is lost too).
+  if (const auto owner = history_store_->OwnerDiskSignals()) {
+    const auto flag = [&](const std::string_view name) {
+      const auto *value = owner->find_object_member(name);
+      return value != nullptr && value->is_bool() && value->as_bool();
+    };
+    return CanonicalValue(CanonicalValue::Object{
+        {"queue_full", CanonicalValue(signals.queue_full || flag("queue_full"))},
+        {"storage_full", CanonicalValue(signals.storage_full || flag("storage_full"))},
+    });
+  }
   return CanonicalValue(CanonicalValue::Object{
       {"queue_full", CanonicalValue(signals.queue_full)},
       {"storage_full", CanonicalValue(signals.storage_full)},
@@ -1643,7 +1555,7 @@ HeadlessApiCore::ObserveDiskRecordsCondition(CanonicalValue condition) {
 
 CanonicalValue HeadlessApiCore::AppendWorkbenchPreviousSessionReport(CanonicalValue report) {
   auto event = PreviousSessionReportEvent(report);
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -1666,7 +1578,7 @@ CanonicalValue HeadlessApiCore::ObserveWorkbenchPreviousSessionReport(CanonicalV
   const auto event = PreviousSessionReportEvent(report);
   const auto identity = RequiredString(report, "session_id");
   const auto incident_id = "workbench.previous-session." + identity;
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -1784,326 +1696,12 @@ HeadlessApiCore::AssistantModeContext(const std::string_view mode_id) {
 
 const CanonicalValue &HeadlessApiCore::ActiveAppliedRecordLocked(
     const HeadlessRuntimeSnapshot &runtime) {
-  const auto &manager_section = RequiredSection(runtime.root, "manager");
-  Require(SectionFresh(manager_section), "program_applied_selection_unavailable",
-          "Applied Program requires a fresh Manager owner");
-  const auto &manager_payload = RequiredMember(manager_section, "payload");
-  Require(manager_payload.is_object(), "program_applied_selection_unavailable",
-          "Applied Program requires an active Manager selection");
-  const auto &active = RequiredMember(manager_payload, "active");
-  Require(RequiredBool(manager_payload, "manager_ready") &&
-              RequiredBool(RequiredMember(manager_payload, "runtime"),
-                           "converged"),
-          "program_applied_selection_not_active",
-          "Applied Program requires one converged active configuration");
-  const auto &transaction = RequiredMember(
-      RequiredMember(active, "publication"), "transaction");
-  Require(RequiredString(transaction, "kind") == "named_apply",
-          "program_applied_selection_not_found",
-          "the active configuration was not installed from a Scenario");
-  // The Manager's Apply number (contract 1.16.1).
-  const auto apply_id = RequiredCounter(transaction, "apply_id", 1U);
-  const auto apply_generation =
-      RequiredCounter(transaction, "apply_generation", 1U);
-  const auto &records = RequiredArray(RequiredMember(manager_payload, "apply"),
-                                      "records");
-  const CanonicalValue *record = nullptr;
-  for (const auto &candidate : records) {
-    if (RequiredCounter(candidate, "apply_id", 1U) == apply_id &&
-        RequiredCounter(candidate, "apply_generation", 1U) ==
-            apply_generation) {
-      Require(record == nullptr, "program_applied_selection_invalid",
-              "Manager published duplicate active Apply records");
-      record = &candidate;
-    }
-  }
-  Require(record != nullptr && RequiredString(*record, "terminal_state") ==
-                                   "succeeded",
-          "program_applied_selection_not_active",
-          "the active Apply has no successful terminal evidence");
-  // Only the active configuration's record carries its preparation receipt
-  // (OD-281); the other records carry null.
-  const auto &prepared = RequiredMember(*record, "prepared_activation");
-  Require(prepared.is_object(), "program_applied_selection_invalid",
-          "the active Apply record carries no preparation receipt");
-  // Development cutover: an active Apply recorded before the removal of
-  // launch-time parameter overrides is refused, never reinterpreted.
-  Require(RequiredString(prepared, "schema_version") ==
-              deployment::kPreparedActivationInputSchemaVersion,
-          "program_applied_selection_invalid",
-          "the active Apply used an unsupported prepared activation version; "
-          "stop ManyForge and start it with fresh runtime state");
-  Require(RequiredString(prepared, "retained_bundle_id") ==
-                  RequiredString(active, "retained_bundle_id") &&
-              RequiredString(prepared, "graph_revision") ==
-                  RequiredString(active, "graph_revision"),
-          "program_applied_selection_invalid",
-          "active Manager publication and prepared activation disagree");
-  return *record;
-}
-
-namespace {
-
-/// The typed Program outcome of the active prepared activation: the
-/// binding id when bound, or the decoded non-executable result.
-using AppliedProgramOutcome = deployment::PreparedActivationProgramOutcomeDTO;
-
-AppliedProgramOutcome
-ReadAppliedProgramOutcome(const CanonicalValue &prepared) {
-  auto outcome =
-      deployment::parse_prepared_activation_program_outcome(prepared);
-  if (!outcome.ok())
-    CoreFail(outcome.error().code, outcome.error().message);
-  return std::move(outcome.value());
-}
-
-/// The exact prepared origin is retained on every committed Apply, the empty
-/// cell (Close, New) included.
-const CanonicalValue &ReadPreparedOrigin(const CanonicalValue &prepared) {
-  const auto &origin = RequiredMember(prepared, "origin");
-  try {
-    static_cast<void>(deployment::parse_prepared_activation_origin(origin));
-  } catch (const deployment::PreparedActivationInputError &error) {
-    CoreFail("program_applied_selection_invalid",
-             std::string("invalid prepared origin: ") + error.what());
-  }
-  return origin;
-}
-
-/// One operator-readable sentence naming every unresolved reference.
-std::string NonExecutableMessage(
-    const deployment::ProgramNonExecutableOutcomeDTO &outcome) {
-  std::string message =
-      "Applied Program is not executable in the active Deployment:";
-  for (const auto &row : outcome.unresolved_targets) {
-    message += " target '" + row.target.command_target_id.value() +
-               "' (component '" + row.target.component_id.value() + "')";
-    message += " is " + std::string(deployment::to_string(row.reason)) + ";";
-  }
-  message.pop_back();
-  return message;
-}
-
-// Simulator entity mapping of the active bundle: its eligible
-// simulation-entity object links (expanded pose-source rows) and their one
-// cell frame; null when the bundle has none.
-CanonicalValue SimulationScene(const deployment::RetainedBundle &bundle) {
-  using Object = core::JsonValueDTO::Object;
-  using Array = core::JsonValueDTO::Array;
-  const auto sources =
-      deployment::ResolveRetainedPoseSources(bundle.value().cell_graph);
-  if (!sources.ok())
-    CoreFail("program_applied_selection_invalid",
-             "active pose-source configuration is invalid");
-  std::optional<std::string> cell_frame_id;
-  std::map<std::string, std::string> entities;  // scene_resource_id -> entity
-  const auto text = [](const Object &row, const char *key) {
-    return std::get<std::string>(row.at(key).value);
-  };
-  for (const auto &source : sources.value()) {
-    const auto &row = std::get<Object>(source.row.value);
-    for (const auto &item :
-         std::get<Array>(row.at("simulation_entities").value)) {
-      const auto &binding = std::get<Object>(item.value);
-      if (!std::get<bool>(binding.at("eligible").value))
-        continue;
-      const auto frame = text(binding, "source_coordinate_frame_id");
-      if (cell_frame_id && *cell_frame_id != frame)
-        CoreFail("simulation_cell_frame_ambiguous",
-                 "simulation object links use more than one cell frame (" +
-                     *cell_frame_id + ", " + frame + ")");
-      cell_frame_id = frame;
-      entities.emplace(text(binding, "object_id"), text(binding, "entity"));
-    }
-  }
-  if (!cell_frame_id)
-    return CanonicalValue(nullptr);
-  CanonicalValue::Array scene_entities;
-  for (const auto &[scene_resource_id, entity] : entities)
-    scene_entities.emplace_back(CanonicalValue::Object{
-        {"entity", CanonicalValue(entity)},
-        {"scene_resource_id", CanonicalValue(scene_resource_id)},
-    });
-  return CanonicalValue(CanonicalValue::Object{
-      {"cell_frame_id", CanonicalValue(*cell_frame_id)},
-      {"scene_entities", CanonicalValue(std::move(scene_entities))},
-  });
-}
-
-
-
-} // namespace
-
-// Each assistant model alias names its component through
-// `external_resource_alias`.
-CanonicalValue AssistantAiModels(const core::CellGraphDTO &graph) {
-  const auto models = deployment::ResolveRetainedAiModels(graph);
-  if (!models.ok())
-    CoreFail("program_applied_selection_invalid",
-             "active AI model configuration is invalid");
-  CanonicalValue::Array rows;
-  for (const auto &model : models.value())
-    rows.emplace_back(CanonicalValue::Object{
-        {"api_key_env", model.api_key_env.has_value()
-                            ? CanonicalValue(*model.api_key_env)
-                            : CanonicalValue(nullptr)},
-        {"base_url", CanonicalValue(model.base_url)},
-        {"controllable_component_id",
-         CanonicalValue(model.controllable_component_id.value())},
-        {"model", CanonicalValue(model.model)},
-    });
-  return CanonicalValue(std::move(rows));
+  return applied_projection_.ActiveAppliedRecord(runtime.root);
 }
 
 CanonicalValue HeadlessApiCore::ActiveProgramSelectionLocked(
     const HeadlessRuntimeSnapshot &runtime) {
-  // Freshness, convergence and the successful Apply are verified first.
-  const auto &record = ActiveAppliedRecordLocked(runtime);
-  const auto &manager_section = RequiredSection(runtime.root, "manager");
-  const auto &manager_payload = RequiredMember(manager_section, "payload");
-  const auto &active = RequiredMember(manager_payload, "active");
-  const auto apply_generation = RequiredCounter(record, "apply_generation", 1U);
-  const auto &prepared = RequiredMember(record, "prepared_activation");
-  // A Program that no longer binds in the active Deployment is preserved as
-  // authored and refused by name for every consumer (Execute, runner, API);
-  // it is never replaced by another binding.
-  const auto outcome = ReadAppliedProgramOutcome(prepared);
-  if (outcome.non_executable.has_value()) {
-    CoreFail("program_applied_non_executable",
-             NonExecutableMessage(*outcome.non_executable));
-  }
-  if (!outcome.program_binding_id.has_value()) {
-    CoreFail("program_not_selected", "No Program is selected; create a Program and Apply it before Execute.");
-  }
-  const auto &origin = ReadPreparedOrigin(prepared);
-  Require(RequiredString(origin, "kind") == "scenario",
-          "program_applied_selection_invalid",
-          "a bound Program requires an actual Scenario origin");
-  const auto active_bundle_id = RequiredString(active, "retained_bundle_id");
-  const auto active_graph_revision = RequiredString(active, "graph_revision");
-  const auto bundle = retained_bundle_source_.get_verified(
-      core::RetainedBundleId(active_bundle_id));
-  Require(bundle != nullptr, "program_applied_selection_invalid",
-          "active retained bundle is unavailable");
-  auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
-  const auto program_revision =
-      core::ProgramRevision(RequiredString(prepared, "program_revision"));
-  const auto binding_id = *outcome.program_binding_id;
-  const auto program =
-      program_repository_.get_verified(program_revision, *bundle);
-  std::shared_ptr<const deployment::ProgramBinding> binding;
-  try {
-    const deployment::FilesystemVerifiedCatalogArtifactSource catalog(config_.artifact_root);
-    binding = binding_repository_.get_verified(binding_id, *bundle, model_map, catalog);
-  } catch (const deployment::ProgramBindingError &) {
-    CoreFail("program_applied_selection_invalid", "active Program binding or catalog is unavailable");
-  }
-  Require(program != nullptr, "program_applied_selection_invalid",
-          "active Program is unavailable");
-  Require(binding != nullptr, "program_applied_selection_invalid",
-          "active Program binding is unavailable");
-  Require(binding->value().program_revision == program_revision,
-          "program_applied_selection_invalid",
-          "active Program and binding are divergent");
-
-  // Keep one facts capture for the active Apply, under the existing core lock.
-  const auto record_digest = RequiredString(record, "intent_digest");
-  const bool same_facts = applied_program_frame_facts_ &&
-      applied_program_frame_facts_->first == record_digest &&
-      RequiredString(applied_program_frame_facts_->second, "program_binding_id") == binding_id.value() &&
-      RequiredString(applied_program_frame_facts_->second, "program_revision") == program_revision.value() &&
-      RequiredString(applied_program_frame_facts_->second, "retained_bundle_id") == active_bundle_id &&
-      RequiredString(applied_program_frame_facts_->second, "graph_revision") == active_graph_revision;
-  if (!same_facts) {
-    applied_program_frame_facts_ = std::make_pair(
-        record_digest, deployment::CaptureProgramFrameFacts(
-            program->value(), model_map, record_digest, binding_id.value(),
-            program_revision.value(), active_bundle_id, active_graph_revision));
-  }
-  const auto &program_frame_facts = applied_program_frame_facts_->second;
-
-  // The retained assistant member plus `ai_models`: the AI model components
-  // its Program model calls use.
-  CanonicalValue assistant_projection(nullptr);
-  if (bundle->value().assistant.has_value()) {
-    auto ai_models = AssistantAiModels(bundle->value().cell_graph);
-    CanonicalValue::Object members;
-    try {
-      members = deployment::parse_strict_json_model_yaml(
-                    bundle->value().assistant->canonical_json)
-                    .root()
-                    .as_object();
-    } catch (const std::exception &error) {
-      CoreFail("program_applied_selection_invalid",
-               "active assistant projection is invalid: " +
-                   std::string(error.what()));
-    }
-    members.emplace_back("ai_models", std::move(ai_models));
-    assistant_projection = CanonicalValue(std::move(members));
-  }
-
-  const auto environment = NodeEnvironmentProjectionLocked(runtime);
-  const auto &package_environment =
-      RequiredMember(environment, "package_environment");
-  Require(RequiredString(package_environment, "environment_digest") ==
-              RequiredString(prepared, "node_environment_digest") &&
-              RequiredString(environment, "retained_bundle_id") ==
-                  active_bundle_id &&
-              RequiredString(environment, "graph_revision") ==
-                  active_graph_revision,
-          "program_applied_selection_invalid",
-          "active Program and node environment disagree");
-
-  static_cast<void>(RequiredSection(runtime.root, "logical_scene"));
-  static_cast<void>(RequiredSection(runtime.root, "scene_runtime"));
-  // An identity is the pair (role, A); nothing is composed (contract 1.2).
-  const auto owner_identity = [this](const std::string_view role) {
-    return CanonicalValue(CanonicalValue::Object{
-        {"application_start_id", CanonicalValue(config_.application_start_id)},
-        {"role", CanonicalValue(std::string(role))},
-    });
-  };
-
-  return CanonicalValue(CanonicalValue::Object{
-      {"assistant_mode", RequiredMember(prepared, "assistant_mode")},
-      {"assistant_projection", std::move(assistant_projection)},
-      {"baseline_program_binding_id", CanonicalValue(binding_id.value())},
-      {"deployment_revision", RequiredMember(prepared, "deployment_revision")},
-      {"graph_revision", CanonicalValue(active_graph_revision)},
-      {"node_environment_digest",
-       RequiredMember(prepared, "node_environment_digest")},
-      {"owner_identities",
-       CanonicalValue(CanonicalValue::Array{
-           owner_identity("headless_projection"),
-           owner_identity("logical_scene"),
-           owner_identity("manager"),
-           owner_identity("scene_runtime"),
-       })},
-      {"preparation_digest",
-       RequiredMember(prepared, "prepared_activation_id")},
-      {"program", program->normalized_program_root()},
-      {"program_binding", binding->normalized_root()},
-      {"program_frame_facts", program_frame_facts},
-      {"program_binding_id", CanonicalValue(binding_id.value())},
-      {"program_revision", CanonicalValue(program_revision.value())},
-      {"retained_bundle_id", CanonicalValue(active_bundle_id)},
-      {"source_document_digest",
-       RequiredMember(origin, "source_document_digest")},
-      {"scenario_id", RequiredMember(origin, "scenario_id")},
-      {"project_path", RequiredMember(origin, "project_path")},
-      {"schema_version",
-       CanonicalValue(std::string(kAppliedProgramSelectionSchemaVersion))},
-      {"simulation_scene", SimulationScene(*bundle)},
-      {"source", CanonicalValue(CanonicalValue::Object{
-                     {"record_digest", RequiredMember(record, "intent_digest")},
-                     {"semantic_content_digest",
-                      RequiredMember(prepared, "prepared_activation_id")},
-                     {"source_generation",
-                      CanonicalValue(static_cast<double>(apply_generation))},
-                     {"source_owner_id",
-                      RequiredMember(manager_section, "source_owner_id")},
-                 })},
-  });
+  return applied_projection_.Selection(runtime.root);
 }
 
 CanonicalValue HeadlessApiCore::AppliedProgramSelection() {
@@ -2113,214 +1711,28 @@ CanonicalValue HeadlessApiCore::AppliedProgramSelection() {
 }
 
 CanonicalValue HeadlessApiCore::LookupComponentFrame(const CanonicalValue &request) {
-  constexpr auto invalid = "component_frame_lookup_invalid";
-  Require(request.is_object() && request.as_object().size() == 4U, invalid,
-          "component frame lookup has an invalid closed shape");
-  for (const auto field : {"schema_version", "retained_bundle_id", "graph_revision", "frame"})
-    Require(request.find_object_member(field) != nullptr, invalid, "component frame lookup field is missing");
-  const auto string_field = [&](const CanonicalValue &object, std::string_view field) {
-    const auto *value = object.find_object_member(field);
-    const auto *text = value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
-    Require(text != nullptr && !text->empty(), invalid, "component frame lookup field must be text");
-    return *text;
-  };
-  Require(string_field(request, "schema_version") == "manyforge.component_frame_lookup.v1", invalid,
-          "component frame lookup version is unsupported");
-  const auto bundle_id = string_field(request, "retained_bundle_id");
-  const auto graph_revision = string_field(request, "graph_revision");
-  const auto &frame = *request.find_object_member("frame");
-  Require(frame.is_object() && frame.as_object().size() == 2U &&
-              frame.find_object_member("component_id") != nullptr && frame.find_object_member("frame_id") != nullptr,
-          invalid, "component frame reference has an invalid closed shape");
-  const auto component_id = string_field(frame, "component_id");
-  const auto frame_id = string_field(frame, "frame_id");
-  const auto valid_id = [](const std::string &id, bool component) {
-    if (id.empty() || id.size() > 128U) return false;
-    const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
-    const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
-    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
-    return (lower(id.front()) || (!component && (upper(id.front()) || digit(id.front())))) &&
-           std::all_of(id.begin() + 1, id.end(), [&](char c) {
-             return lower(c) || digit(c) || (!component && upper(c)) || c == '.' || c == '_' || c == '-';
-           });
-  };
-  Require(valid_id(component_id, true) && valid_id(frame_id, false), invalid,
-          "component frame reference identity is invalid");
+  // One implementation, the Manager's too (component_frame_lookup).
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");
-  const auto runtime = RefreshLocked();
-  const auto &record = ActiveAppliedRecordLocked(runtime);
-  const auto &prepared = RequiredMember(record, "prepared_activation");
-  Require(RequiredString(prepared, "retained_bundle_id") == bundle_id &&
-              RequiredString(prepared, "graph_revision") == graph_revision,
-          "component_frame_lookup_stale", "captured deployment is no longer active");
-  const auto bundle = retained_bundle_source_.get_verified(core::RetainedBundleId(bundle_id));
-  Require(bundle != nullptr, "program_applied_selection_invalid", "active retained bundle is unavailable");
-  const auto &components = bundle->value().cell_graph.controllable_components;
-  Require(std::any_of(components.begin(), components.end(), [&](const auto &component) {
-            return component.controllable_component_id.value() == component_id;
-          }), "component_reference_missing", "component is absent from the retained deployment");
-  const auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
-  const deployment::CompositionComponentModelFrame *selected = nullptr;
-  for (const auto &path : model_map.frame_paths()) {
-    const auto *candidate = std::get_if<deployment::CompositionComponentModelFrame>(&path.terminal_frame);
-    if (candidate == nullptr || candidate->controllable_component_id.value() != component_id ||
-        candidate->frame_role_id.value() != frame_id) continue;
-    Require(selected == nullptr || *selected == *candidate, "frame_missing",
-            "component frame is ambiguous in the retained model");
-    selected = candidate;
-  }
-  Require(selected != nullptr, "frame_missing", "component frame is absent from the retained model");
-  return CanonicalValue(CanonicalValue::Object{
-      {"schema_version", CanonicalValue("manyforge.component_frame_lookup_result.v1")},
-      {"retained_bundle_id", CanonicalValue(bundle_id)},
-      {"graph_revision", CanonicalValue(graph_revision)},
-      {"frame", frame}, {"exists", CanonicalValue(true)}});
+  return applied_projection_.ComponentFrameLookup(RefreshLocked().root, request);
+}
+
+CanonicalValue HeadlessApiCore::ProgramFrameFacts(const CanonicalValue &identities) {
+  std::lock_guard lock(mutex_);
+  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  return applied_projection_.FrameFacts(identities);
 }
 
 CanonicalValue HeadlessApiCore::AppliedProgramStatus() {
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");
-  const auto runtime = RefreshLocked();
-  const auto &record = ActiveAppliedRecordLocked(runtime);
-  const auto &prepared = RequiredMember(record, "prepared_activation");
-  const auto outcome = ReadAppliedProgramOutcome(prepared);
-  const auto &origin = ReadPreparedOrigin(prepared);
-  // Derived from the durable active Apply on every read; nothing here is a
-  // stored warning that could outlive the facts it describes.
-  CanonicalValue program(nullptr);
-  CanonicalValue non_executable(nullptr);
-  if (outcome.non_executable.has_value()) {
-    const auto bundle = retained_bundle_source_.get_verified(
-        core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
-    Require(bundle != nullptr, "program_applied_selection_invalid",
-            "active retained bundle is unavailable");
-    const auto authored = program_repository_.get_verified(
-        core::ProgramRevision(RequiredString(prepared, "program_revision")),
-        *bundle);
-    Require(authored != nullptr, "program_applied_selection_invalid",
-            "active Program is unavailable");
-    program = authored->normalized_program_root();
-    non_executable = content_identity::parse_canonical_json(
-        deployment::EncodeProgramNonExecutableOutcome(*outcome.non_executable));
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"deployment_revision", RequiredMember(prepared, "deployment_revision")},
-      {"executable", CanonicalValue(outcome.program_binding_id.has_value())},
-      {"graph_revision", RequiredMember(prepared, "graph_revision")},
-      {"message", outcome.non_executable.has_value()
-                      ? CanonicalValue(NonExecutableMessage(*outcome.non_executable))
-                      : (!outcome.program_binding_id.has_value()
-                             ? CanonicalValue("No Program is selected")
-                             : CanonicalValue(nullptr))},
-      {"non_executable", std::move(non_executable)},
-      {"program", std::move(program)},
-      {"program_binding_id",
-       outcome.program_binding_id.has_value()
-           ? CanonicalValue(outcome.program_binding_id->value())
-           : CanonicalValue(nullptr)},
-      {"program_revision", RequiredMember(prepared, "program_revision")},
-      {"record_digest", RequiredMember(record, "intent_digest")},
-      {"retained_bundle_id", RequiredMember(prepared, "retained_bundle_id")},
-      {"origin", origin},
-      {"schema_version",
-       CanonicalValue(std::string(kAppliedProgramStatusSchemaVersion))},
-  });
+  return applied_projection_.Status(RefreshLocked().root);
 }
 
 CanonicalValue HeadlessApiCore::CommittedScenarioActivation() {
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");
-  // One Manager source snapshot answers which committed activation is current.
-  const auto runtime = RefreshLocked();
-  const auto &record = ActiveAppliedRecordLocked(runtime);
-  const auto &manager_payload =
-      RequiredMember(RequiredSection(runtime.root, "manager"), "payload");
-  const auto publication_generation = RequiredCounter(
-      RequiredMember(RequiredMember(manager_payload, "active"), "publication"),
-      "publication_generation", 2U);
-  const auto initialization = RequiredString(record, "scene_initialization");
-  Require(initialization == "preserve" || initialization == "initialize",
-          "program_activation_invalid",
-          "Manager Scene initialization purpose is invalid");
-  const auto &prepared = RequiredMember(record, "prepared_activation");
-  const auto &origin = ReadPreparedOrigin(prepared);
-  const auto record_digest = RequiredString(record, "intent_digest");
-  const auto outcome = ReadAppliedProgramOutcome(prepared);
-  CanonicalValue program(nullptr);
-  std::shared_ptr<const deployment::RetainedBundle> bundle;
-  std::shared_ptr<const deployment::ProgramBindingContract> authored;
-  if (outcome.program_binding_id.has_value() || outcome.non_executable.has_value()) {
-    // Bound or not, the committed declarations are the authored Program's.
-    bundle = retained_bundle_source_.get_verified(
-        core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
-    Require(bundle != nullptr, "program_applied_selection_invalid",
-            "active retained bundle is unavailable");
-    authored = program_repository_.get_verified(
-        core::ProgramRevision(RequiredString(prepared, "program_revision")), *bundle);
-    Require(authored != nullptr, "program_applied_selection_invalid",
-            "active Program is unavailable");
-    program = authored->normalized_program_root();
-  }
-  CanonicalValue program_frame_facts(nullptr);
-  if (outcome.program_binding_id.has_value() && !outcome.non_executable.has_value()) {
-    const auto revision = RequiredString(prepared, "program_revision");
-    const auto bundle_id = RequiredString(prepared, "retained_bundle_id");
-    const auto graph_revision = RequiredString(prepared, "graph_revision");
-    const bool same_facts = applied_program_frame_facts_ &&
-        applied_program_frame_facts_->first == record_digest &&
-        RequiredString(applied_program_frame_facts_->second, "program_binding_id") == outcome.program_binding_id->value() &&
-        RequiredString(applied_program_frame_facts_->second, "program_revision") == revision &&
-        RequiredString(applied_program_frame_facts_->second, "retained_bundle_id") == bundle_id &&
-        RequiredString(applied_program_frame_facts_->second, "graph_revision") == graph_revision;
-    if (!same_facts) {
-      // Missing frame evidence must not make unrelated persistent reads fail.
-      // Null facts cannot authorize a component frame at runtime.
-      try {
-        const auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
-        const deployment::FilesystemVerifiedCatalogArtifactSource catalog(config_.artifact_root);
-        const auto binding = binding_repository_.get_verified(*outcome.program_binding_id, *bundle, model_map, catalog);
-        if (binding != nullptr &&
-            binding->value().program_revision == core::ProgramRevision(revision) &&
-            binding->value().retained_bundle_id == core::RetainedBundleId(bundle_id) &&
-            binding->value().graph_revision == core::GraphRevision(graph_revision)) {
-          applied_program_frame_facts_ = std::make_pair(
-              record_digest, deployment::CaptureProgramFrameFacts(
-                  authored->value(), model_map, record_digest,
-                  outcome.program_binding_id->value(), revision, bundle_id, graph_revision));
-        }
-      } catch (const std::bad_alloc &) {
-        throw;
-      } catch (const std::exception &) {
-        // Preserve the committed Program; only frame-dependent writes refuse.
-      }
-    }
-    if (applied_program_frame_facts_ && applied_program_frame_facts_->first == record_digest &&
-        RequiredString(applied_program_frame_facts_->second, "program_binding_id") == outcome.program_binding_id->value() &&
-        RequiredString(applied_program_frame_facts_->second, "program_revision") == revision &&
-        RequiredString(applied_program_frame_facts_->second, "retained_bundle_id") == bundle_id &&
-        RequiredString(applied_program_frame_facts_->second, "graph_revision") == graph_revision)
-      program_frame_facts = applied_program_frame_facts_->second;
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"apply_generation",
-       Number(RequiredCounter(record, "apply_generation", 1U),
-              "apply_generation")},
-      {"apply_id", Number(RequiredCounter(record, "apply_id", 1U), "apply_id")},
-      {"program", std::move(program)},
-      {"program_frame_facts", std::move(program_frame_facts)},
-      {"program_binding_id", outcome.program_binding_id.has_value()
-          ? CanonicalValue(outcome.program_binding_id->value()) : CanonicalValue(nullptr)},
-      {"retained_bundle_id", RequiredMember(prepared, "retained_bundle_id")},
-      {"graph_revision", RequiredMember(prepared, "graph_revision")},
-      {"publication_generation",
-       Number(publication_generation, "publication_generation")},
-      {"record_digest", CanonicalValue(record_digest)},
-      {"origin", origin},
-      {"scene_initialization", CanonicalValue(initialization)},
-      {"schema_version",
-       CanonicalValue(std::string(kCommittedScenarioActivationSchemaVersion))},
-  });
+  return applied_projection_.CommittedActivation(RefreshLocked().root);
 }
 
 ViewerModelAsset HeadlessApiCore::ViewerModelUrdf() {
@@ -2489,7 +1901,7 @@ CanonicalValue HeadlessApiCore::AcknowledgeAllAlarms(
 }
 
 CanonicalValue HeadlessApiCore::HistoryPage(const HistorianQuery &query) {
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2505,7 +1917,7 @@ CanonicalValue HeadlessApiCore::HistoryQueryPage(const HistorianQuery &query,
                                                  const bool full_records) {
   Require(query.limit >= 1U && query.limit <= 32U, "historian_query_invalid",
           "public history page limit must be between 1 and 32");
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2522,7 +1934,7 @@ CanonicalValue HeadlessApiCore::HistoryDiscovery(const std::string &kind,
                                                  const std::string &after,
                                                  std::size_t limit,
                                                  const std::optional<std::string> &application_start_id) {
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2533,7 +1945,7 @@ CanonicalValue HeadlessApiCore::HistoryDiscovery(const std::string &kind,
 
 CanonicalValue HeadlessApiCore::HistoryCapturePage(
     const std::optional<std::uint64_t> before_capture_id, const std::size_t limit) {
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2545,7 +1957,7 @@ CanonicalValue HeadlessApiCore::HistoryCapturePage(
 }
 
 CanonicalValue HeadlessApiCore::HistoryDetail(const std::uint64_t sequence) {
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2672,138 +2084,20 @@ CanonicalValue HeadlessApiCore::RecordClientIncident(
 }
 
 CanonicalValue HeadlessApiCore::HistorianHealth() {
+  std::shared_ptr<IRetainedHistoryStore> store;
+  {
+    std::lock_guard lock(mutex_);
+    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    store = history_store_;
+  }
+  // S1.10b: History's health is its owner's (the Manager's writer).
+  if (auto owner = store->OwnerHealth()) return std::move(*owner);
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
   return AsyncHistorianHealthValue(historian_.Health());
 }
 
 CanonicalValue HeadlessApiCore::RecordProgramDiagnostic(CanonicalValue record) {
-  const std::string code = "program_diagnostic_invalid";
-  const std::set<std::string> fields{"schema_version",
-                                     "program_run_id",
-                                     "application_start_id",
-                                     "program_revision",
-                                     "program_binding_id",
-                                     "retained_bundle_id",
-                                     "graph_revision",
-                                     "state",
-                                     "reason_code",
-                                     "message",
-                                     "occurred_at_ns",
-                                     "occurred_at_wall",
-                                     "blackboard",
-                                     "omitted_blackboard_count",
-                                     "delivery_loss_count",
-                                     "details",
-                                     "origin"};
-  Require(record.is_object() && record.as_object().size() == fields.size(),
-          code, "Program diagnostic fields are invalid");
-  for (const auto &[name, value] : record.as_object()) {
-    Require(fields.contains(name), code, "Program diagnostic field is unknown");
-  }
-  const auto text = [&](const std::string_view name, std::size_t limit = 512U) {
-    const auto value = RequiredString(record, name);
-    Require(value.size() <= limit && content_identity::is_utf8_nfc(value), code,
-            "Program diagnostic text is invalid");
-    return value;
-  };
-  Require(text("schema_version") == "manyforge.program_diagnostic.v5", code,
-          "Program diagnostic version is unsupported");
-  const auto &run_number = RequiredMember(record, "program_run_id");
-  Require(run_number.is_number() &&
-              content_identity::parse_nonnegative_int64(run_number) >= 1,
-          code, "Program diagnostic run number is invalid");
-  // ``A`` of the start that recorded it; checked once at the HTTP route.
-  const auto start = text("application_start_id", 16U);
-  Require(core::ParseApplicationStartId(start).has_value(), code,
-          "Program diagnostic start identity is invalid");
-  for (const auto name : {"program_revision", "program_binding_id",
-                          "retained_bundle_id", "graph_revision"}) {
-    Require(content_identity::is_sha256_digest(text(name)), code,
-            "Program diagnostic artifact identity is invalid");
-  }
-  const auto state = text("state");
-  Require(state == "succeeded" || state == "failed" || state == "held" ||
-              state == "intervention_required",
-          code, "Program diagnostic transition is unsupported");
-  const auto reason = OptionalStringMember(record, "reason_code");
-  Require(!reason || (reason->size() <= 512U &&
-                      content_identity::is_utf8_nfc(*reason)),
-          code, "Program diagnostic reason is invalid");
-  text("message", 4096U);
-  const auto &origin = RequiredMember(record, "origin");
-  ValidateFailureDetailsAndOrigin(RequiredMember(record, "details"), origin,
-                                  code);
-  Require(state != "succeeded" || origin.is_null(), code,
-          "Program diagnostic success cannot carry a failure origin");
-  const auto wall = text("occurred_at_wall", 64U);
-  Require(HistorianRecordedUtcNs(wall).has_value(), code,
-          "Program diagnostic UTC is invalid");
-  const auto monotonic = content_identity::parse_nonnegative_int64(
-      RequiredMember(record, "occurred_at_ns"));
-  const auto bounded_value = [&](const auto &visit, const CanonicalValue &value,
-                                 std::size_t depth, std::size_t &items,
-                                 std::int64_t &bytes) -> void {
-    bytes -= 2; // Conservative separators/brackets, as at the producer.
-    Require(++items <= 512U && depth <= 16U && bytes >= 0, code,
-            "Program diagnostic value exceeds traversal or byte bounds");
-    if (value.is_object()) {
-      for (const auto &[key, child] : value.as_object()) {
-        visit(visit, CanonicalValue(key), depth + 1U, items, bytes);
-        visit(visit, child, depth + 1U, items, bytes);
-      }
-    } else if (value.is_array()) {
-      for (const auto &child : value.as_array()) {
-        visit(visit, child, depth + 1U, items, bytes);
-      }
-    } else {
-      const auto *scalar = std::get_if<std::string>(&value.storage());
-      Require(scalar == nullptr || (scalar->size() <= 2048U &&
-                                    content_identity::is_utf8_nfc(*scalar)),
-              code, "Program diagnostic string is invalid");
-      bytes -= static_cast<std::int64_t>(
-          content_identity::canonical_json(value).size());
-      Require(bytes >= 0, code, "Program diagnostic value exceeds byte bound");
-    }
-  };
-  {
-    const auto &values = RequiredMember(record, "blackboard");
-    Require(values.is_object() && values.as_object().size() <= 32U, code,
-            "Program diagnostic values exceed their entry bound");
-    std::int64_t budget = 16 * 1024;
-    for (const auto &[key, value] : values.as_object()) {
-      std::size_t items = 0U;
-      std::int64_t bytes = 16 * 1024 - 2;
-      bounded_value(bounded_value, CanonicalValue(key), 0U, items, bytes);
-      bounded_value(bounded_value, value, 0U, items, bytes);
-      budget -= static_cast<std::int64_t>(
-          content_identity::canonical_json(
-              CanonicalValue(CanonicalValue::Object{{key, value}}))
-              .size());
-      Require(budget >= 0, code,
-              "Program diagnostic section exceeds byte bound");
-    }
-  }
-  for (const auto name : {"omitted_blackboard_count", "delivery_loss_count"}) {
-    const auto value =
-        content_identity::parse_nonnegative_int64(RequiredMember(record, name));
-    Require(value <= (std::string_view(name) == "delivery_loss_count"
-                          ? static_cast<std::int64_t>(kMaximumSafeInteger)
-                          : 100000),
-            code, "Program diagnostic counter is invalid");
-  }
-  Require(content_identity::canonical_json(record).size() <= 64U * 1024U, code,
-          "Program diagnostic exceeds its byte bound");
-  auto payload = record.as_object();
-  payload.emplace_back("clock_owner",
-                       CanonicalValue("program_runner:" + start));
-  // Attribution is not authentication, command acceptance, or physical proof.
-  payload.emplace_back("evidence_kind",
-                       CanonicalValue("attributed_program_values"));
-  auto event = MakeHistorianEvent(
-      "manyforge.program_runner", "program_" + state,
-      state == "succeeded" || state == "held" ? "INFO" : "ERROR", monotonic,
-      wall, CanonicalValue(std::move(payload)));
+  auto event = ProgramDiagnosticEvent(std::move(record));
   const auto event_id = event.event_id;
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");
@@ -2816,464 +2110,11 @@ CanonicalValue HeadlessApiCore::RecordProgramDiagnostic(CanonicalValue record) {
 }
 
 CanonicalValue HeadlessApiCore::RecordActivity(CanonicalValue record) {
-  const std::string code = "activity_record_invalid";
-  Require(record.is_object(), code, "activity record fields are invalid");
-  // A Program Reset record (OD-305) also carries its `reset` facts, a
-  // Program node attempt its `attempt` facts and a scene change its
-  // `scene_change` facts (OD-375).
-  const auto *kind_member = record.find_object_member("kind");
-  const auto *kind_text = kind_member == nullptr
-                              ? nullptr
-                              : std::get_if<std::string>(&kind_member->storage());
-  const bool program_reset = kind_text != nullptr && *kind_text == "program_reset";
-  const bool node_attempt =
-      kind_text != nullptr && *kind_text == "program_node_attempt";
-  const bool scene_change = kind_text != nullptr && *kind_text == "scene_change";
-  // An operator command's end, a manual output write, a Program run's
-  // start, end or audit event, a producer's lost records and a captured
-  // motion trace carry one flat object of scalar facts; any kind may name
-  // its caller.
-  const bool command_finished =
-      kind_text != nullptr && *kind_text == "command_finished";
-  const bool io_output = kind_text != nullptr && *kind_text == "io_output_written";
-  const bool run_event = kind_text != nullptr && *kind_text == "program_run_event";
-  const bool records_lost = kind_text != nullptr && *kind_text == "records_lost";
-  const bool motion_trace =
-      kind_text != nullptr && *kind_text == "motion_trace_captured";
-  const bool scalar_kind =
-      command_finished || io_output || run_event || records_lost || motion_trace;
-  const bool has_caller = record.find_object_member("caller") != nullptr;
-  std::set<std::string> fields{"schema_version", "kind",   "subject",
-                               "action",         "outcome", "error",
-                               "components",     "message"};
-  if (program_reset) fields.insert("reset");
-  if (node_attempt) fields.insert("attempt");
-  if (scene_change) fields.insert("scene_change");
-  if (command_finished) fields.insert("command");
-  if (io_output) fields.insert("io_output");
-  if (run_event) fields.insert("run_event");
-  if (records_lost) fields.insert("records_lost");
-  if (motion_trace) fields.insert("motion_trace");
-  if (has_caller) fields.insert("caller");
-  Require(record.as_object().size() == fields.size(), code,
-          "activity record fields are invalid");
-  for (const auto &[name, value] : record.as_object()) {
-    Require(fields.contains(name), code, "activity record field is unknown");
-  }
-  const auto bounded = [&](const std::string &value, std::size_t limit) {
-    Require(!value.empty() && value.size() <= limit &&
-                content_identity::is_utf8_nfc(value),
-            code, "activity record text is invalid");
-  };
-  const auto text = [&](const std::string_view name, std::size_t limit = 256U) {
-    const auto *value =
-        std::get_if<std::string>(&RequiredMember(record, name).storage());
-    Require(value != nullptr, code, "activity record text is missing");
-    bounded(*value, limit);
-    return *value;
-  };
-  // A typed error: code and message, optionally the vendor's code and text.
-  const auto error_value = [&](const CanonicalValue &error) {
-    if (std::holds_alternative<std::nullptr_t>(error.storage())) return false;
-    Require(error.is_object() && error.as_object().size() <= 5U, code,
-            "activity record error is invalid");
-    bool has_code = false;
-    for (const auto &[name, value] : error.as_object()) {
-      if (name == "details") {
-        // Structured details (bounded by the producer and the record bound).
-        Require(value.is_object(), code, "activity record error details are invalid");
-        continue;
-      }
-      const auto *member = std::get_if<std::string>(&value.storage());
-      Require(member != nullptr &&
-                  (name == "code" || name == "message" ||
-                   name == "vendor_code" || name == "vendor_text"),
-              code, "activity record error field is invalid");
-      bounded(*member, name == "code" ? 256U : 2048U);
-      has_code = has_code || name == "code";
-    }
-    Require(has_code, code, "activity record error has no code");
-    return true;
-  };
-  Require(text("schema_version") == "manyforge.activity_event.v2", code,
-          "activity record version is unsupported");
-  const auto kind = text("kind");
-  const auto subject = text("subject");
-  const auto outcome = text("outcome");
-  text("message", 4096U);
-  const bool component_action = kind == "component_action";
-  Require(component_action || kind == "apply" || program_reset ||
-              node_attempt || scene_change || scalar_kind,
-          code, "activity record kind is unsupported");
-  if (has_caller) {
-    const auto &caller = RequiredMember(record, "caller");
-    Require(caller.is_object() && !caller.as_object().empty() &&
-                caller.as_object().size() <= 5U,
-            code, "activity record caller is invalid");
-    for (const auto &[name, value] : caller.as_object()) {
-      const auto *member = std::get_if<std::string>(&value.storage());
-      Require(member != nullptr &&
-                  (name == "request_id" || name == "request_key" ||
-                   name == "transport" || name == "source_label" ||
-                   name == "principal_id"),
-              code, "activity record caller field is invalid");
-      bounded(*member, 256U);
-      Require(name != "transport" || *member == "http" || *member == "ws" ||
-                  *member == "mcp",
-              code, "activity record caller transport is unsupported");
-    }
-  }
-  // A command or run event name, or a run event's outcome label.
-  const auto identifier = [](const std::string &value, const bool digits) {
-    return value.size() <= 64U &&
-           std::all_of(value.begin(), value.end(), [digits](const char c) {
-             return (c >= 'a' && c <= 'z') || c == '_' ||
-                    (digits && c >= '0' && c <= '9');
-           });
-  };
-  Require(!(command_finished || run_event) || identifier(subject, true), code,
-          "activity record subject is invalid");
-  // A producer name: lowercase letters, digits, '_' and '.'.
-  Require(!records_lost ||
-              (subject.size() <= 64U &&
-               std::all_of(subject.begin(), subject.end(), [](const char c) {
-                 return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                        c == '_' || c == '.';
-               })),
-          code, "activity record subject is invalid");
-  const std::set<std::string> outcomes =
-      run_event ? std::set<std::string>{}
-      : records_lost ? std::set<std::string>{"lost"}
-      : motion_trace ? std::set<std::string>{"succeeded", "failed"}
-      : command_finished
-          ? std::set<std::string>{"succeeded", "accepted", "refused", "failed",
-                                  "unknown"}
-      : io_output
-          ? std::set<std::string>{"succeeded", "refused", "failed", "unknown"}
-      : component_action
-          ? std::set<std::string>{"succeeded", "failed", "unknown", "refused",
-                                  "interrupted"}
-      : program_reset || scene_change
-          ? std::set<std::string>{"succeeded", "failed", "unknown", "refused"}
-      : node_attempt
-          ? std::set<std::string>{"succeeded", "failed", "interrupted",
-                                  "stopped", "preempted"}
-          : std::set<std::string>{"succeeded", "accepted", "failed", "refused"};
-  Require(run_event ? identifier(outcome, false) : outcomes.contains(outcome),
-          code, "activity record outcome is unsupported");
-  const auto &action = RequiredMember(record, "action");
-  const auto &components = RequiredMember(record, "components");
-  Require(components.is_array() && components.as_array().size() <= 256U, code,
-          "activity record components are invalid");
-  // The exact fields of a kind's facts object.
-  const auto facts_object = [&](const std::string_view name,
-                                const std::set<std::string> &names)
-      -> const CanonicalValue & {
-    const auto &facts = RequiredMember(record, name);
-    Require(facts.is_object() && facts.as_object().size() == names.size(),
-            code, "activity record facts are invalid");
-    for (const auto &[member, value] : facts.as_object()) {
-      Require(names.contains(member), code,
-              "activity record facts field is unknown");
-    }
-    return facts;
-  };
-  const auto optional_fact_text = [&](const CanonicalValue &facts,
-                                      const std::string_view name) {
-    const auto &value = RequiredMember(facts, name);
-    if (std::holds_alternative<std::nullptr_t>(value.storage())) return false;
-    const auto *member = std::get_if<std::string>(&value.storage());
-    Require(member != nullptr, code, "activity record facts text is invalid");
-    bounded(*member, 256U);
-    return true;
-  };
-  const auto fact_number = [&](const CanonicalValue &facts,
-                               const std::string_view name, bool optional) {
-    const auto &value = RequiredMember(facts, name);
-    if (optional && std::holds_alternative<std::nullptr_t>(value.storage())) {
-      return;
-    }
-    const auto *member = std::get_if<double>(&value.storage());
-    Require(member != nullptr && std::isfinite(*member) && *member >= 1.0 &&
-                std::floor(*member) == *member &&
-                *member <= static_cast<double>(kMaximumSafeInteger),
-            code, "activity record facts number is invalid");
-  };
-  const auto fact_duration = [&](const CanonicalValue &facts) {
-    const auto *member =
-        std::get_if<double>(&RequiredMember(facts, "duration_ms").storage());
-    Require(member != nullptr && std::isfinite(*member) && *member >= 0.0,
-            code, "activity record duration is invalid");
-  };
-  // A node attempt's end or a run event (Runner monotonic ns, UTC text): its
-  // event time.
-  std::optional<std::pair<std::int64_t, std::string>> attempt_end;
-  if (component_action) {
-    text("action", 64U);
-    Require(components.as_array().empty(), code,
-            "a component action record carries no component rows");
-  } else if (node_attempt || scene_change) {
-    Require(std::holds_alternative<std::nullptr_t>(action.storage()) &&
-                components.as_array().empty(),
-            code, "a node attempt or scene change record carries no action "
-                  "or component rows");
-    if (node_attempt) {
-      // The subject is the node type; the facts name the run, the node
-      // instance, the attempt, its start and duration and, for a scene
-      // node, the scene operation and object.
-      const auto &attempt = facts_object(
-          "attempt", {"program_run_id", "node_instance_id", "node_attempt_id",
-                      "started_at_wall", "finished_at_ns", "finished_at_wall",
-                      "duration_ms", "scene_operation", "scene_resource_id"});
-      fact_number(attempt, "program_run_id", false);
-      fact_number(attempt, "node_attempt_id", false);
-      Require(optional_fact_text(attempt, "node_instance_id"), code,
-              "activity record node instance is missing");
-      const auto *started = std::get_if<std::string>(
-          &RequiredMember(attempt, "started_at_wall").storage());
-      Require(started != nullptr && started->size() <= 64U &&
-                  HistorianRecordedUtcNs(*started).has_value(),
-              code, "activity record node attempt start is invalid");
-      // The event is stamped at the attempt's end on the Runner's clocks.
-      const auto *finished_wall = std::get_if<std::string>(
-          &RequiredMember(attempt, "finished_at_wall").storage());
-      Require(finished_wall != nullptr && finished_wall->size() <= 64U &&
-                  HistorianRecordedUtcNs(*finished_wall).has_value(),
-              code, "activity record node attempt end is invalid");
-      attempt_end = std::pair{
-          content_identity::parse_nonnegative_int64(
-              RequiredMember(attempt, "finished_at_ns")),
-          *finished_wall};
-      fact_duration(attempt);
-      optional_fact_text(attempt, "scene_operation");
-      optional_fact_text(attempt, "scene_resource_id");
-    } else {
-      const std::set<std::string> operations{
-          "add_object",
-          "upsert_object",
-          "remove_object",
-          "update_object_pose",
-          "attach_carried_object",
-          "detach_carried_object",
-          "detach_carried_object_at_current_pose",
-          "set_collision_policy"};
-      Require(operations.contains(subject), code,
-              "activity record scene operation is unsupported");
-      // The object, the caller, the time it took and the committed revision.
-      // From the Manager's stream also the Manager start and the change's
-      // sequence in it (OD-400); null for a failure that never reached it.
-      const auto &change = facts_object(
-          "scene_change", {"scene_resource_id", "source_label", "principal_id",
-                           "duration_ms", "scene_revision_id",
-                           "manager_start_id", "sequence"});
-      optional_fact_text(change, "scene_resource_id");
-      optional_fact_text(change, "source_label");
-      optional_fact_text(change, "principal_id");
-      fact_duration(change);
-      fact_number(change, "scene_revision_id", true);
-      Require(optional_fact_text(change, "manager_start_id") ==
-                  !std::holds_alternative<std::nullptr_t>(
-                      RequiredMember(change, "sequence").storage()),
-              code, "activity record scene change sequence is incomplete");
-      fact_number(change, "sequence", true);
-    }
-  } else if (scalar_kind) {
-    Require(std::holds_alternative<std::nullptr_t>(action.storage()) &&
-                components.as_array().empty(),
-            code, "a command, output write, run event, lost-records or motion "
-                  "trace record carries no action or component rows");
-    const auto &facts = RequiredMember(
-        record, command_finished ? "command"
-                : io_output      ? "io_output"
-                : run_event      ? "run_event"
-                : records_lost   ? "records_lost"
-                                 : "motion_trace");
-    Require(facts.is_object() &&
-                facts.as_object().size() >= (run_event ? 3U : 1U) &&
-                facts.as_object().size() <=
-                    (run_event ? 32U : records_lost ? 8U : 16U),
-            code, "activity record facts are invalid");
-    for (const auto &[name, value] : facts.as_object()) {
-      const auto *member = std::get_if<std::string>(&value.storage());
-      const auto *number = std::get_if<double>(&value.storage());
-      Require(member != nullptr
-                  ? member->size() <= 2048U && content_identity::is_utf8_nfc(*member)
-              : number != nullptr ? std::isfinite(*number)
-                                  : value.is_null() ||
-                                        std::holds_alternative<bool>(value.storage()),
-              code, "activity record facts value is invalid");
-    }
-    const auto required = [&](const std::string_view name) {
-      Require(facts.find_object_member(name) != nullptr, code,
-              "activity record facts field is missing");
-    };
-    if (command_finished) {
-      // Identical refusals coalesced into this row.
-      required("repeat_count");
-      fact_number(facts, "repeat_count", false);
-    } else if (records_lost) {
-      // How many records the producer dropped (its bounded queue was full).
-      required("lost_count");
-      fact_number(facts, "lost_count", false);
-    } else if (run_event) {
-      // Stamped by the Runner at production, on its clocks, like a node
-      // attempt's end.
-      required("program_run_id");
-      required("occurred_at_ns");
-      required("occurred_at_wall");
-      fact_number(facts, "program_run_id", false);
-      const auto *wall = std::get_if<std::string>(
-          &RequiredMember(facts, "occurred_at_wall").storage());
-      Require(wall != nullptr && wall->size() <= 64U &&
-                  HistorianRecordedUtcNs(*wall).has_value(),
-              code, "activity record run event time is invalid");
-      std::optional<std::int64_t> occurred_at_ns;
-      try {
-        occurred_at_ns = content_identity::parse_nonnegative_int64(
-            RequiredMember(facts, "occurred_at_ns"));
-      } catch (const content_identity::CanonicalValueError &) {
-      }
-      Require(occurred_at_ns.has_value(), code,
-              "activity record run event time is invalid");
-      attempt_end = std::pair{*occurred_at_ns, *wall};
-    }
-  } else if (program_reset) {
-    Require(subject == "program_reset", code,
-            "activity record Program Reset subject is unsupported");
-    Require(std::holds_alternative<std::nullptr_t>(action.storage()) &&
-                components.as_array().empty(),
-            code, "a Program Reset record carries no action or component rows");
-    // Its options, the run it reset, the Applied Program it used and the
-    // scene revision the verified readback left (null when not reloaded).
-    const auto &reset = RequiredMember(record, "reset");
-    const std::set<std::string> reset_fields{
-        "reload_initial_scene", "reset_robot_position", "reset_stored_values",
-        "program_run_id",       "program_revision",     "applied_record_digest",
-        "scene_revision_id",    "scene_content_hash",   "cause_code"};
-    Require(reset.is_object() &&
-                reset.as_object().size() == reset_fields.size(),
-            code, "activity record reset facts are invalid");
-    for (const auto &[name, value] : reset.as_object()) {
-      Require(reset_fields.contains(name), code,
-              "activity record reset field is unknown");
-    }
-    const auto flag = [&](const std::string_view name) {
-      Require(std::holds_alternative<bool>(RequiredMember(reset, name).storage()),
-              code, "activity record reset option is invalid");
-    };
-    const auto optional_text = [&](const std::string_view name) {
-      const auto &value = RequiredMember(reset, name);
-      if (std::holds_alternative<std::nullptr_t>(value.storage())) return false;
-      const auto *member = std::get_if<std::string>(&value.storage());
-      Require(member != nullptr, code, "activity record reset text is invalid");
-      bounded(*member, 256U);
-      return true;
-    };
-    const auto optional_number = [&](const std::string_view name) {
-      const auto &value = RequiredMember(reset, name);
-      if (std::holds_alternative<std::nullptr_t>(value.storage())) return false;
-      const auto *member = std::get_if<double>(&value.storage());
-      Require(member != nullptr && std::isfinite(*member) && *member >= 1.0 &&
-                  std::floor(*member) == *member &&
-                  *member <= static_cast<double>(kMaximumSafeInteger),
-              code, "activity record reset number is invalid");
-      return true;
-    };
-    flag("reload_initial_scene");
-    flag("reset_robot_position");
-    flag("reset_stored_values");
-    optional_number("program_run_id");
-    optional_text("program_revision");
-    optional_text("applied_record_digest");
-    optional_text("cause_code");
-    Require(optional_number("scene_revision_id") ==
-                optional_text("scene_content_hash"),
-            code, "activity record reset scene revision is incomplete");
-  } else {
-    Require(std::holds_alternative<std::nullptr_t>(action.storage()), code,
-            "an Apply record carries no action");
-    const std::set<std::string> apply_kinds{
-        "scenario_load",     "scenario_new",  "deployment_apply",
-        "deployment_revert", "program_apply", "program_revert"};
-    Require(apply_kinds.contains(subject), code,
-            "activity record Apply kind is unsupported");
-    for (const auto &row : components.as_array()) {
-      Require(row.is_object() && row.as_object().size() <= 4U, code,
-              "activity record component row is invalid");
-      for (const auto &[name, value] : row.as_object()) {
-        if (name == "error") {
-          error_value(value);
-          continue;
-        }
-        const auto *member = std::get_if<std::string>(&value.storage());
-        Require(member != nullptr &&
-                    (name == "component_id" || name == "disposition" ||
-                     name == "lifecycle_after"),
-                code, "activity record component row field is invalid");
-        bounded(*member, 256U);
-      }
-      Require(row.find_object_member("component_id") != nullptr, code,
-              "activity record component row has no component id");
-    }
-  }
-  const bool has_error = error_value(RequiredMember(record, "error"));
-  // A node attempt carries its error only when it failed or was interrupted
-  // (a Stop or a preemption is no error).
-  Require(has_error == (node_attempt
-                            ? outcome == "failed" || outcome == "interrupted"
-                        : run_event ? outcome == "failed"
-                        : records_lost ? false
-                            : outcome != "succeeded" && outcome != "accepted"),
-          code, "activity record error does not match its outcome");
-  Require(content_identity::canonical_json(record).size() <= 64U * 1024U, code,
-          "activity record exceeds its byte bound");
-  // A failed node attempt is WARN, never ERROR: a failed condition node is
-  // ordinary control flow, and ERROR would start a failure capture.
-  // The command, output-write, run-event, lost-records and motion-trace
-  // kinds are never ERROR either.
-  const auto severity =
-      scalar_kind ? (std::set<std::string>{"refused", "failed", "unknown",
-                                           "stopped", "halted", "held",
-                                           "intervention_required",
-                                           "interrupted", "lost"}
-                             .contains(outcome)
-                         ? "WARN"
-                         : "INFO")
-      : node_attempt ? (outcome == "failed" ? "WARN" : "INFO")
-      : outcome == "succeeded" || outcome == "accepted" ? "INFO"
-      : outcome == "refused" || outcome == "interrupted" ? "WARN"
-                                                         : "ERROR";
-  auto payload = record.as_object();
-  payload.emplace_back("clock_owner",
-                       CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
-                                      config_.application_start_id));
-
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");
-  auto event = MakeHistorianEvent(
-      component_action ? subject
-      : program_reset || node_attempt || run_event
-          ? std::string("manyforge.program_runner")
-      : scene_change     ? std::string("manyforge.scene")
-      : records_lost     ? std::string(subject.starts_with("program_runner")
-                                           ? "manyforge.program_runner"
-                                           : "manyforge.headless")
-      : command_finished ? std::string("manyforge.headless")
-      : io_output        ? std::string("manyforge.io")
-      : motion_trace     ? std::string("manyforge.motion")
-                         : std::string("manyforge.composer"),
-      component_action ? "component_action_finished"
-      : program_reset  ? "program_reset_finished"
-      : node_attempt   ? "program_node_attempt_finished"
-      : scene_change   ? "scene_change_finished"
-      : run_event      ? subject
-      : records_lost   ? "historian_records_lost"
-      : scalar_kind    ? kind
-                       : "apply_finished",
-      severity,
-      attempt_end ? attempt_end->first : clocks_.monotonic_time_ns(),
-      attempt_end ? attempt_end->second : clocks_.wall_time_text(),
-      CanonicalValue(std::move(payload)));
+  auto event = ActivityRecordEvent(std::move(record), config_.application_start_id,
+                                   clocks_.monotonic_time_ns(),
+                                   clocks_.wall_time_text());
   const auto event_id = event.event_id;
   const bool recorded = historian_.TryEnqueue(std::move(event));
   return CanonicalValue(CanonicalValue::Object{
@@ -3284,189 +2125,17 @@ CanonicalValue HeadlessApiCore::RecordActivity(CanonicalValue record) {
 
 CanonicalValue
 HeadlessApiCore::CommitProgramModelAttempt(CanonicalValue record) {
-  constexpr std::size_t kProgramModelAttemptFieldCount = 31U;
-  const std::string error_code = "headless_program_model_attempt_invalid";
-  Require(record.is_object() &&
-              record.as_object().size() == kProgramModelAttemptFieldCount,
-          error_code, "Program model-attempt record has wrong fields");
-  const auto text = [&](const std::string_view name,
-                        const std::size_t maximum_bytes = 512U) {
-    const auto value = RequiredString(record, name);
-    Require(!value.empty() && value.size() <= maximum_bytes &&
-                content_identity::is_utf8_nfc(value),
-            error_code,
-            "Program model-attempt text field is invalid: " +
-                std::string(name));
-    return value;
-  };
-  const auto optional_digest = [&](const std::string_view name) {
-    const auto value = OptionalStringMember(record, name);
-    Require(!value.has_value() || content_identity::is_sha256_digest(*value),
-            error_code,
-            "Program model-attempt digest field is invalid: " +
-                std::string(name));
-    return value;
-  };
-  const auto counter = [&](const std::string_view name,
-                           const std::uint64_t minimum = 0U) {
-    const auto *value =
-        std::get_if<double>(&RequiredMember(record, name).storage());
-    Require(value != nullptr && std::isfinite(*value) &&
-                *value >= static_cast<double>(minimum) &&
-                std::floor(*value) == *value &&
-                *value <= static_cast<double>(kMaximumSafeInteger),
-            error_code,
-            "Program model-attempt counter field is invalid: " +
-                std::string(name));
-    return static_cast<std::uint64_t>(*value);
-  };
-  Require(text("schema_version") == "manyforge.program_model_attempt.v2",
-          error_code, "Program model-attempt version is unsupported");
-  // ``A`` of the start that made the attempt, inside the record (1.15.12);
-  // checked once at the HTTP route.
-  Require(core::ParseApplicationStartId(text("application_start_id", 16U))
-              .has_value(),
-          error_code, "Program model-attempt start identity is invalid");
-  const auto model_attempt_id = text("model_attempt_id");
-  static_cast<void>(counter("program_run_id", 1U));
-  text("node_instance_id");
-  static_cast<void>(counter("node_attempt_id", 1U));
-  const auto attempt_index = counter("external_attempt_index", 1U);
-  Require(attempt_index <= 2U, error_code,
-          "Program model-attempt index exceeds the bounded retry contract");
-  Require(content_identity::is_sha256_digest(
-              text("assistant_projection_digest", 71U)) &&
-              content_identity::is_sha256_digest(
-                  text("prompt_template_digest", 71U)) &&
-              content_identity::is_sha256_digest(text("prompt_digest", 71U)),
-          error_code, "Program model-attempt retained identity is invalid");
-  text("model_endpoint_alias");
-  text("external_resource_alias");
-  text("model_id");
-  text("prompt_template_id");
-  text("prompt_template_version");
-  const auto &arguments = RequiredMember(record, "argument_digests");
-  Require(arguments.is_object() && arguments.as_object().size() <= 256U,
-          error_code, "Program model-attempt argument digests are invalid");
-  for (const auto &[name, digest_value] : arguments.as_object()) {
-    const auto *digest = std::get_if<std::string>(&digest_value.storage());
-    Require(!name.empty() && name.size() <= 512U &&
-                content_identity::is_utf8_nfc(name) && digest != nullptr &&
-                content_identity::is_sha256_digest(*digest),
-            error_code, "Program model-attempt argument digest is invalid");
-  }
-  optional_digest("attachment_digest");
-  const auto &audit_policy = RequiredMember(record, "audit_policy");
-  Require(audit_policy.is_object() && audit_policy.as_object().size() == 3U,
-          error_code, "Program model-attempt audit policy is invalid");
-  const bool redact_arguments =
-      RequiredBool(audit_policy, "redact_argument_values");
-  const bool store_full_prompts =
-      RequiredBool(audit_policy, "store_full_prompts");
-  const bool store_full_responses =
-      RequiredBool(audit_policy, "store_full_responses");
-  const auto &argument_values = RequiredMember(record, "argument_values");
-  Require((redact_arguments &&
-           std::holds_alternative<std::nullptr_t>(argument_values.storage())) ||
-              (!redact_arguments && argument_values.is_object()),
-          error_code,
-          "Program model-attempt argument retention disagrees with policy");
-  const auto &prompt_text = RequiredMember(record, "prompt_text");
-  const auto *retained_prompt =
-      std::get_if<std::string>(&prompt_text.storage());
-  Require((store_full_prompts && retained_prompt != nullptr &&
-           !retained_prompt->empty()) ||
-              (!store_full_prompts &&
-               std::holds_alternative<std::nullptr_t>(prompt_text.storage())),
-          error_code,
-          "Program model-attempt prompt retention disagrees with policy");
-  const auto outcome = text("outcome", 64U);
-  const std::set<std::string> outcomes{"success",
-                                       "timeout",
-                                       "parse_error",
-                                       "schema_error",
-                                       "confidence_below_threshold",
-                                       "cancelled",
-                                       "transport_error",
-                                       "invalid_response"};
-  Require(outcomes.contains(outcome), error_code,
-          "Program model-attempt outcome is unsupported");
-  const auto attempt_error = OptionalStringMember(record, "error_code");
-  Require((outcome == "success") == !attempt_error.has_value() &&
-              (!attempt_error.has_value() ||
-               (!attempt_error->empty() && attempt_error->size() <= 256U &&
-                content_identity::is_utf8_nfc(*attempt_error))),
-          error_code,
-          "Program model-attempt error identity disagrees with outcome");
-  const auto *error_message = std::get_if<std::string>(
-      &RequiredMember(record, "error_message").storage());
-  const auto *model_version = std::get_if<std::string>(
-      &RequiredMember(record, "model_version").storage());
-  const auto occurred_at_ns = content_identity::parse_nonnegative_int64(
-      RequiredMember(record, "occurred_at_ns"));
-  const auto occurred_at_wall = text("occurred_at_wall", 128U);
-  Require(error_message != nullptr && error_message->size() <= 4096U &&
-              content_identity::is_utf8_nfc(*error_message) &&
-              model_version != nullptr && model_version->size() <= 4096U &&
-              content_identity::is_utf8_nfc(*model_version),
-          error_code, "Program model-attempt result text is invalid");
-  const auto response_digest = optional_digest("response_digest");
-  const auto output_digest = optional_digest("validated_output_digest");
-  Require((outcome != "success" ||
-           (response_digest.has_value() && output_digest.has_value())) &&
-              (outcome == "success" || !output_digest.has_value()),
-          error_code,
-          "Program model-attempt output evidence disagrees with outcome");
-  const auto &response_value = RequiredMember(record, "response_value");
-  const bool response_is_present =
-      std::holds_alternative<std::string>(response_value.storage()) ||
-      response_value.is_object();
-  Require((!store_full_responses &&
-           std::holds_alternative<std::nullptr_t>(response_value.storage())) ||
-              (store_full_responses &&
-               ((!response_digest.has_value() && !response_is_present) ||
-                (response_digest.has_value() && response_is_present))),
-          error_code,
-          "Program model-attempt response retention disagrees with policy");
-  const auto *latency =
-      std::get_if<double>(&RequiredMember(record, "latency_ms").storage());
-  Require(latency != nullptr && std::isfinite(*latency) && *latency >= 0.0 &&
-              *latency <= 3600000.0,
-          error_code, "Program model-attempt latency is invalid");
-  const auto &usage = RequiredMember(record, "usage");
-  Require(std::holds_alternative<std::nullptr_t>(usage.storage()) ||
-              usage.is_object(),
-          error_code, "Program model-attempt usage is invalid");
-  Require(content_identity::canonical_json(record).size() <=
-              kMaximumHistorianPayloadBytes,
-          error_code, "Program model-attempt record exceeds its byte bound");
-
-  std::shared_ptr<SqliteEventHistoryStore> store;
+  auto attempt = ProgramModelAttemptEvent(std::move(record));
+  std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
     Require(!shutdown_, "headless_api_closed", "headless API core is closed");
     store = history_store_;
   }
-  // OD-221: the synchronous write runs after the core lock. The store
-  // serializes appends itself, and its unique event identity decides "stored"
-  // or "duplicate". A call racing Shutdown may meet a closed store
-  // (historian_closed).
-  auto event = MakeHistorianEvent("manyforge.program", "program_model_attempt",
-                                  outcome == "success" ? "INFO" : "WARN",
-                                  static_cast<std::int64_t>(occurred_at_ns),
-                                  occurred_at_wall, std::move(record));
-  const auto event_id = event.event_id;
-  const auto status = store->Append(event);
-  return CanonicalValue(CanonicalValue::Object{
-      {"event_id", CanonicalValue(event_id)},
-      {"model_attempt_id", CanonicalValue(model_attempt_id)},
-      {"schema_version",
-       CanonicalValue("manyforge.program_model_attempt_commit.v1")},
-      {"status",
-       CanonicalValue(status == IEventHistoryStore::AppendStatus::kStored
-                          ? "stored"
-                          : "duplicate")},
-  });
+  // OD-221: the synchronous write runs after the core lock; the store's
+  // unique event identity decides "stored" or "duplicate".
+  const auto status = store->Append(attempt.event);
+  return ProgramModelAttemptReceipt(attempt, status);
 }
 
 namespace {
@@ -3793,7 +2462,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
     }
   } else {
     const auto record_api = RequiredString(journal_payload, "api_version");
-    Require(record_api == "manyforge.operation_journal_record.v10",
+    Require(record_api == "manyforge.operation_journal_record.v11",
             "headless_operation_event_invalid",
             "operation event payload does not match its durable envelope");
     operation_state = &RequiredMember(journal_payload, "operation_state");
@@ -4058,75 +2727,7 @@ HeadlessApiCore::VerifiedActiveBundleLocked(
 
 CanonicalValue HeadlessApiCore::NodeEnvironmentProjectionLocked(
     const HeadlessRuntimeSnapshot &runtime) {
-  const auto &manager_section = RequiredSection(runtime.root, "manager");
-  const auto &manager_payload = RequiredMember(manager_section, "payload");
-  if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
-    CoreFail("node_environment_projection_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
-  }
-  Require(manager_payload.is_object(), "node_environment_projection_invalid",
-          "Manager active-bundle selection is not an object");
-  const auto &active = RequiredMember(manager_payload, "active");
-  const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
-  const auto graph_revision = RequiredString(active, "graph_revision");
-  const auto manager_ready = RequiredBool(manager_payload, "manager_ready");
-  const auto &manager_runtime = RequiredMember(manager_payload, "runtime");
-  const auto manager_converged = RequiredBool(manager_runtime, "converged");
-  Require(manager_ready == manager_converged,
-          "node_environment_projection_invalid",
-          "Manager readiness and runtime convergence disagree");
-
-  const auto active_bundle = VerifiedActiveBundleLocked(
-      retained_bundle_id, graph_revision, "node_environment_projection_invalid",
-      "node_environment_projection_unavailable");
-
-  CanonicalValue projection;
-  try {
-    projection =
-        node_environment_projection_.Project(*active_bundle, manager_converged);
-  } catch (const NodeEnvironmentProjectionError &error) {
-    CoreFail("node_environment_projection_invalid", error.what());
-  }
-  const auto semantic_digest = content_identity::framed_sha256(
-      kNodeEnvironmentProjectionIdentityDomain,
-      kNodeEnvironmentProjectionApiVersion, projection);
-  if (node_environment_generation_ == 0U) {
-    node_environment_generation_ = 1U;
-  } else if (semantic_digest != previous_node_environment_digest_) {
-    Require(node_environment_generation_ < kMaximumSafeInteger,
-            "node_environment_projection_invalid",
-            "node environment projection generation is exhausted");
-    ++node_environment_generation_;
-  }
-  previous_node_environment_digest_ = semantic_digest;
-
-  CanonicalValue::Object result = projection.as_object();
-  result.emplace_back(
-      "source",
-      CanonicalValue(CanonicalValue::Object{
-          {"available", RequiredMember(manager_section, "available")},
-          {"freshness", RequiredMember(manager_section, "freshness")},
-          {"known_gaps", RequiredMember(manager_section, "known_gaps")},
-          {"projection_generation",
-           Number(node_environment_generation_, "projection_generation")},
-          {"receiver_age_ns",
-           RequiredMember(manager_section, "receiver_age_ns")},
-          {"selection_projection_generation",
-           RequiredMember(manager_section, "projection_generation")},
-          {"selection_source_content_digest",
-           RequiredMember(manager_section, "source_content_digest")},
-          {"selection_source_generation",
-           RequiredMember(manager_section, "source_generation")},
-          {"selection_source_owner_id",
-           RequiredMember(manager_section, "source_owner_id")},
-          {"source_content_digest", CanonicalValue(semantic_digest)},
-          {"source_generation",
-           Number(node_environment_generation_, "source_generation")},
-          {"source_owner_id",
-           CanonicalValue(config_.owner_id + ".node-environment")},
-          {"source_owner_kind", CanonicalValue("node_environment_projection")},
-      }));
-  return CanonicalValue(std::move(result));
+  return applied_projection_.NodeEnvironment(runtime.root);
 }
 
 CanonicalValue HeadlessApiCore::SourceModelProjectionLocked(
@@ -5291,7 +3892,10 @@ void HeadlessApiCore::SynchronizeHistoryLossAlarmLocked() {
   // A record History could not take or write is dropped and counted by
   // History; it never makes the alarm owner unhealthy. This alarm only says
   // so, and returns to normal once History has written its queue empty.
-  const bool losing = !historian_.Health().available;
+  // S1.10b: History's owner (the Manager's writer) and this process's
+  // sender together; the owner's as of its last reading (the disk check's).
+  const bool losing =
+      !historian_.Health().available || history_store_->OwnerLosing();
   if (!losing && !history_loss_adapter_.last_update.has_value()) {
     return; // Never raised in this start: nothing to return to normal.
   }

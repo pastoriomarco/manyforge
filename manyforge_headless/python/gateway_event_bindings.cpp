@@ -137,7 +137,24 @@ void RegisterGatewayEvents(py::module_ &module) {
             if (!state) return py::none();
             return py::str(*state);
           },
-          py::arg("job_id"));
+          py::arg("job_id"))
+      .def(
+          "recovery_assessment_revision",
+          [](const ExecutionEvents &self, std::uint64_t operation_id) -> py::object {
+            std::optional<std::uint64_t> revision;
+            try {
+              revision = self.RecoveryAssessmentRevision(operation_id);
+            } catch (const GatewayError &error) {
+              RaiseGatewayError(error);
+            }
+            if (!revision) return py::none();
+            return py::int_(*revision);
+          },
+          py::arg("operation_id"),
+          "The operation's published recovery-assessment revision as last "
+          "pushed (a change wakes the runs that watch the operation); None "
+          "while the table does not list it or before its first publication. "
+          "Raises execution_event_mirror_unavailable without a table.");
 }
 
 }  // namespace manyforge::headless::gateway

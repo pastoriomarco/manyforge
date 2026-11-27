@@ -32,14 +32,14 @@ def test_v4_refuses_an_older_format_before_identity_or_catalog_validation():
     before = deepcopy(source)
     with pytest.raises(ProgramFormatUnsupported) as failure:
         _validate_program_document(
-            source, catalog=None, source="test", api_version="manyforge.program.v4"
+            source, catalog=None, source="test", api_version="manyforge.program.v5"
         )
     assert failure.value.code == "program_format_unsupported"
     assert failure.value.details == {
         "actual_api_version": "manyforge.program.v3",
-        "supported_api_version": "manyforge.program.v4",
+        "supported_api_version": "manyforge.program.v5",
     }
-    assert "scripts/convert_scenario_od46.py" in str(failure.value)
+    assert "Upgrade and load" in str(failure.value)
     assert source == before
     catalog = NodeCatalog(Path(__file__).parents[1] / "resources/node_catalog.yaml")
     with pytest.raises(ProgramFormatUnsupported) as public_failure:
@@ -48,9 +48,9 @@ def test_v4_refuses_an_older_format_before_identity_or_catalog_validation():
 
 
 def test_format_guard_accepts_v4_forest_without_mutation():
-    forest = {"api_version": "manyforge.program.v4", "forest": []}
+    forest = {"api_version": "manyforge.program.v5", "forest": []}
     before = deepcopy(forest)
-    require_program_format(forest, supported_api_version="manyforge.program.v4")
+    require_program_format(forest, supported_api_version="manyforge.program.v5")
     assert forest == before
 
 
@@ -93,7 +93,7 @@ def test_reference_object_is_not_interpreted_as_a_role_identifier():
 
 def test_active_catalog_exposes_direct_reference_parameters():
     catalog = NodeCatalog(Path(__file__).parents[1] / "resources/node_catalog.yaml")
-    assert catalog.content_version == "4.0.0"
+    assert catalog.content_version == "5.0.0"
     for node_id, parameter, semantic in (
         ("motion.move_to_joint_target", "target", "target_reference"),
         ("motion.move_to_joint_target", "base_frame", "frame_reference"),
@@ -216,7 +216,7 @@ def test_mock_signal_rows_are_matched_by_direct_identity():
 def test_v3_program_root_loads_without_role_declarations(tree):
     catalog = NodeCatalog(Path(__file__).parents[1] / "resources/node_catalog.yaml")
     document = {
-        "api_version": "manyforge.program.v4",
+        "api_version": "manyforge.program.v5",
         "program_revision": "sha256:" + "0" * 64,
         "program_profile": "manyforge-cell-v1",
         "catalog": {"api_version": catalog.api_version, "content_version": catalog.content_version},
@@ -224,10 +224,10 @@ def test_v3_program_root_loads_without_role_declarations(tree):
     }
     document["program_revision"] = compute_content_identity(
         document, own_field="program_revision", identity_domain="program-revision",
-        api_version="manyforge.program.v4"
+        api_version="manyforge.program.v5"
     )
     normalized, *_ = _validate_program_document(
-        document, catalog=catalog, source="test", api_version="manyforge.program.v4"
+        document, catalog=catalog, source="test", api_version="manyforge.program.v5"
     )
     assert "component_roles" not in normalized
     assert "target_roles" not in normalized

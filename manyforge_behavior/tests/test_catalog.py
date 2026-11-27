@@ -169,12 +169,13 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
     assert move.category == "motion"
     assert move.min_program_profile == "manyforge-cell-v1"
     assert move.execution.owner_api == "kernel.operation"
-    assert move.runner_implementation_ids == {"py_trees": "motion_move_to_pose_v1"}
+    assert move.runner_implementation_ids == {"program_engine": "motion_move_to_pose_v1"}
     assert {parameter.id for parameter in move.parameters} == {
         "acceleration_scale",
         "automatic_retries",
         "automatic_retry_delay_s",
         "base_frame",
+        "blend_zone_m",
         "cache_mode",
         "collision_rules",
         "execution_timeout_s",
@@ -201,6 +202,7 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
         "tcp_endpoint",
         "translation_tol_m",
         "velocity_scale",
+        "triggers",
     }
     parameters = {parameter.id: parameter for parameter in move.parameters}
     for parameter_id, default in {
@@ -322,7 +324,7 @@ def test_reference_frames_preserve_exact_component_identity() -> None:
 
     set_tcp = catalog.get("motion.set_tcp")
     assert set_tcp.execution.owner_api == "kernel.operation"
-    assert set_tcp.execution.blocking and set_tcp.execution.cancellable
+    assert set_tcp.execution.awaits_result and set_tcp.execution.cancellable
     set_tcp_selector = next(row for row in set_tcp.parameters if row.id == "tcp")
     assert set_tcp_selector.schema.ref == "#/schema_types/tcp_selector"
     assert {
@@ -640,7 +642,7 @@ def test_boolean_logic_is_one_condition_check_over_typed_values() -> None:
     ]
     assert condition.parameters[0].schema.schema_type == "bool"
     assert condition.execution.owner_api == "orchestration.blackboard"
-    assert condition.runner_implementation_ids == {"py_trees": "logic_check_condition_v1"}
+    assert condition.runner_implementation_ids == {"program_engine": "logic_check_condition_v1"}
 
 
 def test_check_input_reads_one_input_like_get_input() -> None:
@@ -750,7 +752,7 @@ def test_old_catalog_apis_are_not_runtime_inputs(
 
     with pytest.raises(
         CatalogValidationError,
-        match="api_version must be 'manyforge.node_catalog.v3'",
+        match="api_version must be 'manyforge.node_catalog.v4'",
     ):
         NodeCatalog(path)
 
@@ -800,7 +802,7 @@ def test_recomputed_packet_change_cannot_reuse_frozen_content_version(
 def test_strict_loader_rejects_duplicate_keys(tmp_path: Path) -> None:
     path = tmp_path / "duplicate.yaml"
     path.write_text(
-        "api_version: manyforge.node_catalog.v3\n" "api_version: manyforge.node_catalog.v3\n",
+        "api_version: manyforge.node_catalog.v4\n" "api_version: manyforge.node_catalog.v4\n",
         encoding="utf-8",
     )
 
@@ -820,7 +822,7 @@ def test_recomputed_catalog_cannot_add_runner_import_metadata(
     tmp_path: Path,
 ) -> None:
     def mutate(data: dict[str, object]) -> None:
-        data["entries"][0]["runners"]["py_trees"]["module"] = "unsafe.module"
+        data["entries"][0]["runners"]["program_engine"]["module"] = "unsafe.module"
 
     path = _write_recomputed(tmp_path, mutate)
     with pytest.raises(CatalogValidationError, match="unknown fields.*module"):
@@ -832,9 +834,9 @@ def test_distinct_nodes_may_share_one_registered_implementation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def mutate(data: dict[str, object]) -> None:
-        data["entries"][1]["runners"]["py_trees"]["implementation_id"] = data["entries"][0][
+        data["entries"][1]["runners"]["program_engine"]["implementation_id"] = data["entries"][0][
             "runners"
-        ]["py_trees"]["implementation_id"]
+        ]["program_engine"]["implementation_id"]
 
     path = _write_recomputed(tmp_path, mutate)
     digest = json.loads(path.read_text(encoding="utf-8"))["catalog_digest"]

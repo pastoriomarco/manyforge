@@ -110,8 +110,7 @@ using namespace manyforge::core;
       std::nullopt,
       {OperationParticipantIntentDTO{{ControllableComponentId("robot.1"), CommandTargetId(std::move(target_role))},
                                      CapabilityId(std::move(capability)), std::nullopt,
-                                     std::move(payload)}},
-      OperationCoordinationPolicy::kIndependent};
+                                     std::move(payload)}}};
 }
 
 TEST(RuntimeParticipantRegistryTest, ResolvesExactAddressWithoutRobotOrGroupFallback) {

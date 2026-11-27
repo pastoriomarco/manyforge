@@ -93,7 +93,7 @@ struct ResourceSlotTableSnapshotDTO final {
                          const ResourceSlotTableSnapshotDTO&) = default;
 };
 
-/// One participant owner in an atomic coordinated-operation reservation.
+/// One participant owner in an atomic batch reservation.
 /// Rows form a canonical keyed set ordered by (operation_id, participant_id).
 /// Each resource scope is non-empty, sorted, and unique; scopes are disjoint
 /// across the complete batch.
@@ -218,12 +218,6 @@ class ResourceSlotTable final {
                                         const std::vector<ResourceId>& resources,
                                         ResourceSlotState next_state);
 
-  /// Atomically transition every exact participant scope to one common legal
-  /// state after a coordinated barrier. Every row is prevalidated and success
-  /// advances the shared generation once.
-  [[nodiscard]] Result<void> transition_batch(
-      const std::vector<ResourceSlotReservationOwnerDTO>& owners, ResourceSlotState next_state);
-
   /// Transfer complete Dispatched scopes atomically, without releasing or
   /// reserving them. The exact coherent snapshot fences table generation,
   /// old owner/state and per-resource Stop generation. All targets name one
@@ -253,7 +247,7 @@ class ResourceSlotTable final {
       const ResourceSlotOwnerDTO& owner, const std::vector<ResourceId>& resources,
       OperationRevision next_operation_revision);
 
-  /// Atomically advance every participant owner of one coordinated operation
+  /// Atomically advance every listed participant owner of one operation
   /// to the same next revision without changing slot state.
   [[nodiscard]] Result<std::vector<ResourceSlotOwnerDTO>> revise_owner_batch(
       const std::vector<ResourceSlotReservationOwnerDTO>& owners,
@@ -265,13 +259,6 @@ class ResourceSlotTable final {
   [[nodiscard]] Result<ResourceSlotOwnerDTO> transition_and_revise_owner(
       const ResourceSlotOwnerDTO& owner, const std::vector<ResourceId>& resources,
       ResourceSlotState next_state, OperationRevision next_operation_revision);
-
-  /// Atomically transition and revise every participant owner of one
-  /// coordinated operation. No participant observes a different operation
-  /// revision or slot phase after acceptance.
-  [[nodiscard]] Result<std::vector<ResourceSlotOwnerDTO>> transition_and_revise_owner_batch(
-      const std::vector<ResourceSlotReservationOwnerDTO>& owners, ResourceSlotState next_state,
-      OperationRevision next_operation_revision);
 
   /// E1: atomically fence the participant rows of one Stop event. Every
   /// precondition is checked before any slot changes: each row's owner matches
@@ -292,7 +279,7 @@ class ResourceSlotTable final {
                                      const std::vector<ResourceId>& resources);
 
   /// Atomically release a complete pre-dispatch or acknowledged-terminal
-  /// coordinated scope. No partial release is observable.
+  /// batch scope. No partial release is observable.
   [[nodiscard]] Result<void> release_batch(
       const std::vector<ResourceSlotReservationOwnerDTO>& owners);
 
@@ -334,9 +321,6 @@ class ResourceSlotTable final {
   [[nodiscard]] Result<void> validate_resource_set_locked(const std::vector<ResourceId>& resources,
                                                           std::vector<std::size_t>& indices) const;
   [[nodiscard]] Result<void> require_generation_available_locked() const;
-  [[nodiscard]] Result<std::vector<ResourceSlotOwnerDTO>> revise_owner_batch_locked(
-      const std::vector<ResourceSlotReservationOwnerDTO>& owners,
-      std::optional<ResourceSlotState> next_state, OperationRevision next_operation_revision);
   void advance_generation_locked() noexcept;
 
   // The admission mutex orders new operation/configuration admission with

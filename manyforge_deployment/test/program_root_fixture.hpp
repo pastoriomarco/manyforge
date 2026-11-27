@@ -102,12 +102,12 @@ text_array(const std::vector<std::string> &values) {
   }
 
   CanonicalValue::Object root{
-      {"api_version", CanonicalValue("manyforge.program.v4")},
+      {"api_version", CanonicalValue("manyforge.program.v5")},
       {"program_revision", CanonicalValue(std::string(kProgramFixtureZeroDigest))},
       {"program_profile", CanonicalValue("manyforge-cell-v1")},
       {"catalog",
        CanonicalValue(CanonicalValue::Object{
-           {"api_version", CanonicalValue("manyforge.node_catalog.v3")},
+           {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
            {"content_version", CanonicalValue(options.catalog_content_version)},
        })},
       {"tree", CanonicalValue(std::move(tree))},
@@ -157,7 +157,7 @@ text_array(const std::vector<std::string> &values) {
   const std::string revision =
       compute_content_identity(root, ContentIdentitySpec{
                                          .identity_domain = "program-revision",
-                                         .api_version = "manyforge.program.v4",
+                                         .api_version = "manyforge.program.v5",
                                          .own_field = "program_revision",
                                      });
   CanonicalValue::Object members = root.as_object();

@@ -2,10 +2,14 @@
 
 #include "execution_event_stream.hpp"
 #include "execution_host_commands.hpp"
+#include "execution_host_engine_elements.hpp"
+#include "execution_host_engine_facts.hpp"
+#include "execution_host_engine_routing.hpp"
 #include "execution_host_planning_jobs.hpp"
 #include "execution_host_posix.hpp"
 #include "ros_host_composition.hpp"
 #include "manager_liveness_rpc_internal.hpp"
+#include <manyforge_private_stream/engine_link_connection.hpp>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <atomic>
@@ -13,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -248,6 +253,12 @@ private:
   /// Starts one component action (`component_action`).
   [[nodiscard]] CanonicalValue ComponentActionResponse(const Command &command) const;
   [[nodiscard]] CanonicalValue ComponentRecoveryPreflightResponse(const Command &command) const;
+  /// `set_runtime_scale_control` on the speed-scaling lane, from the stable
+  /// Kernel without the composition lock, as Stop is served (OD-414):
+  /// refused `apply_in_progress` during an Apply, `execution_owner_not_ready`
+  /// with no physical cell; otherwise the Kernel records the latest value.
+  [[nodiscard]] CanonicalValue SetRuntimeScaleControlResponse(
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
   /// `set_io_output`: the Kernel admits the write
   /// (`cell_latched`, `rule_holds`), then the component's adapter writes it.
   /// A refusal is an error reply; the write's outcome is `result`.
@@ -291,10 +302,13 @@ private:
   [[nodiscard]] CanonicalValue
   OperationProgressValue(core::ResourceAddressedExecutionKernel &owner) const;
 
+  /// `latched_scene`: a preview's or pick/place plan's before-planning
+  /// scene latch, taken by the caller with no lock held (OD-420 (A)).
   [[nodiscard]] CanonicalValue
   Execute(const Command &command, Composition &composition,
           const core::ProjectionRevisionDTO &projection,
-          const std::stop_token planning_stop_token);
+          const std::stop_token planning_stop_token,
+          const std::optional<core::ProjectionRevisionDTO> &latched_scene = std::nullopt);
 
   [[nodiscard]] std::optional<core::ErrorDTO> LastReconcileError() const;
 
@@ -490,5 +504,198 @@ private:
       [this] { return EventStreamState(); },
       [this](const std::uint64_t after) { return EventStreamPage(after); },
       [this] { return EventStreamProgress(); }}};
+
+  /// The engine's link L1 (contract §1): its own socket, served by its own
+  /// link thread; one link per host lifetime, after the hello names the
+  /// engine and this application start.
+  CommandSocket engine_link_socket_;
+  engine_link::EngineLinkReceiver engine_link_;
+
+  /// The engine's pushed facts (contract §4, S1.6): the sources of one cut,
+  /// read on the publisher thread from memory (never the journal). Each
+  /// takes its own short section; composition reads use try_lock.
+  [[nodiscard]] engine_facts::Source EngineFactSource();
+  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactCell() const;
+  /// F19: today's `reset_robot_position_capability` reply as a fact.
+  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactResetPositionCapability() const;
+  [[nodiscard]] engine_facts::RunScopeRead EngineFactRunScope() const;
+  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactStop(std::uint64_t event_id) const;
+  [[nodiscard]] std::vector<std::pair<std::uint64_t, CanonicalValue::Object>>
+  EngineFactOperations(const std::vector<std::uint64_t> &operation_ids);
+  [[nodiscard]] std::vector<std::pair<std::string, CanonicalValue::Object>>
+  EngineFactRuleStates() const;
+  [[nodiscard]] std::optional<std::vector<engine_facts::SubjectValue>>
+  EngineFactSystemValues() const;
+  [[nodiscard]] std::vector<std::pair<std::string, CanonicalValue::Object>>
+  EngineFactJobs() const;
+  /// F18 baseline (OD-422 (1)): every gripper's current status. The
+  /// composition by try_lock only to pin the backends; each read after it is
+  /// released, under the gripper's own mutex.
+  [[nodiscard]] std::optional<std::vector<engine_facts::SubjectValue>>
+  EngineFactGripperStatuses() const;
+  /// F4's recovery part per operation, read again only when the operation's
+  /// revision or Stop changed or a participant published a newer
+  /// assessment (OD-396). Publisher thread only.
+  struct EngineFactRecovery {
+    std::uint64_t operation_revision{};
+    std::optional<std::uint64_t> stop_event_id;
+    CanonicalValue recovery_assessment{nullptr};
+    CanonicalValue participants{CanonicalValue::Array{}};
+  };
+  std::map<std::uint64_t, EngineFactRecovery> engine_fact_recovery_;
+
+  /// The single serializer of L1's frames (S1.6): the router's answers and
+  /// every fact go through it, in order. Declared after `engine_link_` and
+  /// before `engine_router_`: the router's workers hand to it, so they are
+  /// joined first, and it ends before the link.
+  engine_facts::EngineFactPublisher engine_facts_;
+
+  /// The engine link's request handler, on the link thread; never blocks:
+  /// hands the request to `engine_router_`.
+  void RouteEngineRequest(engine_link::Request request);
+
+  /// Today's command for an engine request (S1.7), on `lane`: the stable
+  /// Kernel at once, the composition at once only by try_lock
+  /// (`apply_in_progress` while an Apply holds it), or, on a pool or line
+  /// worker, the deferred lanes' way (planning, with the latch first).
+  [[nodiscard]] CanonicalValue EngineResponse(const Command &command,
+                                              engine_elements::Lane lane,
+                                              std::stop_token stop);
+  /// `set_rule_active`, `reset_rule_activation`, `clear_outside_change`:
+  /// Program node effects on core-held state (ordinary socket and L1).
+  [[nodiscard]] CanonicalValue RuleEffectResponse(const Command &command);
+  /// OD-422 (2): a carried-object loss as F7 `grasp_lost`, every one.
+  void PushCarriedObjectLost(const CarriedObjectLostSetRequest &request);
+
+  /// The element tables' host port (S1.7): today's commands and the
+  /// memory reads the tables need, on this surface. Defined in
+  /// execution_host_surface_engine.cpp.
+  class EngineHostPort final : public engine_elements::EngineHost {
+   public:
+    explicit EngineHostPort(ExecutionCommandSurface &surface) : surface_(surface) {}
+    engine_elements::Answer Run(std::string_view command, const CanonicalValue::Object &members,
+                                engine_elements::Lane lane, std::stop_token stop) noexcept override;
+    std::optional<CanonicalValue::Object> MotionEnd(std::uint64_t operation_id) noexcept override;
+    engine_elements::Answer CancelMotion(std::uint64_t operation_id,
+                                         const CanonicalValue::Object &cancel_members) noexcept override;
+    engine_elements::Answer StopPose(const CanonicalValue &stop_state,
+                                     std::string_view component_id) noexcept override;
+    std::optional<CanonicalValue::Object> ServoGraspCheck(
+        const CanonicalValue::Object &submit_members) noexcept override;
+    engine_elements::Answer ReadServoGrasp(const CanonicalValue::Object &check) noexcept override;
+    std::optional<CanonicalValue::Object> StopEnd(std::uint64_t event_id) noexcept override;
+    engine_elements::Answer PlanJob(std::string_view command, const CanonicalValue::Object &members,
+                                    const std::function<void(CanonicalValue::Object)> &accepted,
+                                    std::stop_token stop) noexcept override;
+    engine_elements::Answer OpenRun(std::uint64_t program_run_id,
+                                    const CanonicalValue::Object &members,
+                                    engine_routing::RunCapacities &capacities) noexcept override;
+    std::optional<engine_link::LinkError> CloseRunGate() noexcept override;
+    engine_elements::Answer RegisterRuleWatch(std::uint64_t program_run_id, std::string_view rule_id,
+                                              std::string_view expected_state, bool not_equal,
+                                              bool edge) noexcept override;
+    void ReleaseRuleWatch(std::uint64_t watch_id) noexcept override;
+    void ReleaseRunRuleWatches(std::uint64_t program_run_id) noexcept override;
+    engine_facts::WatchRead RuleWatchReader(std::uint64_t watch_id) override;
+    engine_facts::WatchRead IoWatchReader(const CanonicalValue &registration) override;
+    engine_facts::ReadyProbe ValueSourceProbe(std::uint64_t program_run_id,
+                                              const CanonicalValue::Object &members) override;
+    std::variant<engine_elements::PneumaticPlan, engine_link::LinkError> ResolvePneumatic(
+        std::uint64_t program_run_id, const CanonicalValue::Object &members) noexcept override;
+    engine_elements::Answer WriteValve(std::uint64_t program_run_id,
+                                       const engine_link::NodeAddress &node,
+                                       const engine_elements::PneumaticValve &valve) noexcept override;
+    engine_elements::Answer AwaitInput(std::uint64_t program_run_id,
+                                       const engine_link::NodeAddress &node,
+                                       const engine_elements::PneumaticInput &input,
+                                       std::stop_token cancel) noexcept override;
+    engine_elements::Answer ReadInput(std::uint64_t program_run_id,
+                                      const engine_link::NodeAddress &node,
+                                      const engine_elements::PneumaticInput &input) noexcept override;
+    engine_elements::Answer RecordLogicalPosition(const CanonicalValue::Object &logical_operation,
+                                                  std::stop_token cancel) noexcept override;
+    bool Dwell(std::chrono::nanoseconds dwell, std::stop_token cancel) noexcept override;
+    engine_elements::Answer Simulate(std::string_view command, const CanonicalValue::Object &members,
+                                     std::stop_token cancel) noexcept override;
+
+   private:
+    /// What `open_run` registered: the verified Binding (the pneumatic
+    /// route), the run's claim generation and Binding id (its watches).
+    struct RunCapture {
+      std::shared_ptr<const core::ProgramBindingDTO> binding;
+      std::uint64_t claim_generation{};
+      std::string program_binding_id;
+    };
+    /// Its own mutex: map work only, nothing called under it.
+    [[nodiscard]] std::optional<RunCapture> FindRun(std::uint64_t run);
+    /// The gripper target's descriptor in today's `targets` reply (a line
+    /// or pool worker: may wait for the composition's shared lock).
+    [[nodiscard]] std::optional<CanonicalValue> GripperDescriptor(const CanonicalValue &component,
+                                                                  const CanonicalValue &target);
+    /// The descriptor's grasp policy is `required`.
+    [[nodiscard]] bool GraspRequired(const CanonicalValue &component, const CanonicalValue &target);
+    /// Waits for the Kernel's next change (or `cancel`); no lock held.
+    void WaitForChange(std::uint64_t &seen, std::stop_token cancel);
+    ExecutionCommandSurface &surface_;
+    std::mutex runs_mutex_;
+    std::map<std::uint64_t, RunCapture> run_captures_;
+  };
+  EngineHostPort engine_host_{*this};
+
+  /// The element tables (S1.7): the router's handlers. Declared before
+  /// `engine_router_`, so the router's workers are joined first.
+  engine_elements::EngineElements engine_elements_;
+
+  /// Routing, lines and capacities of L1 (S1.5). Declared after
+  /// `engine_link_`, so its workers are joined before the link goes.
+  engine_routing::EngineRequestRouter engine_router_;
+
+  /// OD-418 (1): the stable Kernel plans a motion after `accepted` on
+  /// `engine_router_`'s planner pool. Installed with the surface and taken
+  /// back before the router is destroyed (declared after it). One atomic
+  /// store each way; no lock.
+  struct KernelPlanningPoolInstallation final {
+    KernelPlanningPoolInstallation(ExecutionCompositionAccess &access,
+                                   const engine_routing::EngineRequestRouter &router)
+        : access(access) {
+      if (auto *kernel = access.addressed_kernel.load(std::memory_order_acquire))
+        kernel->SetPlanningPool(router.PlanningPool());
+    }
+    ~KernelPlanningPoolInstallation() {
+      if (auto *kernel = access.addressed_kernel.load(std::memory_order_acquire))
+        kernel->SetPlanningPool(nullptr);
+    }
+    KernelPlanningPoolInstallation(const KernelPlanningPoolInstallation &) = delete;
+    KernelPlanningPoolInstallation &operator=(const KernelPlanningPoolInstallation &) = delete;
+    ExecutionCompositionAccess &access;
+  };
+  KernelPlanningPoolInstallation kernel_planning_pool_{composition_access_, engine_router_};
+
+  /// OD-422 (2): every confirmed Active TCP change is pushed as F7, in
+  /// commit order and never coalesced. Installed into the stable Kernel
+  /// with the surface, taken back before `engine_facts_` goes.
+  struct KernelActiveTcpObserverInstallation final {
+    KernelActiveTcpObserverInstallation(ExecutionCompositionAccess &access,
+                                        engine_facts::EngineFactPublisher &facts);
+    ~KernelActiveTcpObserverInstallation();
+    KernelActiveTcpObserverInstallation(const KernelActiveTcpObserverInstallation &) = delete;
+    KernelActiveTcpObserverInstallation &operator=(const KernelActiveTcpObserverInstallation &) =
+        delete;
+    ExecutionCompositionAccess &access;
+  };
+  KernelActiveTcpObserverInstallation kernel_active_tcp_observer_{composition_access_,
+                                                                  engine_facts_};
+
+  /// OD-422 (1): every gripper status change is pushed as F18, in order,
+  /// never coalesced. Installed as the gripper backends' one observer with
+  /// the surface, taken back before `engine_facts_` goes.
+  struct GripperStatusObserverInstallation final {
+    explicit GripperStatusObserverInstallation(engine_facts::EngineFactPublisher &facts);
+    ~GripperStatusObserverInstallation();
+    GripperStatusObserverInstallation(const GripperStatusObserverInstallation &) = delete;
+    GripperStatusObserverInstallation &operator=(const GripperStatusObserverInstallation &) =
+        delete;
+  };
+  GripperStatusObserverInstallation gripper_status_observer_{engine_facts_};
 };
 } // namespace manyforge::roboplan_backend::host_detail

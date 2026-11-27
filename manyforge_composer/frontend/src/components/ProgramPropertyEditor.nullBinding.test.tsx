@@ -20,8 +20,8 @@ const param = (id: string, schema: CatalogParameter['schema'] = { type: 'string'
 const entry = (id: string, parameters: CatalogParameter[]): CatalogEntry => ({
   id, name: id, category: 'logic', description: id, stability: 'stable', kind: 'leaf',
   childrenMin: 0, childrenMax: 0, parameters, requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'program' },
-  runners: { py_trees: id }, tags: [], minProgramProfile: 'manyforge-cell-v1',
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: id }, tags: [], minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] }, ownerContext: null, outcomes: {}, eventFamily: null,
 });
 

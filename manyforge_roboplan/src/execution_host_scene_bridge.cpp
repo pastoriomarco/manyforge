@@ -7,7 +7,6 @@
 #include <manyforge_scene/scene_candidate_preview.hpp>
 #include <algorithm>
 #include <cmath>
-#include <thread>
 #include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -267,21 +266,16 @@ ManagerPlanningSceneSynchronizer::ManagerPlanningSceneSynchronizer(
             Counter(response, "scene_runtime_source_generation", 1U));
         Require(latched == committed + already_applied + skipped_attached,
                 "Manager before-planning latch response counts are inconsistent");
-        for (std::size_t convergence_attempt = 0U;
-             convergence_attempt < kPlanningSceneSynchronizationAttempts;
-             ++convergence_attempt) {
-          const auto converged =
-              collision_publisher_->current_scene_snapshot_lease_inventory();
-          if (converged.has_value() &&
-              core::ProjectionIsSameOrForwardInLineage(
-                  converged->projection_binding.projection_revision, projection)) {
-            return core::Result<core::ProjectionRevisionDTO>::Ok(projection);
-          }
-          if (convergence_attempt + 1U <
-              kPlanningSceneSynchronizationAttempts) {
-            std::this_thread::sleep_for(
-                kPlanningSceneSynchronizationRetryDelay);
-          }
+        // OD-420 (A): the Manager answers the latch after its commit, which
+        // it applied to this host's projection synchronously
+        // (`ApplyTransaction`); its answer is the end of the wait. One read
+        // here, no poll and no sleep.
+        const auto converged =
+            collision_publisher_->current_scene_snapshot_lease_inventory();
+        if (converged.has_value() &&
+            core::ProjectionIsSameOrForwardInLineage(
+                converged->projection_binding.projection_revision, projection)) {
+          return core::Result<core::ProjectionRevisionDTO>::Ok(projection);
         }
         return Failure(
             "planning_scene_projection_not_converged",

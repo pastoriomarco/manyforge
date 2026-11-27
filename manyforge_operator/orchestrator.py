@@ -336,6 +336,12 @@ class NativeLauncherConfig:
         return self.current_root / "execution-run"
 
     @property
+    def program_engine_executable(self) -> Path:
+        # The Program engine is built in the Manager's graph and installed
+        # beside it (contract 1; S2.5).
+        return self.manager_executable.parent / "manyforge_program_engine"
+
+    @property
     def headless_url(self) -> str:
         return f"http://127.0.0.1:{SERVICE_PORTS['headless']}/"
 
@@ -432,6 +438,17 @@ def native_commands(
                 config.application_processes_document,
                 "--reconciliation-period-ms",
                 config.reconciliation_period_ms,
+                # The run-start reads and check (S1.10), as Headless reads them.
+                "--artifact-root",
+                config.artifact_root,
+                "--node-catalog-path",
+                config.node_catalog_path,
+                "--node-environment-manifest-path",
+                config.source_root
+                / "manyforge_behavior/resources/node_environment_manifest.yaml",
+                # History is the Manager's (S1.10b): its store's directory.
+                "--historian-directory",
+                config.historian_directory,
             )
         ),
         {
@@ -505,20 +522,15 @@ def native_commands(
         "--program-runner-socket-root",
         str(config.manager_run_root),
     )
+    # The Program engine (role program_runner; C++, no HTTP): its sockets
+    # live in the Manager run root, its run-start reads come from the Manager
+    # (contract 1, O13, O21). The simulator nodes are the execution host's
+    # element and the model calls the model receiver's (S2.6), so it takes no
+    # Headless, snapshot or simulation option.
     program_runner = [
-        sys.executable,
-        "-X",
-        "faulthandler",
-        "-m",
-        "manyforge_program_runner",
-        "--program-socket-root",
+        str(config.program_engine_executable),
+        "--manager-run-root",
         str(config.manager_run_root),
-        "--headless-url",
-        config.headless_url,
-        "--snapshot-url",
-        f"http://127.0.0.1:{SERVICE_PORTS['composer']}/api/scene/snapshot/render",
-        "--headless-timeout-s",
-        "30",
         "--execution-run-root",
         str(config.execution_run_root),
         "--cycle-journal-path",
@@ -530,10 +542,6 @@ def native_commands(
         "--cell-id",
         config.cell_id,
     ]
-    if config.simulation_control_config is not None:
-        program_runner.extend(
-            ("--simulation-control-config", str(config.simulation_control_config))
-        )
     composer = (
         sys.executable,
         "-X",
@@ -551,6 +559,17 @@ def native_commands(
     )
     if config.composer_static_dir is not None:
         composer += ("--static-dir", str(config.composer_static_dir))
+    model_receiver = (
+        sys.executable,
+        "-X",
+        "faulthandler",
+        "-m",
+        "manyforge_model_receiver",
+        "--manager-run-root",
+        str(config.manager_run_root),
+        "--snapshot-url",
+        f"http://127.0.0.1:{SERVICE_PORTS['composer']}/api/scene/snapshot/render",
+    )
     # Composer and Headless read below the same allowed folders: ManyForge's
     # own content (examples and their shipped model sources) and this
     # instance's package and Program workspace (OD-335).
@@ -581,6 +600,16 @@ def native_commands(
             "composer",
             journaled("composer", composer),
             composer_environment,
+            START_AFTER_BASELINE,
+        ),
+        # The model receiver (role model, S2.6, OD-416 D1): the engine's
+        # model nodes on model-receiver.sock (L3), the audit on
+        # manager-history.sock, the scene from the Manager, the snapshot image
+        # from Composer. Started after the baseline, as Composer is.
+        ApplicationProcess(
+            "model",
+            journaled("model", model_receiver),
+            {},
             START_AFTER_BASELINE,
         ),
     )
@@ -1593,7 +1622,7 @@ class NativeLauncher:
                     schema = "manyforge.headless_health.v1"
                 elif component == "program_runner":
                     ready = payload.get("started") is True and payload.get("closed") is False
-                    schema = "manyforge.program_runner_health.v2"
+                    schema = "manyforge.program_runner_health.v3"
                 else:
                     ready = payload.get("status") == "ready"
                     schema = "manyforge.composer_health.v1"

@@ -24,11 +24,15 @@ enum class ActivationRuntimeKind {
   kSensor = 6,
   /// The AI assistant (`kind: assistant` model): like a sensor, a lane-free
   /// adapter component with its runtime row in `sensors`.
-  kAssistant = 7
+  kAssistant = 7,
+  /// A simulator (`kind: simulator` model, e.g. Isaac Sim, OD-427): an
+  /// owner-less adapter component that names the lane it simulates; its
+  /// runtime row is in `sensors`, with its model's lane row as adapter row.
+  kSimulator = 8
 };
 
-/// I/O devices, pose sources, AI models, machine owners, sensors and the
-/// assistant select no model and no physical type.
+/// I/O devices, pose sources, AI models, machine owners, sensors, the
+/// assistant and simulators select no model and no physical type.
 [[nodiscard]] constexpr bool
 is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
   return kind == ActivationRuntimeKind::kIoProvider ||
@@ -36,7 +40,8 @@ is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
          kind == ActivationRuntimeKind::kAiModel ||
          kind == ActivationRuntimeKind::kMachine ||
          kind == ActivationRuntimeKind::kSensor ||
-         kind == ActivationRuntimeKind::kAssistant;
+         kind == ActivationRuntimeKind::kAssistant ||
+         kind == ActivationRuntimeKind::kSimulator;
 }
 
 /// Exact repository-owned semantics selected by one authored component.
@@ -48,7 +53,8 @@ struct ActivationComponentProfile final {
   std::string component_id;
   std::string component_profile_id;
   // Model identity fields are empty and model_family is null for model-free
-  // kinds (kIoProvider, kPoseSource, kAiModel, kMachine, kSensor, kAssistant); they never select a model or physical
+  // kinds (kIoProvider, kPoseSource, kAiModel, kMachine, kSensor, kAssistant,
+  // kSimulator); they never select a model or physical
   // component type.
   std::string model_family_id;
   std::string model_asset_id;
@@ -100,6 +106,11 @@ struct ActivationComponentProfile final {
 /// A sensor (`kind: sensor`, `runtime_kind: sensor`) is owner-less and names
 /// its lane; it has no lane row (its model's one `adapter_row` serves every
 /// lane).
+///
+/// A simulator (`kind: simulator`, `runtime_kind: simulator`, OD-427) is
+/// owner-less and names its lane, a key of its model's `lanes`
+/// (`component_lane_unknown`); that row is its `lane_row`. A Deployment has
+/// at most one.
 ///
 /// Machines: an owner selects a `kind: machine` model and
 /// names the lane its members run on; each member's role is a slot of that

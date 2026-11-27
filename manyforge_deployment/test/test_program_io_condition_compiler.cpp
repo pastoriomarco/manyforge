@@ -746,7 +746,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
                           .configuration.find_object_member("runtime_configuration")
                           ->find_object_member("io_signals");
   const c::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       c::GraphRevision("graph.io"),
       c::CellId("cell.io"),
       {{c::RuntimeUnitId("host.io"),

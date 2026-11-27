@@ -271,7 +271,8 @@ def test_a_reply_waits_for_the_runner_and_keeps_its_values(socket_root: Path) ->
     """OD-214: a command's reply comes at acceptance; only the connect is
     limited, and the values cross unchanged (floats stay floats)."""
 
-    server = core.ProgramCommandServer(str(socket_root))
+    # The Manager's relay socket (S1.10): the client's endpoint.
+    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
     server.start()
     client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
     answers: list[Any] = []
@@ -297,7 +298,8 @@ def test_a_reply_waits_for_the_runner_and_keeps_its_values(socket_root: Path) ->
 
 
 def test_a_runner_that_ends_before_its_reply_is_unavailable(socket_root: Path) -> None:
-    server = core.ProgramCommandServer(str(socket_root))
+    # The Manager's relay socket (S1.10): the client's endpoint.
+    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
     server.start()
     client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
     failures: list[ProgramRunnerClientError] = []
@@ -322,7 +324,7 @@ def _raw_runner(root: Path, *packets: bytes) -> threading.Thread:
     then closes."""
 
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    path = root / "program-command.sock"
+    path = root / core.MANAGER_RUN_SOCKET
     listener.bind(str(path))
     os.chmod(path, 0o600)
     listener.listen(1)
@@ -347,12 +349,12 @@ def _raw_runner(root: Path, *packets: bytes) -> threading.Thread:
     [
         b"[]",
         b"not json",
-        b'{"api_version":"manyforge.program_command_response.v1","ok":true,"ok":false}',
+        b'{"api_version":"manyforge.program_command_response.v2","ok":true,"ok":false}',
         b'{"api_version":"manyforge.program_command_response.v0","ok":true,"value":{}}',
-        b'{"api_version":"manyforge.program_command_response.v1","ok":true}',
-        b'{"api_version":"manyforge.program_command_response.v1","ok":false,'
+        b'{"api_version":"manyforge.program_command_response.v2","ok":true}',
+        b'{"api_version":"manyforge.program_command_response.v2","ok":false,'
         b'"error":{"code":"x"}}',
-        b'{"api_version":"manyforge.program_command_response.v1","ok":true,'
+        b'{"api_version":"manyforge.program_command_response.v2","ok":true,'
         b'"value":NaN}',
     ],
 )
@@ -372,7 +374,7 @@ def test_a_runner_that_ends_in_the_middle_of_its_reply_is_unavailable(
     HTTP response cut short was, not an invalid reply."""
 
     runner = _raw_runner(
-        socket_root, b'\0{"api_version":"manyforge.program_command_response.v1",'
+        socket_root, b'\0{"api_version":"manyforge.program_command_response.v2",'
     )
     client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
     with pytest.raises(ProgramRunnerClientError) as captured:
@@ -385,7 +387,7 @@ def test_a_runner_that_ends_in_the_middle_of_its_reply_is_unavailable(
 def test_a_reply_in_several_packets_arrives_whole(socket_root: Path) -> None:
     runner = _raw_runner(
         socket_root,
-        b'\0{"api_version":"manyforge.program_command_response.v1",',
+        b'\0{"api_version":"manyforge.program_command_response.v2",',
         b'\0"ok":true,',
         b'"value":{"n":1}}',
     )
@@ -399,7 +401,8 @@ def test_a_read_ends_at_its_limit_while_a_command_waits_on(socket_root: Path) ->
     unavailable (the former HTTP read timeout); a command sent before it
     still waits for, and gets, its answer."""
 
-    server = core.ProgramCommandServer(str(socket_root))
+    # The Manager's relay socket (S1.10): the client's endpoint.
+    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
     server.start()
     client = ProgramRunnerClient(socket_root, timeout_seconds=0.2)
     answers: list[Any] = []
@@ -481,7 +484,9 @@ def test_waiting_calls_and_status_reads_release_the_gil(socket_root: Path) -> No
 
 
 def test_status_subscription_delivers_frames_and_typed_loss(socket_root: Path) -> None:
-    publisher = core.ProgramStatusPublisher(str(socket_root))
+    publisher = core.ProgramStatusPublisher(
+        str(socket_root), core.MANAGER_RUN_STATUS_SOCKET
+    )
     publisher.start()
     client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
     try:
@@ -491,7 +496,7 @@ def test_status_subscription_delivers_frames_and_typed_loss(socket_root: Path) -
         assert frame == {
             "event_class": "critical",
             "program_cycle": {"a": "x", "b": 1.5},
-            "schema_version": "manyforge.program_control_state.v4",
+            "schema_version": "manyforge.program_control_state.v5",
             "server_sequence": "1",
         }
         assert subscription.next(0.0) is None

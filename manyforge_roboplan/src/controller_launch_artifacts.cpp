@@ -5,7 +5,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -210,25 +209,12 @@ std::size_t replace_all(std::string &text, const std::string_view token,
 
 constexpr std::string_view kTemplateManagerSelector = "/**/controller_manager:";
 
-/// OD-59: under the strict real-time resource profile (its one source of
-/// truth, `MANYFORGE_RT_RESOURCE_PROFILE`, also read by the scheduler) every
-/// lane's controller manager locks its memory (stock `lock_memory`, which
-/// upstream only warns about when it fails; the resource probe checks VmLck).
-[[nodiscard]] bool strict_rt_resource_profile() {
-  const char *profile = std::getenv("MANYFORGE_RT_RESOURCE_PROFILE");
-  if (profile == nullptr) return false;
-  std::string value(profile);
-  std::transform(value.begin(), value.end(), value.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return value == "strict";
-}
-
 /// The controllers template with the row's and the
 /// instance's values (see `LaunchContribution`).
 [[nodiscard]] std::string
 expand_controllers(const ModelLaneRow &row, const std::string &controllers,
                    const LaunchInstance &instance,
-                   const std::string &runtime_namespace, const bool lock_memory) {
+                   const std::string &runtime_namespace) {
   // The joints an arm controller moves: none with the arm deactivated.
   const auto &arm = instance.arm_deactivated ? std::vector<std::string>{}
                                              : instance.arm_joint_names;
@@ -242,7 +228,6 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
   std::size_t joint_lists = 0U;
   std::size_t constraint_lines = 0U;
   std::size_t goal_times = 0U;
-  bool in_manager = false;
   for (const auto &line : lines_of(controllers)) {
     if (is_comment(line)) continue;
     const auto content = trimmed(line);
@@ -250,18 +235,7 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
       expanded.push_back(runtime_namespace + "/" +
                          std::string(kControllerManagerNodeName) + ":");
       ++managers;
-      in_manager = true;
       continue;
-    }
-    if (!line.empty() && line.front() != ' ') in_manager = false;
-    if (lock_memory && in_manager) {
-      // The lane's own `lock_memory` is replaced by the strict profile's.
-      if (content.starts_with("lock_memory:")) continue;
-      if (content == "ros__parameters:") {
-        expanded.push_back(line);
-        expanded.push_back(indentation(line) + "  lock_memory: true");
-        continue;
-      }
     }
     if (content == "joints: [__joint__]") {
       if (arm.empty()) fail("the controllers list arm joints for a component without an arm");
@@ -567,8 +541,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
 
   auto controllers = with_instance(
-      expand_controllers(row, contribution.controllers_yaml, instance, runtime_namespace,
-                         strict_rt_resource_profile()),
+      expand_controllers(row, contribution.controllers_yaml, instance, runtime_namespace),
       runtime_namespace, instance.address);
   if (controllers.find("__command_interfaces__") != std::string::npos) {
     std::string interfaces;

@@ -28,6 +28,7 @@ namespace manyforge::roboplan_backend {
 
 class RetainedRos2ControlRuntimeHandle;
 struct Ros2ControlLaneHooks;
+class ISimulationRequests;
 
 /// I/O update sink (the host's I/O ingress): one acquisition of
 /// a component's I/O signals, stamped at receipt on the host clock.
@@ -122,13 +123,16 @@ struct DisplayJointSource final {
 /// opaque handle the host passes to its members' factory calls;
 /// the tool-context hook (TCP offset and payload, e.g.
 /// xArm `ApplyToolContext`) and the display joint source of an arm, which the
-/// host sets on its ros2_control connection.
+/// host sets on its ros2_control connection; a simulator's Program requests.
 struct ComponentAdapters final {
   std::shared_ptr<core::IComponentAdapter> component;
   std::shared_ptr<void> owner_handle;
   std::optional<ToolContextHook> tool_context;
   std::optional<DisplayJointSource> display_joints;
   std::shared_ptr<AdapterTransportConsumer> ros_transport_consumer{};
+  /// A simulator family's Program requests (`simulator_component_adapter.hpp`,
+  /// OD-427), which the host's simulator element serves; null otherwise.
+  std::shared_ptr<ISimulationRequests> simulation_requests{};
 };
 
 /// One adapter family as its library exports it: the

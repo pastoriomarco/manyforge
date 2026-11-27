@@ -146,6 +146,8 @@ parse_runtime_kind(const CanonicalValue &configuration,
     return ActivationRuntimeKind::kSensor;
   if (value == "assistant")
     return ActivationRuntimeKind::kAssistant;
+  if (value == "simulator")
+    return ActivationRuntimeKind::kSimulator;
   fail(std::string(label) + ".runtime_kind is unsupported: " + value);
 }
 
@@ -164,6 +166,8 @@ runtime_kind_text(ActivationRuntimeKind kind) noexcept {
     return "sensor";
   case ActivationRuntimeKind::kAssistant:
     return "assistant";
+  case ActivationRuntimeKind::kSimulator:
+    return "simulator";
   case ActivationRuntimeKind::kRos2Control:
     break;
   }
@@ -296,10 +300,12 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       const auto &kind = text(member(descriptor.root(), "kind", "component model"),
                               "component model kind");
       if (kind != "machine" && kind != "io_device" && kind != "sensor" &&
-          kind != "assistant")
+          kind != "assistant" && kind != "simulator")
         fail("component model " + model_id +
-             " must be a machine, an I/O device, a sensor or an assistant");
-      // A sensor or an assistant has no lanes: one adapter row on every lane.
+             " must be a machine, an I/O device, a sensor, an assistant or a"
+             " simulator");
+      // A sensor or an assistant has no lanes: one adapter row on every lane;
+      // a simulator has its lane rows.
       if (kind != "sensor" && kind != "assistant")
         static_cast<void>(object(member(descriptor.root(), "lanes", "component model"),
                                  "component model lanes"));
@@ -403,11 +409,48 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
 
   std::vector<ActivationComponentProfile> result;
   result.reserve(intent.components.size());
+  std::optional<std::string> simulator;
   for (const auto &component : intent.components) {
     const auto found_model = models.find(component.component_profile_id);
     const auto kind = found_model == models.end()
                           ? std::string{}
                           : model_kind(found_model->second.descriptor);
+    if (kind == "simulator") {
+      // A simulator (OD-427): no owner, no model asset; its lane names one
+      // of its model's `lanes` rows, which its adapter runs on.
+      if (component.owner)
+        fail("component " + component.component_id + " selects simulator model " +
+             component.component_profile_id + " but is a member");
+      const auto authored_kind = parse_runtime_kind(
+          component.configuration,
+          "component " + component.component_id + ".configuration");
+      if (authored_kind != ActivationRuntimeKind::kSimulator)
+        fail("component " + component.component_id + " selects " +
+             std::string(runtime_kind_text(authored_kind)) +
+             " runtime configuration for simulator model " +
+             component.component_profile_id);
+      if (simulator)
+        fail("components " + *simulator + " and " + component.component_id +
+             " are both simulators; a Deployment has at most one");
+      simulator = component.component_id;
+      if (!component.lane)
+        throw std::logic_error("parsed simulator lost its lane");
+      const auto &descriptor = found_model->second.descriptor;
+      const auto *row = member(descriptor, "lanes", "component model")
+                            .find_object_member(*component.lane);
+      if (row == nullptr)
+        throw core::TypedError(
+            "component_lane_unknown",
+            "Activation component profiles: component_lane_unknown: " +
+                component.component_id + " lane " + *component.lane +
+                " is not a lane of model " + component.component_profile_id);
+      static_cast<void>(object(*row, "component model lane row"));
+      result.push_back(ActivationComponentProfile{
+          component.component_id, component.component_profile_id, {}, {}, {},
+          ActivationRuntimeKind::kSimulator, CanonicalValue(nullptr), descriptor,
+          component.lane, *row});
+      continue;
+    }
     if (kind == "sensor" || kind == "assistant") {
       // A sensor or the assistant: no owner, no model asset, no lane; one
       // adapter row (the model's `adapter_row`).

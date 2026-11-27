@@ -273,7 +273,7 @@ and the report that lists it as unfinished.
 
 History also records what was asked of the components and the cell, once per
 terminal, with the typed error code and message (each payload's
-`schema_version` is `manyforge.activity_event.v2`):
+`schema_version` is `manyforge.activity_event.v3`):
 
 - `component_action_finished` — one per component action (Prepare, Enable,
   Disable, Recover, Reset position, Power off, Reboot, Sim reset), whoever

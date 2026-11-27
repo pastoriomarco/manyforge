@@ -44,7 +44,9 @@ def native(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class Core:
         def __init__(self, *args: object) -> None:
-            assert len(args) == 12  # No constructor vector or single-report side path.
+            # No constructor vector or single-report side path; the last is
+            # the Manager run root of History (S1.10b).
+            assert len(args) == 13
 
         def append_workbench_previous_session_report(self, payload: str) -> str:
             value = json.loads(payload)

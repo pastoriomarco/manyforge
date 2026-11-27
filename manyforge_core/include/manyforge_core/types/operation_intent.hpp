@@ -29,11 +29,6 @@ inline constexpr std::size_t kMaxOperationParticipants = 4096U;
 inline constexpr std::size_t kMaxOperationCommandOptions = 64U;
 inline constexpr std::size_t kMaxOperationRuntimeObjectBindings = 4096U;
 
-enum class OperationCoordinationPolicy {
-  kIndependent,
-  kCoordinatedAll,
-};
-
 struct GripperPositionCommandValueDTO final {
   CoordinatePositionDTO position;
   std::optional<CoordinateEffortDTO> max_effort;
@@ -148,8 +143,8 @@ struct OperationIntentDTO final {
   GraphRevision expected_graph_revision;
   RetainedBundleId expected_retained_bundle_id;
   std::optional<SceneRevision> expected_scene_revision;
+  /// Exactly one participant (`validate_operation_intent`).
   std::vector<OperationParticipantIntentDTO> participants;
-  OperationCoordinationPolicy coordination_policy{OperationCoordinationPolicy::kIndependent};
   /// Receiving-adapter provenance. Public payloads cannot populate this field.
   RequestAttributionDTO attribution{};
   std::optional<ManualProgramHandoverContextDTO> manual_handover{};

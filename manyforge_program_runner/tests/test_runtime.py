@@ -211,7 +211,6 @@ class _Headless:
         "acknowledge_completed",
         "authoring_admission",
         "commit_scene_transaction",
-        "scene_transaction_status",
         "commit_program_model_attempt",
         "submit",
         "manager_graph",
@@ -1613,7 +1612,7 @@ def _real_persistent_loss_program() -> Program:
         deepcopy(document),
         own_field="program_revision",
         identity_domain="program-revision",
-        api_version="manyforge.program.v4",
+        api_version="manyforge.program.v5",
     )
     return Program.from_dict(document, catalog)
 
@@ -2679,7 +2678,9 @@ def test_run_status_shows_since_when_nodes_run_and_what_waits_read_in_memory_onl
         }
         runtime._observe_run_state(snapshot)  # noqa: SLF001
         run = runtime.read_run(run_id)
-        assert run["schema_version"] == "manyforge.program_run_status.v6"
+        assert run["schema_version"] == "manyforge.program_run_status.v7"
+        # This runner has no look-ahead: v7's window and marks stay empty.
+        assert run["look_ahead"] == [] and run["motion_marks"] == {}
         since = run["node_running_since_utc_ns"]
         assert set(since) == {"root", "wait"}
         assert before <= since["root"] == since["wait"] <= time.time_ns()
@@ -3323,7 +3324,6 @@ def test_manual_handover_requeries_kernel_and_retains_cleanup_outcome(
                 "expected_graph_revision": _DIGEST_A,
                 "expected_retained_bundle_id": _DIGEST_B,
                 "expected_scene_revision": None,
-                "coordination_policy": "independent",
                 "manual_handover": context,
                 "participants": [
                     {

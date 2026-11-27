@@ -23,6 +23,29 @@
 namespace manyforge::ros2_control_execution {
 class Ros2GripperCommandBackendTestPeer final {
 public:
+  /// OD-422 (1): what a ROS callback does when a command ends (the result
+  /// path): it holds only the runtime, records under the runtime's mutex and
+  /// hands the change over once that lock is released, with no backend call
+  /// afterwards. `states` are recorded in one locked section (a burst).
+  static void record_like_a_callback(Ros2GripperCommandBackend &backend, const std::string &id,
+                                     const std::vector<std::string> &states) {
+    std::shared_ptr<Ros2GripperCommandBackend::GripperRuntime> runtime;
+    {
+      std::lock_guard map_lock(backend.gripper_map_mutex_);
+      runtime = backend.grippers_.at(id);
+    }
+    std::thread executor([runtime, states] {
+      const Ros2GripperCommandBackend::RuntimeStatusFlush status_flush(runtime);
+      std::lock_guard lock(runtime->mutex);
+      for (const auto &state : states) {
+        runtime->state = state;
+        ++runtime->command_id;  // each one a distinct status
+        Ros2GripperCommandBackend::note_status_change_locked(*runtime);
+      }
+    });
+    executor.join();
+  }
+
   static void add_failed_handoff(Ros2GripperCommandBackend &backend,
       std::function<core::Result<void>(std::uint64_t, std::uint64_t, std::uint64_t,
                                        const core::CommandTargetId&, const std::string&)> hook) {
@@ -3467,6 +3490,101 @@ void expect_no_pneumatic_delivery(const core::GripperCommandStatusDTO &status,
   EXPECT_EQ(status.projection_state,
             projected ? core::GripperProjectionState::kApplied
                       : core::GripperProjectionState::kNotRequired);
+}
+
+// OD-422 (1): every status change is recorded where it happens and handed to
+// the observer after the backend's locks are released, with no read in
+// between: a change between two status reads is still pushed, in order.
+TEST(Ros2GripperCommandBackendTest, AStatusChangeBetweenTwoReadsIsStillPushed) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  std::vector<Ros2GripperCommandBackend::GripperStatusChange> pushed;
+  Ros2GripperCommandBackend::set_status_observer(
+      std::make_shared<const Ros2GripperCommandBackend::GripperStatusObserver>(
+          [&pushed](const std::vector<Ros2GripperCommandBackend::GripperStatusChange> &changes) {
+            pushed.insert(pushed.end(), changes.begin(), changes.end());
+          }));
+  {
+    Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+    TestTransportLifetime lifetime(*resources, backend);
+    backend.set_status_identity({"tool_component", "tool_binding", "rev-1", "epoch-1",
+                                 "config-1", 3U});
+    backend.configure_gripper_action("tool", pneumatic_none_config(), 1'000'000'000);
+    const auto before = backend.get_gripper_status("tool");
+    pushed.clear();
+    const auto command = backend.command_gripper(pneumatic_none_request(0.0));
+    ASSERT_TRUE(command.accepted);
+    // No read yet: the command's changes are already pushed.
+    ASSERT_FALSE(pushed.empty());
+    EXPECT_EQ(pushed.back().identity.component_id, "tool_component");
+    EXPECT_EQ(pushed.back().identity.source_id, "tool_binding");
+    EXPECT_EQ(pushed.back().identity.active_control_configuration_generation, 3U);
+    EXPECT_EQ(pushed.back().gripper_id, "tool");
+    EXPECT_EQ(pushed.back().command_id, command.command_id);
+    for (std::size_t index = 1U; index < pushed.size(); ++index)
+      EXPECT_GT(pushed[index].revision, pushed[index - 1U].revision);
+    const auto after = backend.get_gripper_status("tool");
+    EXPECT_GT(after.revision, before.revision);
+    EXPECT_EQ(pushed.back().state, after.state);
+    // The baseline read: the current status of every gripper, with the same
+    // revision as the status read and the scope members.
+    const auto current = backend.current_statuses();
+    ASSERT_EQ(current.size(), 1U);
+    EXPECT_EQ(current.front().revision, after.revision);
+    EXPECT_EQ(current.front().state, after.state);
+    EXPECT_EQ(current.front().identity.source_epoch, "epoch-1");
+  }
+  Ros2GripperCommandBackend::set_status_observer(nullptr);
+}
+
+// OD-422 (1): a change recorded on a callback thread (the result path) is
+// pushed by that thread, with no further backend call; a burst of changes in
+// one locked section all arrive, in order, none dropped.
+TEST(Ros2GripperCommandBackendTest, ACallbackThreadsStatusChangesArePushedAtOnceAndAll) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  std::vector<Ros2GripperCommandBackend::GripperStatusChange> pushed;
+  std::mutex pushed_mutex;
+  Ros2GripperCommandBackend::set_status_observer(
+      std::make_shared<const Ros2GripperCommandBackend::GripperStatusObserver>(
+          [&](const std::vector<Ros2GripperCommandBackend::GripperStatusChange> &changes) {
+            std::lock_guard lock(pushed_mutex);
+            pushed.insert(pushed.end(), changes.begin(), changes.end());
+          }));
+  {
+    Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+    TestTransportLifetime lifetime(*resources, backend);
+    backend.set_status_identity({"tool_component", "tool_binding", "rev-1", "epoch-1",
+                                 "config-1", 3U});
+    backend.configure_gripper_action("tool", pneumatic_none_config(), 1'000'000'000);
+    {
+      std::lock_guard lock(pushed_mutex);
+      pushed.clear();
+    }
+    // The result path: "completed", and nothing called on the backend after.
+    Ros2GripperCommandBackendTestPeer::record_like_a_callback(backend, "tool", {"completed"});
+    {
+      std::lock_guard lock(pushed_mutex);
+      ASSERT_EQ(pushed.size(), 1U);
+      EXPECT_EQ(pushed.front().state, core::GripperCommandState::kCompleted);
+      EXPECT_EQ(pushed.front().identity.source_id, "tool_binding");
+      pushed.clear();
+    }
+    // A burst well beyond any fixed ring size: every change, in order.
+    std::vector<std::string> burst;
+    for (int index = 0; index < 200; ++index)
+      burst.push_back(index % 2 == 0 ? "executing" : "completed");
+    Ros2GripperCommandBackendTestPeer::record_like_a_callback(backend, "tool", burst);
+    std::lock_guard lock(pushed_mutex);
+    ASSERT_EQ(pushed.size(), burst.size());
+    for (std::size_t index = 1U; index < pushed.size(); ++index)
+      EXPECT_EQ(pushed[index].revision, pushed[index - 1U].revision + 1U);
+  }
+  Ros2GripperCommandBackend::set_status_observer(nullptr);
 }
 
 TEST(Ros2GripperCommandBackendTest,

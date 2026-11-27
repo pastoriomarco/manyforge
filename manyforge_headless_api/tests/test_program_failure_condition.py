@@ -106,7 +106,7 @@ def _cycle(
     )
     failed = run_state != "running"
     run = {
-        "schema_version": "manyforge.program_run_status.v6",
+        "schema_version": "manyforge.program_run_status.v7",
         "owner_id": "runner",
         "run_revision": run_revision,
         "capture": capture,
@@ -117,6 +117,8 @@ def _cycle(
         "node_statuses": {"move": "held" if failed else "running"},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "active_operation_count": 0,
         "reason_code": "planning_failed" if failed else None,
         "message": "original failure" if failed else "",

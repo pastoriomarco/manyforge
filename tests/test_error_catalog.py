@@ -324,7 +324,7 @@ def _closed_set(relative: str, name: str) -> set[str]:
 
 def test_runtime_family_sets_match_their_sources() -> None:
     assert set(checker._PROGRAM_CYCLE_STATES) == _closed_set(
-        "manyforge_program_runner/cycle_journal.py", "STATES")
+        "manyforge_headless_api/control_protocol.py", "ProgramCycleState")
     assert set(checker._PROGRAM_RUN_STATES) == _closed_set(
         "manyforge_behavior/manyforge_behavior/program_run_owner.py", "ProgramRunState")
     assert set(checker._PREEMPTION_OUTCOMES) == _closed_set(

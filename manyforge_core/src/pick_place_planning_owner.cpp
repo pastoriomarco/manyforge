@@ -426,29 +426,28 @@ struct ResolvedPickOffsetBases final {
 
 Result<ProjectionRevisionDTO> AddressedPickPlacePlanningOwner::SynchronizePlanningProjection(
     OperationIntentDTO& approach, OperationIntentDTO& descend, OperationIntentDTO& tool,
-    OperationIntentDTO& retreat, const ProjectionRevisionDTO& predecessor) {
-  if (planning_scene_synchronizer_ == nullptr) {
+    OperationIntentDTO& retreat, const ProjectionRevisionDTO& predecessor,
+    const std::optional<ProjectionRevisionDTO>& latched_scene) {
+  if (!latched_scene.has_value()) {
     return Result<ProjectionRevisionDTO>::Ok(predecessor);
   }
-  auto synchronized = planning_scene_synchronizer_->SynchronizeBeforePlanning();
-  if (!synchronized.ok()) {
-    return Result<ProjectionRevisionDTO>::Err(synchronized.error());
-  }
-  if (!ProjectionIsSameOrForwardInLineage(synchronized.value(), predecessor)) {
+  // OD-420 (A): the latch ran first, so the projection read after it must
+  // include its revision (same or forward in lineage).
+  if (!ProjectionIsSameOrForwardInLineage(predecessor, *latched_scene)) {
     return planning_error<ProjectionRevisionDTO>(
         "planning_scene_synchronization_raced",
         "pick/place capture does not include the requested Scene",
         ErrorCode::kSceneChangedDuringValidation);
   }
   for (auto* const operation : {&approach, &descend, &tool, &retreat}) {
-    operation->expected_scene_revision = synchronized.value().scene_revision;
+    operation->expected_scene_revision = latched_scene->scene_revision;
   }
-  return synchronized;
-
+  return Result<ProjectionRevisionDTO>::Ok(*latched_scene);
 }
 
 Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
-    PickSequencePlanningIntentDTO intent, const std::stop_token stop_token) {
+    PickSequencePlanningIntentDTO intent, const std::stop_token stop_token,
+    const std::optional<ProjectionRevisionDTO> latched_scene) {
   if (stop_token.stop_requested()) {
     return planning_error<PickPlacePlanningResultDTO>(
         "pick_planning_cancelled", "pick planning was cancelled", ErrorCode::kExecutionAborted);
@@ -481,7 +480,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
 
   auto synchronized = SynchronizePlanningProjection(intent.approach_operation,
                                                     intent.descend_operation, intent.tool_operation,
-                                                    intent.retreat_operation, current_projection);
+                                                    intent.retreat_operation, current_projection,
+                                                    latched_scene);
   if (!synchronized.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(synchronized.error());
   }
@@ -643,7 +643,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
 }
 
 Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
-    PlaceSequencePlanningIntentDTO intent, const std::stop_token stop_token) {
+    PlaceSequencePlanningIntentDTO intent, const std::stop_token stop_token,
+    const std::optional<ProjectionRevisionDTO> latched_scene) {
   if (stop_token.stop_requested()) {
     return planning_error<PickPlacePlanningResultDTO>(
         "place_planning_cancelled", "place planning was cancelled", ErrorCode::kExecutionAborted);
@@ -668,7 +669,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
 
   auto synchronized = SynchronizePlanningProjection(intent.approach_operation,
                                                     intent.descend_operation, intent.tool_operation,
-                                                    intent.retreat_operation, current_projection);
+                                                    intent.retreat_operation, current_projection,
+                                                    latched_scene);
   if (!synchronized.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(synchronized.error());
   }
