@@ -213,6 +213,7 @@ enum class CommandKind {
   kClearOutsideChange,
   /// One manual output write (`set_io_output`).
   kSetIoOutput,
+  kSetIoOutputs,
   kSetRuntimeScaleControl,
   kGetRuntimeScaleControl,
   /// Pick/place planning: accepted at once as a planning job, planned on the
@@ -405,6 +406,8 @@ struct Command final {
   std::optional<core::IoSignalId> io_output_signal{};
   std::variant<bool, double> io_output_value{false};
   bool io_output_manual{};
+  /// `set_io_outputs` (OD-432): several outputs of one component, one write.
+  std::vector<std::pair<core::IoSignalId, std::variant<bool, double>>> io_outputs{};
   std::optional<core::RuntimeScaleControlRequestDTO> runtime_scale_control;
   std::optional<core::RuntimeScaleControlSelectorDTO>
       runtime_scale_control_selector;

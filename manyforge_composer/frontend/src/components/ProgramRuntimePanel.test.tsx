@@ -262,7 +262,7 @@ function controller(
           program_profile: 'manyforge-cell-v1',
           catalog: {
             api_version: 'manyforge.node_catalog.v4',
-            content_version: '5.0.0',
+            content_version: '5.1.0',
           },
           tree: {
             node_id: 'logic.check_condition',
@@ -279,7 +279,7 @@ function controller(
           graph_revision: `sha256:${'b'.repeat(64)}`,
           node_environment: {
             catalog_id: 'manyforge.default',
-            content_version: '5.0.0',
+            content_version: '5.1.0',
             catalog_digest: `sha256:${'a'.repeat(64)}`,
             environment_digest: `sha256:${'c'.repeat(64)}`,
           },

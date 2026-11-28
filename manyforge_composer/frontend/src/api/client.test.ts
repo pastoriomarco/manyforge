@@ -610,7 +610,7 @@ function workspaceFixture(): Record<string, unknown> {
     program_profile: 'manyforge-cell-v1',
     catalog: {
       api_version: 'manyforge.node_catalog.v4',
-      content_version: '5.0.0',
+      content_version: '5.1.0',
     },
   };
   return {

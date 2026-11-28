@@ -89,14 +89,28 @@ describe('values typed by their key', () => {
   });
 
   it('offers how a wait counts held time only with a timeout', () => {
-    const rule = (parameters: ProgramTreeNode['parameters'], sourced = false) =>
-      keyValueParameterRule(checkValue, {
+    const waitEntry = (id: string, timeoutRequired: boolean): CatalogEntry => ({
+      ...checkValue,
+      id,
+      parameters: [
+        ...(id === 'logic.wait_for_value' ? checkValue.parameters : []),
+        { id: 'timeout_s', required: timeoutRequired, schema: { type: 'number' }, schemaHash: 'sha256:s', hasDefault: false },
+        { id: 'timeout_while_held', required: false, schema: { type: 'string', enum: ['count', 'pause'] }, schemaHash: 'sha256:h', hasDefault: true, default: 'pause' },
+      ],
+    });
+    const rule = (entry: CatalogEntry, parameters: ProgramTreeNode['parameters'], sourced = false) =>
+      keyValueParameterRule(entry, {
         ...node(parameters),
+        node_id: entry.id,
         ...(sourced ? { value_sources: { timeout_s: { kind: 'program_parameter', reference: 'limit' } } } : {}),
       }, keys, 'timeout_while_held');
-    expect(rule({ key: 'force' }).inapplicable).toMatch(/only with a timeout_s/);
-    expect(rule({ key: 'force', timeout_s: 2 })).toEqual({});
-    expect(rule({ key: 'force' }, true)).toEqual({});
+    for (const entry of [waitEntry('logic.wait_for_value', false), waitEntry('io.wait_for_input', false)]) {
+      expect(rule(entry, { key: 'force' }).inapplicable).toMatch(/only with a timeout_s/);
+      expect(rule(entry, { key: 'force', timeout_s: 2 })).toEqual({});
+      expect(rule(entry, { key: 'force' }, true)).toEqual({});
+    }
+    // A required timeout_s (Wait for gripper) always gives a deadline.
+    expect(rule(waitEntry('gripper.wait_for_status', true), {})).toEqual({});
   });
 
   it('edits the value with the typed blackboard editor of the key type', () => {

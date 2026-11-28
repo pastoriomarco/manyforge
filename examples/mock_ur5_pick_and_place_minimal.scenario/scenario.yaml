@@ -7,11 +7,11 @@
   "description": "Mock UR5 pick and place with the smallest set of Program nodes. Load and Execute it to watch a single pick and place.",
   "members": {
     "deployment.yaml": "sha256:43e152c6662a53944c9201bd020d017d6354caabe21b75052c6644d41452b17b",
-    "program.yaml": "sha256:a0123c31f35973d8b40445485a2670a523217d0461ee246fce4fdb1e21d4e92b"
+    "program.yaml": "sha256:e684588ea26e1f8e8f74c3c9c58ee4d61fcb8187b11d5334015d5c891c91c76d"
   },
   "name": "mock_ur5_pick_and_place_minimal",
   "saved_status": {
-    "checked_content_digest": "sha256:eaafad96ecdd55dab9dca8a61120dfa01bf4fd96f84bdf4efede1a40c272801c",
+    "checked_content_digest": "sha256:168b055bc3f2e0520c7be728309f8fa39beb41b16904e83cab31cf62516c0f05",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

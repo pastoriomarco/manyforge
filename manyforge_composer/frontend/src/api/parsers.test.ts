@@ -245,7 +245,7 @@ function programFixture(): Record<string, unknown> {
     program_profile: 'manyforge-cell-v1',
     catalog: {
       api_version: 'manyforge.node_catalog.v4',
-      content_version: '5.0.0',
+      content_version: '5.1.0',
     },
     parameters: [{
       parameter_id: 'duration',
@@ -385,7 +385,7 @@ function programBindingFixture(
     graph_revision: `sha256:${'c'.repeat(64)}`,
     node_environment: {
       catalog_id: 'fixture_catalog',
-      content_version: '5.0.0',
+      content_version: '5.1.0',
       catalog_digest: digest,
       environment_digest: `sha256:${'a'.repeat(64)}`,
     },

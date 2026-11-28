@@ -38,7 +38,7 @@ PROGRAM_V5 = "manyforge.program.v5"
 CATALOG_V3 = "manyforge.node_catalog.v3"
 CATALOG_V4 = "manyforge.node_catalog.v4"
 CONTENT_OLD = "4.0.0"
-CONTENT_NEW = "5.0.0"
+CONTENT_NEW = "5.1.0"
 INDEPENDENT = "independent"
 POLICY_UNSUPPORTED = "program_execution_policy_unsupported"
 

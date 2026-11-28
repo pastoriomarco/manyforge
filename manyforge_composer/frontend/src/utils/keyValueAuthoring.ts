@@ -131,12 +131,14 @@ export function keyValueParameterRule(
   if (locked !== null) return { locked };
   const motionTypeRule = motionTypeParameterRule(entry, node, parameterId);
   if (motionTypeRule !== null) return motionTypeRule;
-  if (keyValueParameter(entry) === null) return {};
   if (parameterId === 'timeout_while_held') {
-    return node.parameters.timeout_s === undefined && node.value_sources?.timeout_s === undefined
+    // Only a wait whose timeout_s is optional can lack a deadline.
+    const optional = entry.parameters.some((parameter) => parameter.id === 'timeout_s' && !parameter.required);
+    return optional && node.parameters.timeout_s === undefined && node.value_sources?.timeout_s === undefined
       ? { inapplicable: 'Held time matters only with a timeout_s; without one the wait has no deadline.' }
       : {};
   }
+  if (keyValueParameter(entry) === null) return {};
   const operator = entry.parameters.find((parameter) => parameter.id === 'operator');
   if (operator === undefined) return {};
   const keyType = keyTypeOf(entry, node, keys);

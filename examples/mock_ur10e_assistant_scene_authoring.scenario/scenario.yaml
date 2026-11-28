@@ -7,11 +7,11 @@
   "description": "Mock UR10e with a Robotiq 2F-140 gripper in a Mock pick-and-place workcell, with the assistant scene-authoring tools enabled. The Mock cell_io device provides the cell signals (part sensor, drop-fixture clamp valve and pressure switch, touch probe, start button, area scanner, alarm and ready lights) and the zone_intrusion rule stops motion while the area scanner reports the zone occupied. Ask the assistant to inspect or change the scene and the Program to see which tools each assistant mode offers.",
   "members": {
     "deployment.yaml": "sha256:ed6a1bd709d79022e6e2d81dd7cdb1b9d88382d86b629c15ce9f410b3c4a1cfd",
-    "program.yaml": "sha256:604e3b6da838bbe9075e857eadbb30c086909f449505e4bc88731d6be451aec2"
+    "program.yaml": "sha256:123e3893e75099f40f848208b7fe6621a6f0da9707fb897a7e76d3dc2378793e"
   },
   "name": "mock_ur10e_assistant_scene_authoring",
   "saved_status": {
-    "checked_content_digest": "sha256:9f6b977b8078094062cd12ed2ddeb3b3fc3a00b94a65de4322c34b2d5167d369",
+    "checked_content_digest": "sha256:57c056e1314c7eea17de058ed2fe7e1fcbf89bdcca3e2a3c0ce8a19747c718d9",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

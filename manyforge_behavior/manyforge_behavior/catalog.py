@@ -32,12 +32,12 @@ from manyforge_behavior.catalog_schema import (
 
 
 EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
-EXPECTED_CONTENT_VERSION = "5.0.0"
+EXPECTED_CONTENT_VERSION = "5.1.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:2ac629b0759a7becc2cc268f82e2f28285eee1adf46801e7bb9c11cc01b30e26"
+    "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -288,10 +288,27 @@ class CatalogCapabilityRequirement:
     capability_id: str
     scope: str
     target_parameter: str | None = None
+    # With a list target parameter, the field of each item that is a target
+    # binding needing the capability (OD-432).
+    target_item_field: str | None = None
     component_parameter: str | None = None
     when_parameter: str | None = None
     when_equals: Any = None
     effectful: bool = False
+
+    def selected_targets(self, selected: Any) -> tuple[Any, ...]:
+        """The target references this requirement selects from its target
+        parameter's value: the value itself, or each item's
+        `target_item_field` (None where an item is not an object)."""
+
+        if self.target_item_field is None:
+            return (selected,)
+        if not isinstance(selected, (list, tuple)):
+            return (None,)
+        return tuple(
+            item.get(self.target_item_field) if isinstance(item, Mapping) else None
+            for item in selected
+        )
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1131,7 @@ class NodeCatalog:
                     "capability_id",
                     "scope",
                     "target_parameter",
+                    "target_item_field",
                     "component_parameter",
                     "when",
                     "effectful",
@@ -1134,9 +1152,17 @@ class NodeCatalog:
                     f"for {capability_id!r}"
                 )
             target = requirement.get("target_parameter")
+            item_field = requirement.get("target_item_field")
             component = requirement.get("component_parameter")
             if target is not None:
                 target = _identifier(target, f"{requirement_label}.target_parameter")
+            if item_field is not None:
+                item_field = _identifier(item_field, f"{requirement_label}.target_item_field")
+                if scope != "target_binding" or target is None:
+                    raise CatalogValidationError(
+                        f"{requirement_label}.target_item_field requires "
+                        "target_binding with target_parameter"
+                    )
             if component is not None:
                 component = _identifier(
                     component,
@@ -1164,8 +1190,28 @@ class NodeCatalog:
                         f"{requirement_label}.{field_name} references unknown "
                         f"parameter {selector!r}"
                     )
+                selected_schema = parameter.schema
+                if field_name == "target_parameter" and item_field is not None:
+                    # Each item of a list of objects names one target in its field.
+                    resolved = self._schema_registry.resolve(selected_schema)
+                    items = (
+                        self._schema_registry.resolve(resolved.items)
+                        if resolved.schema_type == "array" and resolved.items is not None
+                        else None
+                    )
+                    if items is None or items.schema_type != "object":
+                        raise CatalogValidationError(
+                            f"{requirement_label}.target_item_field requires a "
+                            "target_parameter that is a list of objects"
+                        )
+                    if item_field not in items.required:
+                        raise CatalogValidationError(
+                            f"{requirement_label}.target_item_field names no "
+                            f"required item field {item_field!r}"
+                        )
+                    selected_schema = items.properties[item_field]
                 selected_type = _schema_semantic_type(
-                    parameter.schema, self._schema_registry
+                    selected_schema, self._schema_registry
                 )
                 allowed_types = (
                     {"target_role", "target_reference", "signal_reference"}
@@ -1220,6 +1266,7 @@ class NodeCatalog:
                 capability_id,
                 scope,
                 target,
+                item_field,
                 component,
                 when_parameter,
                 repr(when_equals),
@@ -1232,6 +1279,7 @@ class NodeCatalog:
                     capability_id=capability_id,
                     scope=scope,
                     target_parameter=target,
+                    target_item_field=item_field,
                     component_parameter=component,
                     when_parameter=when_parameter,
                     when_equals=_freeze_json_value(when_equals),

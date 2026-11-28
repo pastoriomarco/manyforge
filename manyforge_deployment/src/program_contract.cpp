@@ -839,23 +839,6 @@ struct QualifiedExecutionCatalog final {
     }
     const auto *selection = effective(
         require_string(require_member(fields, "target_parameter", path), path));
-    if (selection == nullptr)
-      fail(std::string(path) + ": missing literal target reference for node effect");
-    const auto &selected = require_object(*selection, path);
-    const auto component = parse_direct_reference_identity<core::ControllableComponentId>(
-        require_member(selected, "component_id", path), path);
-    std::optional<core::CommandTargetId> target_id;
-    if (const auto *target = find_member(selected, "command_target_id")) {
-      require_exact_fields(selected, {"component_id", "command_target_id"}, path);
-      target_id = parse_direct_reference_identity<core::CommandTargetId>(*target, path);
-    } else {
-      require_exact_fields(selected, {"component_id", "signal_name"}, path);
-      const auto &name = require_string(require_member(selected, "signal_name", path), path);
-      const auto matches = FindProgramSignalMatches(signals, {component, name});
-      if (matches.size() != 1U)
-        fail(std::string(path) + ": signal reference is missing or ambiguous");
-      target_id = matches.front().retained->command_target_id;
-    }
     const core::CapabilityId capability(
         require_string(require_member(fields, "capability_id", path), path));
     const auto *effectful_value = find_member(fields, "effectful");
@@ -863,7 +846,37 @@ struct QualifiedExecutionCatalog final {
       fail(child_path(path, "effectful") + ": expected boolean");
     const bool effectful =
         effectful_value != nullptr && effectful_value->as_bool();
-    effects.push_back({{component, *target_id}, capability, effectful});
+    // OD-432: with `target_item_field`, each item of a list parameter is a target.
+    std::vector<const CanonicalValue *> selections;
+    if (const auto *item_field = find_member(fields, "target_item_field")) {
+      const auto &field = require_string(*item_field, path);
+      if (selection == nullptr)
+        fail(std::string(path) + ": missing literal target reference for node effect");
+      for (const auto &item : require_array(*selection, path))
+        selections.push_back(&require_member(require_object(item, path), field, path));
+    } else {
+      selections.push_back(selection);
+    }
+    for (const auto *target_selection : selections) {
+      if (target_selection == nullptr)
+        fail(std::string(path) + ": missing literal target reference for node effect");
+      const auto &selected = require_object(*target_selection, path);
+      const auto component = parse_direct_reference_identity<core::ControllableComponentId>(
+          require_member(selected, "component_id", path), path);
+      std::optional<core::CommandTargetId> target_id;
+      if (const auto *target = find_member(selected, "command_target_id")) {
+        require_exact_fields(selected, {"component_id", "command_target_id"}, path);
+        target_id = parse_direct_reference_identity<core::CommandTargetId>(*target, path);
+      } else {
+        require_exact_fields(selected, {"component_id", "signal_name"}, path);
+        const auto &name = require_string(require_member(selected, "signal_name", path), path);
+        const auto matches = FindProgramSignalMatches(signals, {component, name});
+        if (matches.size() != 1U)
+          fail(std::string(path) + ": signal reference is missing or ambiguous");
+        target_id = matches.front().retained->command_target_id;
+      }
+      effects.push_back({{component, *target_id}, capability, effectful});
+    }
   }
   const auto less = [](const auto &a, const auto &b) {
     return std::tie(a.target, a.capability_id) <

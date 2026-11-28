@@ -45,7 +45,6 @@ from manyforge_behavior.catalog_schema import (
     CatalogSchemaRegistry,
     validate_value,
 )
-from manyforge_behavior.nodes.logic import comparison_supported
 from manyforge_behavior.program_expressions import (
     DESTINATION_TYPES,
     CheckedExpression,
@@ -1367,6 +1366,10 @@ MOCK_SIMULATION_INVALID: Final = "mock_simulation_invalid"
 MOCK_SIMULATION_SIGNAL_UNUSED: Final = "mock_simulation_signal_unused"
 MOCK_SIMULATION_SIGNAL_DUPLICATE: Final = "mock_simulation_signal_duplicate"
 MOCK_SIMULATION_SOURCE_REFUSED: Final = "mock_simulation_value_source_refused"
+# Set outputs (`io.set_outputs`, OD-432) refusals: one request writes outputs
+# of one device, each once.
+IO_OUTPUTS_SEVERAL_DEVICES: Final = "io_outputs_several_devices"
+IO_OUTPUT_NAMED_TWICE: Final = "io_output_named_twice"
 
 # System-owned node outcome keys (contract items 42, 46(f), 105): every
 # motion node's outcome lives in `node_outcome.<instance_id>`, declared
@@ -3624,40 +3627,47 @@ def _validate_node_capabilities(
         selector = requirement.target_parameter
         if selector is None:
             _program_error(path, "catalog target capability has no selector")
-        target_role = parameters.get(selector)
-        if target_role is None:
+        selected = parameters.get(selector)
+        if selected is None:
             target_parameter = parameter_by_id[selector]
             if target_parameter.has_default:
-                target_role = target_parameter.default
-        if context.direct_references:
-            if type(target_role) is not dict or not all(
-                type(key) is str and type(value) is str
-                for key, value in target_role.items()
-            ):
+                selected = target_parameter.default
+        for index, target_role in enumerate(requirement.selected_targets(selected)):
+            # A list target (OD-432) names one target in each item's field.
+            target_path = (
+                f"{path}.parameters.{selector}"
+                if requirement.target_item_field is None
+                else f"{path}.parameters.{selector}[{index}].{requirement.target_item_field}"
+            )
+            if context.direct_references:
+                if type(target_role) is not dict or not all(
+                    type(key) is str and type(value) is str
+                    for key, value in target_role.items()
+                ):
+                    _program_error(
+                        target_path,
+                        "must select a component reference for capability validation",
+                    )
+                # The shared Deployment validator checks capability availability;
+                # the Program validator only maintains the existing effect bound.
+                effects.add((tuple(sorted(target_role.items())), requirement.capability_id))
+                continue
+            if type(target_role) is not str or target_role not in context.target_roles:
                 _program_error(
-                    f"{path}.parameters.{selector}",
-                    "must select a component reference for capability validation",
+                    target_path,
+                    "cannot select a declared target role for capability validation",
                 )
-            # The shared Deployment validator checks capability availability;
-            # the Program validator only maintains the existing effect bound.
-            effects.add((tuple(sorted(target_role.items())), requirement.capability_id))
-            continue
-        if type(target_role) is not str or target_role not in context.target_roles:
-            _program_error(
-                f"{path}.parameters.{selector}",
-                "cannot select a declared target role for capability validation",
-            )
-        declared = {
-            item["capability_id"]
-            for item in context.target_roles[target_role]["required_capabilities"]
-        }
-        if requirement.capability_id not in declared:
-            _program_error(
-                path,
-                f"target role {target_role!r} does not declare required capability "
-                f"{requirement.capability_id!r}",
-            )
-        effects.add((target_role, requirement.capability_id))
+            declared = {
+                item["capability_id"]
+                for item in context.target_roles[target_role]["required_capabilities"]
+            }
+            if requirement.capability_id not in declared:
+                _program_error(
+                    path,
+                    f"target role {target_role!r} does not declare required capability "
+                    f"{requirement.capability_id!r}",
+                )
+            effects.add((target_role, requirement.capability_id))
     context.target_effect_count += len(effects)
     if (
         context.execution_groups_supported
@@ -4122,6 +4132,25 @@ def _validate_collision_rules(
                     )
 
 
+def comparison_supported(
+    value_type: str,
+    operator: str,
+    *,
+    has_tolerance: bool,
+) -> str | None:
+    """Return why a key type cannot use an operator/tolerance, else None."""
+    numeric = value_type in {"int64", "float64"}
+    if value_type not in {"bool", "float64", "int64", "string"}:
+        return f"{value_type} keys cannot be compared; use Check pose distance for poses"
+    if operator not in {"==", "!=", "<", "<=", ">", ">="}:
+        return f"operator {operator!r} is unsupported"
+    if not numeric and operator not in {"==", "!="}:
+        return f"{value_type} keys support only == and !="
+    if has_tolerance and (not numeric or operator not in {"==", "!="}):
+        return "tolerance applies only to == and != on numeric keys"
+    return None
+
+
 def _validate_node_cross_fields(
     node_id: str,
     parameters: Mapping[str, Any],
@@ -4286,6 +4315,29 @@ def _validate_node_cross_fields(
         message = parameters.get("message")
         if type(message) is str and (not message.strip() or len(message.encode("utf-8")) > 4_096):
             _program_error(f"{path}.parameters.message", "must be non-empty text of at most 4096 bytes")
+    if node_id == "io.set_outputs" and type(parameters.get("outputs")) is list:
+        device_field, name_field = (
+            ("component_id", "signal_name")
+            if context.direct_references
+            else ("target_role", "resource_role")
+        )
+        written: set[tuple[str, str]] = set()
+        first_device = parameters["outputs"][0]["signal"][device_field]
+        for index, row in enumerate(parameters["outputs"]):
+            signal = (row["signal"][device_field], row["signal"][name_field])
+            row_path = f"{path}.parameters.outputs[{index}].signal"
+            if signal[0] != first_device:
+                _program_error(
+                    row_path,
+                    f"{IO_OUTPUTS_SEVERAL_DEVICES}: output {signal[0]}/{signal[1]} is not on "
+                    f"{first_device}; one Set outputs writes outputs of one device",
+                )
+            if signal in written:
+                _program_error(
+                    row_path,
+                    f"{IO_OUTPUT_NAMED_TWICE}: output {signal[0]}/{signal[1]} is named twice",
+                )
+            written.add(signal)
     if node_id == "io.wait_for_input" and (
         "edge" in sourced or parameters.get("edge", "level") != "level"
     ):

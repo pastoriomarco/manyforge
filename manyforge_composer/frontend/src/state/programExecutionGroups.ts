@@ -33,6 +33,7 @@ export function executionSelectionIsQuiescent(
 export const HARDWARE_ACTING_NODE_IDS: ReadonlySet<string> = new Set([
   'gripper.command_position',
   'io.set_output',
+  'io.set_outputs',
   'kernel.cell_stop',
   'kernel.reset_operation',
   'kernel.stop_operation',

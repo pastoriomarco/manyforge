@@ -7,11 +7,11 @@
   "description": "Mock UFACTORY UF850 with the xArm gripper as a mounted tool component: a joint move, gripper open and close, and the move back. Load and Execute the Program to watch it.",
   "members": {
     "deployment.yaml": "sha256:676d4290afa8e278e38771c2ca6486e7fa1e4fc54ae755d723f5495951d74f62",
-    "program.yaml": "sha256:683e1278970a0cb4b6672b2d0e94f31a3f23b6b6595611276d963665ca83326c"
+    "program.yaml": "sha256:dfeb06bbb41b2aa715f4415afddecd4b7f8fa46c44be5d3f865adf384501ca0c"
   },
   "name": "mock_uf850_xarm_gripper",
   "saved_status": {
-    "checked_content_digest": "sha256:d7d8271342461ce3d0fd1db25343e0756462a2b36bf46bc94369bcea4f6db3d5",
+    "checked_content_digest": "sha256:809277bb13844faad532022b92db9f4134786bb376cd4428e44167130512ad66",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

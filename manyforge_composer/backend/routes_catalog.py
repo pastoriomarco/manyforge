@@ -46,6 +46,7 @@ def _capability_response(requirement: Any) -> dict[str, Any]:
     }
     for key, value in (
         ("targetParameter", requirement.target_parameter),
+        ("targetItemField", requirement.target_item_field),
         ("componentParameter", requirement.component_parameter),
         ("whenParameter", requirement.when_parameter),
     ):

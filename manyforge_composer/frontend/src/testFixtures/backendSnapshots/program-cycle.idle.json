@@ -176,7 +176,7 @@
   "reset_phase": null,
   "reset_robot_position": {
     "available": false,
-    "reason": "The active Deployment has no qualified simulator position-reset capability"
+    "reason": "The execution host has no active composition"
   },
   "run": null,
   "run_end": null,

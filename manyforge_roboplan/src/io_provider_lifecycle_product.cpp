@@ -1126,6 +1126,64 @@ SetOutputResult IoProviderDriverRecord::SetOutput(const std::string_view signal_
   return result;
 }
 
+SetOutputResult IoProviderDriverRecord::SetOutputs(const std::span<const OutputWrite> writes,
+                                                  const std::stop_token stop) {
+  static_cast<void>(stop);
+  const auto failed = [&](std::string code, std::string message) {
+    return SetOutputResult{core::ActionOutcome::kFailed,
+                           core::ActionError{std::move(code), std::move(message), std::nullopt, std::nullopt}};
+  };
+  if (writes.empty())
+    return failed("io_signal_unknown", "a multi-output write names no output");
+  struct Target {
+    std::shared_ptr<MockBooleanOutputProvider> provider;
+    core::IoSignalId signal;
+    bool value{};
+  };
+  std::vector<Target> targets;
+  {
+    auto lock = AcquireDelivery();
+    if (state_->ros_owner_recovery_closed)
+      return failed("io_output_not_submitted", "the I/O transport is recovering; nothing was sent");
+    if (!state_->output_admission_open)
+      return failed("io_output_not_submitted", "the I/O component is disabling or disabled; nothing was sent");
+    for (const auto &write : writes) {
+      if (!std::holds_alternative<bool>(write.value))
+        return failed("io_signal_type_mismatch",
+                      write.signal_name + " is a digital output; its value is true or false");
+      const core::IoSignalId signal{state_->domain.provider()->provider.controllable_component_id,
+                                    write.signal_name};
+      for (const auto &target : targets)
+        if (target.signal == signal)
+          return failed("io_signal_unknown", "'" + signal.name + "' is named twice in one multi-output write");
+      bool found = false;
+      for (const auto &output : state_->outputs)
+        for (const auto &row : output.rows)
+          if (row.descriptor.signal_id == signal) {
+            found = true;
+            if (row.descriptor.controller_owned)
+              return failed("io_output_controller_owned",
+                            signal.name + " is driven by the controller; ManyForge can't set it");
+            const auto *mock = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(&output.provider);
+            if (mock == nullptr)
+              return failed("execution_component_command_unsupported",
+                            "this I/O device cannot set several outputs in one command");
+            targets.push_back(Target{*mock, signal, std::get<bool>(write.value)});
+          }
+      if (!found)
+        return failed("io_signal_unknown", "'" + signal.name + "' is not an output of this component");
+    }
+  }
+  // Every output checked: the Mock model takes them together, without a
+  // wait between them (each write is a memory write).
+  for (const auto &target : targets) {
+    auto result = target.provider->WriteOutput(target.signal, target.value);
+    if (result.outcome != core::ActionOutcome::kSucceeded)
+      return result;
+  }
+  return {core::ActionOutcome::kSucceeded, std::nullopt};
+}
+
 core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction action,
                                                const std::stop_token stop) {
   using Lifecycle = core::ComponentLifecycleStateDTO;

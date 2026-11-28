@@ -113,7 +113,9 @@ export const NodePaletteItem = memo(function NodePaletteItem({
                   : entry.requiredCapabilities.map((requirement) => (
                     <span key={`${requirement.capabilityId}:${requirement.scope}`} className="node-capability-requirement">
                       <code>{requirement.capabilityId}</code> · {requirement.scope}
-                      {requirement.targetParameter ? ` · target ${requirement.targetParameter}` : ''}
+                      {requirement.targetParameter
+                        ? ` · target ${requirement.targetParameter}${requirement.targetItemField ? `[].${requirement.targetItemField}` : ''}`
+                        : ''}
                       {requirement.componentParameter ? ` · component ${requirement.componentParameter}` : ''}
                     </span>
                   ))}

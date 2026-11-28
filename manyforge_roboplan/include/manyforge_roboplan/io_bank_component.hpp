@@ -166,6 +166,10 @@ public:
   [[nodiscard]] SetOutputResult SetOutput(std::string_view name,
                                           std::variant<bool, double> value,
                                           std::stop_token stop) override;
+  /// OD-432: every output in one command, applied by the device in one cycle;
+  /// one result for all (the first non-success, else success).
+  [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
+                                           std::stop_token stop) override;
 
   /// The writes waiting for a command (observation for tests and status).
   [[nodiscard]] std::size_t WaitingWrites() const;
@@ -176,6 +180,9 @@ private:
     std::size_t signal{};
     bool value{};
     std::optional<SetOutputResult> result;
+    /// A multi-output write's id (0 for a single write): its writes wait
+    /// together and are sent in one command, never split (OD-432).
+    std::uint64_t group{};
   };
   struct Command final {
     std::uint32_t seq{};
@@ -190,6 +197,11 @@ private:
   void EndLocked(Command &command, std::optional<std::int64_t> decided_at_ns);
   void UnknownLocked(const std::shared_ptr<Command> &command, const std::string &why);
   [[nodiscard]] std::uint32_t NextSeqLocked();
+  /// A digital output of this bank's model, or the refusal.
+  [[nodiscard]] std::variant<std::size_t, SetOutputResult> OutputIndex(std::string_view name,
+                                                                       const std::variant<bool, double> &value) const;
+  /// Sends `writes` (one write, or one group) and waits for all their results.
+  [[nodiscard]] SetOutputResult Submit(const std::vector<std::shared_ptr<Write>> &writes, std::stop_token stop);
 
   const IoBankComponentConfig config_;
   core::IClock &clock_;
@@ -212,6 +224,7 @@ private:
   std::optional<std::uint32_t> next_seq_;
   /// Waiting writes in arrival order, and the command in flight.
   std::deque<std::shared_ptr<Write>> waiting_;
+  std::uint64_t next_group_{1U};
   std::shared_ptr<Command> in_flight_;
   /// The last command that ended unknown, for a late acceptance.
   std::shared_ptr<Command> late_;

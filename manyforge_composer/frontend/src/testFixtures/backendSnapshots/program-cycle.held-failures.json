@@ -165,18 +165,25 @@
   ],
   "causal_request_key": "bc804447d8bab347227e7dc8013e393a",
   "current_command_kind": "program_run",
-  "cycle_claim_generation": 1,
+  "cycle_claim_generation": 5,
   "cycle_generation": 1,
-  "execution_control_revision": 3,
+  "execution_control_revision": 5,
   "failure": null,
-  "node_status_revision": 2,
+  "node_status_revision": 5,
   "program_run_id": 1,
   "recovery_offer": {
     "actions": [
       {
+        "action_id": "retry_runtime_step",
+        "disabled_reason_code": null,
+        "enabled": true,
+        "performs_backend_reset": false,
+        "requires_confirmation": false
+      },
+      {
         "action_id": "continue_with_failure",
-        "disabled_reason_code": "recovery_close_not_eligible",
-        "enabled": false,
+        "disabled_reason_code": null,
+        "enabled": true,
         "performs_backend_reset": false,
         "requires_confirmation": true
       },
@@ -190,26 +197,26 @@
     ],
     "control_command_epoch": 0,
     "cycle_generation": 1,
-    "deployment_generation": 1,
+    "deployment_generation": 5,
     "details": null,
     "evidence_refs": [],
-    "generated_at_ns": 1000000000,
-    "graph_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-    "kernel_assessment_revision": 0,
+    "generated_at_ns": 1000000000000,
+    "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+    "kernel_assessment_revision": 1,
     "manual_result": {
-      "disabled_reason_code": "manual_result_owner_not_acknowledged",
-      "enabled": false
+      "disabled_reason_code": null,
+      "enabled": true
     },
-    "message": "No pick candidate is feasible",
+    "message": "original failure",
     "node_attempt_id": 1,
-    "node_instance_id": "arm_move",
-    "offer_id": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    "node_instance_id": "a",
+    "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
     "offer_revision": 1,
-    "operation_id": null,
-    "operation_revision": null,
+    "operation_id": 4,
+    "operation_revision": 1,
     "origin": {
       "kind": "owner",
-      "node_instance_id": "arm_move",
+      "node_instance_id": "a",
       "owner_api": "kernel.operation"
     },
     "participants": [],
@@ -219,32 +226,32 @@
       "max_retries": 2
     },
     "pose_source_apply_generation": 0,
-    "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-    "program_generation": 1,
+    "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    "program_generation": 7,
     "program_run_id": 1,
     "reason_code": "no_feasible_candidate",
     "recovery_class": "failed_validation",
-    "retained_bundle_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+    "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
     "retries_used": 0,
-    "scene_admission_epoch": 1,
+    "scene_admission_epoch": 41,
     "schema_version": "manyforge.cycle_recovery_offer.v6",
-    "status": "action_required"
+    "status": "retry_ready"
   },
   "reset_options": null,
   "reset_phase": null,
   "reset_robot_position": {
-    "available": false,
-    "reason": "The active Deployment has no qualified simulator position-reset capability"
+    "available": true,
+    "reason": null
   },
   "run": {
     "active_operation_count": null,
     "capture": {
-      "applied_record_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
-      "graph_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000006",
-      "node_environment_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000007",
+      "applied_record_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "node_environment_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
       "node_policies": [
         {
-          "instance_id": "arm_move",
+          "instance_id": "a",
           "operator_stop_policy": "inherit",
           "recovery_policy": {
             "allow_intervention": true,
@@ -253,7 +260,7 @@
           }
         },
         {
-          "instance_id": "tool_move",
+          "instance_id": "b",
           "operator_stop_policy": "inherit",
           "recovery_policy": {
             "allow_intervention": true,
@@ -262,7 +269,7 @@
           }
         }
       ],
-      "node_policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000008",
+      "node_policy_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
       "owner_identities": [
         {
           "application_start_id": "0123456789abcdef",
@@ -273,43 +280,42 @@
           "role": "program_runner"
         }
       ],
-      "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
-      "program_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000005",
+      "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "program_revision": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
       "program_run_id": 1,
-      "retained_bundle_id": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+      "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
       "scenario_id": "ur5-pick-place",
       "schema_version": "manyforge.program_run_capture.v3",
-      "source_document_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003"
+      "source_document_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
     },
     "details": null,
     "halt": null,
     "look_ahead": [],
-    "message": "No pick candidate is feasible",
+    "message": "original failure",
     "motion_marks": {},
     "node_running_since_utc_ns": {},
-    "node_status_revision": 2,
+    "node_status_revision": 5,
     "node_statuses": {
-      "arm_move": "running",
-      "parallel": "running",
-      "tool_move": "running"
+      "a": "held",
+      "b": "held"
     },
     "node_wait_values": {},
     "operation_failures": [
       {
         "failure": {
-          "code": "no_feasible_candidate",
-          "message": "No pick candidate is feasible"
+          "code": "operation_failed",
+          "message": "native operation did not succeed"
         },
         "node_attempt_id": 1,
-        "node_instance_id": "arm_move",
+        "node_instance_id": "a",
         "operation": {
-          "operation_id": 1,
-          "operation_revision": 2
+          "operation_id": 4,
+          "operation_revision": 1
         },
-        "operator_facing_run_revision": 5,
+        "operator_facing_run_revision": 3,
         "recovery_class": "failed_validation",
         "resource_ids": [
-          "arm.joints"
+          "robot.arm"
         ],
         "terminal_facts": [
           {
@@ -320,19 +326,19 @@
       },
       {
         "failure": {
-          "code": "no_feasible_candidate",
-          "message": "No pick candidate is feasible"
+          "code": "operation_failed",
+          "message": "native operation did not succeed"
         },
         "node_attempt_id": 2,
-        "node_instance_id": "tool_move",
+        "node_instance_id": "b",
         "operation": {
-          "operation_id": 1,
-          "operation_revision": 2
+          "operation_id": 5,
+          "operation_revision": 1
         },
-        "operator_facing_run_revision": 5,
+        "operator_facing_run_revision": 4,
         "recovery_class": "failed_validation",
         "resource_ids": [
-          "arm.joints"
+          "robot.arm"
         ],
         "terminal_facts": [
           {
@@ -344,27 +350,27 @@
     ],
     "origin": {
       "kind": "owner",
-      "node_instance_id": "arm_move",
+      "node_instance_id": "a",
       "owner_api": "kernel.operation"
     },
-    "owner_id": "program-runner.cell-a",
+    "owner_id": "program-runner",
     "reason_code": "no_feasible_candidate",
     "run_end": null,
-    "run_revision": 6,
+    "run_revision": 5,
     "schema_version": "manyforge.program_run_status.v7",
     "state": "intervention_required",
     "tree_status": "running"
   },
   "run_end": null,
-  "run_revision": 6,
+  "run_revision": 5,
   "runner_commands": {
     "ended": [
       {
-        "accepted_at_ns": "1000000000",
+        "accepted_at_ns": "1000000000000",
         "end": {
           "code": null,
           "details": null,
-          "finished_at_ns": "1000000000",
+          "finished_at_ns": "1000000000000",
           "outcome": "succeeded"
         },
         "kind": "start",
@@ -380,20 +386,28 @@
       "groups": [
         {
           "group_id": "all",
-          "held_node_count": 3,
-          "node_count": 3,
-          "ordinary_held_node_count": 3,
+          "held_node_count": 2,
+          "node_count": 2,
+          "ordinary_held_node_count": 2,
           "resource_ids": [],
-          "resume_allowed": false,
-          "resume_unavailable_reason": "selected_owner_recovery_unavailable",
+          "resume_allowed": true,
+          "resume_unavailable_reason": null,
           "runtime_scale_selector": {
-            "command_target_id": "arm",
-            "component_id": "ur5_robot",
-            "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003"
+            "group_targets": [
+              {
+                "command_target_id": "arm",
+                "component_id": "ur5_robot"
+              },
+              {
+                "command_target_id": "gripper",
+                "component_id": "ur5_robot"
+              }
+            ],
+            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
           },
           "runtime_scale_unavailable_reason": null,
-          "start_allowed": false,
-          "start_unavailable_reason": "selected_owner_recovery_unavailable",
+          "start_allowed": true,
+          "start_unavailable_reason": null,
           "state": "held",
           "stop_allowed": false,
           "stopped_by": null,
@@ -405,16 +419,16 @@
           "node_count": 1,
           "ordinary_held_node_count": 1,
           "resource_ids": [],
-          "resume_allowed": false,
-          "resume_unavailable_reason": "selected_owner_recovery_unavailable",
+          "resume_allowed": true,
+          "resume_unavailable_reason": null,
           "runtime_scale_selector": {
             "command_target_id": "arm",
             "component_id": "ur5_robot",
-            "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003"
+            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
           },
           "runtime_scale_unavailable_reason": null,
-          "start_allowed": false,
-          "start_unavailable_reason": "selected_owner_recovery_unavailable",
+          "start_allowed": true,
+          "start_unavailable_reason": null,
           "state": "held",
           "stop_allowed": false,
           "stopped_by": null,
@@ -426,16 +440,16 @@
           "node_count": 1,
           "ordinary_held_node_count": 1,
           "resource_ids": [],
-          "resume_allowed": false,
-          "resume_unavailable_reason": "selected_owner_recovery_unavailable",
+          "resume_allowed": true,
+          "resume_unavailable_reason": null,
           "runtime_scale_selector": {
-            "command_target_id": "arm",
+            "command_target_id": "gripper",
             "component_id": "ur5_robot",
-            "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003"
+            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
           },
           "runtime_scale_unavailable_reason": null,
-          "start_allowed": false,
-          "start_unavailable_reason": "selected_owner_recovery_unavailable",
+          "start_allowed": true,
+          "start_unavailable_reason": null,
           "state": "held",
           "stop_allowed": false,
           "stopped_by": null,
@@ -443,7 +457,7 @@
         }
       ],
       "hold_revision": 1,
-      "motion_held": false
+      "motion_held": true
     },
     "operator_questions": [],
     "owner_id": "program-runner",
@@ -451,9 +465,16 @@
     "recovery_offer": {
       "actions": [
         {
+          "action_id": "retry_runtime_step",
+          "disabled_reason_code": null,
+          "enabled": true,
+          "performs_backend_reset": false,
+          "requires_confirmation": false
+        },
+        {
           "action_id": "continue_with_failure",
-          "disabled_reason_code": "recovery_close_not_eligible",
-          "enabled": false,
+          "disabled_reason_code": null,
+          "enabled": true,
           "performs_backend_reset": false,
           "requires_confirmation": true
         },
@@ -467,26 +488,26 @@
       ],
       "control_command_epoch": 0,
       "cycle_generation": 1,
-      "deployment_generation": 1,
+      "deployment_generation": 5,
       "details": null,
       "evidence_refs": [],
-      "generated_at_ns": 1000000000,
-      "graph_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-      "kernel_assessment_revision": 0,
+      "generated_at_ns": 1000000000000,
+      "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "kernel_assessment_revision": 1,
       "manual_result": {
-        "disabled_reason_code": "manual_result_owner_not_acknowledged",
-        "enabled": false
+        "disabled_reason_code": null,
+        "enabled": true
       },
-      "message": "No pick candidate is feasible",
+      "message": "original failure",
       "node_attempt_id": 1,
-      "node_instance_id": "arm_move",
-      "offer_id": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+      "node_instance_id": "a",
+      "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
       "offer_revision": 1,
-      "operation_id": null,
-      "operation_revision": null,
+      "operation_id": 4,
+      "operation_revision": 1,
       "origin": {
         "kind": "owner",
-        "node_instance_id": "arm_move",
+        "node_instance_id": "a",
         "owner_api": "kernel.operation"
       },
       "participants": [],
@@ -496,16 +517,16 @@
         "max_retries": 2
       },
       "pose_source_apply_generation": 0,
-      "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-      "program_generation": 1,
+      "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "program_generation": 7,
       "program_run_id": 1,
       "reason_code": "no_feasible_candidate",
       "recovery_class": "failed_validation",
-      "retained_bundle_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+      "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
       "retries_used": 0,
-      "scene_admission_epoch": 1,
+      "scene_admission_epoch": 41,
       "schema_version": "manyforge.cycle_recovery_offer.v6",
-      "status": "action_required"
+      "status": "retry_ready"
     },
     "recovery_offers": [
       {
@@ -516,9 +537,16 @@
         "offer": {
           "actions": [
             {
+              "action_id": "retry_runtime_step",
+              "disabled_reason_code": null,
+              "enabled": true,
+              "performs_backend_reset": false,
+              "requires_confirmation": false
+            },
+            {
               "action_id": "continue_with_failure",
-              "disabled_reason_code": "recovery_close_not_eligible",
-              "enabled": false,
+              "disabled_reason_code": null,
+              "enabled": true,
               "performs_backend_reset": false,
               "requires_confirmation": true
             },
@@ -532,26 +560,26 @@
           ],
           "control_command_epoch": 0,
           "cycle_generation": 1,
-          "deployment_generation": 1,
+          "deployment_generation": 5,
           "details": null,
           "evidence_refs": [],
-          "generated_at_ns": 1000000000,
-          "graph_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-          "kernel_assessment_revision": 0,
+          "generated_at_ns": 1000000000000,
+          "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "kernel_assessment_revision": 1,
           "manual_result": {
-            "disabled_reason_code": "manual_result_owner_not_acknowledged",
-            "enabled": false
+            "disabled_reason_code": null,
+            "enabled": true
           },
-          "message": "No pick candidate is feasible",
+          "message": "original failure",
           "node_attempt_id": 1,
-          "node_instance_id": "arm_move",
-          "offer_id": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "node_instance_id": "a",
+          "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
           "offer_revision": 1,
-          "operation_id": null,
-          "operation_revision": null,
+          "operation_id": 4,
+          "operation_revision": 1,
           "origin": {
             "kind": "owner",
-            "node_instance_id": "arm_move",
+            "node_instance_id": "a",
             "owner_api": "kernel.operation"
           },
           "participants": [],
@@ -561,16 +589,16 @@
             "max_retries": 2
           },
           "pose_source_apply_generation": 0,
-          "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-          "program_generation": 1,
+          "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "program_generation": 7,
           "program_run_id": 1,
           "reason_code": "no_feasible_candidate",
           "recovery_class": "failed_validation",
-          "retained_bundle_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
           "retries_used": 0,
-          "scene_admission_epoch": 1,
+          "scene_admission_epoch": 41,
           "schema_version": "manyforge.cycle_recovery_offer.v6",
-          "status": "action_required"
+          "status": "retry_ready"
         }
       },
       {
@@ -581,9 +609,16 @@
         "offer": {
           "actions": [
             {
+              "action_id": "retry_runtime_step",
+              "disabled_reason_code": null,
+              "enabled": true,
+              "performs_backend_reset": false,
+              "requires_confirmation": false
+            },
+            {
               "action_id": "continue_with_failure",
-              "disabled_reason_code": "recovery_close_not_eligible",
-              "enabled": false,
+              "disabled_reason_code": null,
+              "enabled": true,
               "performs_backend_reset": false,
               "requires_confirmation": true
             },
@@ -597,26 +632,26 @@
           ],
           "control_command_epoch": 0,
           "cycle_generation": 1,
-          "deployment_generation": 1,
+          "deployment_generation": 5,
           "details": null,
           "evidence_refs": [],
-          "generated_at_ns": 1000000000,
-          "graph_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-          "kernel_assessment_revision": 0,
+          "generated_at_ns": 1000000000000,
+          "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "kernel_assessment_revision": 1,
           "manual_result": {
-            "disabled_reason_code": "manual_result_owner_not_acknowledged",
-            "enabled": false
+            "disabled_reason_code": null,
+            "enabled": true
           },
-          "message": "No pick candidate is feasible",
+          "message": "original failure",
           "node_attempt_id": 2,
-          "node_instance_id": "tool_move",
-          "offer_id": "sha256:0000000000000000000000000000000000000000000000000000000000000009",
+          "node_instance_id": "b",
+          "offer_id": "sha256:d9fbc5d02f34d939d53337a6731e496ab568e02af12d338a25ba18d22f0acb44",
           "offer_revision": 2,
-          "operation_id": null,
-          "operation_revision": null,
+          "operation_id": 5,
+          "operation_revision": 1,
           "origin": {
             "kind": "owner",
-            "node_instance_id": "tool_move",
+            "node_instance_id": "b",
             "owner_api": "kernel.operation"
           },
           "participants": [],
@@ -626,28 +661,28 @@
             "max_retries": 2
           },
           "pose_source_apply_generation": 0,
-          "program_binding_id": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
-          "program_generation": 1,
+          "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "program_generation": 7,
           "program_run_id": 1,
           "reason_code": "no_feasible_candidate",
           "recovery_class": "failed_validation",
-          "retained_bundle_id": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
           "retries_used": 0,
-          "scene_admission_epoch": 1,
+          "scene_admission_epoch": 41,
           "schema_version": "manyforge.cycle_recovery_offer.v6",
-          "status": "action_required"
+          "status": "retry_ready"
         }
       }
     ],
-    "run_revision": 6,
+    "run_revision": 5,
     "runtime_controls": {
       "audit": [],
       "program_run_id": 1,
       "recovery_fences": {
-        "deployment_generation": 1,
+        "deployment_generation": 5,
         "pose_source_apply_generation": 0,
-        "program_generation": 1,
-        "scene_admission_epoch": 1
+        "program_generation": 7,
+        "scene_admission_epoch": 41
       },
       "retry_counts": {},
       "runtime_control_revision": 1,

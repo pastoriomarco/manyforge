@@ -1,7 +1,9 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -16,6 +18,14 @@ struct SetOutputResult final {
   std::optional<core::ActionError> error;
 
   friend bool operator==(const SetOutputResult &, const SetOutputResult &) = default;
+};
+
+/// One output of a multi-output write (OD-432).
+struct OutputWrite final {
+  std::string signal_name;
+  std::variant<bool, double> value;
+
+  friend bool operator==(const OutputWrite &, const OutputWrite &) = default;
 };
 
 /// The small I/O provider interface a component adapter may
@@ -34,6 +44,19 @@ public:
   [[nodiscard]] virtual SetOutputResult SetOutput(std::string_view signal_name,
                                                   std::variant<bool, double> value,
                                                   std::stop_token stop) = 0;
+
+  /// OD-432: several outputs of this component, applied atomically in one
+  /// device command (one result for all). A device that cannot apply them
+  /// atomically refuses: the write is never split into several calls.
+  [[nodiscard]] virtual SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
+                                                   std::stop_token stop) {
+    static_cast<void>(writes);
+    static_cast<void>(stop);
+    return SetOutputResult{core::ActionOutcome::kFailed,
+                           core::ActionError{"execution_component_command_unsupported",
+                                             "this I/O device cannot set several outputs in one command",
+                                             std::nullopt, std::nullopt}};
+  }
 };
 
 } // namespace manyforge::roboplan_backend

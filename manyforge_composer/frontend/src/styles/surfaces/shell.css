@@ -834,8 +834,16 @@
   pointer-events: auto;
 }
 
-/* Notifications over the 3D viewer are semi-transparent too (maintainer, 2026-11-24). */
+/* Notifications over the 3D viewer are semi-transparent too (maintainer, 2026-11-24).
+   The blur sits on the surface's panes, not the surface: `backdrop-filter`
+   makes its element the containing block of fixed descendants, which clipped
+   the surface's own dialogs (Acknowledge all) inside the bar. */
 .workbench-notification-stack .runtime-observability-surface {
+  background: transparent;
+}
+
+.workbench-notification-stack .runtime-observability-rail,
+.workbench-notification-stack .runtime-observability-details {
   background: color-mix(in srgb, var(--mf-bg-neutral-08) var(--mf-viewer-overlay-fill), transparent);
   backdrop-filter: blur(0.35rem);
 }

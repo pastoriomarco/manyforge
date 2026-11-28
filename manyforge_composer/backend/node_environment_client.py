@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from manyforge_behavior.catalog import CatalogValidationError, NodeCatalog
-from manyforge_behavior.executable_node_resolver import build_executable_node_resolver
 
 if TYPE_CHECKING:
     from manyforge_behavior.node_environment import (
@@ -169,10 +168,6 @@ def _validate_availability(
     if not isinstance(implementations, list):
         raise _invalid("availability.implementations must be an array")
     expected = environment.manifest.executable_registry
-    dispositions = {
-        item.row: item
-        for item in build_executable_node_resolver(environment).dispositions
-    }
     if len(implementations) != len(expected):
         raise _invalid("availability does not cover the complete executable registry")
     for index, (raw, registry_row) in enumerate(zip(implementations, expected)):
@@ -206,7 +201,7 @@ def _validate_availability(
             registry_row.executable_package_id,
         ):
             raise _invalid("availability implementation identity is not registry-bound")
-        reasons = _text_list(
+        _text_list(
             row["reason_codes"],
             f"availability.implementations[{index}].reason_codes",
         )
@@ -226,25 +221,6 @@ def _validate_availability(
             )
         ):
             raise _invalid("availability execution claim lacks a required dimension")
-        disposition = dispositions[registry_row]
-        if row["adapter_build_qualified"] is not disposition.adapter_build_qualified:
-            raise _invalid(
-                "availability adapter disposition does not match the local "
-                "build-qualified resolver"
-            )
-        if (
-            disposition.unavailable_reason_code is not None
-            and disposition.unavailable_reason_code not in reasons
-        ):
-            raise _invalid("availability omits the build-qualified adapter reason")
-        if (
-            disposition.adapter_build_qualified
-            and disposition.owner_port_name is None
-            and row["owner_health_available"] is not True
-        ):
-            raise _invalid(
-                "owner-neutral adapter cannot report an unavailable semantic owner"
-            )
 
 
 def verify_active_node_environment(

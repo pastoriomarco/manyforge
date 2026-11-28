@@ -24,6 +24,8 @@ import type { ManualPreviewToNodeController } from '../hooks/useRobotControl';
 import { firstCatalogParameterValidationMessage } from '../utils/catalogParameterValidation';
 import {
   IO_INPUT_NODE_IDS,
+  IO_SET_OUTPUTS_NODE_ID,
+  IO_SET_OUTPUTS_PARAMETER,
   ioEmptyOmits,
   ioSignalChoices,
   ioTimeoutHint,
@@ -98,6 +100,7 @@ import {
 import { InterruptConditionEditor } from './InterruptConditionEditor';
 import { MockSimulationEditor } from './MockSimulationEditor';
 import { PneumaticRequiredInputsEditor } from './PneumaticRequiredInputsEditor';
+import { SetOutputsEditor } from './SetOutputsEditor';
 import { declaredPneumaticInputs } from '../utils/pneumaticGripperAuthoring';
 import { IO_LIVENESS_UNPROVEN_WARNING } from '../utils/ioSignalConfiguration';
 import { precisionContactStopWarnings } from '../utils/precisionContactStopWarnings';
@@ -969,6 +972,9 @@ export function ProgramPropertyEditor({
             && (!Array.isArray(literal) || new Set(literal.map((item) => (
               item !== null && typeof item === 'object' && !Array.isArray(item) ? item.input : null
             ))).size === literal.length);
+          // Literal rows only: each row's signal is a target binding (`target_item_field`).
+          const setOutputsField = selected.node_id === IO_SET_OUTPUTS_NODE_ID
+            && parameter.id === IO_SET_OUTPUTS_PARAMETER && source === undefined && !repairMode;
           const graspLostPolicyField = selected.node_id === 'scene.attach_carried_object'
             && parameter.id === 'on_grasp_lost' && source === undefined && !repairMode;
           // Literal rows only; a Scene object selection may name a scene_resource key.
@@ -1172,6 +1178,17 @@ export function ProgramPropertyEditor({
                       </>
                     );
                   })()}
+                </div>
+              ) : setOutputsField ? (
+                <div id={`property-${selected.instance_id}-${parameter.id}`}>
+                  <SetOutputsEditor
+                    key={`${selected.instance_id}:${parameter.id}:${discardEpoch}`}
+                    value={hasLiteral ? literal : undefined}
+                    choices={selectorFacts === null ? null : directReferenceChoices.signal_reference}
+                    disabled={busy || rule.locked !== undefined}
+                    onCommit={(value) => commitLiteral(parameter, value)}
+                    onInvalidChange={(message) => setFieldError(parameter.id, message)}
+                  />
                 </div>
               ) : interruptField === 'interrupt_condition' ? (
                 <div id={`property-${selected.instance_id}-${parameter.id}`}>

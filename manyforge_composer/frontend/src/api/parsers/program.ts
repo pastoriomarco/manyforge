@@ -111,6 +111,7 @@ function parseCapability(
   };
   for (const key of [
     'targetParameter',
+    'targetItemField',
     'componentParameter',
     'whenParameter',
   ] as const) {

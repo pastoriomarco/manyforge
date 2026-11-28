@@ -136,6 +136,31 @@ publisher matches) and publishes commands reliable with a depth of 1.
   sample's `applied_seq + 1` and counts up (it wraps), never sending a
   number equal to the device's last `applied_seq`.
 
+### Set several outputs in one write
+
+The **Set outputs** node (`io.set_outputs`) writes 1 to 64 boolean outputs of
+one I/O device in one request. Each row names one output and its value:
+
+```yaml
+- node_id: io.set_outputs
+  instance_id: clamp_and_blow
+  parameters:
+    outputs:
+      - {signal: {component_id: plc_io, signal_name: clamp}, value: true}
+      - {signal: {component_id: plc_io, signal_name: blow_off}, value: false}
+```
+
+A bank sends all of them in one command, so the PLC applies them in the same
+cycle, and the node has one result for all: it succeeds when the device
+accepts every output, and fails when the device refuses any of them or the
+outcome is unknown; a failed write is not resent. The rows are literal (no
+key or parameter supplies them). Composer and the Program check refuse rows
+on more than one device (`io_outputs_several_devices`), an output named twice
+(`io_output_named_twice`) and an output that isn't a declared output of a
+component with the output-write capability. A device that can't apply
+several outputs in one command refuses the whole write
+(`execution_component_command_unsupported`); nothing is written.
+
 **Latency measurement:** with the execution host's log level at debug,
 every command logs one `io_bank command` line with its `seq`, the number of
 outputs it set, `sent_at_ns`, `decided_at_ns`, `latency_ms` and outcome.

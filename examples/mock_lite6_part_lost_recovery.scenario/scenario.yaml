@@ -7,11 +7,11 @@
   "description": "Mock Lite6 example of a lost part: set part_lost by hand while the Program runs to see the scoped global gate close and the Program recover.",
   "members": {
     "deployment.yaml": "sha256:7a9162144d1187681164e7839cd1a011bc337a85200ec872ff4f7ac0ba7f3fea",
-    "program.yaml": "sha256:76d6f9ead078900bd4d282ce0e20abee19002bd2efa5c771faad7819debf3a7a"
+    "program.yaml": "sha256:16825132dd571201c6074ab7644aa0925ea96af41510c40e357de51b57688df6"
   },
   "name": "mock_lite6_part_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:c53d0ad20ca606e4c52de11bb09c23559166712d9dcfa4e7bf068417bdc52064",
+    "checked_content_digest": "sha256:d9ab3cae24f62b6479ba306b7aa14874456dbb8b96decb5080639b87c0115ee6",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

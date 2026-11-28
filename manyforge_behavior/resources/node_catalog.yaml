@@ -1,8 +1,8 @@
 # Built-in node catalog. Edit the entries here, then run manyforge_behavior/scripts/generate_effective_node_catalog.py to refresh catalog_digest.
 api_version: manyforge.node_catalog.v4
-content_version: 5.0.0
+content_version: 5.1.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:2ac629b0759a7becc2cc268f82e2f28285eee1adf46801e7bb9c11cc01b30e26
+catalog_digest: sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799
 schema_types:
   tcp_selector:
     type: object
@@ -1310,6 +1310,29 @@ schema_types:
       point_if_blending_out:
         schema_ref: '#/schema_types/motion_trigger_point'
         description: The point used when the move blends out into the next one.
+  output_write:
+    type: object
+    description: 'One output of a multi-output write: the boolean output signal and
+      the level to write to it.'
+    additional_properties: false
+    required:
+    - signal
+    - value
+    properties:
+      signal:
+        schema_ref: '#/schema_types/signal_reference'
+        description: Output signal to write, as component and signal name.
+      value:
+        type: bool
+        description: Boolean level to write to the output signal.
+  output_write_list:
+    type: array
+    description: 1 to 64 output_write entries, all outputs of one I/O device, each
+      output named once.
+    min_items: 1
+    max_items: 64
+    items:
+      schema_ref: '#/schema_types/output_write'
 entries:
 - id: sequence
   name: Sequence
@@ -3992,6 +4015,53 @@ entries:
       implementation_id: io_set_output_v1
   observability:
     event_family: manyforge.program.node
+- id: io.set_outputs
+  name: Set outputs
+  category: io
+  description: Sets several boolean outputs of one I/O device in one write, applied
+    together. Fails when an output is not declared, the outputs are on more than one
+    device, an output is named twice, or the device refuses; a failed write is not
+    resent.
+  stability: stable
+  tags:
+  - io
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: outputs
+    required: true
+    description: Outputs to write, 1 to 64, each an output signal and its boolean
+      level; all on one I/O device, each named once.
+    schema:
+      schema_ref: '#/schema_types/output_write_list'
+  required_capabilities:
+  - capability_id: io.gpio.set_output
+    scope: target_binding
+    target_parameter: outputs
+    target_item_field: signal
+    effectful: true
+  execution:
+    awaits_result: true
+    cancellable: true
+    owner_api: kernel.command_target
+    timing:
+      accepted:
+      - blocking
+      - in_flow
+      default: blocking
+  outcomes:
+    success: command_succeeded
+    failure: command_failed
+    interrupted: command_terminal
+  runners:
+    program_engine:
+      implementation_id: io_set_outputs_v1
+  observability:
+    event_family: manyforge.program.node
 - id: io.get_input
   name: Get input
   category: io
@@ -4152,6 +4222,16 @@ entries:
       constraints:
         min_inclusive: 0.01
         max_inclusive: 3600.0
+  - id: timeout_while_held
+    required: false
+    description: 'pause leaves out time an operator Stop holds this node from the
+      timeout; count includes it. Omitted: pause. Only applies when timeout_s is set.'
+    default: pause
+    schema:
+      type: enum
+      values:
+      - count
+      - pause
   - id: mock_simulation
     required: false
     description: Simulated start value and optional timed change rows for signals,

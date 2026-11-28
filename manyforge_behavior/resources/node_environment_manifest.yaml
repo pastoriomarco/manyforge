@@ -2,14 +2,14 @@
   "api_version": "manyforge.node_environment_manifest.v1",
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "catalog_digest": "sha256:2ac629b0759a7becc2cc268f82e2f28285eee1adf46801e7bb9c11cc01b30e26",
+    "catalog_digest": "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799",
     "catalog_id": "manyforge_builtin",
-    "content_version": "5.0.0"
+    "content_version": "5.1.0"
   },
-  "environment_digest": "sha256:84603f1b439861f3c1fce522481f8ae7f7d8a65151d891e02e2deb704669cb4d",
+  "environment_digest": "sha256:bd1eba8370e5ca9d5421fb843465b2d629aa7c37691afdd1b9fc518e237ac72f",
   "executable_packages": [
     {
-      "content_digest": "sha256:311d11a3a0143891fd227dbf6fc7e66a776ec50334340c825c79420111f42168",
+      "content_digest": "sha256:2f230ae0e78ab69a8a0895f557aaf1f8b2b3fd710eef1b092671ab6cdf8be0cd",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
       "package_version": "0.4.0"
@@ -105,6 +105,12 @@
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "io_set_output_v1",
       "node_id": "io.set_output"
+    },
+    {
+      "engine_id": "program_engine",
+      "executable_package_id": "manyforge_behavior",
+      "implementation_id": "io_set_outputs_v1",
+      "node_id": "io.set_outputs"
     },
     {
       "engine_id": "program_engine",
@@ -331,17 +337,12 @@
   ],
   "source_coverage": [
     {
-      "content_digest": "sha256:1026494c65cd32f793f92582065367071a807d2447273295f8f6021f8b0ca12c",
+      "content_digest": "sha256:10e9246cbadd259f1882b62ef41f2ca8aa01e56417701f25ffe499603447924a",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior"
     },
     {
-      "content_digest": "sha256:73b55bf9aa65928d80a13e1ba44247804ca33c380215389f51737a8a9b084fba",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.action_span"
-    },
-    {
-      "content_digest": "sha256:01073891d6e721fc20e455aea9be40fe9d01d96e3266fa7e506ba07f9b18f1af",
+      "content_digest": "sha256:43fe5a35e3e1f979f0d15f979234834800dc161b08c8c5838c3c133c1c640bde",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.assistant_program_port"
     },
@@ -356,7 +357,7 @@
       "source_id": "python-module:manyforge_behavior.canonical_artifact"
     },
     {
-      "content_digest": "sha256:640415cb2fe8f9419e8b31d94921feb3a02032b4cb014ac2ef29347c36b2ef4d",
+      "content_digest": "sha256:89a6a5887d52adc642ce4e21f3348e5166f340b7eceadb6ccaa6d38180efe2db",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog"
     },
@@ -376,32 +377,12 @@
       "source_id": "python-module:manyforge_behavior.collision_rules"
     },
     {
-      "content_digest": "sha256:1d7ef32f9a016e4bcb979411c95f4d5711e9d42b9144025f306a0c22023bf7b9",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.cycle_manager"
-    },
-    {
-      "content_digest": "sha256:6fbbeab80017d430e2f1589cbc7457be5cf26df1e7456253cf1a70ab7e5a8790",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.cycle_recovery"
-    },
-    {
-      "content_digest": "sha256:12eb30c7fb11ac0ac87b312e67c582c881fbed76d168d4a093e3be6a794ca1af",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.deployment"
-    },
-    {
-      "content_digest": "sha256:ef0484bb82347ad613ebe0935d7c3deec9834ff842a7e99e8f46d7ce93d31bf9",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.executable_node_resolver"
-    },
-    {
       "content_digest": "sha256:74c86e473e461bb05ad7751d836fd93cb3441421b5c58b65e2262b57153a1e13",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.failure_details"
     },
     {
-      "content_digest": "sha256:eebee088137a53e79113755c77691b0cf87097ceb5be42613dea7e26f1bbb64a",
+      "content_digest": "sha256:be2e3f1bee2618c4e855de365110a1ccb016dea9021abf25525c1b3bae075e86",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.fault_taxonomy"
     },
@@ -416,19 +397,14 @@
       "source_id": "python-module:manyforge_behavior.interrupt_condition"
     },
     {
-      "content_digest": "sha256:87a3fae065197515d8d44ec3129356118141a4991a9627f964fa3b10085f7e5c",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.interrupt_outcome"
-    },
-    {
       "content_digest": "sha256:b60692f7a2ef366ba8329cdce08990bea1a3a87c0f98b150abcac578fdf4640d",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.json_scalars"
     },
     {
-      "content_digest": "sha256:3f4e9285e78339f0728de4641b16cb11cc25f8010049294f76d8ee434312fa96",
+      "content_digest": "sha256:200f9fe825e1abb635966a83cfb709920353d59bc417fcc95f8be047b55e45fe",
       "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.kernel_client"
+      "source_id": "python-module:manyforge_behavior.model_output"
     },
     {
       "content_digest": "sha256:4b88adb2a48ead81562fa38311de7b5bd4ee8d2b76ea7ebdd830727beb3921a5",
@@ -436,7 +412,7 @@
       "source_id": "python-module:manyforge_behavior.model_paths"
     },
     {
-      "content_digest": "sha256:dc6bd6a2fb67f4c2ac166cb8d4b5c8a5c2393c6ec52685eb2d2176548a0f4e7b",
+      "content_digest": "sha256:f9431bf20d01f0349f4c6e9ec964650cd0c57b0a910d76a4876eb279ce60b986",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.model_source_capture"
     },
@@ -444,16 +420,6 @@
       "content_digest": "sha256:f80f538e706ea31d755c67ed37eb6ff3136d6608ab2df0ca71d4c1b3e0120d5a",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.model_source_preparation"
-    },
-    {
-      "content_digest": "sha256:6b86c5c4bafaa53d359d8251fa634195452720474b36a6c0c01968e510195e1a",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.motion_runtime"
-    },
-    {
-      "content_digest": "sha256:74c7b35c730fb9dfa071ef34bd5cb3f565bfeff8e319378afac42981cbd5a0b7",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.node_availability"
     },
     {
       "content_digest": "sha256:1e171f97c4e327394033a1f804fcd51329061a5ed89b45d8ca4eced948645a51",
@@ -466,96 +432,6 @@
       "source_id": "python-module:manyforge_behavior.node_registry"
     },
     {
-      "content_digest": "sha256:1cd82a20fd507c3cd23ce81817897f0eb8eedd83f46309bd8f26e9ccd21328a8",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes"
-    },
-    {
-      "content_digest": "sha256:b1846f15a30ef88d0bf831fafcb8f5a676ab6cb59191fd886b84fba27ac95d3d",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.blackboard_output"
-    },
-    {
-      "content_digest": "sha256:4b4928726ee163794040fdaf3d9fdba6f8061f9f6568a09d3e3a03863be28b55",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.control_flow"
-    },
-    {
-      "content_digest": "sha256:02d4a333d3f7ca13d8a6589470248be826a9e66a7b62c3d2190830e155fd4698",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.geometry"
-    },
-    {
-      "content_digest": "sha256:6752f4bd11aa9388a693f7b1c96a8395f5d5cc4f1d171da4794703137d5100af",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.interruption"
-    },
-    {
-      "content_digest": "sha256:eedb5529e6bc6a6863889dcdce0e7ba88326c508c7c6721891d1890c74c526cd",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.logic"
-    },
-    {
-      "content_digest": "sha256:7ae903625e7d2703327c454e08d5913cae26e3838815d05195f90cc5dc42778a",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.model"
-    },
-    {
-      "content_digest": "sha256:e4a8011ebb24318aebb60905080c61380d12c16aee62ebc8d49120ef112dc3f8",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.motion"
-    },
-    {
-      "content_digest": "sha256:922be5419873b6f934e3c23f9b4983bb6eda33ef34f23c200cbc309836d20863",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.motion_scoped"
-    },
-    {
-      "content_digest": "sha256:18ab7c84d385307a56310823a5494362a490fd3535028eb658c7314f1638b223",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.operator"
-    },
-    {
-      "content_digest": "sha256:18cbe1940be6298f6b6cf787e4e2c4d03ee96ba84e832a21e286213312412c31",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.recovery"
-    },
-    {
-      "content_digest": "sha256:665fa63430b7284abf4dd77b085a7c65b88d00f5feba44e40611efd0a4826059",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.selection"
-    },
-    {
-      "content_digest": "sha256:dd754bcbed0ebec555f2e0e184a35aa66a7144f5be859088227f1eb3c31d3f12",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.simulation"
-    },
-    {
-      "content_digest": "sha256:51c927062e22d0935dc8175149d01984241c07caa0b23665f4af710ab8d9fa5b",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.stop_policy"
-    },
-    {
-      "content_digest": "sha256:9e70743e92a341e928191a2fcfa8a94972599a4558292571f79e2fe0d70b4344",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.v2_owner"
-    },
-    {
-      "content_digest": "sha256:9aae4dd75cea9e7fd10fa57d88f593b5de3ea6af97ecf849de5610c7b3045150",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.nodes.v2_pure"
-    },
-    {
-      "content_digest": "sha256:0052161aacd324d9475b063ed8e36db2e7734f08fae28e17b4ba2b40f37891fa",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.orchestration_ports"
-    },
-    {
-      "content_digest": "sha256:77b19f38538e07c7440818d331052f2ccd5151931b8f1121c0aec2f1c723e29a",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.orchestration_values"
-    },
-    {
       "content_digest": "sha256:056e618768bcaf48aaaa9d96111ef322ff93f136d913205d415099a68b12a584",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.parametric_tool"
@@ -566,19 +442,9 @@
       "source_id": "python-module:manyforge_behavior.pick_place_templates"
     },
     {
-      "content_digest": "sha256:358593a32ac1077ec31aa32cdb21773e0894913af8ed6668779fc7c18bc3a317",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.production_ports"
-    },
-    {
-      "content_digest": "sha256:3a1bf1e293e188ff0aa7c03de957a88063d20cf9bc9ee82fd558ccd17bcadcbd",
+      "content_digest": "sha256:4147bf140a786bc14c41c2097a0c24de9dd9b600e5aa26a1671ebfcfabfa8de2",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program"
-    },
-    {
-      "content_digest": "sha256:7acda5af27477ce48bf49c12a6e4fcdd2bd435ab18f856cb77ef08098b938295",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.program_clock"
     },
     {
       "content_digest": "sha256:177a514434c8383ea7806a840e98445ef00340c5a1bfc6e91a0312e12a049d6d",
@@ -596,21 +462,6 @@
       "source_id": "python-module:manyforge_behavior.program_frame_facts"
     },
     {
-      "content_digest": "sha256:84ccc28c6a2295c877576df7849e0ec5eb3ef52630368c7589d2fe4c4a629be1",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.program_run_owner"
-    },
-    {
-      "content_digest": "sha256:d9e575ee216e215147365f1f13f65afc941fb03e1736a084f1fc324d8c0155b4",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.program_runtime"
-    },
-    {
-      "content_digest": "sha256:7a805a01345bf0a9b2856db73a20973a338a7224ba22abefeb8b6ba3045cbc69",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.program_scheduling"
-    },
-    {
       "content_digest": "sha256:12249ba1da24dfa480bb0941e37319b9d9d54d4bcda6bf143571591050269bb0",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.project_paths"
@@ -619,11 +470,6 @@
       "content_digest": "sha256:338ec7fbdb8a3d9218aafee0b9ab9621eb6420ebfed46663caf10ea8de53ff3a",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.reason_codes"
-    },
-    {
-      "content_digest": "sha256:2bba9d171efae64c0039c5b6f58611be4c3294ac12dd2e10025a7b81e92459e7",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.recovery"
     },
     {
       "content_digest": "sha256:e9f316e24432b648da798e0f776ebcd56104aa8a64067c5926a38e827c36b9eb",
@@ -641,24 +487,9 @@
       "source_id": "python-module:manyforge_behavior.robot_model_authority"
     },
     {
-      "content_digest": "sha256:5cc2ea69b63eae6039e64e2abf4c7edc5775c4e20069d9d42f90c280730ddf6a",
+      "content_digest": "sha256:665fa63430b7284abf4dd77b085a7c65b88d00f5feba44e40611efd0a4826059",
       "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.run_sender"
-    },
-    {
-      "content_digest": "sha256:3de105cb68d25245885ca26c54410c41ac64e646c3d5fed94fe191220da228c3",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.runner"
-    },
-    {
-      "content_digest": "sha256:5487ac2151b99eb75e3999dcf7608132af482d9203e7d5851a019ed43bdaac5f",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.runtime_pause"
-    },
-    {
-      "content_digest": "sha256:ed417381d49d134748db386498cf374ca7f09b92c7b4cf4a6472c13135f2d22c",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.runtime_resources"
+      "source_id": "python-module:manyforge_behavior.scene_selection"
     },
     {
       "content_digest": "sha256:b415107cc809c3665880ea7fcaaf3a84292bef901c877b206347926890d9880f",
@@ -671,7 +502,7 @@
       "source_id": "python-module:manyforge_behavior.value_path"
     },
     {
-      "content_digest": "sha256:38da76e6593517e9fade47cf6f1034502a7b9bd017a07706dbf612bf74cfd620",
+      "content_digest": "sha256:02e1644276cd98a269d458243dce263816041ba9ac7dd5252d9f73f7572d3171",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-project:manyforge_behavior"
     },

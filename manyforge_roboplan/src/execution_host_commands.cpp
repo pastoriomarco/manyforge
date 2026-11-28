@@ -2152,6 +2152,40 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
     decoded.io_output_manual = origin == "manual";
     return decoded;
   }
+  if (command == "set_io_outputs") {
+    // OD-432: `outputs` [{signal_id, value}] of ONE component, one write.
+    RequireExactObjectSize(root, 3U, "set I/O outputs command");
+    const auto &request = Member(root, "request");
+    RequireExactObjectSize(request, 2U, "set I/O outputs request");
+    const auto origin = Text(request, "origin");
+    Require(origin == "manual" || origin == "program",
+            "set I/O outputs origin is not manual or program");
+    const auto &outputs = Member(request, "outputs");
+    Require(outputs.is_array() && !outputs.as_array().empty() && outputs.as_array().size() <= 64U,
+            "set I/O outputs names 1 to 64 outputs");
+    Command decoded{CommandKind::kSetIoOutputs};
+    decoded.io_output_manual = origin == "manual";
+    for (const auto &output : outputs.as_array()) {
+      RequireExactObjectSize(output, 2U, "set I/O outputs entry");
+      const auto signal_id = Text(output, "signal_id");
+      const auto slash = signal_id.find('/');
+      Require(slash != std::string::npos && slash != 0U && slash + 1U < signal_id.size(),
+              "set I/O outputs signal_id is not <component_id>/<signal_name>");
+      const auto &value = Member(output, "value");
+      Require(value.is_bool() || value.is_number(), "set I/O outputs value is not a boolean or a number");
+      core::IoSignalId signal{core::ControllableComponentId(signal_id.substr(0U, slash)),
+                              signal_id.substr(slash + 1U)};
+      Require(decoded.io_outputs.empty() ||
+                  decoded.io_outputs.front().first.controllable_component_id == signal.controllable_component_id,
+              "set I/O outputs names outputs of more than one component");
+      for (const auto &[named, ignored] : decoded.io_outputs)
+        Require(!(named == signal), "set I/O outputs names an output twice");
+      decoded.io_outputs.emplace_back(std::move(signal),
+                                      value.is_bool() ? std::variant<bool, double>(value.as_bool())
+                                                      : std::variant<bool, double>(value.as_number()));
+    }
+    return decoded;
+  }
   if (command == "set_runtime_scale_control") {
     RequireExactObjectSize(root, 4U, "runtime-scale control command");
     const auto attribution =

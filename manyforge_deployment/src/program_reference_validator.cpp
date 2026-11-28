@@ -769,65 +769,79 @@ private:
       const auto &selector = member(requirement, "target_parameter");
       if (!selector.is_string())
         invalid("invalid target capability selector");
-      const auto *selected = effective(selector.as_string());
-      if (!selected || !selected->is_object())
-        continue;
-      const auto *component = selected->find_object_member("component_id");
-      if (!component || !component->is_string() ||
-          !has_component(component->as_string()))
-        continue;
-      const auto *target = selected->find_object_member("command_target_id");
-      const auto *signal = selected->find_object_member("signal_name");
-      std::optional<ProgramSignalMatch> signal_match;
-      if (signal && signal->is_string()) {
-        const auto matches = signal_matches(component->as_string(), signal->as_string());
-        if (matches.size() != 1U)
-          continue;
-        signal_match = matches.front();
-      }
-      if ((!target || !target->is_string()) && !signal_match)
-        continue;
-      const auto &target_id = signal_match ? signal_match->retained->command_target_id.value()
-                                           : target->as_string();
-      if (target_status(component->as_string(), target_id))
-        continue;
-      const ProgramReferenceLocation location{
-          path + "/parameters/" + pointer_token(selector.as_string()), instance,
-          selector.as_string()};
-      if (signal_match && (id == "io.gpio.get_input" ||
-                         id == "io.gpio.wait_for_input" ||
-                         id == "io.gpio.set_output")) {
-        const auto expected = id == "io.gpio.set_output"
-                                  ? core::IoSignalDirection::kOutput
-                                  : core::IoSignalDirection::kInput;
-        const auto actual = signal_match->descriptor.direction;
-        if (actual != expected)
-          emit("signal_direction_mismatch", location,
+      const auto check = [&](const CanonicalValue *selected, const std::string &parameter_path) {
+        if (!selected || !selected->is_object())
+          return;
+        const auto *component = selected->find_object_member("component_id");
+        if (!component || !component->is_string() ||
+            !has_component(component->as_string()))
+          return;
+        const auto *target = selected->find_object_member("command_target_id");
+        const auto *signal = selected->find_object_member("signal_name");
+        std::optional<ProgramSignalMatch> signal_match;
+        if (signal && signal->is_string()) {
+          const auto matches = signal_matches(component->as_string(), signal->as_string());
+          if (matches.size() != 1U)
+            return;
+          signal_match = matches.front();
+        }
+        if ((!target || !target->is_string()) && !signal_match)
+          return;
+        const auto &target_id = signal_match ? signal_match->retained->command_target_id.value()
+                                             : target->as_string();
+        if (target_status(component->as_string(), target_id))
+          return;
+        const ProgramReferenceLocation location{
+            parameter_path, instance,
+            selector.as_string()};
+        if (signal_match && (id == "io.gpio.get_input" ||
+                           id == "io.gpio.wait_for_input" ||
+                           id == "io.gpio.set_output")) {
+          const auto expected = id == "io.gpio.set_output"
+                                    ? core::IoSignalDirection::kOutput
+                                    : core::IoSignalDirection::kInput;
+          const auto actual = signal_match->descriptor.direction;
+          if (actual != expected)
+            emit("signal_direction_mismatch", location,
+                 {{"component_id", text(component->as_string())},
+                  {"signal_name", text(signal->as_string())},
+                  {"expected_direction",
+                   text(expected == core::IoSignalDirection::kInput ? "input"
+                                                                    : "output")},
+                  {"actual_direction",
+                   text(actual == core::IoSignalDirection::kInput ? "input"
+                                                                  : "output")}});
+          if (expected == core::IoSignalDirection::kInput &&
+              signal_match->retained->provider.profile == kSystemCarriedObjectProfile)
+            return;
+        }
+        const core::ProgramCapabilityRequirementDTO wanted{
+            core::CapabilityId(id),
+            core::CapabilityDefinitionRevision(
+                std::string(descriptor->capability_definition_revision)),
+            core::ProgramCapabilityDisposition::kRequired};
+        const auto status =
+            capability_status(component->as_string(), target_id, wanted);
+        if (status == ProgramBindingUnresolvedReason::kCapabilityUnavailable)
+          emit("capability_missing", location,
                {{"component_id", text(component->as_string())},
-                {"signal_name", text(signal->as_string())},
-                {"expected_direction",
-                 text(expected == core::IoSignalDirection::kInput ? "input"
-                                                                  : "output")},
-                {"actual_direction",
-                 text(actual == core::IoSignalDirection::kInput ? "input"
-                                                                : "output")}});
-        if (expected == core::IoSignalDirection::kInput &&
-            signal_match->retained->provider.profile == kSystemCarriedObjectProfile)
-          continue;
+                {"command_target_id", text(target_id)},
+                {"capability_id", text(id)},
+                {"required_parameters", required_parameters}});
+      };
+      // OD-432: with `target_item_field`, each item of a list parameter.
+      const auto *item_field = requirement.find_object_member("target_item_field");
+      const std::string parameter_path = path + "/parameters/" + pointer_token(selector.as_string());
+      const auto *selected = effective(selector.as_string());
+      if (item_field != nullptr && item_field->is_string()) {
+        if (selected != nullptr && selected->is_array())
+          for (std::size_t index = 0U; index < selected->as_array().size(); ++index)
+            check(selected->as_array()[index].find_object_member(item_field->as_string()),
+                  parameter_path + "/" + std::to_string(index) + "/" +
+                      pointer_token(item_field->as_string()));
+      } else {
+        check(selected, parameter_path);
       }
-      const core::ProgramCapabilityRequirementDTO wanted{
-          core::CapabilityId(id),
-          core::CapabilityDefinitionRevision(
-              std::string(descriptor->capability_definition_revision)),
-          core::ProgramCapabilityDisposition::kRequired};
-      const auto status =
-          capability_status(component->as_string(), target_id, wanted);
-      if (status == ProgramBindingUnresolvedReason::kCapabilityUnavailable)
-        emit("capability_missing", location,
-             {{"component_id", text(component->as_string())},
-              {"command_target_id", text(target_id)},
-              {"capability_id", text(id)},
-              {"required_parameters", required_parameters}});
     }
   }
 

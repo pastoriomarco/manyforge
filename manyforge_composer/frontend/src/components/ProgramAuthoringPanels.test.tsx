@@ -1049,6 +1049,43 @@ describe('Program authoring panels', () => {
     expect(catalogParameterSourceable(setOutput, 'value')).toBe(true);
   });
 
+  it('authors io.set_outputs rows from the output signals, checking each row\'s capability', () => {
+    const io = { component_id: 'robot', command_target_id: 'io' };
+    const tool = { component_id: 'robot', command_target_id: 'tool_io' };
+    const facts = selectorFacts({
+      targets: [targetFact('robot', 'io', ['io.gpio.set_output']), targetFact('robot', 'tool_io', [])],
+      signals: [signalFact('robot', 'DI0', 'input', io), signalFact('robot', 'DO1', 'output', io),
+        signalFact('robot', 'DO2', 'output', io), signalFact('robot', 'TO0', 'output', tool)],
+    });
+    const setOutputs: CatalogEntry = { ...timer, id: 'io.set_outputs', parameters: [
+      { id: 'outputs', required: true, schema: { type: 'array', minItems: 1, maxItems: 64, items: {
+        type: 'object', required: ['signal', 'value'], properties: {
+          signal: { type: 'object', 'x-manyforge-semantic-type': 'signal_reference' },
+          value: { type: 'boolean' } } } }, schemaHash: 'sha256:o', hasDefault: false },
+    ], requiredCapabilities: [{ capabilityId: 'io.gpio.set_output', scope: 'target_binding',
+      effectful: true, targetParameter: 'outputs', targetItemField: 'signal' }] };
+    const node: ProgramTreeNode = {
+      node_id: 'io.set_outputs', instance_id: 'clamp_and_lamp', children: [],
+      parameters: { outputs: [
+        { signal: { component_id: 'robot', signal_name: 'DO1' }, value: true },
+        { signal: { component_id: 'robot', signal_name: 'TO0' }, value: false },
+      ] },
+    };
+    const markup = renderToStaticMarkup(
+      <ProgramPropertyEditor roots={[node]} selectedId="clamp_and_lamp" catalogEntries={[setOutputs]}
+        program={authoringProgram([node])} selectorFacts={facts}
+        busy={false} onMutate={vi.fn()} onUpdateNodePolicies={vi.fn()} />,
+    );
+    expect(markup).toContain('aria-label="Output 2 signal"');
+    // The second row's output lacks the capability on its target: the row is flagged.
+    expect(markup).toContain('Missing io.gpio.set_output');
+    expect(markup).toMatch(/aria-label="Output 2 signal" aria-invalid="true"/);
+    expect(markup).toMatch(/<option[^>]*disabled=""[^>]*>robot · DI0 · This node requires an output signal\.<\/option>/);
+    expect(markup).toMatch(/<option[^>]*value="\[&quot;robot&quot;,&quot;DO2&quot;\]"[^>]*>robot · DO2<\/option>/);
+    // The rows select a target binding: they are literal only.
+    expect(catalogParameterSourceable(setOutputs, 'outputs')).toBe(false);
+  });
+
   it('shows the generated carried-object-lost input in an I/O node signal picker', () => {
     const wait: CatalogEntry = { ...timer, id: 'io.wait_for_input', parameters: [
       { id: 'signal', required: true,

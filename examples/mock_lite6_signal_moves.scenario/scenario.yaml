@@ -7,11 +7,11 @@
   "description": "Mock Lite6 signal moves: search_trip scripts probe_contact false then true after 1000 ms -> signal_trip/success; search_no_trip scripts edge_sensor false with no change and completes without trip -> no_signal_trip (default success); probe_no_trip descends slowly (TCP up to 10 mm/s, endpoint gripper/tcp) to a requested goal 1 mm past the probe_block top, so the fingertips touch the block; the collision rule probe_contact_policy lets the TCP's contact bodies touch probe_block only in the last 20% of the move (up to 2 mm deep); it scripts edge_sensor false with no change and completes without a trip (on_no_signal success) -> no_signal_trip. end_rest withdraws from the probe_block contact under the release rule withdrawal_contact_policy (same pair: at most 2 mm deep at the start, getting shallower, apart by the end, no new contact). The node_outcome keys are checked.",
   "members": {
     "deployment.yaml": "sha256:2b370dc41138d20efb3cddbf97848df8df5d5f6a4f1a63b15c76967a5c3febe7",
-    "program.yaml": "sha256:814302bf05138d0565f52486f687ee2b6a92dbb3d050f0c5e8c06e36d819ab6e"
+    "program.yaml": "sha256:c6af54d3d4c7131f3972efa33017d6f13908dee0a3ffcacade3c1a738f3541b1"
   },
   "name": "mock_lite6_signal_moves",
   "saved_status": {
-    "checked_content_digest": "sha256:4d45dc340ef30c4aecdd704f6f4d3ec8f54f4f3019c6a52cd8365de3329ecd90",
+    "checked_content_digest": "sha256:eb1e2281e097498ca5e7cc69afb6e2fc12ee4930801747fd8c9a4900f0f245f3",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

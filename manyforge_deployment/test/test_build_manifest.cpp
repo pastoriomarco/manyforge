@@ -1607,8 +1607,8 @@ TEST(BuildManifestAuthority, RejectsPreviousCatalogContentVersion) {
   const auto current = detail::BuildManifestTestAccess::current_candidate(
       BuildManifestKind::kNodeEnvironment);
   const CanonicalValue catalog = member(current, "catalog");
-  // The maintained node catalog is at 5.0.0; 2.8.0 below is a previous version.
-  EXPECT_EQ(text_member(catalog, "content_version"), "5.0.0");
+  // The maintained node catalog is at 5.1.0 (OD-432); 2.8.0 below is a previous version.
+  EXPECT_EQ(text_member(catalog, "content_version"), "5.1.0");
   const CanonicalValue candidate = reidentify(
       replace_member(current, "catalog",
                      replace_member(catalog, "content_version",

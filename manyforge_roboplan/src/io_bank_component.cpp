@@ -305,9 +305,8 @@ std::size_t IoBankComponent::WaitingWrites() const {
   return waiting_.size();
 }
 
-SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
-                                           const std::variant<bool, double> requested,
-                                           const std::stop_token stop) {
+std::variant<std::size_t, SetOutputResult> IoBankComponent::OutputIndex(
+    const std::string_view name, const std::variant<bool, double> &requested) const {
   const auto found = tracker_.Find(name);
   if (!found || tracker_.signals()[*found].direction != core::IoSignalDirection::kOutput)
     return write_failed("io_signal_unknown", "'" + std::string(name) +
@@ -316,7 +315,51 @@ SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
   if (!std::holds_alternative<bool>(requested))
     return write_failed("io_signal_type_mismatch",
                         std::string(name) + " is a digital output; its value is true or false");
-  const auto write = std::make_shared<Write>(Write{*found, std::get<bool>(requested), std::nullopt});
+  return *found;
+}
+
+SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
+                                           const std::variant<bool, double> requested,
+                                           const std::stop_token stop) {
+  auto index = OutputIndex(name, requested);
+  if (auto *refusal = std::get_if<SetOutputResult>(&index)) return *refusal;
+  return Submit({std::make_shared<Write>(
+                    Write{std::get<std::size_t>(index), std::get<bool>(requested), std::nullopt, 0U})},
+                stop);
+}
+
+SetOutputResult IoBankComponent::SetOutputs(const std::span<const OutputWrite> outputs,
+                                            const std::stop_token stop) {
+  if (outputs.empty())
+    return write_failed("io_signal_unknown", "a multi-output write names no output");
+  std::vector<std::shared_ptr<Write>> writes;
+  writes.reserve(outputs.size());
+  std::uint64_t named = 0U;
+  for (const auto &output : outputs) {
+    auto index = OutputIndex(output.signal_name, output.value);
+    if (auto *refusal = std::get_if<SetOutputResult>(&index)) return *refusal;
+    const auto signal = std::get<std::size_t>(index);
+    const auto bit = std::uint64_t{1} << tracker_.signals()[signal].index;
+    if ((named & bit) != 0U)
+      return write_failed("io_signal_unknown",
+                          "'" + output.signal_name + "' is named twice in one multi-output write");
+    named |= bit;
+    writes.push_back(std::make_shared<Write>(Write{signal, std::get<bool>(output.value), std::nullopt, 0U}));
+  }
+  {
+    const std::lock_guard lock(mutex_);
+    const auto group = next_group_++;
+    for (const auto &write : writes) write->group = group;
+  }
+  return Submit(writes, stop);
+}
+
+SetOutputResult IoBankComponent::Submit(const std::vector<std::shared_ptr<Write>> &writes,
+                                        const std::stop_token stop) {
+  const auto &write = writes.front();
+  const auto decided = [&writes] {
+    return std::all_of(writes.begin(), writes.end(), [](const auto &one) { return one->result.has_value(); });
+  };
   const auto not_sendable = [&]() -> std::optional<SetOutputResult> {
     if (lifecycle_ != ComponentLifecycle::kEnabled)
       return write_failed("io_output_not_submitted",
@@ -333,24 +376,29 @@ SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
   std::unique_lock lock(mutex_);
   if (auto refusal = not_sendable()) return *refusal;
   if (stop.stop_requested()) return stopped();
-  waiting_.push_back(write);
+  waiting_.insert(waiting_.end(), writes.begin(), writes.end());
   // The command this caller sent, for its debug record.
   std::shared_ptr<Command> sent;
   std::int64_t sent_at_ns = 0;
-  while (!write->result) {
+  const auto leave = [&] {
+    // Not sent: the caller's writes leave the queue together.
+    std::erase_if(waiting_, [&writes](const auto &queued) {
+      return std::find(writes.begin(), writes.end(), queued) != writes.end();
+    });
+    NotifyLocked();
+  };
+  while (!decided()) {
     const auto queued = std::find(waiting_.begin(), waiting_.end(), write);
     if (queued != waiting_.end()) {
-      // Not sent yet: a Stop removes only this write.
+      // Not sent yet: a Stop removes only this caller's writes.
       if (stop.stop_requested()) {
-        waiting_.erase(queued);
-        NotifyLocked();
+        leave();
         return stopped();
       }
       if (!in_flight_ && queued == waiting_.begin()) {
         // The oldest waiting write's caller sends the next command.
         if (auto refusal = not_sendable()) {
-          waiting_.erase(queued);
-          NotifyLocked();
+          leave();
           return *refusal;
         }
         auto command = std::make_shared<Command>();
@@ -358,20 +406,29 @@ SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
         IoBankCommandMessage message;
         message.seq = command->seq;
         message.values.fill(kIoBankOutputKeep);
-        // Merge the waiting writes in arrival order, at most one per output.
+        // Merge the waiting writes in arrival order, at most one per output;
+        // a multi-output write's writes (consecutive, one group) go together
+        // or wait together (OD-432).
         std::uint64_t taken = 0U;
         for (auto waiting = waiting_.begin(); waiting != waiting_.end();) {
-          const auto bit = tracker_.signals()[(*waiting)->signal].index;
-          if (((taken >> bit) & 1U) != 0U) {
-            ++waiting;
+          auto end = std::next(waiting);
+          if ((*waiting)->group != 0U)
+            while (end != waiting_.end() && (*end)->group == (*waiting)->group) ++end;
+          std::uint64_t bits = 0U;
+          for (auto one = waiting; one != end; ++one)
+            bits |= std::uint64_t{1} << tracker_.signals()[(*one)->signal].index;
+          if ((taken & bits) != 0U) {
+            waiting = end;
             continue;
           }
-          taken |= std::uint64_t{1} << bit;
-          message.values[static_cast<std::size_t>(bit)] =
-              (*waiting)->value ? kIoBankOutputOn : kIoBankOutputOff;
-          tracker_.Hold((*waiting)->signal);
-          command->writes.push_back(*waiting);
-          waiting = waiting_.erase(waiting);
+          taken |= bits;
+          for (auto one = waiting; one != end; ++one) {
+            const auto bit = tracker_.signals()[(*one)->signal].index;
+            message.values[static_cast<std::size_t>(bit)] = (*one)->value ? kIoBankOutputOn : kIoBankOutputOff;
+            tracker_.Hold((*one)->signal);
+            command->writes.push_back(*one);
+          }
+          waiting = waiting_.erase(waiting, end);
         }
         in_flight_ = command;
         late_.reset();
@@ -415,7 +472,13 @@ SetOutputResult IoBankComponent::SetOutput(const std::string_view name,
                     [&] { return changes_ != seen; });
     }
   }
-  const auto result = *write->result;
+  // One result for all: the first that did not succeed, else success.
+  SetOutputResult result = *write->result;
+  for (const auto &one : writes)
+    if (one->result->outcome != core::ActionOutcome::kSucceeded) {
+      result = *one->result;
+      break;
+    }
   std::optional<IoBankWriteRecord> record;
   if (sent)
     record = IoBankWriteRecord{sent->seq, sent->writes.size(), sent_at_ns, sent->decided_at_ns,

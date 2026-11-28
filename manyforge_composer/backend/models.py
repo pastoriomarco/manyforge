@@ -53,6 +53,7 @@ class CatalogCapabilityResponse(BaseModel):
     scope: str
     effectful: bool
     target_parameter: str | None = Field(default=None, alias="targetParameter")
+    target_item_field: str | None = Field(default=None, alias="targetItemField")
     component_parameter: str | None = Field(
         default=None,
         alias="componentParameter",

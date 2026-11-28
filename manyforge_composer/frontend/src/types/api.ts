@@ -82,6 +82,8 @@ export interface CatalogCapabilityRequirement {
   scope: string;
   effectful: boolean;
   targetParameter?: string;
+  /** With a list target parameter, the field of each item that is a target (OD-432). */
+  targetItemField?: string;
   componentParameter?: string;
   whenParameter?: string;
   whenEquals?: unknown;
