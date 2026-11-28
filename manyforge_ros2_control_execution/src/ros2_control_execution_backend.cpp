@@ -1030,9 +1030,11 @@ Ros2ControlExecutionBackend::CancelImpl(
     if (!goal.handle)
       return uncertain("Cancel intent retained until goal acceptance; not sent yet");
     // One cancel per exact goal is in flight at a time: a repeat joins it
-    // without a second request. After its response a new cancel may be sent
-    // (for example, re-cancelling after a rejection).
-    if (attempt->attempted && !attempt->responded) return sent();
+    // without a second request. A prior exact ACK already satisfies the
+    // repeat, so it joins that cancel too. After a rejection or a non-exact
+    // reply a new cancel may be sent (for example, re-cancelling).
+    if (attempt->attempted && (!attempt->responded || attempt->acknowledged))
+      return sent();
     goal.cancel_sent = true;
     attempt->attempted = true;
     attempt->responded = false;

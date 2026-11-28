@@ -902,6 +902,25 @@ TEST(JtcExecutionPort, PendingCancelIsRetainedAndSentOnAcceptance) {
   EXPECT_FALSE(rig.adapter->ReadSample());
 }
 
+TEST(JtcExecutionPort, CancelAfterExactAckJoinsItWithoutResending) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  ASSERT_EQ(rig.adapter->Cancel(key(1)).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(wait_until([&] {
+    return rig.adapter->ReadGoal(key(1))
+        ->cancel_ack_local_receipt_stamp.has_value();
+  }));
+  // A repeat (for example a Stop rechecking an automatic cancel) must not
+  // re-send: the server would answer "goal terminated", never a new exact ACK.
+  EXPECT_EQ(rig.adapter->Cancel(key(1)).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  EXPECT_EQ(rig.cancel_count.load(), 1U);
+  EXPECT_TRUE(rig.adapter->ReadGoal(key(1))
+                  ->cancel_ack_local_receipt_stamp.has_value());
+}
+
 // Readiness-loss cancels still leave through the StopControl scheduler; a
 // refused schedule is reported at once, on the caller's thread.
 TEST(JtcExecutionPort, RejectedLossCancelScheduleReportsUnknownActivity) {
