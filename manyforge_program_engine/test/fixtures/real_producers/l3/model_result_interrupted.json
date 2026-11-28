@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "value": {
+    "message": "assistant task was cancelled",
+    "outcome": "interrupted",
+    "reason_code": "assistant_task_cancelled"
+  }
+}

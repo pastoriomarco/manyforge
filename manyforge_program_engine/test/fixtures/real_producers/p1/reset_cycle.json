@@ -1,0 +1,16 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "reset_cycle",
+  "request": {
+    "expected_claim_generation": 3,
+    "expected_cycle_generation": 7,
+    "program_run_id": 7,
+    "reload_initial_scene": true,
+    "request_key": "0123456789abcdef0123456789abcdef",
+    "reset_robot_position": true,
+    "reset_stored_values": true,
+    "settlement_evidence_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "source_label": "real_producer_fixture",
+    "terminal_reference": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}

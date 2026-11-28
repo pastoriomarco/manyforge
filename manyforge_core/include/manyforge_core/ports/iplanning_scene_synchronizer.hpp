@@ -3,6 +3,8 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 
+#include <span>
+
 namespace manyforge::core {
 
 /// Optional non-real-time join to the sole externally owned scene authority.
@@ -19,7 +21,7 @@ class IPlanningSceneSynchronizer {
   virtual ~IPlanningSceneSynchronizer() = default;
 
   [[nodiscard]] virtual Result<ProjectionRevisionDTO>
-  SynchronizeBeforePlanning() = 0;
+  SynchronizeBeforePlanning(std::span<const SceneResourceId> between_nodes_resources = {}) = 0;
 };
 
 }  // namespace manyforge::core

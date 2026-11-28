@@ -66,16 +66,6 @@ bool Terminal(const core::OperationStateKind state) noexcept {
   }
 }
 
-std::string_view RuleStateName(const core::IoGlobalRuleState state) noexcept {
-  switch (state) {
-    case core::IoGlobalRuleState::kInactive: return "inactive";
-    case core::IoGlobalRuleState::kClear: return "clear";
-    case core::IoGlobalRuleState::kTripped: return "tripped";
-    case core::IoGlobalRuleState::kUnknown: return "unknown";
-  }
-  return "unknown";
-}
-
 std::string SignalId(const CanonicalValue &signal) {
   const auto *component = signal.is_object() ? signal.find_object_member("component_id") : nullptr;
   const auto *name = signal.is_object() ? signal.find_object_member("signal_name") : nullptr;
@@ -139,6 +129,8 @@ CanonicalValue ExecutionCommandSurface::EngineResponse(const Command &command,
       return RuleEffectResponse(command);
     case CommandKind::kSetIoOutput:
       return SetIoOutputResponse(command, StableKernel());
+    case CommandKind::kSetIoOutputs:
+      return SetIoOutputsResponse(command, StableKernel());
     case CommandKind::kPublishProgramBlackboard:
       return ProgramBlackboardResponse(*command.blackboard_publication, StableKernel());
     case CommandKind::kRegisterIoWatch:
@@ -189,16 +181,12 @@ ExecutionCommandSurface::KernelActiveTcpObserverInstallation::KernelActiveTcpObs
           [&facts](const core::ActiveTcpChangeDTO &change) {
             // The cut's F7 value for this robot, at this change (a memory
             // hand-off; never blocks).
-            facts.PushChange(
-                engine_facts::kSystemValue,
-                {{"kind", CanonicalValue("active_tcp")},
-                 {"target", CanonicalValue(CanonicalValue::Object{
-                                {"component_id", CanonicalValue(change.component_id.value())}})}},
-                {{"entry", change.entry ? core::EncodeTcpEntryReference(*change.entry)
-                                        : CanonicalValue(nullptr)},
-                 {"registration_generation",
-                  CanonicalValue(static_cast<double>(change.registration_generation))},
-                 {"sequence", CanonicalValue(static_cast<double>(change.sequence))}});
+            auto fact = EngineActiveTcpFact(
+                CanonicalValue(change.component_id.value()),
+                change.entry ? core::EncodeTcpEntryReference(*change.entry) : CanonicalValue(nullptr),
+                CanonicalValue(static_cast<double>(change.registration_generation)),
+                CanonicalValue(static_cast<double>(change.sequence)));
+            facts.PushChange(engine_facts::kSystemValue, std::move(fact.subject), std::move(fact.value));
           }));
 }
 
@@ -206,37 +194,6 @@ ExecutionCommandSurface::KernelActiveTcpObserverInstallation::~KernelActiveTcpOb
   if (auto *kernel = access.addressed_kernel.load(std::memory_order_acquire))
     kernel->SetActiveTcpChangeObserver(nullptr);
 }
-
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-namespace {
-/// F18's subject and value for one gripper status (OD-422 (1)): the state,
-/// its revision, and the command scope today's Wait for gripper status
-/// compares (`gripper_wait_stale`, production_ports.py:4836-4847).
-engine_facts::SubjectValue GripperStatusFact(
-    const ros2_control_execution::Ros2GripperCommandBackend::GripperStatusChange &change) {
-  const char *state = change.state == core::GripperCommandState::kExecuting ? "executing"
-                      : change.state == core::GripperCommandState::kCompleted ? "completed"
-                      : change.state == core::GripperCommandState::kFailed    ? "failed"
-                                                                               : "idle";
-  return engine_facts::SubjectValue{
-      {{"command_target_id", CanonicalValue(change.gripper_id)},
-       {"component_id", CanonicalValue(change.identity.component_id)}},
-      {{"active_control_configuration_generation",
-        CanonicalValue(static_cast<double>(change.identity.active_control_configuration_generation))},
-       {"active_control_configuration_id",
-        CanonicalValue(change.identity.active_control_configuration_id)},
-       {"command_id", CanonicalValue(static_cast<double>(change.command_id))},
-       {"generation", CanonicalValue(static_cast<double>(change.generation))},
-       {"grasp_confirmed", change.grasp_confirmed ? CanonicalValue(*change.grasp_confirmed)
-                                                  : CanonicalValue(nullptr)},
-       {"revision", CanonicalValue(static_cast<double>(change.revision))},
-       {"source_epoch", CanonicalValue(change.identity.source_epoch)},
-       {"source_id", CanonicalValue(change.identity.source_id)},
-       {"source_revision", CanonicalValue(change.identity.source_revision)},
-       {"state", CanonicalValue(state)}}};
-}
-}  // namespace
-#endif
 
 std::optional<std::vector<engine_facts::SubjectValue>>
 ExecutionCommandSurface::EngineFactGripperStatuses() const {
@@ -291,14 +248,10 @@ void ExecutionCommandSurface::PushCarriedObjectLost(const CarriedObjectLostSetRe
   // OD-422 (2): each loss is pushed as F7 `grasp_lost`, the cut's value for
   // that carrier at this loss, for every occurrence.
   if (!request.level || !request.scene_resource_id || !request.loss_event_id) return;
-  engine_facts_.PushChange(
-      engine_facts::kSystemValue,
-      {{"kind", CanonicalValue("grasp_lost")},
-       {"target", CanonicalValue(CanonicalValue::Object{
-                      {"command_target_id", CanonicalValue(request.command_target_id.value())},
-                      {"component_id", CanonicalValue(request.controllable_component_id.value())}})}},
-      {{"object", CanonicalValue(*request.scene_resource_id)},
-       {"sequence", CanonicalValue(*request.loss_event_id)}});
+  auto fact = EngineGraspLostFact(CanonicalValue(request.controllable_component_id.value()),
+                                 CanonicalValue(request.command_target_id.value()),
+                                 CanonicalValue(*request.scene_resource_id), CanonicalValue(*request.loss_event_id));
+  engine_facts_.PushChange(engine_facts::kSystemValue, std::move(fact.subject), std::move(fact.value));
 }
 
 // ---------------------------------------------------------------------------
@@ -361,65 +314,7 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineHostPort::M
     const auto projection =
         surface_.StableKernel().get_operation_projection(core::OperationNumber(operation_id));
     const bool resident = projection.ok() && projection.value().resident;
-    // D14, D27: a Move until signal or Probe search (its motion carries the
-    // captured rule) ended by its condition (`signal_trip`) or at the end of
-    // its path (`no_signal_trip`), from the Kernel's own rule outcome; any
-    // other motion that succeeded reached its target (`commit` is phase 4's).
-    CanonicalValue ended_by =
-        outcome == "succeeded" ? CanonicalValue("target") : CanonicalValue(nullptr);
-    // D27: where such a motion ended (its subordinate's final snapshot),
-    // turned into the stop pose on the robot's pool line.
-    CanonicalValue stop_state(nullptr);
-    // Contract §3.1: the result's own `terminal_error` (the Kernel's typed
-    // code of the failed participant, or of its failed interrupt rule).
-    CanonicalValue terminal_error(nullptr);
-    for (const auto &participant : state.value().participants) {
-      bool signal_motion = false;
-      if (terminal_error.is_null() && participant.terminal_error)
-        terminal_error = ErrorValue(*participant.terminal_error);
-      for (const auto &rule : participant.io_rule_outcomes) {
-        if (rule.terminal_cause == core::MotionExecutionTerminalCause::kSignalTrip) {
-          ended_by = CanonicalValue("condition");
-          signal_motion = true;
-        } else if (rule.terminal_cause == core::MotionExecutionTerminalCause::kNoSignalTrip) {
-          ended_by = CanonicalValue("end_reached");
-          signal_motion = true;
-        } else if (rule.terminal_cause == core::MotionExecutionTerminalCause::kFailed && rule.error) {
-          // A trip the Kernel could not contain as authored (beyond its
-          // success limit, an unproven stop, a lost source): the interrupt
-          // rule's failure is the motion's (interrupt_outcome.py), with
-          // its code; the operation's Stop state alone says `interrupted`.
-          terminal_error = ErrorValue(*rule.error);
-          outcome = "failed";
-          ended_by = CanonicalValue("rule_failed");
-        }
-      }
-      if (signal_motion && participant.final_state) {
-        const auto &final_state = *participant.final_state;
-        CanonicalValue::Array names;
-        CanonicalValue::Array positions;
-        for (const auto &name : final_state.joint_names) names.emplace_back(name);
-        for (const auto position : final_state.positions_rad) positions.emplace_back(position);
-        stop_state = CanonicalValue(CanonicalValue::Object{
-            {"base_frame", CanonicalValue(final_state.base_frame)},
-            {"captured_at_ns", content_identity::nonnegative_int64_value(
-                                   std::max<std::int64_t>(final_state.captured_at_ns, 0))},
-            {"joint_names", CanonicalValue(std::move(names))},
-            {"positions_rad", CanonicalValue(std::move(positions))},
-            {"tcp_frame", CanonicalValue(final_state.tcp_frame)}});
-      }
-    }
-    CanonicalValue::Object result{
-        {"ended_by", std::move(ended_by)},
-        {"operation", operation},
-        {"outcome", CanonicalValue(std::string(outcome))},
-        {"prepared_used", CanonicalValue(false)},
-        {"resident", CanonicalValue(resident)},
-        {"state", CanonicalValue(state_name)},
-        {"triggers", CanonicalValue(CanonicalValue::Array{})}};
-    if (!terminal_error.is_null()) result.emplace_back("terminal_error", std::move(terminal_error));
-    if (!stop_state.is_null()) result.emplace_back("stop_state", std::move(stop_state));
-    return result;
+    return EngineMotionEndValue(state.value(), operation, outcome, state_name, resident);
   } catch (...) {
     return CanonicalValue::Object{{"outcome", CanonicalValue("unknown")}};
   }
@@ -515,9 +410,18 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineHostPort::S
                                     {"outcome", CanonicalValue("unknown")}};
     }
     if (!status.value().complete) return std::nullopt;
-    const bool contained = status.value().result != core::StopEventResult::kSomeFailed;
-    return CanonicalValue::Object{{"contained", CanonicalValue(contained)},
-                                  {"stop_status", StopEventStatusValue(status.value())}};
+    return EngineStopResultValue(status.value());
+  } catch (...) {
+    return CanonicalValue::Object{{"outcome", CanonicalValue("unknown")}};
+  }
+}
+
+std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineHostPort::ControlEnd(
+    const std::uint64_t operation_id, const core::RequestKey &request_key,
+    const std::uint64_t revision_after_acceptance) noexcept {
+  try {
+    return EngineControlEndValue(surface_.StableKernel().get_operation_projection(core::OperationNumber(operation_id)),
+                                 request_key, revision_after_acceptance);
   } catch (...) {
     return CanonicalValue::Object{{"outcome", CanonicalValue("unknown")}};
   }
@@ -563,7 +467,10 @@ Answer ExecutionCommandSurface::EngineHostPort::OpenRun(
     const std::uint64_t program_run_id, const CanonicalValue::Object &members,
     engine_routing::RunCapacities &capacities) noexcept {
   try {
-    const auto text = engine_elements::TodayCommandText("register_program_capture", members);
+    // Contract §3.2: `open_run` is the runner's `register_program_run_capture`,
+    // whose capture is its one member.
+    const auto text = engine_elements::TodayCommandText(
+        "register_program_run_capture", {{"capture", CanonicalValue(members)}});
     if (!text)
       return engine_elements::HostRefusal("execution_command_invalid",
                                           "the engine request's members repeat the envelope");
@@ -597,13 +504,13 @@ Answer ExecutionCommandSurface::EngineHostPort::OpenRun(
     {
       std::lock_guard lock(runs_mutex_);
       run_captures_[program_run_id] =
-          RunCapture{capture.value().binding, capture.value().claim_generation.value(),
+          RunCapture{capture.value().binding, capture.value().table,
+                     capture.value().claim_generation.value(),
                      capture.value().program_binding_id.value()};
     }
-    return CanonicalValue::Object{
-        {"claim_generation",
-         CanonicalValue(static_cast<double>(capture.value().claim_generation.value()))},
-        {"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
+    // OD-429: the run's starting scope (F3's value), read after the
+    // registration that created its node holds.
+    return EngineOpenRunValue(program_run_id, capture.value().claim_generation, surface_.ReadRunScope());
   } catch (const std::exception &error) {
     return Refusal(ExecutionCommandExceptionError(error));
   } catch (...) {
@@ -615,6 +522,75 @@ std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::CloseRunGate()
   std::shared_lock composition_lock(surface_.composition_access_.mutex, std::try_to_lock);
   if (!composition_lock.owns_lock()) return Busy();
   return std::nullopt;
+}
+
+std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::RetireRunOperations(
+    const std::uint64_t program_run_id, const std::stop_token stop) noexcept {
+  try {
+    auto &kernel = surface_.StableKernel();
+    const core::ProgramRunNumber run(program_run_id);
+    const auto retired = [](const core::ErrorDTO &error) {
+      const auto reason = error.details.find("reason");
+      return error.code == "missing_reference" && reason != error.details.end() &&
+             reason->second == "operation_not_resident";
+    };
+    for (const auto &operation : kernel.get_resident_operations(run)) {
+      if (operation.program_run_id != run) continue;
+      const auto operation_id = operation.operation_id;
+      const auto submit_key = kernel.resident_operation_submit_key(operation_id);
+      const CanonicalValue::Object identity{
+          {"operation_id", CanonicalValue(static_cast<double>(operation_id.value()))}};
+      auto seen = core::execution_event_change_signal().Generation();
+      bool reset_accepted = false;
+      while (!stop.stop_requested()) {
+        const auto observed = kernel.get_operation_projection(operation_id);
+        if (!observed.ok()) {
+          if (retired(observed.error())) break;
+          return Refusal(observed.error());
+        }
+        const auto &current = observed.value();
+        if (!current.resident) break;
+        if (!Terminal(current.operation.state))
+          return engine_elements::HostRefusal(
+              "invalid_state_transition", "cannot reset a Program run with active native operations", identity);
+        if (!submit_key)
+          return engine_elements::HostRefusal(
+              "internal_error", "resident Program operation has no submit key", identity);
+
+        // production_ports.py _reset_scope: the operation's exact submit key
+        // with Part.OPERATION_RESET, and its observed operation revision.
+        constexpr std::uint8_t kOperationResetPart = 10U;
+        const auto reset_key = submit_key->WithPart(kOperationResetPart);
+        const auto &last = current.last_control;
+        if (!reset_accepted &&
+            !(last && last->control == core::OperationControlKind::kReset && last->request_key == reset_key)) {
+          const auto reset = kernel.reset(core::OperationControlRequestDTO{
+              {reset_key, "manyforge_behavior"}, operation_id, current.operation.operation_revision,
+              "Program-cycle Reset released terminal work"});
+          if (!reset.ok()) {
+            if (retired(reset.error())) break;
+            return Refusal(reset.error());
+          }
+          reset_accepted = true;
+          continue;
+        }
+        if (!current.control_pending)
+          return engine_elements::HostRefusal(
+              "operation_reset_failed", "the Program operation remained resident after Reset", identity);
+        // The generation was captured before the read. Retirement that races
+        // the read or immediate Reset acceptance cannot lose its wake-up.
+        WaitForChange(seen, stop);
+      }
+      if (stop.stop_requested())
+        return engine_elements::HostRefusal(
+            "execution_owner_connection_lost", "the host stopped before the Program run retired", identity);
+    }
+    return std::nullopt;
+  } catch (const std::exception &error) {
+    return Refusal(ExecutionCommandExceptionError(error));
+  } catch (...) {
+    return engine_elements::HostRefusal("internal_error", "close_run failed");
+  }
 }
 
 Answer ExecutionCommandSurface::EngineHostPort::RegisterRuleWatch(
@@ -656,6 +632,20 @@ void ExecutionCommandSurface::EngineHostPort::ReleaseRunRuleWatches(
   }
   std::lock_guard lock(runs_mutex_);
   run_captures_.erase(program_run_id);
+  answered_runs_.erase(program_run_id);
+}
+
+void ExecutionCommandSurface::EngineHostPort::RunAnswered(const std::uint64_t program_run_id) noexcept {
+  try {
+    std::lock_guard lock(runs_mutex_);
+    answered_runs_.insert(program_run_id);
+  } catch (...) {
+  }
+}
+
+bool ExecutionCommandSurface::EngineHostPort::RunFactsOpen(const std::uint64_t program_run_id) {
+  std::lock_guard lock(runs_mutex_);
+  return answered_runs_.contains(program_run_id);
 }
 
 engine_facts::WatchRead ExecutionCommandSurface::EngineHostPort::RuleWatchReader(
@@ -663,12 +653,7 @@ engine_facts::WatchRead ExecutionCommandSurface::EngineHostPort::RuleWatchReader
   return [this, watch_id]() -> std::optional<CanonicalValue::Object> {
     const auto read = surface_.StableKernel().read_rule_state_watch(watch_id);
     if (read.state != core::IoWatchState::kMatched || !read.matched) return std::nullopt;
-    return CanonicalValue::Object{
-        {"matched", CanonicalValue(CanonicalValue::Object{
-                        {"at_ns", content_identity::nonnegative_int64_value(read.matched->changed_at_ns)},
-                        {"rule_id", CanonicalValue(read.matched->rule_id.value())},
-                        {"sequence", CanonicalValue(static_cast<double>(read.matched->sequence))},
-                        {"state", CanonicalValue(std::string(RuleStateName(read.matched->state)))}})}};
+    return EngineRuleWatchMatchValue(*read.matched);
   };
 }
 
@@ -678,18 +663,7 @@ engine_facts::WatchRead ExecutionCommandSurface::EngineHostPort::IoWatchReader(
     auto answer = Run("read_io_watch", {{"attribution", Attribution()}, {"registration", registration}},
                       Lane::kStableKernel, {});
     const auto *value = std::get_if<CanonicalValue::Object>(&answer);
-    if (value == nullptr) return std::nullopt;
-    for (const auto &[name, member] : *value) {
-      if (name != "result" || !member.is_object()) continue;
-      const auto *state = member.find_object_member("state");
-      if (state == nullptr || !state->is_string() || state->as_string() != "matched")
-        return std::nullopt;
-      CanonicalValue::Object met;
-      for (const auto &[key, field] : member.as_object())
-        if (key == "matched_sample" || key == "observation") met.emplace_back(key, field);
-      return met;
-    }
-    return std::nullopt;
+    return value != nullptr ? EngineIoWatchMatchValue(*value) : std::nullopt;
   };
 }
 
@@ -719,8 +693,7 @@ engine_facts::ReadyProbe ExecutionCommandSurface::EngineHostPort::ValueSourcePro
     }
     if (!surface_.StableKernel().program_blackboard_source_ready(*cycle_generation))
       return std::nullopt;
-    return CanonicalValue::Object{
-        {"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
+    return EngineValueSourceReadyValue(program_run_id);
   };
 }
 
@@ -955,6 +928,55 @@ ExecutionCommandSurface::EngineHostPort::ResolvePneumatic(
   }
 }
 
+std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::AdmitValves(
+    const engine_elements::PneumaticPlan &plan) noexcept {
+  try {
+    // `set_io_output`'s admission of a Program write (WriteOutputs), each
+    // valve before anything is accepted.
+    auto &kernel = surface_.StableKernel();
+    for (const auto &valve : plan.valves) {
+      const auto *name = valve.signal.find_object_member("signal_name");
+      if (name == nullptr || !name->is_string())
+        return engine_elements::HostRefusal("pneumatic_route_unavailable", "a valve names no signal");
+      const auto admitted = kernel.admit_output_write(
+          core::IoSignalId{core::ControllableComponentId(valve.device), name->as_string()}, false);
+      if (!admitted.ok()) return Refusal(admitted.error());
+    }
+    return std::nullopt;
+  } catch (const std::exception &error) {
+    return Refusal(ExecutionCommandExceptionError(error));
+  } catch (...) {
+    return engine_elements::HostRefusal("internal_error", "the valve admission failed");
+  }
+}
+
+bool ExecutionCommandSurface::EngineHostPort::NodeHeld(const std::uint64_t program_run_id,
+                                                       const engine_link::NodeAddress &node) noexcept {
+  try {
+    const auto run = FindRun(program_run_id);
+    auto *const owner = surface_.composition_access_.addressed_kernel.load();
+    if (!run || run->table == nullptr || owner == nullptr) return false;
+    // The captured table is ordered by instance id (the Kernel's
+    // `captured_node_index`).
+    const auto &nodes = run->table->nodes;
+    const core::ProgramNodeInstanceId id(node.node_instance_id);
+    const auto row = std::lower_bound(
+        nodes.begin(), nodes.end(), id,
+        [](const auto &candidate, const auto &wanted) { return candidate.instance_id < wanted; });
+    if (row == nodes.end() || row->instance_id != id) return false;
+    const auto index = static_cast<std::uint32_t>(row - nodes.begin());
+    // The Kernel's scope read (F3's source): a node a Stop holds is no
+    // longer running; Ready (never released) is not a Stop's.
+    const auto scope = owner->get_program_execution_scope(core::ProgramRunNumber(program_run_id));
+    if (!scope.ok()) return false;
+    for (const auto &held : scope.value().held_nodes)
+      if (held.node_index == index) return held.state != core::ProgramNodeHoldStateDTO::kReady;
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 Answer ExecutionCommandSurface::EngineHostPort::WriteValve(
     const std::uint64_t, const engine_link::NodeAddress &,
     const engine_elements::PneumaticValve &valve) noexcept {
@@ -1032,19 +1054,21 @@ Answer ExecutionCommandSurface::EngineHostPort::AwaitInput(
 }
 
 Answer ExecutionCommandSurface::EngineHostPort::ReadInput(
-    const std::uint64_t program_run_id, const engine_link::NodeAddress &node,
+    const std::uint64_t program_run_id, const engine_link::NodeAddress &,
     const engine_elements::PneumaticInput &input) noexcept {
-  // The evidence from the latest fresh sample: a level watch for the expected
-  // value, read once and released (a not-fresh signal is no evidence).
-  std::stop_source already;
-  already.request_stop();
-  auto answer = AwaitInput(program_run_id, node, input, already.get_token());
-  auto *value = std::get_if<CanonicalValue::Object>(&answer);
-  if (value == nullptr) return answer;
-  bool met = false;
-  for (const auto &[name, member] : *value)
-    if (name == "met" && member.is_bool()) met = member.as_bool();
-  return CanonicalValue::Object{{"value", CanonicalValue(met ? input.expected : !input.expected)}};
+  try {
+    const auto run = FindRun(program_run_id);
+    if (!run)
+      return engine_elements::HostRefusal("pneumatic_route_unavailable",
+                                          "the run has no registered capture on this host");
+    // The runner's io.check_input queries the bound sample once. The
+    // grasp signal need not be a watch declared by the gripper node.
+    return engine_elements::ReadPneumaticInput(*this, run->program_binding_id, input.signal);
+  } catch (const std::exception &error) {
+    return Refusal(ExecutionCommandExceptionError(error));
+  } catch (...) {
+    return engine_elements::HostRefusal("internal_error", "the input read failed");
+  }
 }
 
 Answer ExecutionCommandSurface::EngineHostPort::RecordLogicalPosition(

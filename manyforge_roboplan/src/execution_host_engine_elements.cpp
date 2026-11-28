@@ -65,6 +65,7 @@ constexpr std::array kCatalog{
                kComposition},
     // I/O device (§5.3).
     CatalogRow{K::kIo, "set_io_output", kCompletes, kToday, "set_io_output", kStable},
+    CatalogRow{K::kIo, "set_io_outputs", kCompletes, kToday, "set_io_outputs", kStable},
     CatalogRow{K::kIo, "query_target", kCompletes, kToday, "query_target", kComposition},
     CatalogRow{K::kIo, "register_io_watch", kOpens, kElement, "register_io_watch", kStable},
     CatalogRow{K::kIo, "release_io_watch", kCompletes, kElement, "release_io_watch", kStable},
@@ -104,13 +105,15 @@ constexpr std::array kCatalog{
     CatalogRow{K::kSimulator, "simulation_set_entity_pose", kOpens, kElement, "", kStable},
     CatalogRow{K::kSimulator, "cancel", kCompletes, kElement, "", kStable},
     // Run scope (§5.8).
-    CatalogRow{K::kRun, "open_run", kCompletes, kElement, "register_program_capture",
+    CatalogRow{K::kRun, "open_run", kCompletes, kElement, "register_program_run_capture",
                kComposition},
     CatalogRow{K::kRun, "close_run", kCompletes, kElement, "", kComposition},
     CatalogRow{K::kRun, "start_program_selection", kCompletes, kToday, "start_program_selection",
                kComposition},
     CatalogRow{K::kRun, "release_program_selection", kCompletes, kToday,
                "release_program_selection", kComposition},
+    // BC-4: the Kernel's manual handover proof (runtime.py 6511-6568).
+    CatalogRow{K::kRun, "read_manual_handover", kCompletes, kToday, "read_manual_handover", kComposition},
     CatalogRow{K::kRun, "release_halt", kCompletes, kToday, "release_halt", kComposition},
     CatalogRow{K::kRun, "stop_program_run", kCompletes, kToday, "stop_program_run", kStable},
     CatalogRow{K::kRun, "stop_program_selection", kCompletes, kToday, "stop_program_selection",
@@ -328,6 +331,37 @@ CanonicalValue::Object SubmitAccepted(const CanonicalValue::Object &value) {
 
 std::span<const CatalogRow> HostRequestCatalog() noexcept { return kCatalog; }
 
+CanonicalValue::Object MotionCancelStopMembers(const core::RequestKey &submit_key) {
+  constexpr std::uint8_t kOperationStopPart = 8U;
+  return {{"request_context", CanonicalValue(CanonicalValue::Object{
+                                  {"request_key", CanonicalValue(core::RequestKeyText(
+                                                      submit_key.WithPart(kOperationStopPart)))},
+                                  {"source_label", CanonicalValue("manyforge_behavior")}})},
+          {"reason", CanonicalValue("Program node was invalidated")}};
+}
+
+Answer ReadPneumaticInput(EngineHost &host, const std::string &program_binding_id,
+                          const CanonicalValue &signal) {
+  auto answer = host.Run(
+      "query_target",
+      {{"query", CanonicalValue(CanonicalValue::Object{
+                     {"schema_version", CanonicalValue("manyforge.target_observation_query.v3")},
+                     {"program_binding_id", CanonicalValue(program_binding_id)},
+                     {"kind", CanonicalValue("io_signal")},
+                     {"signal", signal}})}},
+      Lane::kPlanning, {});
+  if (auto *error = std::get_if<LinkError>(&answer)) return std::move(*error);
+  const auto *observation = Member(std::get<CanonicalValue::Object>(answer), "target_observation");
+  const auto *value = observation != nullptr && observation->is_object()
+                          ? observation->find_object_member("value")
+                          : nullptr;
+  if (value != nullptr && value->is_object() && TextMember(value->as_object(), "quality") == "fresh")
+    if (const auto *level = value->find_object_member("value"); level != nullptr && level->is_bool())
+      return CanonicalValue::Object{{"value", *level}};
+  return HostRefusal(std::string(core::error_codes::kIoInputUnavailable),
+                    "only a fresh boolean input can confirm the pneumatic command");
+}
+
 const CatalogRow *FindCatalogRow(const ElementKind kind, const std::string_view command) noexcept {
   for (const auto &row : kCatalog)
     if (row.kind == kind && row.command == command) return &row;
@@ -454,21 +488,39 @@ bool EngineElements::Pump() {
     std::uint64_t request_id;
     OpenedKind kind;
     std::uint64_t id;
-    std::string job_id;
+    std::optional<core::RequestKey> key;
+    std::uint64_t revision;
+  };
+  struct Pneumatic {
+    std::uint64_t program_run_id;
+    engine_link::NodeAddress node;
+    std::stop_source cancel;
   };
   std::vector<Probe> probes;
+  std::vector<Pneumatic> pneumatics;
   {
     std::lock_guard lock(mutex_);
     probes.reserve(opened_.size());
-    for (const auto &[request_id, opened] : opened_)
-      if (opened.kind == OpenedKind::kOperation || opened.kind == OpenedKind::kStop)
-        probes.push_back(Probe{request_id, opened.kind, opened.id, opened.job_id});
+    for (const auto &[request_id, opened] : opened_) {
+      if (opened.kind == OpenedKind::kOperation || opened.kind == OpenedKind::kStop ||
+          opened.kind == OpenedKind::kControl)
+        probes.push_back(Probe{request_id, opened.kind, opened.id, opened.submit_key, opened.control_revision});
+      else if (opened.kind == OpenedKind::kLine && opened.node && opened.program_run_id &&
+               !opened.cancel.stop_requested())
+        pneumatics.push_back(Pneumatic{*opened.program_run_id, *opened.node, opened.cancel});
+    }
   }
+  // Contract §5.2 row 3: a Stop, Stop all or Halt that holds a pneumatic
+  // command's node cancels it as the engine's `cancel` does (its line
+  // answers `interrupted`; valves being written complete). No lock held.
+  for (auto &pneumatic : pneumatics)
+    if (host_.NodeHeld(pneumatic.program_run_id, pneumatic.node)) pneumatic.cancel.request_stop();
   bool ended = false;
   for (const auto &probe : probes) {
     // Memory reads through the port, no lock held.
     auto end = probe.kind == OpenedKind::kOperation ? host_.MotionEnd(probe.id)
-                                                    : host_.StopEnd(probe.id);
+               : probe.kind == OpenedKind::kStop    ? host_.StopEnd(probe.id)
+                                                    : host_.ControlEnd(probe.id, *probe.key, probe.revision);
     if (!end) continue;
     auto opened = Take(probe.request_id);
     EndMock(probe.request_id);
@@ -603,6 +655,34 @@ void EngineElements::Keep(const std::uint64_t request_id, Opened opened) {
   opened_.insert_or_assign(request_id, std::move(opened));
 }
 
+bool EngineElements::CancelAdmitted(const std::uint64_t request_id, const CanonicalValue *attribution) {
+  std::uint64_t operation_id{};
+  core::RequestKey submit_key;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(request_id);
+    if (found == opened_.end() || found->second.kind != OpenedKind::kOperation || !found->second.submit_key)
+      return false;  // not admitted yet: its Submit sends the Stop
+    if (found->second.admission_cancelled)
+      return true;  // already sent
+    found->second.admission_cancelled = true;
+    operation_id = found->second.id;
+    submit_key = *found->second.submit_key;
+  }
+  auto members = MotionCancelStopMembers(submit_key);
+  members.emplace_back("attribution",
+                       attribution != nullptr
+                           ? *attribution
+                           : CanonicalValue(CanonicalValue::Object{
+                                 {"assurance", CanonicalValue("unverified")},
+                                 {"principal_id", CanonicalValue()},
+                                 {"transport", CanonicalValue("internal")}}));
+  // The cancel was answered `cancelling`; the operation's end is the motion's result.
+  static_cast<void>(host_.CancelMotion(operation_id, members));
+  signal_.Notify();
+  return true;
+}
+
 std::optional<EngineElements::Opened> EngineElements::Take(const std::uint64_t request_id) {
   std::lock_guard lock(mutex_);
   auto node = opened_.extract(request_id);
@@ -704,7 +784,7 @@ void EngineElements::Serve(const CatalogRow &row, RoutedRequest request, Reply r
     } else if (command == "open_run") {
       OpenRun(std::move(request), std::move(reply));
     } else if (command == "close_run") {
-      CloseRun(std::move(request), std::move(reply));
+      CloseRun(std::move(request), std::move(reply), stop);
     } else if (command == "register_io_watch") {
       RegisterIoWatch(std::move(request), std::move(reply));
     } else if (command == "release_io_watch") {
@@ -721,6 +801,8 @@ void EngineElements::Serve(const CatalogRow &row, RoutedRequest request, Reply r
       Submit(row, std::move(request), std::move(reply), stop);
     } else if (IsStop(command)) {
       StopRequest(row, std::move(request), std::move(reply));
+    } else if (command == "reset") {
+      ControlRequest(row, std::move(request), std::move(reply));
     } else if (command == "publish_program_bbkeys") {
       PublishValues(row, std::move(request), std::move(reply));
     } else if (command == "acknowledge_completed") {
@@ -766,12 +848,19 @@ void EngineElements::Submit(const CatalogRow &row, RoutedRequest request, Reply 
     return;
   }
   const auto request_id = request.request.request_id;
-  static_cast<void>(reply.Accepted(std::move(accepted)));
-  facts_.bind_operation(request_id, *operation_id);
   Opened opened;
   opened.kind = OpenedKind::kOperation;
   opened.program_run_id = request.request.program_run_id;
   opened.id = *operation_id;
+  const auto *operation = Member(request.request.members, "operation");
+  const auto *context = operation != nullptr && operation->is_object()
+                            ? operation->find_object_member("request_context")
+                            : nullptr;
+  if (context != nullptr && context->is_object())
+    if (const auto key = TextMember(context->as_object(), "request_key"))
+      opened.submit_key = core::ParseRequestKey(*key);
+  static_cast<void>(reply.Accepted(std::move(accepted)));
+  facts_.bind_operation(request_id, *operation_id);
   // The element, for the steps after the end (D27, O16).
   opened.component_id = request.element.component_id;
   opened.command_target_id = request.element.command_target_id;
@@ -780,6 +869,9 @@ void EngineElements::Submit(const CatalogRow &row, RoutedRequest request, Reply 
     opened.grasp_check = host_.ServoGraspCheck(request.request.members);
   opened.reply.emplace(std::move(reply));
   Keep(request_id, std::move(opened));
+  // A cancel that met the admission (router `StopInFlight`) stops it now.
+  if (stop.stop_requested())
+    static_cast<void>(CancelAdmitted(request_id, nullptr));
   signal_.Notify();  // an operation that already ended is answered at once
 }
 
@@ -814,6 +906,40 @@ void EngineElements::StopRequest(const CatalogRow &row, RoutedRequest request, R
   opened.reply.emplace(std::move(reply));
   Keep(request.request.request_id, std::move(opened));
   signal_.Notify();
+}
+
+// Targeted robot Reset: `accepted` at the Kernel's acceptance, the result
+// when the control has ended (production_ports.py 4446-4473): the end is
+// decided here, where the operation's state is, never inferred by the engine.
+void EngineElements::ControlRequest(const CatalogRow &row, RoutedRequest request, Reply reply) {
+  auto answer = host_.Run(row.host_command, request.request.members, row.lane, {});
+  auto *value = std::get_if<CanonicalValue::Object>(&answer);
+  if (value == nullptr) {
+    static_cast<void>(reply.Refuse(std::move(std::get<LinkError>(answer))));
+    return;
+  }
+  const auto *accepted = Member(*value, "accepted");
+  const auto operation_id = accepted != nullptr ? CounterMember(*accepted, "operation_id") : std::nullopt;
+  const auto revision =
+      accepted != nullptr ? CounterMember(*accepted, "operation_revision_after_acceptance") : std::nullopt;
+  const auto key = accepted != nullptr && accepted->is_object()
+                       ? TextMember(accepted->as_object(), "request_key")
+                       : std::nullopt;
+  const auto control_key = key ? core::ParseRequestKey(*key) : std::nullopt;
+  if (!operation_id || !revision || !control_key) {
+    static_cast<void>(reply.Refuse(Invalid("the Reset acceptance names no exact control")));
+    return;
+  }
+  static_cast<void>(reply.Accepted(std::move(*value)));
+  Opened opened;
+  opened.kind = OpenedKind::kControl;
+  opened.program_run_id = request.request.program_run_id;
+  opened.id = *operation_id;
+  opened.submit_key = control_key;
+  opened.control_revision = *revision;
+  opened.reply.emplace(std::move(reply));
+  Keep(request.request.request_id, std::move(opened));
+  signal_.Notify();  // a control that already ended is answered at once
 }
 
 // Planner (§5.7): `accepted` {job}, F9, the result pushed (no read).
@@ -883,6 +1009,7 @@ void EngineElements::Cancel(RoutedRequest request, Reply reply) {
         Opened copy;
         copy.kind = found->second.kind;
         copy.id = found->second.id;
+        copy.submit_key = found->second.submit_key;
         copy.job_id = found->second.job_id;
         kept = std::move(copy);
       }
@@ -891,6 +1018,13 @@ void EngineElements::Cancel(RoutedRequest request, Reply reply) {
   if (!kept) {
     // A running pool request (a reset-position move) is asked to stop.
     if (router_ != nullptr && router_->StopInFlight(*target)) {
+      // A Start admitted meanwhile is stopped here, else by its Submit.
+      static_cast<void>(CancelAdmitted(*target, Member(request.request.members, "attribution")));
+      static_cast<void>(reply.Result(Outcome("cancelling")));
+      return;
+    }
+    // Its Submit kept it between the lookup above and here.
+    if (CancelAdmitted(*target, Member(request.request.members, "attribution"))) {
       static_cast<void>(reply.Result(Outcome("cancelling")));
       return;
     }
@@ -907,12 +1041,14 @@ void EngineElements::Cancel(RoutedRequest request, Reply reply) {
       static_cast<void>(reply.Result(Outcome("cancelling")));
       return;
     case OpenedKind::kStop:
-      // A Stop is never withdrawn (E4: it completes by itself).
+    case OpenedKind::kControl:
+      // A Stop or an accepted control is never withdrawn (E4: it completes
+      // by itself).
       static_cast<void>(reply.Result(Outcome("cancelling")));
       return;
     case OpenedKind::kJob: {
       auto answer = host_.Run("cancel_planning_job",
-                              {{"planning_job_id", CanonicalValue(kept->job_id)}},
+                              {{"job_id", CanonicalValue(kept->job_id)}},
                               Lane::kStableKernel, {});
       if (auto *error = std::get_if<LinkError>(&answer)) {
         static_cast<void>(reply.Refuse(std::move(*error)));
@@ -923,8 +1059,15 @@ void EngineElements::Cancel(RoutedRequest request, Reply reply) {
     }
     case OpenedKind::kOperation: {
       // Cancel of a motion is the Stop of its operation (production_ports.py
-      // 3590-3606 today); the operation's end is the motion's result.
-      auto answer = host_.CancelMotion(kept->id, request.request.members);
+      // 3538-3555); the operation's end is the motion's result.
+      if (!kept->submit_key) {
+        static_cast<void>(reply.Refuse(Invalid("the accepted motion has no submit request key")));
+        return;
+      }
+      auto members = MotionCancelStopMembers(*kept->submit_key);
+      if (const auto *attribution = Member(request.request.members, "attribution"))
+        members.emplace_back("attribution", *attribution);
+      auto answer = host_.CancelMotion(kept->id, members);
       if (auto *error = std::get_if<LinkError>(&answer)) {
         static_cast<void>(reply.Refuse(std::move(*error)));
         return;
@@ -947,12 +1090,16 @@ void EngineElements::OpenRun(RoutedRequest request, Reply reply) {
   const auto run = *request.request.program_run_id;
   engine_routing::RunCapacities capacities;
   auto answer = host_.OpenRun(run, request.request.members, capacities);
-  if (std::holds_alternative<CanonicalValue::Object>(answer) && router_ != nullptr)
+  const bool opened = std::holds_alternative<CanonicalValue::Object>(answer);
+  if (opened && router_ != nullptr)
     router_->OpenRun(run, std::move(capacities));
   Finish(reply, std::move(answer));
+  // OD-429: F3 for the run only after its answer (which carries its scope).
+  if (opened)
+    host_.RunAnswered(run);
 }
 
-void EngineElements::CloseRun(RoutedRequest request, Reply reply) {
+void EngineElements::CloseRun(RoutedRequest request, Reply reply, const std::stop_token stop) {
   if (!request.request.program_run_id) {
     static_cast<void>(reply.Refuse(Invalid("close_run names no program_run_id")));
     return;
@@ -962,6 +1109,10 @@ void EngineElements::CloseRun(RoutedRequest request, Reply reply) {
     return;
   }
   const auto run = *request.request.program_run_id;
+  if (auto refused = host_.RetireRunOperations(run, stop)) {
+    static_cast<void>(reply.Refuse(std::move(*refused)));
+    return;
+  }
   std::vector<Opened> scoped;
   std::vector<HeldAcknowledgement> held;
   {
@@ -985,8 +1136,8 @@ void EngineElements::CloseRun(RoutedRequest request, Reply reply) {
       }
     }
   }
-  // Everything scoped to the run is released before the result: its watches
-  // (their results first, R7), its rule watches, its facts.
+  // Its Kernel operations have retired. Release its watches (their results
+  // first, R7), rule watches and facts before sending the close result.
   for (auto &opened : scoped) EndWatch(std::move(opened), "close_run");
   // Its held acknowledgements end with the Kernel's last refusal.
   for (auto &acknowledgement : held) acknowledgement.done(std::move(acknowledgement.refusal));
@@ -1265,16 +1416,27 @@ void EngineElements::GripperCommand(RoutedRequest request, Reply reply,
     return;
   }
   const auto plan = std::move(std::get<PneumaticPlan>(resolved));
+  // Admitted as io.set_output is (contract §5.2 row 6): a latched cell or a
+  // rule hold refuses the command typed before it is accepted. A latch that
+  // arrives later fails it at its next valve write (its result's error).
+  if (auto refused = host_.AdmitValves(plan)) {
+    static_cast<void>(reply.Refuse(std::move(*refused)));
+    return;
+  }
   static_cast<void>(reply.Accepted({{"valves", CanonicalValue(static_cast<double>(plan.valves.size()))}}));
-  // Kept for cancel: its worker (this line) answers.
+  // Kept for cancel, by the engine or by a Stop holding its node (`Pump`):
+  // its worker (this line) answers.
   std::stop_source cancel_source;
   {
     Opened opened;
     opened.kind = OpenedKind::kLine;
     opened.program_run_id = run;
     opened.cancel = cancel_source;
+    opened.node = node;
     Keep(request_id, std::move(opened));
   }
+  // A Stop that held the node before it was kept (`Pump` saw no command).
+  if (host_.NodeHeld(run, node)) cancel_source.request_stop();
   // The router's teardown ends the request's waits too.
   const std::stop_callback on_teardown(line_stop, [cancel_source]() mutable {
     cancel_source.request_stop();

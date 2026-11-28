@@ -1,0 +1,174 @@
+{
+  "fixtures": [
+    {
+      "file": "p1/apply_recovery_action.json",
+      "kind": "apply_recovery_action",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:CycleRecoveryActionRequest",
+      "sha256": "sha256:08175f38ff1aa0739832daa3e28f8ce779091511483fb07dabf9ea803aa6e345"
+    },
+    {
+      "file": "p1/clear_persistent_values.json",
+      "kind": "clear_persistent_values",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:PersistentKeyValuesClearRequest",
+      "sha256": "sha256:7fc6b2078a039f6d087ef2c15dc335f6b9c384ba57bb23266e6e816bc4a96098"
+    },
+    {
+      "file": "p1/cycle_status.json",
+      "kind": "cycle_status",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.cycle_status",
+      "sha256": "sha256:f0838e27952e2ee695bb7cd6755710ef0c75962ff62fb42470554b1dfe68a599"
+    },
+    {
+      "file": "p1/diagnostic_health.json",
+      "kind": "diagnostic_health",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.diagnostic_health",
+      "sha256": "sha256:8073dfb9beceffda8f46e38c51212c9cddd43e55d97ec5142ea4fd8bb94776d5"
+    },
+    {
+      "file": "p1/health.json",
+      "kind": "health",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.health",
+      "sha256": "sha256:67aa920d54133af76a3462c472385bfac68b298f2816caa03a929a696f6c1240"
+    },
+    {
+      "file": "p1/node_availability.json",
+      "kind": "node_availability",
+      "link": "p1",
+      "producer": "manyforge_headless_api/service.py:1610(node_availability_request)",
+      "sha256": "sha256:ff159681d72928cb288d7d25967eb74ccd646f019529f54ac8bd5f3509075696"
+    },
+    {
+      "file": "p1/prepare_applied_scene.json",
+      "kind": "prepare_applied_scene",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramScenePreparationRequest",
+      "sha256": "sha256:f05aa8ccd4f5fac9bb2210a7ead3466e27aa3b18cdc8bd1bc2a7401927016c61"
+    },
+    {
+      "file": "p1/prepare_applied_scene_clear.json",
+      "kind": "prepare_applied_scene_clear",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramScenePreparationRequest(clear_empty_scene=True)",
+      "sha256": "sha256:c939d998ece8c69bb20a1b5bb099b530a3c2b74b51a5e2156f51a833bf0df6ab"
+    },
+    {
+      "file": "p1/preview_node_correction.json",
+      "kind": "preview_node_correction",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramNodeCorrectionPreviewRequest",
+      "sha256": "sha256:406ef5bfd5297772fcc3fefcd195bb7bf33bfc9cb04cf54428fa62239af382bb"
+    },
+    {
+      "file": "p1/read_persistent_values.json",
+      "kind": "read_persistent_values",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.persistent_values",
+      "sha256": "sha256:2fec7dd52e6158235d90fea2c7c65bc00fdc363b1e701efd872f06bdff0bc34b"
+    },
+    {
+      "file": "p1/read_run.json",
+      "kind": "read_run",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.read_run",
+      "sha256": "sha256:605aaacc21751196e1db01914e6653680b64cafb2aa8da47b7f7a60f9b8b0fd9"
+    },
+    {
+      "file": "p1/read_runtime_blackboard.json",
+      "kind": "read_runtime_blackboard",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.runtime_blackboard_values",
+      "sha256": "sha256:340b66ec077c3dde4e868bfcc662375920043b3cb7ca49c19857eda43d63d564"
+    },
+    {
+      "file": "p1/read_runtime_controls.json",
+      "kind": "read_runtime_controls",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.runtime_controls",
+      "sha256": "sha256:6b429ee3dd4a97fc580edd0e229831caa99436913aaf7131c0b9bc0f73a289a4"
+    },
+    {
+      "file": "p1/reconcile_persistent_values.json",
+      "kind": "reconcile_persistent_values",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.reconcile_persistent_values",
+      "sha256": "sha256:15e745193de79657c9d400dffed625bea81410f14626ad2537d42ef9186cd952"
+    },
+    {
+      "file": "p1/reset_cycle.json",
+      "kind": "reset_cycle",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramCycleResetRequest",
+      "sha256": "sha256:880e16c99a886bd20be1ee63e81449c8074f6c5727131f3ac5ad32e9fe7d81fb"
+    },
+    {
+      "file": "p1/reset_persistent_value.json",
+      "kind": "reset_persistent_value",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:PersistentKeyValueResetRequest",
+      "sha256": "sha256:552d093cdc24994d06b1f964c2d513b8e0fdf2cf1c3ed11a32a0d5ce782d6568"
+    },
+    {
+      "file": "p1/resume_halt.json",
+      "kind": "resume_halt",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramHaltResumeRequest",
+      "sha256": "sha256:cf9d4b0dc6f9c22e32522fa645279e56c333c41ee08e2fc16f14808913b8520d"
+    },
+    {
+      "file": "p1/resume_motion.json",
+      "kind": "resume_motion",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramSelectionResumeRequest",
+      "sha256": "sha256:97cf0ca39b3cd5d83a47b2d6fcd08297c7a2f3e0f8c5bd262d597d208d024967"
+    },
+    {
+      "file": "p1/runs.json",
+      "kind": "runs",
+      "link": "p1",
+      "producer": "manyforge_headless_api/program_runner_client.py:ProgramRunnerClient.runs",
+      "sha256": "sha256:8a2e271b66de156b0250981fb1a1004623b6f500fbdc7d347f4c8d56f4788a8b"
+    },
+    {
+      "file": "p1/set_persistent_value.json",
+      "kind": "set_persistent_value",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:PersistentKeyValueSetRequest",
+      "sha256": "sha256:0bac950889b0f85f1aa62ed09ce17ea9f2f36c2d728faf315c80c290c6248e5b"
+    },
+    {
+      "file": "p1/stage_manual_result.json",
+      "kind": "stage_manual_result",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ManualResultStageRequest",
+      "sha256": "sha256:eae9396c4a10248c89006bef798715fb846ca06d64fdb0d9bfe0ba9dae19d1b4"
+    },
+    {
+      "file": "p1/start_motion.json",
+      "kind": "start_motion",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramSelectionStartRequest",
+      "sha256": "sha256:fd08f6b84d7ef438d4d0485da771b249a82be8f02ef3b6ef7f9d7fed8edf42b3"
+    },
+    {
+      "file": "p1/start_run.json",
+      "kind": "start_run",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:ProgramRunStartRequest",
+      "sha256": "sha256:ed4af1be5722cb90c81cab5b6dc56a681c605f00dd90bf3c73e27b74963eb172"
+    },
+    {
+      "file": "p1/write_runtime_blackboard.json",
+      "kind": "write_runtime_blackboard",
+      "link": "p1",
+      "producer": "manyforge_headless_api/models.py:RuntimeBlackboardWriteRequest",
+      "sha256": "sha256:ade66130221ff69339fb4d21c64cb61d2efa0662dd6d46c4f49f5521a2047040"
+    }
+  ],
+  "link": "p1",
+  "schema_version": "manyforge.real_producer_fixture_manifest.v1"
+}

@@ -95,7 +95,7 @@ const std::string kStart = "3f9a00000000002a";
                                        const char *api_version = "manyforge.program.v5") {
   return Obj({{"api_version", Text(api_version)},
               {"blackboard", Obj({{"keys", Arr(std::move(keys))}, {"namespaces", Arr({})}})},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.0.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.1.0")}})},
               {"program_revision", Text(kRevision)},
               {"tree", tree}});
 }
@@ -108,7 +108,7 @@ struct Fixture {
     const Object binding{{"graph_revision", Text(kGraph)},
                          {"node_environment", Obj({{"catalog_digest", Text(kEnvironment)},
                                                    {"catalog_id", Text("manyforge_builtin")},
-                                                   {"content_version", Text("5.0.0")},
+                                                   {"content_version", Text("5.1.0")},
                                                    {"environment_digest", Text(kEnvironment)}})},
                          {"node_policies", Arr(NodePolicies(program))},
                          {"program_binding_id", Text(kBinding)},
@@ -144,7 +144,7 @@ struct Fixture {
     return {{"scenario_id", Text("cell")}, {"source_document_digest", Text(kDocument)}};
   }
   [[nodiscard]] static Object Environment() {
-    return {{"catalog", Catalog()}, {"catalog_id", Text("manyforge_builtin")}, {"content_version", Text("5.0.0")}};
+    return {{"catalog", Catalog()}, {"catalog_id", Text("manyforge_builtin")}, {"content_version", Text("5.1.0")}};
   }
 
   std::variant<RunStarter::Described, TypedError> Describe() {
@@ -425,6 +425,32 @@ TEST(RunStarterCapture, ABindingWhosePoliciesDifferIsRefused) {
   return Node(id, "scene.attach_carried_object", {},
               {{"on_grasp_lost", Obj({{"set_key", Text(key)}})},
                {"target", Target("lite_gripper", "gripper")}});
+}
+
+// program.py `_value_source_destination`: a parameter typed by `schema_ref`
+// (Add object's `pose`, `#/schema_types/stored_pose`) types its fields' formulas
+// like an inline schema: `pose.position_m[0]` computes a float.
+TEST(RunStarterCapture, AFormulaIntoAFieldOfAReferencedSchemaIsTypedByThatField) {
+  const CanonicalValue floats = Obj({{"type", Text("array")}, {"items", Obj({{"type", Text("float")}})}});
+  const CanonicalValue catalog = Obj(
+      {{"schema_types",
+        Obj({{"stored_pose", Obj({{"type", Text("object")},
+                                  {"properties", Obj({{"position_m", floats}, {"orientation", Obj({{"type", Text("object")}})}})}})}})},
+       {"entries", Arr({Obj({{"id", Text("scene.upsert_object")},
+                             {"parameters", Arr({Obj({{"id", Text("pose")},
+                                                      {"schema_ref", Text("#/schema_types/stored_pose")}})})}})})}});
+  const CanonicalValue place = Node(
+      "place", "scene.upsert_object", {},
+      {{"pose", Obj({{"position_m", Arr({CanonicalValue(0.0), CanonicalValue(0.0), CanonicalValue(0.0)})}})}},
+      {{"value_sources", Obj({{"pose.position_m[0]", Obj({{"kind", Text("expression")},
+                                                          {"expression", Text("key.offset_x")}})}})}});
+  const CanonicalValue program = ProgramOf(Node("root", "sequence", {place}), {Key("offset_x", "float")});
+  auto values = ReadProgramValues(program, &catalog);
+  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(values)) << std::get<TypedError>(values).message;
+  const auto &expressions = std::get<ProgramValuesInput>(values).value_expressions;
+  ASSERT_EQ(expressions.size(), 1U);
+  EXPECT_EQ(expressions[0].path, "pose.position_m[0]");
+  EXPECT_EQ(expressions[0].destination, expr::ValueKind::kFloat64);
 }
 
 TEST(RunStarterCapture, GraspLostKeysAreByCarrierTargetAndTheActiveTcpRobotsAreTheMovingOnes) {

@@ -1,0 +1,5 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "cycle_status",
+  "request": {}
+}

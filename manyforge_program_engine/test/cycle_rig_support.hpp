@@ -9,6 +9,7 @@
 
 #include "engine_test_support.hpp"
 
+#include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/cycle_owner.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
 #include "manyforge_program_engine/engine_surface.hpp"
@@ -17,6 +18,7 @@
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -105,6 +107,42 @@ class Starter final : public RunStarter {
         described.owner.leaves.emplace("c", leaf);
       }
     }
+    // Each leaf's own motion groups, its failure pause stopping just them
+    // (`own_groups`, as captured_program.cpp FillOwnerSetup sets it).
+    for (const auto &[node, own] : groups)
+      if (const auto leaf = described.owner.leaves.find(node); leaf != described.owner.leaves.end()) {
+        leaf->second.groups = own;
+        leaf->second.intervention_stop_scope = own;
+        for (const auto &group : own)
+          described.owner.groups[group].push_back(node);
+      }
+    // Motion leaves (a motion Program's capture): each leaf's catalog
+    // owner, its robot target and the Binding's target rows (the groups'
+    // runtime-scale selectors).
+    if (!owner_api.empty() || !motion_targets.empty()) {
+      auto program = std::make_shared<CapturedProgram>();
+      for (const auto &node : described.owner.node_ids) {  // sorted: `a`, `b`, `c`
+        auto &leaf = described.owner.leaves.at(node);
+        leaf.owner_api = owner_api;
+        CapturedNode captured;
+        captured.instance_id = node;
+        captured.node_id = leaf.node_id;
+        captured.owner_api = owner_api;
+        captured.leaf = true;
+        captured.recovery_policy = leaf.recovery_policy;
+        captured.groups = leaf.groups;
+        captured.own_groups_only = !leaf.groups.empty() && leaf.intervention_stop_scope == leaf.groups;
+        if (const auto target = motion_targets.find(node); target != motion_targets.end()) {
+          leaf.motion = captured.motion = true;
+          captured.robot_component_id = target->second.first;
+          captured.robot_command_target_id = target->second.second;
+        }
+        program->nodes.push_back(std::move(captured));
+      }
+      program->groups = described.owner.groups;
+      described.owner.program = std::move(program);
+      described.owner.target_bindings = target_bindings;
+    }
     described.owner.mock_lane = mock_lane;
     described.owner.capture = capture;
     return described;
@@ -181,6 +219,16 @@ class Starter final : public RunStarter {
   /// With `parallel_leaves`: `a` under a Fallback whose next leaf `c`
   /// succeeds at once, so Continue of `a` leaves the sibling `b` held.
   bool absorb_a{false};
+  /// Leaf -> its own named motion groups, with the `own_groups` Stop scope
+  /// (none: no named group, the pause stops `all`).
+  std::map<std::string, std::vector<std::string>, std::less<>> groups;
+  /// Leaf -> its motion target (component, command target): a motion leaf
+  /// of a captured Program (none: no captured Program, as before).
+  std::map<std::string, std::pair<std::string, std::string>, std::less<>> motion_targets;
+  /// Every leaf's catalog `execution.owner_api` (empty: none).
+  std::string owner_api;
+  /// With `motion_targets`: the Applied Binding's `target_bindings`.
+  CanonicalValue::Array target_bindings;
   int reconciled{0};
   int stored_value_resets{0};
   int released{0};
@@ -243,8 +291,9 @@ struct CycleRig {
     owner.SetHistory(history.get());
   }
 
-  void Post(const std::uint64_t reply, const std::string &kind, Object members = {},
-            std::optional<std::string> key = std::nullopt) {
+  /// Posts an operator command verbatim without filling absent fence fields.
+  void PostRaw(const std::uint64_t reply, const std::string &kind, Object members = {},
+               std::optional<std::string> key = std::nullopt) {
     OperatorCommand command;
     command.reply_id = reply;
     command.kind = kind;
@@ -252,6 +301,38 @@ struct CycleRig {
     command.members = std::move(members);
     engine.inbox.PostOperatorCommand(std::move(command));
     engine.Settle();
+  }
+  void Post(const std::uint64_t reply, const std::string &kind, Object members = {},
+            std::optional<std::string> key = std::nullopt) {
+    // Legacy unit tests post `reset_cycle` without repeating the cycle's
+    // fence fields; fill only absent fields from the current cycle frame so
+    // explicit values (including stale ones) are preserved untouched.
+    if (kind == "reset_cycle") {
+      const auto has = [&](const std::string_view name) {
+        return std::any_of(members.begin(), members.end(),
+                           [name](const auto &m) { return m.first == name; });
+      };
+      const Object kernel = owner.Frame().kernel_cycle_status;
+      if (!has("expected_cycle_generation"))
+        members.emplace_back("expected_cycle_generation",
+                             IntegerValue(static_cast<std::int64_t>(owner.cycle_generation())));
+      const CanonicalValue &run_id = Member(kernel, "program_run_id");
+      if (!has("program_run_id") && !run_id.is_null())
+        members.emplace_back("program_run_id", run_id);
+      const CanonicalValue &cg = Member(kernel, "cycle_claim_generation");
+      if (!has("expected_claim_generation") && !cg.is_null())
+        members.emplace_back("expected_claim_generation", cg);
+      if (owner.state() == CycleState::kTerminalAwaitingReset) {
+        const CanonicalValue &tref = Member(kernel, "terminal_or_settlement_reference");
+        if (!tref.is_null()) {
+          if (!has("terminal_reference"))
+            members.emplace_back("terminal_reference", tref);
+          if (!has("settlement_evidence_digest"))
+            members.emplace_back("settlement_evidence_digest", tref);
+        }
+      }
+    }
+    PostRaw(reply, kind, std::move(members), std::move(key));
   }
   /// The last Manager request, or an empty one (and a test failure) when
   /// the engine sent none, so a test never reads past the end.
@@ -278,7 +359,9 @@ struct CycleRig {
   }
   [[nodiscard]] static Object Applied() {
     return {{"read", Text("applied_selection")},
-            {"value", CanonicalValue(Object{{"source", CanonicalValue(Object{{"record_digest", Text("sha256:applied")}})},
+            {"value", CanonicalValue(Object{{"source", CanonicalValue(Object{{"record_digest", Text("sha256:applied")},
+                                                                              {"source_generation", IntegerValue(7)}})},
+                                            {"graph_revision", Text("graph")},
                                             {"scenario_id", Text("s")},
                                             {"source_document_digest", Text("sha256:doc")},
                                             {"program_revision", Text("p1")},
@@ -322,7 +405,8 @@ struct CycleRig {
     AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{{"catalog", catalog}})}});
     AnswerHost("targets", {{"identity", CanonicalValue(Object{{"active_publication_generation",
                                                               IntegerValue(publication_generation)},
-                                                             {"retained_bundle_id", Text("bundle")}})},
+                                                             {"retained_bundle_id", Text("bundle")},
+                                                             {"graph_revision", Text("graph")}})},
                            {"targets", CanonicalValue(Object{})}});
   }
   // An answer to a request the engine did not send fails the test instead
@@ -353,7 +437,12 @@ struct CycleRig {
     engine.Settle();
   }
   [[nodiscard]] static Object Targets(const bool tcp) {
-    return {{"targets",
+    // The host's identity serves the Applied bundle and graph (the recovery
+    // fences, runtime.py `_run_recovery_fences`).
+    return {{"identity", CanonicalValue(Object{{"active_publication_generation", IntegerValue(5)},
+                                               {"retained_bundle_id", Text("bundle")},
+                                               {"graph_revision", Text("graph")}})},
+            {"targets",
              CanonicalValue(Object{{"components",
                                     CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
                                         {"controllable_component_id", Text("arm")},
@@ -449,12 +538,12 @@ struct CycleRig {
     engine.Settle();
   }
   /// The Manager's logical scene view of the rig's empty Applied scene.
-  [[nodiscard]] static Object EmptySceneView(const std::string &revision = "r1") {
+  [[nodiscard]] static Object EmptySceneView(const std::uint64_t revision = 1U) {
     return {{"projection_revision",
              CanonicalValue(Object{{"retained_bundle_id", Text("bundle")},
                                    {"graph_revision", Text("graph")},
                                    {"scene_revision", CanonicalValue(Object{{"scene_id", Text("scene-1")},
-                                                                            {"revision_id", Text(revision)}})}})},
+                                                                            {"revision_id", CanonicalValue(static_cast<double>(revision))}})}})},
             {"logical_scene", CanonicalValue(Object{{"cell_id", Text("cell")},
                                                     {"objects", CanonicalValue(CanonicalValue::Array{})},
                                                     {"carried_object_attachments",
@@ -494,22 +583,29 @@ struct CycleRig {
     }
   }
   /// Answers a Reset's releases (the run's close on both links, the rule
-  /// reset, the claims), each once.
+  /// reset, and the claims sent once host close_run succeeds), each once.
   void AnswerReleases() {
-    for (const auto &request : engine.host.sent)
-      if ((request.command == "close_run" || request.command == "reset_rule_activation" ||
-           request.command == "cell_admission_release") &&
-          released_answers.insert(request.request_id).second)
-        engine.Answer(request.request_id);
-    for (const auto &request : manager.sent)
-      if (request.command == "close_run" && manager_answers.insert(request.request_id).second) {
-        el::Result result;
-        result.seq = ++engine.seq;
-        result.request_id = request.request_id;
-        result.outcome = Object{};
-        engine.inbox.PostFrame(LinkId::kManager, result);
-      }
-    engine.Settle();
+    for (bool progress = true; progress;) {
+      progress = false;
+      for (const auto &request : engine.host.sent)
+        if ((request.command == "close_run" || request.command == "reset_rule_activation" ||
+             request.command == "cell_admission_release") &&
+            released_answers.insert(request.request_id).second) {
+          engine.Answer(request.request_id);
+          progress = true;
+        }
+      for (const auto &request : manager.sent)
+        if (request.command == "close_run" && manager_answers.insert(request.request_id).second) {
+          el::Result result;
+          result.seq = ++engine.seq;
+          result.request_id = request.request_id;
+          result.outcome = Object{};
+          engine.inbox.PostFrame(LinkId::kManager, result);
+          progress = true;
+        }
+      if (progress)
+        engine.Settle();
+    }
   }
   std::set<std::uint64_t> released_answers;
   std::set<std::uint64_t> manager_answers;

@@ -155,7 +155,7 @@ std::variant<CanonicalValue, std::string> ResetOutcomeRecord(const ResetOutcomeF
                                              : CanonicalValue()},
                       {"program_revision", OptionalStr(facts.program_revision)},
                       {"applied_record_digest", OptionalStr(facts.applied_record_digest)},
-                      {"scene_revision_id", OptionalStr(facts.scene_revision_id)},
+                      {"scene_revision_id", facts.scene_revision_id.has_value() ? CanonicalValue(static_cast<double>(*facts.scene_revision_id)) : CanonicalValue()},
                       {"scene_content_hash", OptionalStr(facts.scene_content_hash)},
                       {"cause_code", OptionalStr(facts.cause_code)},
                   })},

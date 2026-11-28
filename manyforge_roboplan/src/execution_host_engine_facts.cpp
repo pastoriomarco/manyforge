@@ -279,7 +279,11 @@ EngineFactPublisher::Cut EngineFactPublisher::ReadCut() {
   if (!operations_.empty()) {
     std::vector<std::uint64_t> ids;
     ids.reserve(operations_.size());
-    for (const auto &[request_id, operation_id] : operations_) ids.push_back(operation_id);
+    cut.queried_operations.reserve(operations_.size());
+    for (const auto &[request_id, operation_id] : operations_) {
+      cut.queried_operations.emplace_back(request_id, operation_id);
+      ids.push_back(operation_id);
+    }
     cut.operations = source_.read_operations(ids);
   }
   cut.rules = source_.read_rule_states();
@@ -304,8 +308,11 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
   // F5, by event id.
   for (const auto &[id, record] : cut.stops) {
     SendIfChanged(kStopRecord, {{"event_id", Number(id)}}, record);
-    const auto *complete = CanonicalValue(record).find_object_member("complete");
-    if (complete != nullptr && complete->is_bool() && complete->as_bool()) {
+    // StopEventStatusValue encodes completion as the state token.
+    const auto state = std::find_if(record.begin(), record.end(), [](const auto &member) {
+      return member.first == "state";
+    });
+    if (state != record.end() && state->second.is_string() && state->second.as_string() == "complete") {
       // Complete: no later change; not read again.
       open_stops_.erase(id);
       Forget(kStopRecord, {{"event_id", Number(id)}});
@@ -323,24 +330,24 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
   scope_run_ = cut.run_scope.program_run_id;
   if (scope_run_)
     SendIfChanged(kRunScope, {{"program_run_id", Number(*scope_run_)}}, cut.run_scope.value);
-  // F4, by request id (operations_ is ordered by request id).
-  for (auto bound = operations_.begin(); bound != operations_.end();) {
+  // F4, by request id. A bind handed over during this cut needs its own read.
+  for (const auto &[request_id, operation_id] : cut.queried_operations) {
+    const auto bound = operations_.find(request_id);
+    if (bound == operations_.end() || bound->second != operation_id) continue;
     const auto found = std::find_if(cut.operations.begin(), cut.operations.end(),
-                                    [&](const auto &row) { return row.first == bound->second; });
-    const auto subject = RequestSubject(bound->first);
+                                    [&](const auto &row) { return row.first == operation_id; });
+    const auto subject = RequestSubject(request_id);
     if (found == cut.operations.end()) {
       Forget(kOperationAssessment, subject);
-      bound = operations_.erase(bound);
+      operations_.erase(bound);
       continue;
     }
     const bool retired = Retired(found->second);
     SendIfChanged(kOperationAssessment, subject, found->second);
     if (retired) {  // its last F4 (`resident: false`): no longer pushed
       Forget(kOperationAssessment, subject);
-      bound = operations_.erase(bound);
-      continue;
+      operations_.erase(bound);
     }
-    ++bound;
   }
   // F6. A rule an Apply dropped gets one last row, `installed: false` (the
   // F4 `resident: false` pattern), and is not pushed again.

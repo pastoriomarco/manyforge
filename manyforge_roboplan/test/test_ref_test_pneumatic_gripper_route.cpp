@@ -250,6 +250,9 @@ class FakeHost final : public EngineHost {
     if (!servo_grasp_confirmed) return Object{{"confirmed", CanonicalValue(nullptr)}};
     return Object{{"confirmed", CanonicalValue(*servo_grasp_confirmed)}};
   }
+  std::optional<Object> ControlEnd(std::uint64_t, const core::RequestKey &, std::uint64_t) noexcept override {
+    return std::nullopt;
+  }
   std::optional<Object> StopEnd(std::uint64_t event_id) noexcept override {
     const std::lock_guard lock(mutex_);
     const auto found = stops_complete.find(event_id);
@@ -274,6 +277,9 @@ class FakeHost final : public EngineHost {
   }
   std::optional<LinkError> CloseRunGate() noexcept override {
     if (close_run_busy) return HostRefusal("apply_in_progress", "busy");
+    return std::nullopt;
+  }
+  std::optional<LinkError> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     return std::nullopt;
   }
   Answer RegisterRuleWatch(std::uint64_t, std::string_view rule, std::string_view expected,
@@ -305,6 +311,10 @@ class FakeHost final : public EngineHost {
                                                           const Object &) noexcept override {
     return plan;
   }
+  std::optional<LinkError> AdmitValves(const PneumaticPlan &) noexcept override {
+    return std::nullopt;
+  }
+  bool NodeHeld(std::uint64_t, const el::NodeAddress &) noexcept override { return false; }
   Answer WriteValve(std::uint64_t, const el::NodeAddress &,
                     const PneumaticValve &valve) noexcept override {
     {
@@ -460,7 +470,19 @@ class Bench : public ::testing::Test {
   void End(std::uint64_t operation, const char *outcome, const char *state) {
     host.ended[operation] = Object{{"outcome", CanonicalValue(outcome)},
                                    {"state", CanonicalValue(state)}};
-    static_cast<void>(elements_.Pump());
+    static_cast<void>(PumpUntilEnded());
+  }
+  /// End passes until one ends something, within the bench's bound: the
+  /// host answers `accepted` before it keeps the request, and the Kernel's
+  /// change signal after the keep wakes the next pass (as the ends thread).
+  bool PumpUntilEnded() {
+    const auto deadline = std::chrono::steady_clock::now() + kBound;
+    while (true) {
+      const auto seen = signal_.Generation();
+      if (elements_.Pump()) return true;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      static_cast<void>(signal_.WaitAfter(seen, deadline, {}));
+    }
   }
 
   core::ExecutionEventChangeSignal signal_;

@@ -21,9 +21,9 @@ using Object = CanonicalValue::Object;
 /// kMaximumProgramCommandRequestBytes; the core refuses a longer one first).
 constexpr std::size_t kMaximumRequestBytes = 1024U * 1024U;
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
-/// Headless's code and text for a request the runner refuses as malformed
-/// (app.py `_MALFORMED_REQUEST_CODE`, the former HTTP 422).
-constexpr std::string_view kMalformedMessage = "Program runner returned HTTP 422";
+/// The text of the engine's answer to a malformed request; the decode
+/// reason follows it.
+constexpr std::string_view kMalformedMessage = "the Program engine refused a malformed request";
 constexpr std::string_view kPathMismatch = "Program-run path and body must match";
 /// runtime.py `preview_node_correction`.
 constexpr std::string_view kPreviewPathMismatch = "Program-run identity in path and body must match";
@@ -58,8 +58,10 @@ constexpr std::string_view kHaltPathMismatch =
   error.producer = std::string(kEngineProducer);
   return error;
 }
-[[nodiscard]] TypedError Malformed() {
-  return Error(codes::kProgramRunnerHttpError, std::string(kMalformedMessage));
+[[nodiscard]] TypedError Malformed(const std::string_view reason) {
+  std::string message(kMalformedMessage);
+  message.append(": ").append(reason);
+  return Error(codes::kProgramEngineRequestInvalid, std::move(message));
 }
 
 /// One command: how it is answered, and how its request decodes.
@@ -108,8 +110,8 @@ struct Route {
       {"start_motion", {K::kCommand, true, kPathMismatch}},
       {"prepare_manual_handover", {K::kCommand, true, kPathMismatch}},
       {"resume_halt", {K::kCommand, true, kHaltPathMismatch}},
-      {"write_runtime_blackboard", {K::kCommand, true}},
-      {"stage_manual_result", {K::kCommand, true}},
+      {"write_runtime_blackboard", {K::kCommand, true, kPathMismatch}},
+      {"stage_manual_result", {K::kCommand, true, kPathMismatch}},
   };
   return routes;
 }
@@ -450,8 +452,8 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
   const std::uint64_t token = request.token;
   try {
     auto parsed = json_text::Parse(request.bytes, kMaximumRequestBytes);
-    if (!std::holds_alternative<CanonicalValue>(parsed)) {
-      QueueError(token, Malformed());
+    if (const auto *reason = std::get_if<std::string>(&parsed)) {
+      QueueError(token, Malformed(*reason));
       return;
     }
     const CanonicalValue &envelope = std::get<CanonicalValue>(parsed);
@@ -461,13 +463,13 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
     if (!Exactly(envelope, {"api_version", "command", "request"}) ||
         !version->is_string() || version->as_string() != kProgramCommandRequestApiVersion ||
         !command->is_string() || !body->is_object()) {
-      QueueError(token, Malformed());
+      QueueError(token, Malformed("the envelope is not {api_version, command, request}"));
       return;
     }
     const std::string &name = command->as_string();
     const auto route = Routes().find(name);
     if (route == Routes().end()) {
-      QueueError(token, Malformed());
+      QueueError(token, Malformed("unknown command `" + name + "`"));
       return;
     }
     switch (route->second.kind) {
@@ -483,13 +485,13 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
           const CanonicalValue *inner = Find(*body, "body");
           if (!Exactly(*body, {"program_run_id", "body"}) || !run.has_value() ||
               !inner->is_object()) {
-            QueueError(token, Malformed());
+            QueueError(token, Malformed("the request is not {program_run_id, body}"));
             return;
           }
           if (!route->second.mismatch.empty()) {
             const auto named = SafeInteger(Find(*inner, "program_run_id"));
             if (!named.has_value()) {
-              QueueError(token, Malformed());
+              QueueError(token, Malformed("the body names no program_run_id"));
               return;
             }
             if (*named != *run) {
@@ -523,7 +525,7 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
     // asked.
     if (name == "health" || name == "diagnostic_health" || name == "cycle_status") {
       if (!Exactly(*body, {})) {
-        QueueError(token, Malformed());
+        QueueError(token, Malformed("invalid `" + name + "` request members"));
         return;
       }
       if (name == "health") {
@@ -548,7 +550,7 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
       const bool blackboard = name == "read_runtime_blackboard";
       const auto run = SafeInteger(Find(*body, "program_run_id"));
       if (blackboard ? !(Exactly(*body, {"program_run_id"}) && run.has_value()) : !Exactly(*body, {})) {
-        QueueError(token, Malformed());
+        QueueError(token, Malformed("invalid `" + name + "` request members"));
         return;
       }
       const auto values = state_.values();
@@ -563,6 +565,13 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
           return;
         }
       } else if (view == nullptr || view->is_null()) {
+        const CanonicalValue *configured =
+            values != nullptr ? Find(*values, "persistent_register_configured") : nullptr;
+        if (configured != nullptr && configured->is_bool() && !configured->as_bool()) {
+          QueueError(token, Error(codes::kPersistentKeyRegisterUnavailable,
+                                  "persistent key register is unavailable"));
+          return;
+        }
         QueueError(token, Error(codes::kPersistentKeyActivationUnavailable,
                                 "the Applied Program's stored values are not known yet"));
         return;
@@ -577,7 +586,7 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
       // asked.
       const auto run = SafeInteger(Find(*body, "program_run_id"));
       if (!Exactly(*body, {"program_run_id"}) || !run.has_value()) {
-        QueueError(token, Malformed());
+        QueueError(token, Malformed("invalid `" + name + "` request members"));
         return;
       }
       const auto frame = state_.frame();
@@ -594,7 +603,7 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
     if (name == "read_run") {
       const auto run = SafeInteger(Find(*body, "program_run_id"));
       if (!Exactly(*body, {"program_run_id"}) || !run.has_value()) {
-        QueueError(token, Malformed());
+        QueueError(token, Malformed("invalid `" + name + "` request members"));
         return;
       }
       auto status = state_.RunStatus(*run);
@@ -616,7 +625,7 @@ void ProgramCommandIntake::Dispatch(CommandRequest request) {
                  *SafeInteger(&value) <= 4096U) {
         limit = *SafeInteger(&value);
       } else {
-        QueueError(token, Malformed());
+        QueueError(token, Malformed("invalid `" + name + "` request members"));
         return;
       }
     }

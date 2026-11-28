@@ -35,7 +35,7 @@ void GrantResetClaim(CycleRig &rig) {
 TEST(ResetHistoryReference, AResetThatReloadsTheSceneRecordsWhatItUsedAndLeft) {
   CycleRig rig;
   rig.WithHistory();
-  rig.Post(1U, "reset_cycle", {{"options", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)}})}},
+  rig.Post(1U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            kKey);
   rig.AnswerManager(CycleRig::Applied());
   GrantResetClaim(rig);
@@ -55,7 +55,7 @@ TEST(ResetHistoryReference, AResetThatReloadsTheSceneRecordsWhatItUsedAndLeft) {
   EXPECT_TRUE(Field(reset, "program_run_id").is_null());
   EXPECT_EQ(Field(reset, "program_revision"), Text("p1"));
   EXPECT_EQ(Field(reset, "applied_record_digest"), Text("sha256:applied"));
-  EXPECT_EQ(Field(reset, "scene_revision_id"), Text("r1"));
+  EXPECT_EQ(Field(reset, "scene_revision_id"), CanonicalValue(1.0));
   EXPECT_TRUE(Field(reset, "cause_code").is_null());
 }
 
@@ -66,7 +66,7 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
   CycleRig rig;
   rig.WithHistory();
   rig.Start();
-  rig.Post(2U, "reset_cycle", {{"options", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)}})}},
+  rig.Post(2U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            kKey);
   rig.ProgramEnd();
   ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
@@ -107,7 +107,7 @@ TEST(ResetHistoryReference, ALostHistoryRowNeverChangesTheResetResult) {
   HistoryRecorder history(losing, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, log);
   CycleRig rig;  // destroyed before the History producer it holds
   rig.owner.SetHistory(&history);
-  rig.Post(1U, "reset_cycle", {{"options", CanonicalValue(Object{})}}, kKey);
+  rig.Post(1U, "reset_cycle", {}, kKey);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(rig.owner.cycle_generation(), 2U);
   EXPECT_EQ(losing.lost, 1U);

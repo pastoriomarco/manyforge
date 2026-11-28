@@ -14,6 +14,7 @@
 // Leaf tests use the fake link context; Run tests use the engine on a fake
 // host link. No sleep; Program time is set by the test.
 
+#include "real_producer_fixtures.hpp"
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
 
@@ -451,7 +452,10 @@ TEST(OwnerCallsReference, ProgramControlNodesLeaveTheTick) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "reset");
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"resident", Flag(false)}})).succeeded());
+  // The host answers at the Reset's end (OD-214): the real producer's sample (C13).
+  auto result = std::get<el::Result>(test_fixtures::LoadL1Frame("robot_reset_succeeded"));
+  result.request_id = context.LastRef().request_id;
+  EXPECT_TRUE(action->Resume(context, LinkFrame{LinkId::kExecutionHost, std::move(result)}).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -510,7 +514,8 @@ struct RetryDue {
     EXPECT_TRUE(action
                     ->Resume(*context, FactOf(first, std::string(el::kFactOperationAssessment),
                                               {{"recovery_assessment",
-                                                Obj({{"eligible_close", Flag(true)},
+                                                Obj({{"execution_state", Text("Failed")},
+                                                     {"eligible_close", Flag(true)},
                                                      {"retry_eligibility",
                                                       Obj({{"eligible", Flag(true)},
                                                            {"cause", Text("planning_no_effect")}})}})}}))

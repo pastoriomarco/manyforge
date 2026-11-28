@@ -722,7 +722,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       std::uint64_t exec_id, const std::string& move_id);
   /// The before-planning scene latch (a Manager round trip, OD-420 (A)):
   /// called only with no lock held, as the first step of a preparation.
-  Result<std::optional<ProjectionRevisionDTO>> synchronize_scene_before_planning();
+  Result<std::optional<ProjectionRevisionDTO>> synchronize_scene_before_planning(
+      std::span<const SceneResourceId> between_nodes_resources = {});
   /// D27: the executing motion's joint names and TCP frames (set at
   /// admission), and where its last execution ended (set at its settlement
   /// from the final snapshot). Atomic swaps, no lock.

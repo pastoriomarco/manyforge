@@ -71,6 +71,8 @@ public:
   std::vector<IoBankWriteRecord> records;
 };
 
+using roboplan_backend::OutputWrite;
+
 struct World final {
   World() {
     clock.set(1'000 * kMs);
@@ -430,6 +432,83 @@ TEST(IoBankComponent, APartialRefusalFailsOnlyTheRefusedOutputs) {
     }
   }
   EXPECT_EQ(world.link->records.back().outcome, ActionOutcome::kFailed);
+}
+
+// OD-432: several outputs in one command, applied in one device cycle.
+TEST(IoBankComponent, AMultiOutputWriteGoesOutAsOneCommandWithOneResult) {
+  World world;
+  world.Enable();
+  world.link->on_send = [&](const IoBankCommandMessage &command) {
+    static_cast<void>(world.Sample((1U << 3U) | (1U << 7U), command.seq));
+  };
+  const std::vector<OutputWrite> writes{{"Q3", true}, {"Q4", false}, {"Q7", true}};
+  EXPECT_EQ(world.bank->SetOutputs(writes, {}).outcome, ActionOutcome::kSucceeded);
+  ASSERT_EQ(world.link->commands.size(), 1U);
+  EXPECT_EQ(FakeLink::Set(world.link->commands[0]),
+            (std::vector<std::pair<int, bool>>{{3, true}, {4, false}, {7, true}}));
+  EXPECT_TRUE(world.Value("Q3"));
+  EXPECT_FALSE(world.Value("Q4"));
+  EXPECT_TRUE(world.Value("Q7"));
+  ASSERT_EQ(world.link->records.size(), 1U);
+  EXPECT_EQ(world.link->records[0].outputs, 3U);
+}
+
+TEST(IoBankComponent, AMultiOutputWriteIsNeverSplitAcrossCommands) {
+  World world;
+  world.Enable();
+  world.link->on_send = [&](const IoBankCommandMessage &command) {
+    if (FakeLink::Set(command) == std::vector<std::pair<int, bool>>{{0, true}}) {
+      // While Q0 is in flight: a single write to Q5, then a group that also
+      // names Q5. The group cannot join Q5's command, so it waits whole.
+      world.Background("Q5", true);
+      const auto before = world.bank->WaitingWrites();
+      world.threads.emplace_back([&world] {
+        const std::vector<OutputWrite> writes{{"Q5", false}, {"Q6", true}};
+        auto result = world.bank->SetOutputs(writes, {});
+        std::lock_guard lock(world.results_mutex);
+        world.results.emplace_back("group", result);
+      });
+      while (world.bank->WaitingWrites() == before) std::this_thread::yield();
+    }
+    std::uint64_t outputs = 1U;
+    for (const auto &[bit, value] : FakeLink::Set(command))
+      if (value) outputs |= std::uint64_t{1} << bit;
+    static_cast<void>(world.Sample(outputs, command.seq));
+  };
+  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
+  world.Join();
+  ASSERT_EQ(world.link->commands.size(), 3U);
+  EXPECT_EQ(FakeLink::Set(world.link->commands[1]), (std::vector<std::pair<int, bool>>{{5, true}}));
+  EXPECT_EQ(FakeLink::Set(world.link->commands[2]),
+            (std::vector<std::pair<int, bool>>{{5, false}, {6, true}}));
+  for (const auto &[name, result] : world.results) EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded) << name;
+}
+
+TEST(IoBankComponent, AMultiOutputWriteIsRefusedWholeBeforeSending) {
+  World world;
+  world.Enable();
+  const std::vector<OutputWrite> unknown{{"Q3", true}, {"Q99", true}};
+  EXPECT_EQ(world.bank->SetOutputs(unknown, {}).error->code, "io_signal_unknown");
+  const std::vector<OutputWrite> twice{{"Q3", true}, {"Q3", false}};
+  EXPECT_EQ(world.bank->SetOutputs(twice, {}).error->code, "io_signal_unknown");
+  const std::vector<OutputWrite> input{{"I0", true}};
+  EXPECT_EQ(world.bank->SetOutputs(input, {}).error->code, "io_signal_unknown");
+  EXPECT_EQ(world.bank->SetOutputs({}, {}).outcome, ActionOutcome::kFailed);
+  EXPECT_TRUE(world.link->commands.empty());
+}
+
+TEST(IoBankComponent, AMultiOutputWriteWithARefusedOutputFailsWithTheDevicesCode) {
+  World world;
+  world.Enable();
+  world.link->on_send = [&](const IoBankCommandMessage &command) {
+    // Q4 refused (code 9); Q3 applied in the same cycle.
+    static_cast<void>(world.Sample(1U << 3U, command.seq, kIoBankResultRefused, 9U, std::nullopt, 0U, 1U << 4U));
+  };
+  const std::vector<OutputWrite> writes{{"Q3", true}, {"Q4", true}};
+  const auto result = world.bank->SetOutputs(writes, {});
+  EXPECT_EQ(result.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(result.error->code, "io_output_source_rejected");
+  EXPECT_TRUE(world.Value("Q3"));
 }
 
 TEST(IoBankComponent, EveryWriteOfAnUnansweredCommandIsUnknown) {

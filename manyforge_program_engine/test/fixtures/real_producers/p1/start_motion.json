@@ -1,0 +1,17 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "start_motion",
+  "request": {
+    "body": {
+      "expected_hold_revision": 5,
+      "group_ids": [
+        "arm"
+      ],
+      "program_run_id": 7,
+      "reason": "operator start",
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "source_label": "real_producer_fixture"
+    },
+    "program_run_id": 7
+  }
+}

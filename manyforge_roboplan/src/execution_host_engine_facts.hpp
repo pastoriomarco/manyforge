@@ -290,6 +290,8 @@ class EngineFactPublisher {
     std::optional<CanonicalValue::Object> cell;
     RunScopeRead run_scope;
     std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> stops;
+    /// The request and operation IDs included in this cut's F4 read.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> queried_operations;
     std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> operations;
     std::vector<std::pair<std::string, CanonicalValue::Object>> rules;
     std::optional<std::vector<SubjectValue>> system_values;

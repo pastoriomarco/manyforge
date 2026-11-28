@@ -222,9 +222,13 @@ bool ResourceAddressedExecutionKernel::program_blackboard_scope_current_locked(
         capture->retained_bundle_id != actual_binding.retained_bundle_id ||
         capture->graph_revision != actual_binding.graph_revision)
       return false;
-    const bool starting_without_claim = cycle.state == ProgramCycleStateDTO::kStarting &&
-                                        cycle.program_run_id == scope.program_run_id &&
-                                        !cycle.cycle_claim_generation;
+    // K-6, as the claim admission reads it (kernel_cell_admission_owner.cpp
+    // `MatchingStartingProgramCycleLocked`): `starting` names its run only
+    // after the claim; until then the run number is the cycle generation.
+    const bool starting_without_claim =
+        cycle.state == ProgramCycleStateDTO::kStarting &&
+        cycle.program_run_id.value_or(ProgramRunNumber(cycle.cycle_generation)) == *scope.program_run_id &&
+        !cycle.cycle_claim_generation;
     return cycle_matches(scope, cycle) || idle_predecessor || starting_without_claim;
   }
   if (scope.program_run_id) {

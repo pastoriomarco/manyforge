@@ -120,6 +120,8 @@ enum class RecoveryPolicy : std::uint8_t { kFail, kPauseForOperator };
 /// What the owner needs of one captured leaf (S2.7 fills it).
 struct OwnedLeaf {
   std::string node_id;
+  /// The catalog entry's `execution.owner_api` (failure_details.py `failure_origin`).
+  std::string owner_api;
   /// The motion groups the node belongs to (its selection).
   std::vector<std::string> groups;
   StopPolicy stop_policy{StopPolicy::kHold};
@@ -138,6 +140,9 @@ struct OwnedLeaf {
   /// The node authors Mock input rows (`mock_simulation`): its request
   /// carries the Mock script, the run's first Mock START (runtime.py).
   bool mock_script{false};
+  /// A value write's written key (`logic.set_value` `key`,
+  /// `geometry.offset_pose` `output_key`, etc.); used by manual_result output.
+  std::string written_key;
 };
 
 struct CapturedProgram;
@@ -163,6 +168,9 @@ struct RunOwnerSetup {
   /// The robots whose active TCP the Program declares a key for: their F7
   /// `active_tcp` subjects are watched (engine-wide facts).
   std::vector<std::string> active_tcp_components;
+  /// runtime.py `_active_tcp_targets`: each robot's command targets that the
+  /// Binding gives `robot_tcps`; a robot's F7 is written under each of them.
+  std::map<std::string, std::vector<std::string>, std::less<>> active_tcp_roles;
   /// The Mock lane: a Halt pauses the Mock (`set_mock_io_run_paused`, R20).
   bool mock_lane{false};
   /// Where each finished attempt is recorded for History (S2.5, P4); set by
@@ -198,6 +206,8 @@ struct RunOwnerSetup {
   std::map<std::string, std::vector<std::pair<std::string, std::string>>, std::less<>> effect_targets;
   /// The engine's monotonic clock (an offer's `generated_at_ns`); null: 0.
   const MonotonicClock *clock{nullptr};
+  /// Optional warning log (runtime.py:4284-4309 grasp-lost write failures).
+  LogSink *log{nullptr};
   /// The wall clock (`node_running_since_utc_ns`); null: none is shown.
   std::function<std::int64_t()> utc;
   /// S2.7: the captured Program compiled for this run (captured_program.hpp):
@@ -319,6 +329,15 @@ class RunOwner final : public RunObserver,
   /// makes the key unavailable, never `clear`. The cycle owner seeds a new
   /// run with the latest facts; later ones arrive as the run's facts.
   void OnRuleState(std::string_view rule_id, const CanonicalValue::Object *value);
+  /// The run's F3 as pushed during its start, before the run opened (the
+  /// cycle owner kept it): the scope it starts from.
+  void StartFromScope(const CanonicalValue::Object &value) { OnRunScope(value); }
+  /// runtime.py `_run_end_with_cell_fault`: a run that did not complete while
+  /// the cell was latched ends `cell_fault`, naming the latch's first cause.
+  void EndedByCellFault(std::string component_id) { cell_fault_component_ = std::move(component_id); }
+  /// active_tcp_mirror.py: a run's store starts from each robot's current
+  /// Active TCP (F7, engine-wide, pushed before the run existed).
+  void StartFromActiveTcp(const std::function<const CanonicalValue::Object *(const FactKey &)> &latest);
   /// The run's store when it is opened after the owner (the starter opens it
   /// with this owner as its OwnerFrameSender, S2.2).
   void AttachStore(ValueStore &store) { setup_.store = &store; }
@@ -439,6 +458,8 @@ class RunOwner final : public RunObserver,
     /// recovery of its operation is addressed there.
     std::optional<CanonicalValue::Object> element;
     std::optional<CanonicalValue::Object> assessment_fact;
+    /// Whether any F4 assessment for this attempt reported `observed_state_available == true`.
+    bool had_observed_state{false};
     std::optional<CanonicalValue::Object> result_value;
     /// The Stop events already recorded for this attempt (E12: once).
     std::set<std::int64_t> recorded_events;
@@ -453,6 +474,9 @@ class RunOwner final : public RunObserver,
     std::optional<CanonicalValue::Object> question;
     /// A FAIL was recorded for this attempt: it is not held (it fails).
     bool fail_recorded{false};
+    /// The node's own leaf sent `cancel` (D4: ended by its parent or the
+    /// tree): its Stop is the cancel's, only its result is recorded.
+    bool cancelled{false};
     /// The History record of an attempt that ended interrupted while a Stop
     /// held it: written once, when the hold ends, as the runner closed it
     /// (program_runtime.py `_NodeAttemptHistory`): `stopped` at the node's
@@ -480,6 +504,16 @@ class RunOwner final : public RunObserver,
       /// An offer's owner action on the held operation
       /// (`apply_operation_recovery`, runtime.py `apply_owner_recovery`).
       kOwnerRecovery,
+      /// A Resume's cleanup of one stopped item (`replan_from_stopped_state`,
+      /// program_run_owner.py `_recover_stopped_item`) before its release.
+      kSelectionRecovery,
+      /// Continue's close of the held operation; the hold's release follows
+      /// its acceptance (program_run_owner.py `_release_failure_hold`).
+      kContinueClose,
+      kContinueRelease,
+      /// A manual handover's Kernel proof (`read_manual_handover`, runtime.py
+      /// `prepare_manual_handover` 6511-6568).
+      kHandoverRead,
     } kind{For::kAfterResult};
     /// kOwnerRecovery: the action and the offer it came from.
     std::string action;
@@ -498,12 +532,22 @@ class RunOwner final : public RunObserver,
     /// `_release_failure_hold`: the release is fenced on the captured
     /// revision).
     std::optional<std::uint64_t> hold_revision;
+    std::vector<OutgoingRequest> continue_releases;
   };
   /// A Resume waiting for its O5 attention checks before its release.
   struct ResumeAfterAttention {
     std::size_t outstanding{0U};
     Pending release;
+    /// The stopped items' recoveries, sent after the attention checks.
+    std::vector<Pending> recoveries;
+    /// A manual handover's cleanup: the recoveries only, never a release
+    /// (program_run_owner.py `prepare_manual_handover`).
+    bool handover{false};
+    std::size_t total{0U};
   };
+  /// program_run_owner.py `_recover_motion_selection`: the stopped items'
+  /// recoveries, then the selection's release.
+  void RecoverThenRelease(std::uint64_t row, std::vector<Pending> recoveries, Pending release);
   struct WaitingCommand {
     RunCommand command;
     std::optional<std::uint64_t> hold_revision;
@@ -511,7 +555,25 @@ class RunOwner final : public RunObserver,
 
   void Apply(RunCommand command);
   void ApplySelection(RunCommand command, bool start);
+  /// One held node's recovery before a release or a manual handover.
+  struct NodeRecovery {
+    std::optional<Pending> recovery;
+    /// The code that blocks the node, empty when it does not block.
+    std::string blocked;
+  };
+  [[nodiscard]] NodeRecovery RecoveryFor(const std::string &node, std::uint64_t row, const std::string &command_key,
+                                         const std::string &reason_text, std::size_t index) const;
   void ApplyResumeHalt(const RunCommand &command);
+  void ApplyManualHandover(const RunCommand &command);
+  void HandoverProof(std::uint64_t row, const CanonicalValue::Object *answer, std::optional<TypedError> refusal);
+  /// A manual handover between its proof read and its end: the request's
+  /// held context, its key and reason.
+  struct Handover {
+    CanonicalValue context;
+    std::string request_key;
+    std::string reason;
+  };
+  std::map<std::uint64_t, Handover> handovers_;
   /// `apply_recovery_action` {offer_id, offer_revision, action_id, reason?}
   /// (CycleRecoveryActionRequest): a question's offer (the option id is the
   /// action) or a hold's offer, checked against the current one.
@@ -555,14 +617,14 @@ class RunOwner final : public RunObserver,
   void ReleaseRouteIfDone(const std::string &node, RequestRef request);
   [[nodiscard]] bool BookkeepingPending(RequestRef request) const;
   void ReleaseFailureHold(const std::string &node, ParkedOutcome outcome);
+  void ResolveFailureHold(const std::string &node, ParkedOutcome outcome);
+  void AdvanceContinue(Pending pending);
   /// program_run_owner.py `_failure_hold_release` (2808-2847): the groups
   /// released for the hold of `node`; nullopt is the selection `all`.
   [[nodiscard]] std::optional<std::vector<std::string>> FailureHoldRelease(const std::string &node) const;
-  /// Its sending (program_run_owner.py 2936-3062): the groups' release when
-  /// they hold held or ready work, then, for a node in no named group next
-  /// to other holds, the node's own release.
-  void SendFailureRelease(const std::string &node, std::uint64_t attempt,
-                          const std::optional<std::vector<std::string>> &release);
+  [[nodiscard]] std::vector<OutgoingRequest> FailureReleaseRequests(
+      const std::string &node, std::uint64_t attempt,
+      const std::optional<std::vector<std::string>> &release) const;
   /// Running or intervention_required, from the run's interventions
   /// (program_run_owner.py 4231-4300: a failure hold, or a Stop recorded for
   /// the operator's intervention; held scope alone is not one).
@@ -601,6 +663,8 @@ class RunOwner final : public RunObserver,
   void Send(Pending pending, const CanonicalValue::Object &element);
   void SetState(RunState state);
   void Changed();
+  /// program_run_owner.py `_publish_motion_group_states` (OD-339).
+  void PublishMotionGroupStates();
   void UpdateHeldClock();
   /// S2.7: the look-ahead cursor again, from the executing motions (display
   /// state, published with the next change; never in results or History).
@@ -617,6 +681,10 @@ class RunOwner final : public RunObserver,
   RunState state_{RunState::kRunning};
   std::uint64_t revision_{1U};
   StopScope scope_;
+  /// The run's first published view's ready_nodes (stop_policy.py
+  /// `_initial_ready_nodes`, program_run_owner.py:352, 365-371).
+  bool has_initial_scope_{false};
+  std::set<std::string, std::less<>> initial_ready_nodes_;
   std::string frozen_{"none"};
   /// F3's latest `program_run_hold` (the status's `halt` and a stopped
   /// run's `run_end` rule).
@@ -648,16 +716,13 @@ class RunOwner final : public RunObserver,
   std::map<std::string, NodeRecord, std::less<>> nodes_;
   std::map<RequestRef, std::string> request_nodes_;
   std::map<RequestRef, Pending> pending_;
-  /// A failed operation's close (`close_operation`) of a node whose own
-  /// recovery policy holds its failure: kept, the operation stays live for
-  /// the operator (v2_owner.py `_fail_to_tree`), until Continue sends it;
-  /// dropped when the hold is released otherwise.
-  std::map<std::string, Pending, std::less<>> held_closes_;
   /// Operator writes waiting for their publication frames' answers (D23,
   /// S2.2): row -> the sequences still unanswered.
   std::map<std::uint64_t, std::set<std::uint64_t>> write_waits_;
   /// Resumes waiting for their attention checks (O5), by row.
   std::map<std::uint64_t, ResumeAfterAttention> resume_attention_;
+  std::map<std::uint64_t, ResumeAfterAttention> resume_recovery_;
+  std::optional<std::string> cell_fault_component_;
   std::deque<RunCommand> inbox_;
   std::vector<WaitingCommand> waiting_;
   std::vector<RecordedStop> recorded_;
@@ -697,7 +762,6 @@ class RunOwner final : public RunObserver,
   /// loss is confirmed, and when the run is replaced).
   std::map<const ValuePublisher *, std::string> latched_faults_;
   /// The command target of each robot's last active-TCP write.
-  std::map<std::string, std::string, std::less<>> active_tcp_targets_;
   /// S2.7: the entered leaves, whatever their kind (the look-ahead's
   /// starting points, model §2.4) and the cursor walked from them.
   std::vector<std::string> executing_leaves_;

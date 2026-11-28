@@ -442,7 +442,7 @@ def test_a_v4_program_is_refused_at_load_and_converts_with_its_behaviour(tmp_pat
     after = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
     assert after["api_version"] == "manyforge.program.v5"
     assert after["catalog"] == {"api_version": "manyforge.node_catalog.v4",
-                                "content_version": "5.0.0"}
+                                "content_version": "5.1.0"}
     assert after["execution_groups"] == {"robot_group": {}}
     # Nothing else changed: no timing, zone, trigger or Program setting.
     for value in (before, after):

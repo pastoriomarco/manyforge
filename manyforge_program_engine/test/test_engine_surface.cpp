@@ -185,7 +185,7 @@ std::shared_ptr<const CycleFrame> Frame(const std::string &state,
   return *run.find_object_member("capture")->find_object_member("program_run_id");
 }
 
-const std::string kMalformed = "program_runner_http_error";
+const std::string kMalformed = "program_engine_request_invalid";
 
 // ---------------------------------------------------------------------------
 // P1: commands.
@@ -226,7 +226,7 @@ TEST(ProgramCommandIntake, ARunCommandNamesItsRunAndThePathAndBodyMustMatch) {
   EXPECT_EQ(surface.ErrorCode("resume_halt", Scoped(7, Body({{"program_run_id", Num(8)}}))),
             "program_run_path_invalid");
   // A body that does not name its run where it must, a missing run, an
-  // extra member: the former 422.
+  // extra member: refused as invalid.
   EXPECT_EQ(surface.ErrorCode("resume_motion", Scoped(7, Body({}))), kMalformed);
   EXPECT_EQ(surface.ErrorCode("resume_motion", Body({})), kMalformed);
   EXPECT_EQ(surface.ErrorCode("write_runtime_blackboard",
@@ -238,7 +238,7 @@ TEST(ProgramCommandIntake, ARunCommandNamesItsRunAndThePathAndBodyMustMatch) {
   EXPECT_EQ(surface.posted.size(), 1U);
 }
 
-TEST(ProgramCommandIntake, AMalformedEnvelopeOrAnUnknownCommandIsTheFormer422) {
+TEST(ProgramCommandIntake, AMalformedEnvelopeOrAnUnknownCommandIsRefusedAsInvalid) {
   Surface surface;
   const std::uint64_t first = surface.next++;
   surface.intake.Dispatch(CommandRequest{first, "not json"});
@@ -251,14 +251,16 @@ TEST(ProgramCommandIntake, AMalformedEnvelopeOrAnUnknownCommandIsTheFormer422) {
     const CanonicalValue &error =
         *surface.transport.replies.at(token).find_object_member("error");
     EXPECT_EQ(*error.find_object_member("code"), Str(kMalformed));
-    EXPECT_EQ(*error.find_object_member("message"), Str("Program runner returned HTTP 422"));
+    EXPECT_TRUE(error.find_object_member("message")->as_string().starts_with(
+        "the Program engine refused a malformed request: "));
     EXPECT_EQ(*error.find_object_member("producer"), Str("program_runner"));
   }
   // The runtime override commands are gone; key writes remain.
   EXPECT_EQ(surface.ErrorCode("set_runtime_override", Body({})), kMalformed);
   surface.intake.Dispatch(CommandRequest{
-      surface.next++, Request("write_runtime_blackboard",
-                              Scoped(4, Body({{"key", Str("count")}, {"value", Num(2)}})))});
+      surface.next++,
+      Request("write_runtime_blackboard",
+              Scoped(4, Body({{"program_run_id", Num(4)}, {"key", Str("count")}, {"value", Num(2)}})))});
   ASSERT_EQ(surface.posted.size(), 1U);
   EXPECT_EQ(surface.posted.front().kind, "write_runtime_blackboard");
 }
@@ -345,7 +347,7 @@ TEST(ProgramCommandIntake, RuntimeControlsAnswerFromTheLastPublishedFrame) {
   EXPECT_EQ(surface.Value("read_runtime_controls", request), controls);
   EXPECT_EQ(surface.ErrorCode("read_runtime_controls", CanonicalValue(Object{{"program_run_id", Num(6)}})),
             "program_run_not_found");
-  EXPECT_EQ(surface.ErrorCode("read_runtime_controls", CanonicalValue(Object{})), "program_runner_http_error");
+  EXPECT_EQ(surface.ErrorCode("read_runtime_controls", CanonicalValue(Object{})), "program_engine_request_invalid");
 }
 
 // runtime.py `read_runtime_blackboard`, `read_persistent_values`: served

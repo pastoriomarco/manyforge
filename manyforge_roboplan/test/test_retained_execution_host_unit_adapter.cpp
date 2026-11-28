@@ -306,7 +306,7 @@ public:
                       core::ContentDigest(std::string(kIntentDigest))}} {}
 
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  SynchronizeBeforePlanning() override {
+  SynchronizeBeforePlanning(std::span<const core::SceneResourceId> = {}) override {
     ++calls_;
     return core::Result<core::ProjectionRevisionDTO>::Ok(revision_);
   }

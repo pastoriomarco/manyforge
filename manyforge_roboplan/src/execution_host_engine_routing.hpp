@@ -285,6 +285,9 @@ class EngineRequestRouter final {
 
   /// Requests stop of a pool request that is running. False when none is.
   bool StopInFlight(std::uint64_t request_id);
+  /// Test use only: whether a pool request is still running (its handler
+  /// has not returned). Read-only, memory under the router lock.
+  [[nodiscard]] bool PoolRunningForTest(std::uint64_t request_id) const;
   /// The Kernel's port onto the planner pool (OD-418 (1)): a posted item
   /// runs as a Start of its robot element, in post order with that robot's
   /// routed pool requests. `Post` is memory work under the router lock and

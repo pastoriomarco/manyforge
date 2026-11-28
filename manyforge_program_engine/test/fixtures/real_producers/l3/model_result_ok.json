@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "value": {
+    "metadata": {
+      "latency_ms": 12,
+      "provider": "real_producer_fixture"
+    },
+    "output": {
+      "confidence": 0.95,
+      "target_id": "part_a"
+    }
+  }
+}

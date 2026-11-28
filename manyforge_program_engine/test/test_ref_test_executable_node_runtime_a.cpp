@@ -8,6 +8,7 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "real_producer_fixtures.hpp"
 
 #include "manyforge_program_engine/catalog_rules.hpp"
 
@@ -212,7 +213,7 @@ struct TreeRig {
 // the cell, the output, the signal moves, the operator question and the
 // group Stop included. The owner-port names are the runner's and drop.
 TEST(RefClosedResolver, ExactlyDisposesAllEffectiveRows) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 46U);
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 47U);  // OD-432 added io.set_outputs
   Rig rig;
   std::size_t index = 0U;
   for (const auto kind : NodeActionFactory::LeafKinds()) {
@@ -458,9 +459,10 @@ TEST(RefKeyValues, PersistentKeysRequireTheRegister) {
 
 // --- Runs: Stop, Retry, presentation of ended leaves. ---
 
-// KEEP-AS-REFERENCE test_executable_node_runtime.py::test_stopped_program_run_cannot_restart_effects:
-// a Program Stop cancels the motion once, however often it is asked, and
-// the ended run starts nothing again.
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// test_executable_node_runtime.py::test_stopped_program_run_cannot_restart_effects:
+// a Program Stop cancels the motion once, waits for its settled Stop
+// assessment and close answer, and the ended run starts nothing again.
 TEST(RefStoppedRun, AStoppedProgramRunCannotRestartEffects) {
   TreeRig tree({OutcomeOf("m")});
   tree.rig.Register("motion.move_to_pose", Move(), "m");
@@ -473,10 +475,21 @@ TEST(RefStoppedRun, AStoppedProgramRunCannotRestartEffects) {
   EXPECT_EQ(tree.Count("cancel"), 1U);
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
   tree.engine.Settle();
+  EXPECT_FALSE(run.tree_end().has_value());
+  {
+    auto settled = std::get<el::Fact>(test_fixtures::LoadL1Frame("operation_assessment_settled"));
+    settled.seq = ++tree.engine.seq;
+    settled.subject = {{"request_id", Int(1)}};
+    tree.engine.inbox.PostFrame(LinkId::kExecutionHost, std::move(settled));
+  }
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
+  tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
+  tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());
   run.HoldsChanged();
   tree.engine.Settle();
-  EXPECT_EQ(tree.engine.host.sent.size(), 2U);
+  EXPECT_EQ(tree.engine.host.sent.size(), 3U);
   EXPECT_EQ(tree.Count("submit"), 1U);
 }
 
@@ -513,11 +526,12 @@ TEST(RefStoppedRun, RetryIssuesAFreshAttemptIdentityAndStopCancelsActiveWork) {
   EXPECT_EQ(active.Count("cancel"), 1U);
 }
 
-// KEEP-AS-REFERENCE test_executable_node_runtime.py::test_stopped_program_run_presents_running_cancellable_leaves_as_interrupted:
-// a Stop ends the running motion (cancelled, interrupted), the Timer and
-// the value wait (ended in place: the run status shows `stopped`, v6
-// `interrupted`, run_owner.cpp V6NodeStatus); the condition that already
-// succeeded is not ended; the motion is cancelled once.
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// test_executable_node_runtime.py::test_stopped_program_run_presents_running_cancellable_leaves_as_interrupted:
+// a Stop ends the running motion (cancelled, settled Stop assessment, closed,
+// interrupted), the Timer and the value wait (ended in place: the run status
+// shows `stopped`, v6 `interrupted`, run_owner.cpp V6NodeStatus); the condition
+// that already succeeded is not ended; the motion is cancelled once.
 TEST(RefStoppedRun, AStoppedRunPresentsRunningCancellableLeavesAsInterrupted) {
   TreeRig tree({OutcomeOf("move"), Key("count", "int64", KeyAccess::kReadWrite, Int(0))});
   tree.rig.Register("motion.move_to_pose", Move(), "move");
@@ -534,6 +548,16 @@ TEST(RefStoppedRun, AStoppedRunPresentsRunningCancellableLeavesAsInterrupted) {
   run.EndTree();
   tree.engine.Settle();
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
+  tree.engine.Settle();
+  {
+    auto settled = std::get<el::Fact>(test_fixtures::LoadL1Frame("operation_assessment_settled"));
+    settled.seq = ++tree.engine.seq;
+    settled.subject = {{"request_id", Int(1)}};
+    tree.engine.inbox.PostFrame(LinkId::kExecutionHost, std::move(settled));
+  }
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
+  tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
   tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());
   EXPECT_EQ(tree.Count("cancel"), 1U);

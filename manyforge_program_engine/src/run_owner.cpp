@@ -10,6 +10,7 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -116,6 +117,19 @@ using Object = CanonicalValue::Object;
   return typed;
 }
 
+// An accepted close or replan retires the exact operation; a refused
+// release can be tried again without recovering the operation a second time.
+void NoteRecoveryRetirement(std::optional<Object> &fact, const OutgoingRequest &request) {
+  if (!fact)
+    return;
+  const CanonicalValue *operation = Member(*fact, "operation_id");
+  const CanonicalValue *recovered = Member(request.members, "operation_id");
+  if (operation == nullptr || recovered == nullptr || *operation != *recovered)
+    return;
+  std::erase_if(*fact, [](const auto &entry) { return entry.first == "resident"; });
+  fact->emplace_back("resident", CanonicalValue(false));
+}
+
 /// The selected groups of a selection command: `group_ids` [..] or one
 /// `group_id`; `all` names every group (the runner's `_SCOPE_GROUPS`).
 [[nodiscard]] std::vector<std::string> SelectedGroups(
@@ -126,7 +140,9 @@ using Object = CanonicalValue::Object;
       if (id.is_string())
         selected.push_back(id.as_string());
   } else if (const std::string one = TextMember(members, "group_id"); !one.empty()) {
-    if (one == "all")
+    if (one == "all" && groups.contains("all"))
+      selected.push_back(one);  // the runner's own `all` selection
+    else if (one == "all")
       for (const auto &[group, nodes] : groups) {
         static_cast<void>(nodes);
         selected.push_back(group);
@@ -183,6 +199,21 @@ RunOwner::~RunOwner() {
   if (setup_.fault_latch != nullptr)
     for (const auto &[publisher, reference] : latched_faults_)
       setup_.fault_latch->ClearPublicationFault(reference);
+}
+
+void RunOwner::StartFromActiveTcp(const std::function<const Object *(const FactKey &)> &latest) {
+  const std::string fact(el::kFactSystemValue);
+  for (const auto &component : setup_.active_tcp_components) {
+    Object subject{{"kind", Str("active_tcp")}, {"target", CanonicalValue(Object{{"component_id", Str(component)}})}};
+    const Object *value = latest(MakeFactKey(fact, subject));
+    if (value == nullptr)
+      continue;
+    el::Fact current;
+    current.fact = fact;
+    current.subject = std::move(subject);
+    current.value = *value;
+    OnFrame(LinkFrame{LinkId::kExecutionHost, std::move(current)});
+  }
 }
 
 void RunOwner::Attach(Run &run) {
@@ -344,6 +375,8 @@ void RunOwner::Apply(RunCommand command) {
     ApplyWrite(command);
   } else if (command.kind == "reset_runtime_blackboard") {
     ApplyResetValue(command);
+  } else if (command.kind == "prepare_manual_handover") {
+    ApplyManualHandover(command);
   } else {
     // TODO(S2.4 owed): `prepare_manual_handover` and the preview (R12) need
     // the captured binding (S2.7): refused typed until then.
@@ -366,9 +399,11 @@ std::optional<std::string> RunOwner::NodesSettling(const std::vector<std::string
     if (scope_.stopping_nodes.contains(node))
       return std::string("selected_motion_is_stopping");
     const NodeRecord *record = Node(node);
-    if (record != nullptr && record->hold.has_value() && record->assessment_fact.has_value()) {
-      const CanonicalValue *assessment = Member(*record->assessment_fact, "recovery_assessment");
-      if (assessment != nullptr && assessment->is_object() && AssessmentPending(&assessment->as_object()))
+    if (record != nullptr) {
+      const auto snapshot = FactsOf(node, *record).snapshot;
+      if (snapshot.has_value() && snapshot->state == OperationState::kInterrupted &&
+          snapshot->resident != std::optional<bool>(false) &&
+          (!snapshot->assessment || AssessmentPending(&*snapshot->assessment)))
         return std::string("terminal_cleanup_pending");
     }
   }
@@ -446,6 +481,10 @@ void RunOwner::ApplySelection(RunCommand command, const bool start) {
   Pending pending;
   pending.kind = start ? Pending::For::kStart : Pending::For::kRelease;
   pending.row = command.row;
+  pending.offer_id = TextMember(command.members, "_recovery_offer_id");
+  pending.action = TextMember(command.members, "_recovery_action");
+  pending.node = TextMember(command.members, "_recovery_node");
+  pending.attempt = CountMember(command.members, "_recovery_attempt").value_or(0U);
   const std::string command_key = TextMember(command.members, "request_key");
   pending.request = OutgoingRequest{
       RunElement(), start ? "start_program_selection" : "release_program_selection",
@@ -458,12 +497,35 @@ void RunOwner::ApplySelection(RunCommand command, const bool start) {
   std::vector<std::pair<std::string, std::uint64_t>> motions;
   for (const auto &group : release)
     for (const auto &node : setup_.groups.at(group))
-      if (scope_.held_nodes.contains(node) && setup_.leaves.at(node).motion)
+      if (const auto leaf = setup_.leaves.find(node);  // `all` holds composites too
+          leaf != setup_.leaves.end() && scope_.held_nodes.contains(node) && leaf->second.motion)
         if (const NodeRecord *record = Node(node))
           motions.emplace_back(node, record->attempt);
+  // program_run_owner.py `_recovery_candidates` (selected = the released
+  // groups' held work, ready work excluded): an operator-Stop hold whose
+  // assessment offers `replan_from_stopped_state` is recovered before the
+  // release; a held task otherwise blocks the selection, its reason the code
+  // (`_blocked_refusal`).
+  std::vector<Pending> recoveries;
+  {
+    std::set<std::string, std::less<>> seen;
+    const std::string reason_text = TextMember(command.members, "reason");
+    for (const auto &group : release)
+      for (const auto &node : setup_.groups.at(group)) {
+        if (!seen.insert(node).second || !scope_.held_nodes.contains(node) || scope_.ready_nodes.contains(node))
+          continue;
+        auto found = RecoveryFor(node, command.row, command_key, reason_text, recoveries.size());
+        if (!found.blocked.empty()) {
+          Refuse(command.row, found.blocked, found.blocked, {{"node_instance_id", Str(node)}});
+          return;
+        }
+        if (found.recovery.has_value())
+          recoveries.push_back(std::move(*found.recovery));
+      }
+  }
   if (!start && !motions.empty()) {
     progress_.OnStep(command.row, "checking_motion_attention");
-    resume_attention_[command.row] = ResumeAfterAttention{motions.size(), std::move(pending)};
+    resume_attention_[command.row] = ResumeAfterAttention{motions.size(), std::move(pending), std::move(recoveries), false, 0U};
     for (const auto &[node, attempt] : motions) {
       Pending check;
       check.kind = Pending::For::kResumeAttention;
@@ -477,21 +539,134 @@ void RunOwner::ApplySelection(RunCommand command, const bool start) {
     }
     return;
   }
-  progress_.OnStep(command.row, "releasing");
-  Send(std::move(pending), RunElement());
+  RecoverThenRelease(command.row, std::move(recoveries), std::move(pending));
+}
+
+RunOwner::NodeRecovery RunOwner::RecoveryFor(const std::string &node, const std::uint64_t row,
+                                             const std::string &command_key, const std::string &reason_text,
+                                             const std::size_t index) const {
+  // program_run_owner.py `_recovery_candidates` for one held node: an
+  // operator-Stop hold whose assessment offers `replan_from_stopped_state`
+  // is recovered; a held task otherwise blocks (`_blocked_refusal`).
+  NodeRecovery out;
+  const NodeRecord *record = Node(node);
+  if (record == nullptr || !record->request.has_value() || record->cancelled)
+    return out;  // a node the tree ended has nothing to recover (D4)
+  std::string &blocked = out.blocked;
+  if (!record->hold.has_value()) {
+    const NodeStopFacts facts = FactsOf(node, *record);
+    if (facts.snapshot.has_value() && facts.snapshot->state == OperationState::kInterrupted &&
+        facts.snapshot->resident != std::optional<bool>(false))
+      blocked = "selected_motion_stop_settling";  // its Stop is not recorded yet
+    else
+      return out;
+  } else if (record->hold->outcome.kind == StopOutcomeKind::kHoldAdmission) {
+    return out;  // retired before admission: nothing to recover, released with the rest
+  } else {
+    const StopOutcome &held = record->hold->outcome;
+    // program_run_owner.py `_refresh_stop_assessment`: the latest pushed
+    // assessment (F4), not the one recorded with the hold.
+    const CanonicalValue *latest = record->assessment_fact.has_value()
+                                       ? Member(*record->assessment_fact, "recovery_assessment")
+                                       : nullptr;
+    const Object *assessment = latest != nullptr && latest->is_object() ? &latest->as_object()
+                               : held.assessment.has_value()           ? &*held.assessment
+                                                                       : nullptr;
+    bool offers_replan = false;
+    if (const CanonicalValue *actions = assessment != nullptr ? Member(*assessment, "allowed_actions") : nullptr;
+        actions != nullptr && actions->is_array())
+      for (const auto &action : actions->as_array())
+        offers_replan = offers_replan || (action.is_string() && action.as_string() == "replan_from_stopped_state");
+    const CanonicalValue *operation_id =
+        record->assessment_fact.has_value() ? Member(*record->assessment_fact, "operation_id") : nullptr;
+    const CanonicalValue *operation =
+        record->assessment_fact.has_value() ? Member(*record->assessment_fact, "operation") : nullptr;
+    const CanonicalValue *revision = operation != nullptr && operation->is_object()
+                                         ? Member(operation->as_object(), "operation_revision")
+                                         : nullptr;
+    if (held.policy_parameter == std::optional<std::string>(kOperatorStopPolicy) && assessment != nullptr &&
+        TextMember(*assessment, "reason_code") == "terminal_cleanup_pending") {
+      blocked = "selected_motion_stop_settling";
+    } else if (held.policy_parameter != std::optional<std::string>(kOperatorStopPolicy) || !offers_replan ||
+               operation_id == nullptr || revision == nullptr || !record->element.has_value()) {
+      blocked = "selected_owner_recovery_unavailable";
+    } else {
+      const auto key = WithKeyPart(command_key, static_cast<std::uint8_t>(16U + index));
+      if (!key.has_value() || index >= 48U) {
+        blocked = "selected_owner_recovery_unavailable";
+      } else {
+        const auto expected = [assessment](const std::string_view name) {
+          const CanonicalValue *value = Member(*assessment, name);
+          return value != nullptr ? *value : CanonicalValue();
+        };
+        Pending recovery;
+        recovery.kind = Pending::For::kSelectionRecovery;
+        recovery.row = row;
+        recovery.node = node;
+        recovery.attempt = record->attempt;
+        recovery.request = OutgoingRequest{
+            *record->element, "apply_operation_recovery",
+            {{"operation_id", *operation_id},
+             {"expected_operation_revision", *revision},
+             {"request", CanonicalValue(Object{
+                             {"request_key", Str(*key)},
+                             {"action", Str("replan_from_stopped_state")},
+                             {"principal_id", Str("program_runner")},
+                             {"expected_assessment_revision", expected("assessment_revision")},
+                             {"expected_control_command_epoch", expected("control_command_epoch")},
+                             {"expected_execution_id", expected("execution_id")},
+                             {"reason", Str(reason_text)}})}},
+            false};
+        out.recovery = std::move(recovery);
+      }
+    }
+  }
+  return out;
+}
+
+void RunOwner::RecoverThenRelease(const std::uint64_t row, std::vector<Pending> recoveries, Pending release) {
+  if (recoveries.empty()) {
+    progress_.OnStep(row, "releasing");
+    Send(std::move(release), RunElement());
+    return;
+  }
+  progress_.OnStep(row, "recovering");
+  resume_recovery_[row] = ResumeAfterAttention{recoveries.size(), std::move(release), {}, false, 0U};
+  for (auto &recovery : recoveries) {
+    const Object element = recovery.request.element;
+    Send(std::move(recovery), element);
+  }
 }
 
 void RunOwner::ApplyResumeHalt(const RunCommand &command) {
-  if (frozen_ != "halt") {
-    Refuse(command.row, codes::kProgramSelectionNotReleasable, "the run is not halted");
+  // runtime.py `_control_effect` (5163-5175): fence on `expected_run_revision`.
+  if (const CanonicalValue *expected = Member(command.members, "expected_run_revision");
+      expected != nullptr &&
+      !(expected->is_number() && expected->as_number() == static_cast<double>(revision_))) {
+    Refuse(command.row, codes::kProgramRuntimeControlStale,
+           "Program run changed before runtime control admission",
+           {{"expected_run_revision", *expected}, {"current_run_revision", Count(revision_)}});
     return;
   }
-  const auto expected = CountMember(command.members, "expected_hold_revision");
-  if (expected.has_value() && expected != scope_.hold_revision) {
-    Refuse(command.row, codes::kProgramSelectionRevisionStale,
-           "the hold revision moved since the Halt was read");
+  // program_run_owner.py `resume_halt` (3596-3597): validate bounded `reason`.
+  const CanonicalValue *reason = Member(command.members, "reason");
+  if (reason != nullptr && !reason->is_null() &&
+      (!reason->is_string() || reason->as_string().size() > 4096U)) {
+    Refuse(command.row, codes::kProgramSelectionInvalid, "reason must be bounded text");
     return;
   }
+  if (state_ == RunState::kHalting) {
+    Refuse(command.row, codes::kProgramSelectionNotReleasable, "Halt is still settling");
+    return;
+  }
+  if (state_ != RunState::kHalted || frozen_ != "halt") {
+    Refuse(command.row, codes::kProgramSelectionNotReleasable,
+           "Execute requires the exact preserved halted run");
+    return;
+  }
+  Audit("halt_resumed",
+        {{"program_run_id", Count(setup_.program_run_id)},
+         {"reason", reason != nullptr && reason->is_string() ? *reason : CanonicalValue()}});
   Pending pending;
   pending.kind = Pending::For::kReleaseHalt;
   pending.row = command.row;
@@ -503,6 +678,109 @@ void RunOwner::ApplyResumeHalt(const RunCommand &command) {
       false};
   progress_.OnStep(command.row, "releasing_halt");
   Send(std::move(pending), RunElement());
+}
+
+void RunOwner::ApplyManualHandover(const RunCommand &command) {
+  // runtime.py `prepare_manual_handover` (6511-6568): the Kernel's proof of
+  // the held Program first; its producers' stopped attempts are then retired
+  // without releasing any hold (program_run_owner.py 2692-2735). No motion.
+  if (const CanonicalValue *expected = Member(command.members, "expected_run_revision");
+      expected == nullptr || !expected->is_number() || expected->as_number() != static_cast<double>(revision_)) {
+    Refuse(command.row, codes::kProgramRuntimeControlStale, "Program run changed before runtime control admission",
+           {{"expected_run_revision", expected != nullptr ? *expected : CanonicalValue()},
+            {"current_run_revision", Count(revision_)}});
+    return;
+  }
+  const CanonicalValue *operation = Member(command.members, "operation");
+  const CanonicalValue *context =
+      operation != nullptr && operation->is_object() ? operation->find_object_member("manual_handover") : nullptr;
+  if (context == nullptr || !context->is_object()) {
+    Refuse(command.row, codes::kManualHandoverContextInvalid, "manual cleanup must name the operation's held Program");
+    return;
+  }
+  handovers_[command.row] = Handover{*context, TextMember(command.members, "request_key"),
+                                     TextMember(command.members, "reason")};
+  Pending read;
+  read.kind = Pending::For::kHandoverRead;
+  read.row = command.row;
+  read.request = OutgoingRequest{RunElement(), "read_manual_handover",
+                                 {{"attribution", CanonicalValue(Object{{"assurance", Str("unverified")},
+                                                                        {"principal_id", CanonicalValue()},
+                                                                        {"transport", Str("internal")}})},
+                                  {"operation", *operation}},
+                                 false};
+  Send(std::move(read), RunElement());
+}
+
+void RunOwner::HandoverProof(const std::uint64_t row, const Object *answer, std::optional<TypedError> refusal) {
+  const auto found = handovers_.find(row);
+  if (found == handovers_.end())
+    return;
+  const Handover handover = std::move(found->second);
+  handovers_.erase(found);
+  // This read cannot retire work: a lost or malformed reply is a known
+  // no-effect failure.
+  const CanonicalValue *proof = answer != nullptr ? Member(*answer, "handover") : nullptr;
+  if (refusal.has_value() || proof == nullptr || !proof->is_object()) {
+    progress_.OnEnded(row, Error(codes::kManualHandoverQueryUnavailable,
+                                 refusal.has_value() ? refusal->message : "the Kernel gave no manual handover proof"));
+    return;
+  }
+  const CanonicalValue *context = proof->find_object_member("context");
+  if (context == nullptr || *context != handover.context) {
+    progress_.OnEnded(row, Error(codes::kManualHandoverScopeStale, "Kernel held Program changed before cleanup"));
+    return;
+  }
+  const CanonicalValue *indices = proof->find_object_member("producer_node_indices");
+  std::vector<std::string> nodes;
+  if (indices != nullptr && indices->is_array())
+    for (const auto &index : indices->as_array()) {
+      const auto at = index.is_number() ? std::optional<double>(index.as_number()) : std::nullopt;
+      if (!at.has_value() || *at < 0.0 || *at >= static_cast<double>(setup_.node_ids.size())) {
+        progress_.OnEnded(row, Error(codes::kManualHandoverEvidenceInvalid,
+                                     "manual handover index is outside its captured Program"));
+        return;
+      }
+      nodes.push_back(setup_.node_ids[static_cast<std::size_t>(*at)]);
+    }
+  if (nodes.empty()) {
+    progress_.OnEnded(row, std::nullopt);
+    return;
+  }
+  // `_recover_motion_selection` fenced on the proof's hold revision.
+  const CanonicalValue *hold = context->find_object_member("hold_revision");
+  if (hold == nullptr || !hold->is_number() || !scope_.hold_revision.has_value() ||
+      hold->as_number() != static_cast<double>(*scope_.hold_revision)) {
+    progress_.OnEnded(row, Error(codes::kProgramSelectionRevisionStale,
+                                 "the hold revision moved since the manual handover was read"));
+    return;
+  }
+  std::vector<Pending> recoveries;
+  for (const auto &node : nodes) {
+    if (!scope_.held_nodes.contains(node))
+      continue;
+    auto recovery = RecoveryFor(node, row, handover.request_key, handover.reason, recoveries.size());
+    if (!recovery.blocked.empty()) {
+      progress_.OnEnded(row, Error(recovery.blocked, recovery.blocked, {{"node_instance_id", Str(node)}}));
+      return;
+    }
+    if (recovery.recovery.has_value())
+      recoveries.push_back(std::move(*recovery.recovery));
+  }
+  if (recoveries.empty()) {
+    progress_.OnEnded(row, std::nullopt);
+    return;
+  }
+  progress_.OnStep(row, "applying");
+  ResumeAfterAttention cleanup;
+  cleanup.outstanding = recoveries.size();
+  cleanup.total = recoveries.size();
+  cleanup.handover = true;
+  resume_recovery_[row] = std::move(cleanup);
+  for (auto &recovery : recoveries) {
+    const Object element = recovery.request.element;
+    Send(std::move(recovery), element);
+  }
 }
 
 void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
@@ -565,19 +843,49 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
   bool attention_first = false;
   if (offer->kind == "failure") {
     if (action == "continue_with_failure") {
-      // Continue closes the hold with the failure (program_run_owner.py
-      // continue_failure_pause); Acknowledge is the owner's action below.
-      // The operation kept live for the operator is closed now
-      // (`continue_closes_the_held_operation_and_the_node_fails_to_the_tree`).
-      progress_.OnStep(command.row, "recovering");
-      if (const auto held = held_closes_.find(node); held != held_closes_.end()) {
-        Pending close = std::move(held->second);
-        held_closes_.erase(held);
-        Send(std::move(close), {});
+      Pending close;
+      close.kind = Pending::For::kContinueClose;
+      close.row = command.row;
+      close.node = node;
+      close.attempt = record.attempt;
+      close.offer_id = offer_id;
+      close.hold_revision = scope_.hold_revision;
+      close.continue_releases = FailureReleaseRequests(node, record.attempt, FailureHoldRelease(node));
+      const CanonicalValue *id = Member(offer->wire, "operation_id");
+      if (id != nullptr && id->is_number()) {
+        const auto &fact = *record.assessment_fact;
+        const CanonicalValue *operation = Member(fact, "operation");
+        const auto revision = operation != nullptr && operation->is_object()
+                                  ? CountMember(operation->as_object(), "operation_revision") : std::nullopt;
+        const CanonicalValue *eligible = offer->assessment ? Member(*offer->assessment, "eligible_close") : nullptr;
+        if (!revision || !record.element || eligible == nullptr || !eligible->is_bool() || !eligible->as_bool()) {
+          Refuse(command.row, codes::kCycleRecoveryActionRejected,
+                 "the held operation has no current eligible closure");
+          return;
+        }
+        const auto expected = [&offer](const std::string_view name) {
+          const CanonicalValue *value = Member(*offer->assessment, name);
+          return value != nullptr ? *value : CanonicalValue();
+        };
+        close.request = OutgoingRequest{
+            *record.element, "apply_operation_recovery",
+            {{"operation_id", *id},
+             {"expected_operation_revision", Count(*revision)},
+             {"request", CanonicalValue(Object{
+                             {"request_key", Str(TextMember(command.members, "request_key"))},
+                             {"action", Str("close_operation")},
+                             {"principal_id", Str("program_runner")},
+                             {"expected_assessment_revision", expected("assessment_revision")},
+                             {"expected_control_command_epoch", expected("control_command_epoch")},
+                             {"expected_execution_id", expected("execution_id")},
+                             {"reason", Str("Program node finished with a failure")}})}},
+            false};
+        progress_.OnStep(command.row, "recovering");
+        const Object element = *record.element;
+        Send(std::move(close), element);
+      } else {
+        AdvanceContinue(std::move(close));
       }
-      ReleaseFailureHold(node, ParkedOutcome::kFailed);
-      applied(true);
-      progress_.OnEnded(command.row, std::nullopt);
       return;
     }
     if (retry) {
@@ -633,12 +941,19 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
              (action == "replan_from_stopped_state" || action == "retry_runtime_step")) {
     // The operator-Stop hold's motion resumes (runtime.py 6286-6300:
     // `resume_motion` at the selection's hold revision; the Resume's own
-    // checks apply).
-    applied(true);
-    RunCommand resume{command.row, "resume_motion",
-                      {{"group_id", Str("all")},
-                       {"expected_hold_revision",
-                        scope_.hold_revision.has_value() ? Count(*scope_.hold_revision) : CanonicalValue()}}};
+    // checks apply; audit only once the release settles).
+    Object resume_members{
+        {"group_id", Str("all")},
+        {"expected_hold_revision",
+         scope_.hold_revision.has_value() ? Count(*scope_.hold_revision) : CanonicalValue()},
+        {"_recovery_offer_id", Str(offer->offer_id)},
+        {"_recovery_action", Str(action)},
+        {"_recovery_node", Str(node)},
+        {"_recovery_attempt", Count(offer->node_attempt_id)},
+    };
+    if (const CanonicalValue *rk = Member(command.members, "request_key"); rk != nullptr)
+      resume_members.emplace_back("request_key", *rk);
+    RunCommand resume{command.row, "resume_motion", std::move(resume_members)};
     ApplySelection(std::move(resume), false);
     return;
   }
@@ -705,7 +1020,12 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
   Send(std::move(pending), element);
 }
 
-void RunOwner::OwnerRecoveryAnswered(const Pending &pending, const Object *value, std::optional<TypedError> refusal) {
+void RunOwner::OwnerRecoveryAnswered(const Pending &pending, const Object *envelope, std::optional<TypedError> refusal) {
+  // execution_host_surface.cpp: the Kernel's outcome is nested under `result`
+  // (kernel_client.py `recover` unwraps it).
+  static const Object kNoResult;
+  const CanonicalValue *nested = envelope != nullptr ? Member(*envelope, "result") : nullptr;
+  const Object *value = envelope == nullptr ? nullptr : nested != nullptr && nested->is_object() ? &nested->as_object() : &kNoResult;
   // production_ports.py `_send_operation_recovery`: a no-effect refusal
   // comes back as `accepted: false` with its error; runtime.py 6304-6352
   // refuses the action with it.
@@ -800,6 +1120,15 @@ void RunOwner::OwnerRecoveryAnswered(const Pending &pending, const Object *value
 }
 
 void RunOwner::ApplyManualResult(const RunCommand &command) {
+  // runtime.py `_control_effect` (5163-5175): fence on `expected_run_revision`.
+  if (const CanonicalValue *expected = Member(command.members, "expected_run_revision");
+      expected != nullptr &&
+      !(expected->is_number() && expected->as_number() == static_cast<double>(revision_))) {
+    Refuse(command.row, codes::kProgramRuntimeControlStale,
+           "Program run changed before runtime control admission",
+           {{"expected_run_revision", *expected}, {"current_run_revision", Count(revision_)}});
+    return;
+  }
   // runtime.py `stage_manual_result`: the focused hold's exact attempt; an
   // operator Stop resumes only through its owner action; the captured policy
   // and the owner's acknowledgement decide (`manual_result_availability`,
@@ -829,10 +1158,81 @@ void RunOwner::ApplyManualResult(const RunCommand &command) {
            "manual result is unavailable for the exact held attempt");
     return;
   }
+  // recovery.py `observed_state_refusal` (198-229): press-time freshness and
+  // at-rest check on the latest pushed F4 assessment (D17).
+  if (const NodeRecord *record = Node(node); record != nullptr) {
+    const Object *assessment = nullptr;
+    if (record->assessment_fact.has_value())
+      if (const CanonicalValue *ra = Member(*record->assessment_fact, "recovery_assessment");
+          ra != nullptr && ra->is_object())
+        assessment = &ra->as_object();
+    const auto is_true = [](const Object *obj, const std::string_view name) {
+      const CanonicalValue *v = obj != nullptr ? Member(*obj, name) : nullptr;
+      return v != nullptr && v->is_bool() && v->as_bool();
+    };
+    const bool current_available = is_true(assessment, "observed_state_available");
+    if (record->had_observed_state || current_available) {
+      std::string refusal_reason;
+      if (!current_available) {
+        refusal_reason = "observed_state_unavailable";
+      } else {
+        std::int64_t deadline = 0;
+        if (const CanonicalValue *raw = Member(*assessment, "observed_state_valid_until_ns"); raw != nullptr) {
+          if (raw->is_number() && raw->as_number() >= 0.0) {
+            deadline = static_cast<std::int64_t>(raw->as_number());
+          } else if (raw->is_string() && !raw->as_string().empty()) {
+            std::uint64_t parsed = 0U;
+            bool ok = true;
+            for (const char ch : raw->as_string()) {
+              if (ch < '0' || ch > '9') {
+                ok = false;
+                break;
+              }
+              parsed = parsed * 10U + static_cast<std::uint64_t>(ch - '0');
+            }
+            if (ok)
+              deadline = static_cast<std::int64_t>(parsed);
+          }
+        }
+        const Nanoseconds now = setup_.clock != nullptr ? setup_.clock->Now() : 0;
+        if (!is_true(assessment, "observed_state_fresh") || (deadline > 0 && deadline <= now))
+          refusal_reason = "observed_state_stale";
+        else if (!is_true(assessment, "observed_state_at_rest"))
+          refusal_reason = "observed_state_not_at_rest";
+      }
+      if (!refusal_reason.empty()) {
+        Refuse(command.row, codes::kRecoveryActionRejected,
+               "manual result refused by observed owner state",
+               {{"action", Str("manual_result")}, {"reason", Str(refusal_reason)}});
+        return;
+      }
+    }
+  }
   progress_.OnStep(command.row, "applying");
-  ReleaseFailureHold(node, outcome == "succeeded" ? ParkedOutcome::kSucceeded : ParkedOutcome::kFailed);
-  Audit("manual_result_staged",
-        {{"node_instance_id", Str(node)}, {"node_attempt_id", Count(*attempt)}, {"outcome", Str(outcome)}});
+  // runtime.py:5929, v2_owner.py:1188-1201: a succeeded manual result carries
+  // `output` into the node's written key; a failed result has no output.
+  const CanonicalValue *output = Member(command.members, "output");
+  ParkedOutcome parked = outcome == "succeeded" ? ParkedOutcome::kSucceeded : ParkedOutcome::kFailed;
+  if (outcome == "succeeded" && output != nullptr && !output->is_null() && setup_.store != nullptr) {
+    if (const auto leaf = setup_.leaves.find(node);
+        leaf != setup_.leaves.end() && !leaf->second.written_key.empty()) {
+      WriteOrigin origin;
+      origin.value_source = "program_node";
+      origin.program_run_id = setup_.program_run_id;
+      origin.node_instance_id = node;
+      origin.node_attempt_id = *attempt;
+      origin.node_id = leaf->second.node_id;
+      auto written = setup_.store->WriteInput(leaf->second.written_key, *output, origin);
+      if (std::holds_alternative<TypedError>(written))
+        parked = ParkedOutcome::kFailed;
+    }
+  }
+  ReleaseFailureHold(node, parked);
+  Object audit_details{
+      {"node_instance_id", Str(node)}, {"node_attempt_id", Count(*attempt)}, {"outcome", Str(outcome)}};
+  if (outcome == "succeeded" && output != nullptr && !output->is_null())
+    audit_details.emplace_back("output", *output);
+  Audit("manual_result_staged", std::move(audit_details));
   progress_.OnEnded(command.row, std::nullopt);
 }
 
@@ -853,11 +1253,17 @@ void RunOwner::SendRetryAfterAttention(const std::uint64_t row, const std::strin
 }
 
 void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome outcome) {
-  // A close still kept for the operator is not owed once the hold is
-  // released otherwise (a Retry recovers the live operation itself).
-  held_closes_.erase(node);
-  // The release scope counts the other holds as they are now.
-  const auto release = FailureHoldRelease(node);
+  auto releases = FailureReleaseRequests(node, Node(node)->attempt, FailureHoldRelease(node));
+  for (auto &request : releases) {
+    Pending pending;
+    pending.kind = Pending::For::kRelease;
+    pending.request = std::move(request);
+    Send(std::move(pending), RunElement());
+  }
+  ResolveFailureHold(node, outcome);
+}
+
+void RunOwner::ResolveFailureHold(const std::string &node, const ParkedOutcome outcome) {
   NodeRecord &record = *Node(node);
   record.failure_hold.reset();
   record.offer_id = 0U;
@@ -866,15 +1272,15 @@ void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome o
   // held before it advances the cycle's execution-control revision once.
   if (operation_failures_.erase(node) > 0U)
     state_sink_.OnFailureHoldReleased(setup_.program_run_id);
-  if (run_ != nullptr)
-    run_->SetParkedOutcome(node, outcome);
+  // The parked branch propagates its result without finishing the leaf again.
+  if (run_ != nullptr && run_->SetParkedOutcome(node, outcome) && outcome == ParkedOutcome::kFailed)
+    record.status = "failed";
   failure_paused_ = std::any_of(nodes_.begin(), nodes_.end(),
                                 [](const auto &entry) { return entry.second.failure_hold.has_value(); });
   // R4, OD-414 (2) O18: releasing one hold ends the dormant pause; the tree
   // ticks again while every other failure hold keeps its own node held
   // (program_run_owner.py `resolve_intervention`).
   dormant_ = false;
-  SendFailureRelease(node, record.attempt, release);
   if (run_ != nullptr) {
     if (frozen_ != "halt")
       run_->SetTreeScheduled(true);
@@ -908,7 +1314,7 @@ std::optional<std::vector<std::string>> RunOwner::FailureHoldRelease(const std::
     if (!any_taken)
       return std::nullopt;
     for (const auto &[group, members] : setup_.groups)
-      if (!taken.contains(group))
+      if (group != "all" && !taken.contains(group))
         release.push_back(group);
     return release;
   }
@@ -921,21 +1327,24 @@ std::optional<std::vector<std::string>> RunOwner::FailureHoldRelease(const std::
   if (taken_all)
     return leaf.groups;
   for (const auto &[group, members] : setup_.groups)
-    if (own(group) || !taken.contains(group))
+    if (group != "all" && (own(group) || !taken.contains(group)))
       release.push_back(group);
   return release;
 }
 
-void RunOwner::SendFailureRelease(const std::string &node, const std::uint64_t attempt,
-                                  const std::optional<std::vector<std::string>> &release) {
+std::vector<OutgoingRequest> RunOwner::FailureReleaseRequests(
+    const std::string &node, const std::uint64_t attempt,
+    const std::optional<std::vector<std::string>> &release) const {
+  std::vector<OutgoingRequest> requests;
   if (!scope_.hold_revision.has_value())
-    return;  // no F3 yet: nothing is held
+    return requests;
   // `selected`: the held or ready work of the released groups, less the
   // groups kept for the other holds.
   std::set<std::string, std::less<>> kept;
   if (release.has_value())
+    // program_run_owner.py 2950-2955: the built-in `all` is never a kept group.
     for (const auto &[group, members] : setup_.groups)
-      if (std::find(release->begin(), release->end(), group) == release->end())
+      if (group != "all" && std::find(release->begin(), release->end(), group) == release->end())
         kept.insert(members.begin(), members.end());
   const auto releasable = [this, &kept](const std::string &member) {
     return !kept.contains(member) && (scope_.held_nodes.contains(member) || scope_.ready_nodes.contains(member));
@@ -960,30 +1369,45 @@ void RunOwner::SendFailureRelease(const std::string &node, const std::uint64_t a
         ids.push_back(Str(group));
     else
       ids.push_back(Str("all"));
-    Pending pending;
-    pending.kind = Pending::For::kRelease;
-    pending.request = OutgoingRequest{
+    requests.push_back(OutgoingRequest{
         RunElement(), "release_program_selection",
         {{"request", SelectionRequest(setup_.program_run_id, std::move(ids),
                                       OwnKey(setup_.program_run_id, attempt, KeyPhase::kProgramControl, 5U))},
          {"expected_hold_revision", Count(revision)}},
-        false};
-    Send(std::move(pending), RunElement());
-    // The runner sends the next at the revision this one leaves (+1).
+        false});
     ++revision;
   }
-  if (node_release) {
-    Pending pending;
-    pending.kind = Pending::For::kRelease;
-    pending.request = OutgoingRequest{
+  if (node_release)
+    requests.push_back(OutgoingRequest{
         RunElement(), "release_program_selection",
         {{"request", SelectionRequest(setup_.program_run_id, {},
                                       OwnKey(setup_.program_run_id, attempt, KeyPhase::kProgramControl, 7U),
                                       {{"node_instance_id", Str(node)}})},
          {"expected_hold_revision", Count(revision)}},
-        false};
-    Send(std::move(pending), RunElement());
+        false});
+  return requests;
+}
+
+void RunOwner::AdvanceContinue(Pending pending) {
+  const NodeRecord *record = Node(pending.node);
+  if (record == nullptr || record->attempt != pending.attempt || !record->failure_hold) {
+    Refuse(*pending.row, codes::kCycleRecoveryOfferStale, "the failure hold ended meanwhile");
+    return;
   }
+  if (!pending.continue_releases.empty()) {
+    pending.kind = Pending::For::kContinueRelease;
+    pending.request = std::move(pending.continue_releases.front());
+    pending.continue_releases.erase(pending.continue_releases.begin());
+    progress_.OnStep(*pending.row, "releasing");
+    Send(std::move(pending), RunElement());
+    return;
+  }
+  ResolveFailureHold(pending.node, ParkedOutcome::kFailed);
+  Audit("cycle_recovery_action_applied",
+        {{"offer_id", Str(pending.offer_id)}, {"action_id", Str("continue_with_failure")},
+         {"node_instance_id", Str(pending.node)}, {"node_attempt_id", Count(pending.attempt)},
+         {"cycle_resumed", CanonicalValue(true)}});
+  progress_.OnEnded(*pending.row, std::nullopt);
 }
 
 void RunOwner::ApplyAnswer(const RunCommand &command, const Object &question, const std::string &option) {
@@ -1015,6 +1439,15 @@ void RunOwner::ApplyAnswer(const RunCommand &command, const Object &question, co
 }
 
 void RunOwner::ApplyWrite(const RunCommand &command) {
+  // runtime.py `_control_effect` (5163-5175): fence on `expected_run_revision`.
+  if (const CanonicalValue *expected = Member(command.members, "expected_run_revision");
+      expected != nullptr &&
+      !(expected->is_number() && expected->as_number() == static_cast<double>(revision_))) {
+    Refuse(command.row, codes::kProgramRuntimeControlStale,
+           "Program run changed before runtime control admission",
+           {{"expected_run_revision", *expected}, {"current_run_revision", Count(revision_)}});
+    return;
+  }
   const std::string key = TextMember(command.members, "key");
   const CanonicalValue *value = Member(command.members, "value");
   if (setup_.store == nullptr || key.empty() || value == nullptr) {
@@ -1176,6 +1609,42 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
       NoteRetry(*pending.row, pending.node);
       progress_.OnEnded(*pending.row, std::nullopt);
       return;
+    case Pending::For::kContinueClose: {
+      // production_ports.py `_close_task`: closed only when the Kernel
+      // accepted it (the outcome is nested under `result`).
+      bool closed = false;
+      if (!refusal.has_value() && result->ok()) {
+        const CanonicalValue *nested = Member(std::get<Object>(result->outcome), "result");
+        const CanonicalValue *accepted =
+            nested != nullptr && nested->is_object() ? Member(nested->as_object(), "accepted") : nullptr;
+        closed = accepted != nullptr && accepted->is_bool() && accepted->as_bool();
+      }
+      if (!closed) {
+        progress_.OnEnded(*pending.row, refusal.has_value()
+                                            ? std::move(refusal)
+                                            : std::optional<TypedError>(Error(
+                                                  codes::kCycleRecoveryActionRejected,
+                                                  "the held operation is not eligible to close")));
+        return;
+      }
+      if (NodeRecord *record = Node(pending.node); record != nullptr && record->attempt == pending.attempt)
+        NoteRecoveryRetirement(record->assessment_fact, pending.request);
+      if (scope_.hold_revision != pending.hold_revision) {
+        Refuse(*pending.row, codes::kProgramMotionResumeIncomplete, "Program motion was stopped again during Continue",
+               {{"cleanup_accepted", CanonicalValue(true)}});
+        Changed();
+        return;
+      }
+      AdvanceContinue(std::move(pending));
+      return;
+    }
+    case Pending::For::kContinueRelease:
+      if (refusal.has_value()) {
+        progress_.OnEnded(*pending.row, std::move(refusal));
+        return;
+      }
+      AdvanceContinue(std::move(pending));
+      return;
     case Pending::For::kAfterResult:
       // Its one answer: the host holds an `acknowledge_completed` the Kernel
       // refuses while a subordinate effect is in flight until it is final.
@@ -1205,11 +1674,70 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
       if (--waiting->second.outstanding > 0U)
         return;
       Pending release = std::move(waiting->second.release);
+      std::vector<Pending> recoveries = std::move(waiting->second.recoveries);
       resume_attention_.erase(waiting);
+      RecoverThenRelease(*pending.row, std::move(recoveries), std::move(release));
+      return;
+    }
+    case Pending::For::kSelectionRecovery: {
+      const auto waiting = resume_recovery_.find(*pending.row);
+      if (waiting == resume_recovery_.end())
+        return;  // already refused by another recovery
+      // production_ports.py `_send_operation_recovery`: `accepted: false`
+      // is the owner's no-effect refusal.
+      if (!refusal.has_value() && result->ok()) {
+        // The Kernel's outcome is nested under `result` (kernel_client.py `recover`).
+        static const Object kNoResult;
+        const CanonicalValue *nested = Member(std::get<Object>(result->outcome), "result");
+        const Object &value = nested != nullptr && nested->is_object() ? nested->as_object() : kNoResult;
+        if (const CanonicalValue *accepted = Member(value, "accepted");
+            accepted == nullptr || !accepted->is_bool() || !accepted->as_bool()) {
+          const CanonicalValue *error = Member(value, "error");
+          const Object empty;
+          const Object &failed = error != nullptr && error->is_object() ? error->as_object() : empty;
+          refusal = Error(TextMember(failed, "code").empty() ? std::string(codes::kCycleRecoveryActionRejected)
+                                                             : TextMember(failed, "code"),
+                          TextMember(failed, "message").empty() ? std::string("addressed owner rejected recovery")
+                                                                : TextMember(failed, "message"));
+        }
+      }
+      if (refusal.has_value()) {
+        // A handover whose cleanup was partly accepted says so
+        // (runtime.py `manual_handover_cleanup_incomplete`).
+        if (waiting->second.handover && waiting->second.outstanding < waiting->second.total)
+          refusal = Error(codes::kManualHandoverCleanupIncomplete, refusal->message,
+                          {{"cleanup_accepted", CanonicalValue(true)}});
+        resume_recovery_.erase(waiting);
+        progress_.OnEnded(*pending.row, std::move(refusal));
+        return;
+      }
+      // program_run_owner.py `_recover_stopped_item` (2778-2782): an accepted
+      // recovery resolves the node's intervention before the release, so a
+      // refused release is retried later without recovering it again.
+      if (NodeRecord *record = Node(pending.node); record != nullptr && record->attempt == pending.attempt) {
+        NoteRecoveryRetirement(record->assessment_fact, pending.request);
+        record->hold.reset();
+        record->offer_id = 0U;
+        UpdateInterventionState();
+        Changed();
+      }
+      if (--waiting->second.outstanding > 0U)
+        return;
+      if (waiting->second.handover) {
+        resume_recovery_.erase(waiting);
+        progress_.OnEnded(*pending.row, std::nullopt);  // retired; every hold stays
+        return;
+      }
+      Pending release = std::move(waiting->second.release);
+      resume_recovery_.erase(waiting);
       progress_.OnStep(*pending.row, "releasing");
       Send(std::move(release), RunElement());
       return;
     }
+    case Pending::For::kHandoverRead:
+      HandoverProof(*pending.row, !refusal.has_value() && result->ok() ? &std::get<Object>(result->outcome) : nullptr,
+                    std::move(refusal));
+      return;
     case Pending::For::kOwnerRecovery:
       OwnerRecoveryAnswered(pending, result->ok() ? &std::get<Object>(result->outcome) : nullptr,
                             std::move(refusal));
@@ -1220,6 +1748,25 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
     case Pending::For::kStart:
     case Pending::For::kReleaseHalt:
       // R3: the F3 with the moved hold revision precedes this result.
+      if (pending.kind == Pending::For::kRelease) {
+        if (!refusal.has_value()) {
+          if (!pending.action.empty())
+            Audit("cycle_recovery_action_applied",
+                  {{"offer_id", Str(pending.offer_id)},
+                   {"action_id", Str(pending.action)},
+                   {"node_instance_id", Str(pending.node)},
+                   {"node_attempt_id", Count(pending.attempt)},
+                   {"cycle_resumed", CanonicalValue(true)}});
+        } else {
+          if (refusal->code == codes::kProgramMotionResumeIncomplete &&
+              Member(refusal->details, "cleanup_accepted") == nullptr)
+            refusal->details.emplace_back("cleanup_accepted", CanonicalValue(true));
+          if (!pending.action.empty() && Member(refusal->details, "recovery_offer") == nullptr) {
+            if (const auto current = FocusedOffer(); current.has_value())
+              refusal->details.emplace_back("recovery_offer", CanonicalValue(current->wire));
+          }
+        }
+      }
       if (pending.row.has_value())
         progress_.OnEnded(*pending.row, std::move(refusal));
       return;
@@ -1304,20 +1851,16 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
         // registration_generation, sequence}; the key is the entry's target
         // (active_tcp_mirror.py). A null entry makes the robot's last
         // written key unavailable.
-        bool declared = false;
+        // runtime.py `_write_store_active_tcp` (3848-3853): the robot's
+        // entry (or null) under each of its Binding command targets.
         std::optional<CanonicalValue> entry;
-        std::string command_target;
-        if (const CanonicalValue *e = Member(fact->value, "entry"); e != nullptr && e->is_object()) {
+        if (const CanonicalValue *e = Member(fact->value, "entry"); e != nullptr && e->is_object())
           entry = *e;
-          if (const CanonicalValue *t = Member(e->as_object(), "target"); t != nullptr && t->is_object())
-            command_target = TextMember(t->as_object(), "command_target_id");
-        } else if (const auto last = active_tcp_targets_.find(component); last != active_tcp_targets_.end()) {
-          command_target = last->second;
-        }
-        if (!command_target.empty()) {
-          active_tcp_targets_[component] = command_target;
-          static_cast<void>(setup_.store->WriteActiveTcp(component, command_target, entry, declared));
-        }
+        if (const auto roles = setup_.active_tcp_roles.find(component); roles != setup_.active_tcp_roles.end())
+          for (const auto &command_target : roles->second) {
+            bool declared = false;
+            static_cast<void>(setup_.store->WriteActiveTcp(component, command_target, entry, declared));
+          }
       } else if (kind == "grasp_lost" && !component.empty()) {
         // S1.6 F7: subject {kind, target {component_id, command_target_id}},
         // value {object, sequence (the loss event)}. The Program key comes
@@ -1332,7 +1875,10 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
           WriteOrigin origin;
           origin.value_source = "grasp_lost";
           origin.program_run_id = setup_.program_run_id;
-          static_cast<void>(setup_.store->WriteInput(key->second, CanonicalValue(true), origin));
+          const auto wrote = setup_.store->WriteInput(key->second, CanonicalValue(true), origin);
+          if (const auto *refused = std::get_if<TypedError>(&wrote); refused != nullptr && setup_.log != nullptr)
+            setup_.log->Line(core::LogSeverity::kWarning, refused->code,
+                             "grasp-lost key " + key->second + " could not be written: " + refused->message);
         }
       }
       return;
@@ -1343,6 +1889,29 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
       if (const auto node = NodeOfRequest(ref)) {
         NodeRecord &record = *Node(*node);
         record.assessment_fact = fact->value;
+        if (const CanonicalValue *ra = Member(fact->value, "recovery_assessment"); ra != nullptr && ra->is_object()) {
+          const CanonicalValue *avail = Member(ra->as_object(), "observed_state_available");
+          if (avail != nullptr && avail->is_bool() && avail->as_bool())
+            record.had_observed_state = true;
+          // Match kernel_client.py's exact recovery projection. F4 carries
+          // the revision and recovery participants outside the assessment.
+          Object assessment = ra->as_object();
+          const CanonicalValue *operation = Member(fact->value, "operation");
+          const CanonicalValue *revision = operation != nullptr && operation->is_object()
+                                              ? Member(operation->as_object(), "operation_revision")
+                                              : nullptr;
+          const CanonicalValue *participants = Member(fact->value, "recovery_participants");
+          std::erase_if(assessment, [](const auto &member) {
+            return member.first == "operation_revision" || member.first == "participants";
+          });
+          if (revision != nullptr && revision->is_number())
+            assessment.emplace_back("operation_revision", *revision);
+          if (participants != nullptr && participants->is_array())
+            assessment.emplace_back("participants", *participants);
+          for (auto &[name, member] : *record.assessment_fact)
+            if (name == "recovery_assessment")
+              member = CanonicalValue(std::move(assessment));
+        }
         if (record.phase == RequestPhase::kSent)
           record.phase = RequestPhase::kAnswered;
       }
@@ -1412,8 +1981,13 @@ void RunOwner::OnRunScope(const Object &value) {
     frozen = "none";
   const bool holds_moved = scope.has_value() && *scope != scope_;
   const auto hold_revision_before = scope_.hold_revision;
-  if (scope.has_value())
+  if (scope.has_value()) {
+    if (!has_initial_scope_) {
+      initial_ready_nodes_ = scope->ready_nodes;
+      has_initial_scope_ = true;
+    }
     scope_ = *scope;
+  }
   if (const CanonicalValue *fact = Member(value, "scope"); fact != nullptr && fact->is_object())
     scope_fact_ = fact->as_object();
   UpdateHeldClock();
@@ -1529,9 +2103,15 @@ bool RunOwner::InterruptParticipantsStopping(const NodeRecord &record) const {
 
 void RunOwner::RecordStops() {
   for (auto &[node, record] : nodes_) {
-    if (!record.active || !record.request.has_value())
-      continue;
+    if (!record.request.has_value() || record.cancelled)
+      continue;  // D4/E4: a node the tree ended shows only its result
     const NodeStopFacts facts = FactsOf(node, record);
+    // An ended node is judged too while its interruption is not recorded:
+    // its F4 usually follows the result that ended it (its route is kept).
+    if (!record.active &&
+        (record.hold.has_value() || record.fail_recorded || !facts.snapshot.has_value() ||
+         facts.snapshot->state != OperationState::kInterrupted))
+      continue;
     const bool held = scope_.held_nodes.contains(node);
     const bool stopped = facts.snapshot.has_value() &&
                          (facts.snapshot->state == OperationState::kInterrupted ||
@@ -1539,6 +2119,14 @@ void RunOwner::RecordStops() {
                               std::optional<std::string>(kOperatorStopPolicy));
     if (!held && !stopped)
       continue;  // Not held, and not ended by a Stop: the node's own path.
+    // B `_settle` (test_motion_automatic_retry.py `a_failure_arriving_
+    // before_its_assessment_settles_waits_read_only`): an interrupted
+    // operation is judged once its recovery assessment (F4) is known; its
+    // arrival runs this again.
+    if (facts.snapshot.has_value() && facts.snapshot->state == OperationState::kInterrupted &&
+        facts.snapshot->resident != std::optional<bool>(false) &&
+        !facts.snapshot->assessment.has_value())
+      continue;
     StopOutcome outcome = ClassifyStopOutcome(facts, nullptr, scope_);
     if (outcome.kind == StopOutcomeKind::kNone)
       continue;
@@ -1658,6 +2246,10 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   NodeRecord *record = Node(attempt.node_instance_id);
   if (record == nullptr || record->attempt != attempt.node_attempt_id)
     return;
+  if (command == "cancel") {
+    record->cancelled = true;
+    return;
+  }
   // The node's own request (its first, or a fresh one of the same command:
   // an automatic retry, a watch registered again after a Halt); a cancel or
   // a release is not.
@@ -1674,6 +2266,7 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
     mock_started_ = true;
   record->element = element;
   record->phase = RequestPhase::kSent;
+  record->cancelled = false;
   record->assessment_fact.reset();
   record->result_value.reset();
   request_nodes_[request] = attempt.node_instance_id;
@@ -1756,7 +2349,7 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
       break;
     case LeafEnd::kInterrupted:
     case LeafEnd::kStoppedByEarlierFailure:
-      record->status = record->hold.has_value() ? "held" : "stopped";
+      record->status = record->hold.has_value() ? "held" : (record->fail_recorded ? "failed" : "stopped");
       break;
     case LeafEnd::kEnded:
       record->status = "stopped";
@@ -1766,7 +2359,17 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   // its bookkeeping runs or a recorded hold (an operator Stop's, or a
   // failure pause's: its offer follows the pushed assessment) waits for its
   // pushed assessment (OD-396); otherwise its route ends with the node.
-  if (record->request.has_value() && !record->hold.has_value() && !record->failure_hold.has_value())
+  // An interrupted operation still waiting for its assessment keeps its
+  // route too: the F4 that records its Stop follows the result.
+  bool awaiting_assessment = false;
+  if (record->request.has_value()) {
+    const NodeStopFacts facts = FactsOf(attempt.node_instance_id, *record);
+    awaiting_assessment = facts.snapshot.has_value() && facts.snapshot->state == OperationState::kInterrupted &&
+                          facts.snapshot->resident != std::optional<bool>(false) &&
+                          (!facts.snapshot->assessment.has_value() || AssessmentPending(&*facts.snapshot->assessment));
+  }
+  if (record->request.has_value() && !record->hold.has_value() && !record->failure_hold.has_value() &&
+      !awaiting_assessment)
     ReleaseRouteIfDone(attempt.node_instance_id, *record->request);
   Changed();
 }
@@ -2052,7 +2655,6 @@ void RunOwner::AfterResult(const NodeAttempt &attempt, const LinkId link, Outgoi
     const auto leaf = setup_.leaves.find(attempt.node_instance_id);
     if (inner != nullptr && inner->is_object() && TextMember(inner->as_object(), "action") == "close_operation" &&
         leaf != setup_.leaves.end() && leaf->second.recovery_policy == RecoveryPolicy::kPauseForOperator) {
-      held_closes_[attempt.node_instance_id] = std::move(pending);
       return;
     }
   }
@@ -2235,12 +2837,15 @@ namespace {
 /// A node failure's `origin` (failure_details.py `failure_origin`): `owner`
 /// when an owner refused or failed the node's request, else `program_node`;
 /// both name the node.
-[[nodiscard]] CanonicalValue NodeFailureOrigin(const std::string &node, const NodeFailure &failure) {
+[[nodiscard]] CanonicalValue NodeFailureOrigin(const std::string &node, const OwnedLeaf *leaf,
+                                               const NodeFailure &failure) {
   const bool owner = !failure.producer.empty() && failure.producer != "program_runner" &&
                      failure.producer != "program_engine";
+  const CanonicalValue api =
+      owner && leaf != nullptr && !leaf->owner_api.empty() ? Str(leaf->owner_api) : CanonicalValue();
   return CanonicalValue(Object{{"kind", Str(owner ? "owner" : "program_node")},
                                {"node_instance_id", Str(node)},
-                               {"owner_api", CanonicalValue()}});
+                               {"owner_api", api}});
 }
 
 }  // namespace
@@ -2315,17 +2920,25 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
   // Stop was recorded with; the Kernel operation's number with it.
   std::optional<Object> owner;
   CanonicalValue operation_id;
+  bool owner_task = false;
   if (record.assessment_fact.has_value()) {
     if (const CanonicalValue *assessment = Member(*record.assessment_fact, "recovery_assessment");
         assessment != nullptr && assessment->is_object())
       owner = assessment->as_object();
-    if (const CanonicalValue *id = Member(*record.assessment_fact, "operation_id"); id != nullptr && id->is_number())
-      operation_id = *id;
+    // production_ports.py `_close_task`: an operation the Kernel already
+    // retired (its last F4, `resident: false`) leaves nothing to close.
+    const CanonicalValue *resident = Member(*record.assessment_fact, "resident");
+    const bool retired = resident != nullptr && resident->is_bool() && !resident->as_bool();
+    if (const CanonicalValue *id = Member(*record.assessment_fact, "operation_id");
+        id != nullptr && !id->is_null() && !retired) {
+      owner_task = true;
+      if (id->is_number())
+        operation_id = *id;
+    }
   }
   if (!owner.has_value() && operator_stop)
     owner = record.hold->outcome.assessment;
   const Object *assessment = owner.has_value() ? &*owner : nullptr;
-  const bool owner_task = !operation_id.is_null();
   if (operator_stop && assessment != nullptr && TextMember(*assessment, "recovery_class") == "none" &&
       TextMember(*assessment, "status") == "unavailable")
     return std::nullopt;  // a released ordinary Stop's stale row
@@ -2340,7 +2953,9 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
     offer.message = record.failure_hold->message;
     if (!record.failure_hold->details.empty())
       details = CanonicalValue(record.failure_hold->details);
-    origin = NodeFailureOrigin(node, *record.failure_hold);
+    const auto leaf_it = setup_.leaves.find(node);
+    origin = NodeFailureOrigin(node, leaf_it != setup_.leaves.end() ? &leaf_it->second : nullptr,
+                               *record.failure_hold);
   }
   const Object policy = RecoveryPolicyOf(node);
   const bool intervention_allowed = True(&policy, "allow_intervention");
@@ -2614,15 +3229,17 @@ std::map<std::string, std::string, std::less<>> RunOwner::NodeStatuses() const {
 }
 
 RunOwner::GroupState RunOwner::GroupStateOf(const std::vector<std::string> &nodes) const {
-  // B `_selection_group_state` (program_run_owner.py 331-391).
-  const bool halted = frozen_ == "halt";
+  // B `_selection_group_state` (program_run_owner.py 323-391).
+  const bool halted = state_ == RunState::kHalting || state_ == RunState::kHalted;
   std::size_t held = 0U;
   std::size_t ready = 0U;
+  std::size_t initial_ready = 0U;
   std::size_t ordinary = 0U;  // held and not ready: stopped work
   bool faulted = false;
   bool stopping = false;
   for (const auto &node : nodes) {
     ready += scope_.ready_nodes.contains(node) ? 1U : 0U;
+    initial_ready += initial_ready_nodes_.contains(node) ? 1U : 0U;
     if (!scope_.held_nodes.contains(node))
       continue;
     ++held;
@@ -2637,9 +3254,9 @@ RunOwner::GroupState RunOwner::GroupStateOf(const std::vector<std::string> &node
   if (stopping)
     return {"stopping", std::string("selected_motion_is_stopping")};
   if (ready > 0U)
-    // Every node held and ready and none held only because it was stopped:
-    // never-started work waiting for Run.
-    return {ready == nodes.size() && ordinary == 0U ? "ready" : "mixed", NodesSettling(nodes)};
+    // Every initially-Ready node held and ready and none held only because it
+    // was stopped (program_run_owner.py:352, 365-371).
+    return {ready == initial_ready && ordinary == 0U ? "ready" : "mixed", NodesSettling(nodes)};
   if (held == 0U)
     return {"running", std::string("selection_not_held")};
   return {ordinary == nodes.size() ? "held" : "mixed", NodesSettling(nodes)};
@@ -2689,6 +3306,60 @@ namespace {
   for (const auto &[node, status] : statuses)
     mapped.emplace(node, std::string(V6NodeStatus(status, scope.held_nodes.contains(node))));
   return mapped;
+}
+
+}  // namespace
+
+namespace {
+
+/// failure_details.py `bounded_failure_details` (79-133): only the registered
+/// keys, in their order; scalars only (text up to 256 bytes, integers within
+/// I-JSON); `reference` an object of text beside its `reference_type`; at most
+/// 16 entries and 2,048 canonical bytes. Null when nothing remains.
+CanonicalValue BoundedFailureDetails(const Object &details) {
+  static constexpr std::array<std::string_view, 12> kKeys{
+      "reason", "reference_type", "reference", "reference_id", "input_problem", "path",
+      "source_kind", "source_reference", "rule_id", "component_id", "retryable", "required_action"};
+  constexpr double kMaxSafeInteger = 9007199254740991.0;
+  const auto scalar = [&](const CanonicalValue &value) {
+    if (value.is_null() || value.is_bool())
+      return true;
+    if (value.is_number())
+      return std::isfinite(value.as_number()) &&
+             !(std::floor(value.as_number()) == value.as_number() && std::fabs(value.as_number()) > kMaxSafeInteger);
+    return value.is_string() && value.as_string().size() <= 256U;
+  };
+  Object bounded;
+  for (const std::string_view key : kKeys) {
+    if (bounded.size() >= 16U)
+      break;
+    const CanonicalValue *value = nullptr;
+    for (const auto &[name, member] : details)
+      if (name == key)
+        value = &member;
+    if (value == nullptr)
+      continue;
+    bool kept = false;
+    if (key == "reference") {
+      const CanonicalValue *type = nullptr;
+      for (const auto &[name, member] : details)
+        if (name == "reference_type")
+          type = &member;
+      kept = type != nullptr && type->is_string() && value->is_object() &&
+             std::all_of(value->as_object().begin(), value->as_object().end(),
+                         [](const auto &row) { return row.second.is_string() && row.second.as_string().size() <= 512U; });
+    } else {
+      kept = scalar(*value);
+    }
+    if (!kept)
+      continue;
+    Object candidate = bounded;
+    candidate.emplace_back(std::string(key), *value);
+    if (content_identity::canonical_json(CanonicalValue(candidate)).size() > 2048U)
+      continue;
+    bounded = std::move(candidate);
+  }
+  return bounded.empty() ? CanonicalValue() : CanonicalValue(std::move(bounded));
 }
 
 }  // namespace
@@ -2788,7 +3459,7 @@ Object RunOwner::StatusObject() const {
                                    {"node_instance_id", CanonicalValue()},
                                    {"owner_api", CanonicalValue()}});
     if (!reason_->details.empty())
-      details = CanonicalValue(reason_->details);
+      details = BoundedFailureDetails(reason_->details);
   } else {
     const std::pair<std::string, NodeFailure> *shown = nullptr;
     std::pair<std::string, NodeFailure> held;
@@ -2814,9 +3485,10 @@ Object RunOwner::StatusObject() const {
     if (shown != nullptr) {
       reason_code = Str(shown->second.code);
       message = shown->second.message;
-      origin = NodeFailureOrigin(shown->first, shown->second);
-      if (!shown->second.details.empty())
-        details = CanonicalValue(shown->second.details);
+      const auto leaf_it = setup_.leaves.find(shown->first);
+      origin = NodeFailureOrigin(shown->first, leaf_it != setup_.leaves.end() ? &leaf_it->second : nullptr,
+                                 shown->second);
+      details = BoundedFailureDetails(shown->second.details);
       failed_node = shown->first;
     }
   }
@@ -2832,7 +3504,10 @@ Object RunOwner::StatusObject() const {
   }
   // B `program_run_end` (null while the run goes on).
   CanonicalValue run_end;
-  if (state_ == RunState::kSucceeded) {
+  if (cell_fault_component_.has_value() && (state_ == RunState::kFailed || state_ == RunState::kStopped)) {
+    run_end = CanonicalValue(Object{{"end_reason", Str("cell_fault")},
+                                    {"details", CanonicalValue(Object{{"component_id", Str(*cell_fault_component_)}})}});
+  } else if (state_ == RunState::kSucceeded) {
     run_end = CanonicalValue(Object{{"end_reason", Str("completed")}, {"details", CanonicalValue(Object{})}});
   } else if (state_ == RunState::kFailed) {
     // `program_run_end`: the error, and the node its origin names.
@@ -2882,17 +3557,12 @@ Object RunOwner::ExecutionSelections() const {
   // B `read_selection_controls`: Run and Resume are one release, available
   // to a held or mixed selection of a running run with no blocking reason.
   const bool eligible = state_ == RunState::kRunning || state_ == RunState::kInterventionRequired;
-  const bool halted = frozen_ == "halt";
+  const bool halted = state_ == RunState::kHalting || state_ == RunState::kHalted;
   auto selections = setup_.groups;
   if (!selections.contains("all")) {
-    // The built-in `all` (SelectedGroups: every group's nodes).
-    std::vector<std::string> all;
-    for (const auto &node : setup_.node_ids)
-      if (std::any_of(setup_.groups.begin(), setup_.groups.end(), [&node](const auto &group) {
-            return std::find(group.second.begin(), group.second.end(), node) != group.second.end();
-          }))
-        all.push_back(node);
-    selections.emplace("all", std::move(all));
+    // The built-in `all`: every node of the tree (program.py
+    // `_resolve_execution_selections`, 1300-1322), named groups or not.
+    selections.emplace("all", setup_.node_ids);
   }
   // F3's scope: the Program-node Stop holds (`program_held_nodes`: [held
   // node index, requesting node index]) and the Kernel's release block.
@@ -3129,7 +3799,28 @@ void RunOwner::UpdateLookAhead() {
     look_ahead_ = WalkLookAhead(*setup_.program, executing_leaves_);
 }
 
+void RunOwner::PublishMotionGroupStates() {
+  // program_run_owner.py `_publish_motion_group_states` (2528-2551, OD-339):
+  // each motion group's state, as the runtime controls show it, into its
+  // `motion_group_state.<group>` key; the store writes only changed values.
+  if (setup_.store == nullptr)
+    return;
+  const bool eligible = state_ == RunState::kRunning || state_ == RunState::kInterventionRequired;
+  const bool halted = state_ == RunState::kHalting || state_ == RunState::kHalted;
+  const auto publish = [&](const std::string &group, const std::vector<std::string> &nodes) {
+    GroupState row = GroupStateOf(nodes);
+    if (!eligible && row.state != "faulted" && !halted)
+      row.state = "unavailable";
+    static_cast<void>(setup_.store->WriteMotionGroupState(group, row.state));
+  };
+  for (const auto &[group, nodes] : setup_.groups)
+    publish(group, nodes);
+  if (!setup_.groups.contains("all"))
+    publish("all", setup_.node_ids);
+}
+
 void RunOwner::Changed() {
+  PublishMotionGroupStates();
   // The status's `node_status_revision` moves with the shown statuses.
   auto statuses = V6NodeStatuses(NodeStatuses(), scope_);
   if (statuses != node_statuses_seen_) {

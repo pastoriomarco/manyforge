@@ -1,0 +1,14 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "resume_halt",
+  "request": {
+    "body": {
+      "expected_run_revision": 9,
+      "program_run_id": 7,
+      "reason": "operator resume halt",
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "source_label": "real_producer_fixture"
+    },
+    "program_run_id": 7
+  }
+}

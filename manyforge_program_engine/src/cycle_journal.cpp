@@ -263,12 +263,39 @@ std::uint64_t CycleJournal::dropped() const {
   return dropped_;
 }
 
+void CycleJournal::PruneFinishedHistory(JournalCommit &commit) {
+  // Bounds (cycle_journal.py:1125-1137, 1672): oldest finished runs go first;
+  // the cycle's current run (`cycle_.program_run_id`) is retained until Reset.
+  while (runs_.size() > kMaximumRetainedRuns || finished_bytes_ > kMaximumFinishedHistoryBytes) {
+    const auto oldest = std::find_if(run_order_.begin(), run_order_.end(), [&](const RunId id) {
+      return runs_.at(id).terminal && (!cycle_.program_run_id.has_value() || id != *cycle_.program_run_id);
+    });
+    if (oldest == run_order_.end()) {
+      if (finished_bytes_ > kMaximumFinishedHistoryBytes && cycle_.program_run_id.has_value() &&
+          oversize_logged_ != cycle_.program_run_id) {
+        oversize_logged_ = cycle_.program_run_id;
+        log_.Line(core::LogSeverity::kWarning, "cycle_journal_oversize_current",
+                  "current run " + std::to_string(*cycle_.program_run_id) +
+                      " exceeds finished history byte budget; retaining until reset");
+      }
+      break;
+    }
+    finished_bytes_ -= runs_.at(*oldest).bytes;
+    commit.edits.emplace_back(HistoryDelete{*oldest});
+    runs_.erase(*oldest);
+    run_order_.erase(oldest);
+  }
+  if (!cycle_.program_run_id.has_value() || finished_bytes_ <= kMaximumFinishedHistoryBytes)
+    oversize_logged_.reset();
+}
+
 void CycleJournal::SetCycle(CycleRow cycle) {
   if (cycle == cycle_)
     return;
   cycle_ = std::move(cycle);
   JournalCommit commit;
   commit.cycle = cycle_;
+  PruneFinishedHistory(commit);
   Post(std::move(commit));
 }
 
@@ -298,17 +325,7 @@ void CycleJournal::SetRun(const RunId run, const std::uint64_t run_revision, std
     finished_bytes_ += row->second.bytes;
   commit.edits.emplace_back(HistoryPut{run, std::max<std::uint64_t>(run_revision, 1U), std::move(snapshot_json),
                                        terminal});
-  // Bounds (cycle_journal.py): the oldest finished runs go first.
-  while (runs_.size() > kMaximumRetainedRuns || finished_bytes_ > kMaximumFinishedHistoryBytes) {
-    const auto oldest = std::find_if(run_order_.begin(), run_order_.end(),
-                                     [&](const RunId id) { return runs_.at(id).terminal && id != run; });
-    if (oldest == run_order_.end())
-      break;
-    finished_bytes_ -= runs_.at(*oldest).bytes;
-    commit.edits.emplace_back(HistoryDelete{*oldest});
-    runs_.erase(*oldest);
-    run_order_.erase(oldest);
-  }
+  PruneFinishedHistory(commit);
   Post(std::move(commit));
 }
 

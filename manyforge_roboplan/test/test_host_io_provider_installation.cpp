@@ -795,6 +795,25 @@ TEST_F(HostIoProviderInstallationTest,
   EXPECT_EQ(Mock(*current)->model_value(), std::optional<bool>(true));
 }
 
+// OD-432: Mock outputs take a multi-output write together, once every output
+// is checked; nothing is written when any check fails.
+TEST_F(HostIoProviderInstallationTest, MockMultiOutputWriteIsCheckedWholeThenApplied) {
+  Build(false, true, true, true);
+  ASSERT_TRUE(Prepare(*current).ok());
+  Step(core::ComponentAction::kPrepare);
+  const std::vector<OutputWrite> one{{"lamp", true}};
+  EXPECT_EQ(drivers->front()->SetOutputs(one, {}).outcome, core::ActionOutcome::kFailed);  // not enabled
+  EXPECT_FALSE(Mock(*current)->model_value());
+  Step(core::ComponentAction::kEnable);
+  const std::vector<OutputWrite> twice{{"lamp", true}, {"lamp", false}};
+  EXPECT_EQ(drivers->front()->SetOutputs(twice, {}).error->code, "io_signal_unknown");
+  const std::vector<OutputWrite> unknown{{"lamp", true}, {"no_such_output", true}};
+  EXPECT_EQ(drivers->front()->SetOutputs(unknown, {}).error->code, "io_signal_unknown");
+  EXPECT_FALSE(Mock(*current)->model_value());  // nothing written by a refused write
+  EXPECT_EQ(drivers->front()->SetOutputs(one, {}).outcome, core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(Mock(*current)->model_value(), std::optional<bool>(true));
+}
+
 TEST_F(HostIoProviderInstallationTest,
        MockOutputWriteIsPublishedBackAsItsSampleWithItsOutsideChangeSignal) {
   // A Mock output reports its written value back, source

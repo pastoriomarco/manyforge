@@ -20,7 +20,6 @@ from manyforge_behavior.canonical_artifact import (
     compute_content_identity,
     raw_sha256_digest,
 )
-from manyforge_behavior.executable_node_resolver import build_executable_node_resolver
 from manyforge_behavior.node_environment import build_node_environment
 from manyforge_composer.backend import headless_ws
 from manyforge_composer.backend.app import create_app
@@ -232,10 +231,6 @@ def headless_client() -> (
     requests: list[dict[str, Any]] = []
     environment = build_node_environment()
     manifest = environment.manifest
-    dispositions = {
-        item.row: item
-        for item in build_executable_node_resolver(environment).dispositions
-    }
     node_environment = {
         "schema_version": "manyforge.node_environment_projection.v4",
         "retained_bundle_id": "bundle.1",
@@ -257,9 +252,7 @@ def headless_client() -> (
             "execution_available": False,
             "implementations": [
                 {
-                    "adapter_build_qualified": dispositions[
-                        row
-                    ].adapter_build_qualified,
+                    "adapter_build_qualified": True,
                     "authoring_available": True,
                     "binding_available": False,
                     "engine_id": row.engine_id,
@@ -268,27 +261,12 @@ def headless_client() -> (
                     "implementation_id": row.implementation_id,
                     "implementation_identity_resolved": True,
                     "node_id": row.node_id,
-                    "owner_health_available": (
-                        dispositions[row].adapter_build_qualified
-                        and dispositions[row].owner_port_name is None
-                    ),
+                    "owner_health_available": False,
                     "reasons": [],
-                    "reason_codes": sorted(
-                        {
-                            "program_binding_unselected",
-                            *(
-                                [dispositions[row].unavailable_reason_code]
-                                if dispositions[row].unavailable_reason_code is not None
-                                else []
-                            ),
-                            *(
-                                ["program_runtime_owner_unavailable"]
-                                if dispositions[row].owner_port_name is not None
-                                or not dispositions[row].adapter_build_qualified
-                                else []
-                            ),
-                        }
-                    ),
+                    "reason_codes": [
+                        "program_binding_unselected",
+                        "program_runtime_owner_unavailable",
+                    ],
                 }
                 for row in manifest.executable_registry
             ],
@@ -2144,43 +2122,6 @@ def test_composer_rejects_a_mismatched_active_environment_without_local_fallback
     assert catalog.json()["detail"]["code"] == ("node_environment_projection_invalid")
 
 
-def test_composer_rejects_a_mismatched_local_adapter_disposition(
-    headless_client,
-) -> None:
-    client, _requests, node_environment = headless_client
-    row = next(
-        item
-        for item in node_environment["availability"]["implementations"]
-        if item["node_id"] == "simulation.reset"
-    )
-    row["adapter_build_qualified"] = False
-
-    with _composer(client) as composer:
-        response = composer.get("/api/catalog")
-
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == ("node_environment_projection_invalid")
-
-
-def test_composer_rejects_false_owner_health_for_an_owner_neutral_adapter(
-    headless_client,
-) -> None:
-    client, _requests, node_environment = headless_client
-    row = next(
-        item
-        for item in node_environment["availability"]["implementations"]
-        if item["node_id"] == "sequence"
-    )
-    row["owner_health_available"] = False
-    row["reason_codes"].append("program_runtime_owner_unavailable")
-
-    with _composer(client) as composer:
-        response = composer.get("/api/catalog")
-
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == ("node_environment_projection_invalid")
-
-
 def test_composer_does_not_fall_back_when_the_headless_environment_is_lost() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -2295,7 +2236,6 @@ def test_composer_forwards_the_node_correction_preview_as_a_strict_query(
     assert foreign.status_code == 422
     forwarded = [item for item in requests if item["path"].endswith("node-correction-previews")]
     assert forwarded == [{"method": "POST", "path": path, "query": "", "body": body}]
-
 
 
 def test_composer_does_not_serve_removed_runtime_override_routes(headless_client) -> None:

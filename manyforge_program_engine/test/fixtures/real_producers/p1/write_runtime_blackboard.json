@@ -1,0 +1,15 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "write_runtime_blackboard",
+  "request": {
+    "body": {
+      "expected_run_revision": 9,
+      "key": "trial.count",
+      "program_run_id": 7,
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "source_label": "real_producer_fixture",
+      "value": 42
+    },
+    "program_run_id": 7
+  }
+}

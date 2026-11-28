@@ -69,7 +69,9 @@ namespace {
 
 /// The scene facts a commit reads (as the other attach tests set them).
 void SceneFacts(FakeContext &context) {
-  context.facts[SceneRevisionFactKey()] = {{"projection_revision", Text("p1")}};
+  context.facts[SceneRevisionFactKey()] = {{"projection_revision", Obj({{"retained_bundle_id", Text(Digest())},
+                                    {"graph_revision", Text(Digest())},
+                                    {"scene_revision", Text("p1")}})}};
   context.facts[CellFactKey()] = {{"admission_generation", Int(9)}};
 }
 
@@ -95,7 +97,7 @@ TEST(AttachMountedCarrier, OwnFrameSendsNoCarrierComponent) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.LastRef().link, LinkId::kManager);
   EXPECT_EQ(context.Last().command, "scene_commit");
-  const auto &operation = Member(context.Last().members, "operation").as_object();
+  const auto &operation = Member(Member(context.Last().members, "transaction").as_object(), "operation").as_object();
   for (const auto &[name, value] : operation) {
     static_cast<void>(value);
     EXPECT_NE(name, "carrier_component_id");
@@ -114,7 +116,7 @@ TEST(AttachMountedCarrier, ArmTargetAttachesToAMountedToolFrame) {
   SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const auto &operation = Member(context.Last().members, "operation").as_object();
+  const auto &operation = Member(Member(context.Last().members, "transaction").as_object(), "operation").as_object();
   EXPECT_EQ(Member(operation, "controllable_component_id"), Text("robot.1"));
   EXPECT_EQ(Member(operation, "command_target_id"), Text("arm.command"));
   EXPECT_EQ(Member(operation, "carrier_component_id"), Text("tool.1"));
@@ -174,7 +176,7 @@ TEST(AttachMountedCarrier, ActiveTcpOnTheArmSelectsTheMountedToolTcp) {
       {"entry", Obj({{"target", Target("robot.1", "arm.command")}, {"frame", FrameOf("tool.1", "tcp")}})}};
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const auto &operation = Member(context.Last().members, "operation").as_object();
+  const auto &operation = Member(Member(context.Last().members, "transaction").as_object(), "operation").as_object();
   EXPECT_EQ(Member(operation, "controllable_component_id"), Text("robot.1"));
   EXPECT_EQ(Member(operation, "carrier_component_id"), Text("tool.1"));
   EXPECT_EQ(Member(operation, "frame_role_id"), Text("tcp"));

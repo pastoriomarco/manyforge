@@ -1,0 +1,13 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "reset_persistent_value",
+  "request": {
+    "expected_program_revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "expected_run_revision": 9,
+    "key": "persisted.flag",
+    "program_run_id": 7,
+    "project_path": "/workspace/examples/demo.scenario",
+    "request_key": "0123456789abcdef0123456789abcdef",
+    "source_label": "real_producer_fixture"
+  }
+}

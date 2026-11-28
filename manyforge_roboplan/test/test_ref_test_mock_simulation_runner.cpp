@@ -247,6 +247,9 @@ class FakeHost final : public EngineHost {
     if (!servo_grasp_confirmed) return Object{{"confirmed", CanonicalValue(nullptr)}};
     return Object{{"confirmed", CanonicalValue(*servo_grasp_confirmed)}};
   }
+  std::optional<Object> ControlEnd(std::uint64_t, const core::RequestKey &, std::uint64_t) noexcept override {
+    return std::nullopt;
+  }
   std::optional<Object> StopEnd(std::uint64_t event_id) noexcept override {
     const std::lock_guard lock(mutex_);
     const auto found = stops_complete.find(event_id);
@@ -271,6 +274,9 @@ class FakeHost final : public EngineHost {
   }
   std::optional<LinkError> CloseRunGate() noexcept override {
     if (close_run_busy) return HostRefusal("apply_in_progress", "busy");
+    return std::nullopt;
+  }
+  std::optional<LinkError> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     return std::nullopt;
   }
   Answer RegisterRuleWatch(std::uint64_t, std::string_view rule, std::string_view expected,
@@ -302,6 +308,10 @@ class FakeHost final : public EngineHost {
                                                           const Object &) noexcept override {
     return plan;
   }
+  std::optional<LinkError> AdmitValves(const PneumaticPlan &) noexcept override {
+    return std::nullopt;
+  }
+  bool NodeHeld(std::uint64_t, const el::NodeAddress &) noexcept override { return false; }
   Answer WriteValve(std::uint64_t, const el::NodeAddress &,
                     const PneumaticValve &valve) noexcept override {
     {
@@ -666,6 +676,7 @@ TEST_F(MockBench, CloseRunEndsAScriptStillRunning) {
   router.Route(Req(2U, Io(), "register_io_watch", watch));
   Expect(2U, Frame::kAccepted);
   router.Route(Req(3U, Kind("run"), "close_run", {}, std::nullopt));
+  Expect(3U, Frame::kAccepted);
   Expect(3U, Frame::kResult);
   const auto commands = Commands(host);
   EXPECT_EQ(std::count(commands.begin(), commands.end(), "end_mock_io_node_simulation"), 1);

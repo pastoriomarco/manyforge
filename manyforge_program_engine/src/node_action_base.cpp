@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <vector>
 
 namespace manyforge::program_engine {
 
@@ -39,8 +41,66 @@ NodeFailure PlainFailure(std::string feedback) {
   return Failure(codes::kProgramNodeFailed, std::move(feedback));
 }
 
+namespace {
+
+/// Python's `repr` of a short text, as describe_owner_failure prints it.
+[[nodiscard]] std::string Repr(const std::string &text) {
+  const char quote = text.find('\'') != std::string::npos && text.find('"') == std::string::npos ? '"' : '\'';
+  std::string out(1U, quote);
+  for (const char c : text) {
+    if (c == '\\' || c == quote)
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back(quote);
+  return out;
+}
+
+[[nodiscard]] std::string Head(const std::string &text, const std::size_t limit) {
+  return text.size() > limit ? text.substr(0U, limit) : text;
+}
+
+}  // namespace
+
+std::string DescribeOwnerFailure(const std::string &message, const Object &details) {
+  // orchestration_ports.py `describe_owner_failure`: the structured cause
+  // (`reason`) and a failed reference named once in the human message,
+  // bounded as production_ports.py `_owner_failure_message` bounds it.
+  std::vector<std::string> notes;
+  const std::string reason = TextOf(Find(details, "reason"));
+  if (!reason.empty() && message.find(reason) == std::string::npos)
+    notes.push_back(Head(reason, 256U));
+  const std::string reference_type = TextOf(Find(details, "reference_type"));
+  if (!reference_type.empty()) {
+    std::string reference = Head(reference_type, 64U);
+    if (const std::string id = TextOf(Find(details, "reference_id")); !id.empty())
+      reference += " " + Repr(Head(id, 256U));
+    if (const CanonicalValue *direct = Find(details, "reference"); direct != nullptr && direct->is_object()) {
+      std::vector<std::string> values;
+      for (const char *key : {"component_id", "command_target_id", "signal_name", "frame_id", "collision_body_id"}) {
+        const std::string value = TextOf(direct->find_object_member(key));
+        if (!value.empty() && value.size() <= (std::string_view(key) == "signal_name" ? 512U : 128U))
+          values.push_back(std::string(key) + "=" + Repr(value));
+      }
+      for (std::size_t i = 0U; i < values.size(); ++i)
+        reference += (i == 0U ? " " : ", ") + values[i];
+    }
+    if (const std::string component = TextOf(Find(details, "component_id")); !component.empty())
+      reference += " of component " + Repr(Head(component, 256U));
+    notes.push_back("reference " + reference);
+  }
+  std::string described = message;
+  if (!notes.empty()) {
+    described += " (";
+    for (std::size_t i = 0U; i < notes.size(); ++i)
+      described += (i == 0U ? "" : "; ") + notes[i];
+    described += ")";
+  }
+  return Head(described, 1024U);
+}
+
 NodeFailure RefusalOf(const el::LinkError &error) {
-  return NodeFailure{error.code, error.message, error.details, error.producer};
+  return NodeFailure{error.code, DescribeOwnerFailure(error.message, error.details), error.details, error.producer};
 }
 
 NodeFailure InterruptedReason(const Object *value, std::string message, const Object *assessment_fact) {
@@ -308,8 +368,12 @@ LeafStep ActionBase::Finish(LeafContext &context, LeafStep step, std::vector<Key
   if (!write_->frame.has_value())
     return CommitWrite();
   // A host rule reads a key: published first; the store write and the
-  // result are one step once the host answered (D23).
-  auto sent = context.Send(LinkId::kExecutionHost, write_->frame->request);
+  // result are one step once the host answered (D23). Today's members
+  // (execution_host_commands.cpp:1395-1407, run_owner.cpp:2320,
+  // cell_value_source.cpp:342): the frame is the command's `request`.
+  OutgoingRequest frame_request = write_->frame->request;
+  frame_request.members = {{"request", CanonicalValue(std::move(frame_request.members))}};
+  auto sent = context.Send(LinkId::kExecutionHost, std::move(frame_request));
   if (auto *failure = std::get_if<NodeFailure>(&sent)) {
     store().Abandon(*write_);
     write_.reset();

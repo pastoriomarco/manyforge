@@ -42,6 +42,7 @@ struct FakeKernel {
   Object scope{{"hold_revision", N(1)}};
   std::optional<std::uint64_t> last_stop;
   std::map<std::uint64_t, Object> stops;
+  std::vector<std::uint64_t> stop_reads;
   std::map<std::uint64_t, Object> operations;
   std::map<std::string, Object> rules;
   std::vector<SubjectValue> system_values;
@@ -71,6 +72,7 @@ class FactsTest : public ::testing::Test {
                   return read;
                 },
                 [this](const std::uint64_t id) -> std::optional<Object> {
+                  kernel_.stop_reads.push_back(id);
                   const auto found = kernel_.stops.find(id);
                   if (found == kernel_.stops.end()) return std::nullopt;
                   return found->second;
@@ -317,7 +319,7 @@ TEST_F(FactsTest, ACommitBeforeAStopPrecedesTheStopsFacts) {
                              Object{{"a_request_id", N(10)}, {"b_request_id", N(11)}});
   // The Stop lands in the Kernel after the commit was handed over.
   kernel_.last_stop = 1U;
-  kernel_.stops[1U] = Object{{"complete", CanonicalValue(false)}};
+  kernel_.stops[1U] = Object{{"state", S("pending")}};
   kernel_.scope = Object{{"hold_revision", N(2)}};
   const auto names = Names(Drain());
   EXPECT_LT(Index(names, "fact:commit"), Index(names, "fact:stop_record"));
@@ -329,7 +331,7 @@ TEST_F(FactsTest, ACommitBeforeAStopPrecedesTheStopsFacts) {
 TEST_F(FactsTest, AStopBeforeTheCommitPointPrecedesTheArmsNotStarted) {
   static_cast<void>(Drain());
   kernel_.last_stop = 1U;
-  kernel_.stops[1U] = Object{{"complete", CanonicalValue(false)}};
+  kernel_.stops[1U] = Object{{"state", S("pending")}};
   kernel_.scope = Object{{"hold_revision", N(2)}};
   publisher_.Result(11U, Object{{"outcome", S("not_started")}});
   const auto names = Names(Drain());
@@ -344,7 +346,7 @@ TEST_F(FactsTest, AStopBeforeTheCommitPointPrecedesTheArmsNotStarted) {
 TEST_F(FactsTest, HandOffsRacingTheCutKeepTheCommitStopOrder) {
   static_cast<void>(Drain());
   kernel_.last_stop = 1U;
-  kernel_.stops[1U] = Object{{"complete", CanonicalValue(true)}};
+  kernel_.stops[1U] = Object{{"state", S("complete")}};
   kernel_.during_cut = [&] {
     publisher_.PushElementFact(kCommit, Object{{"robot", S("arm")}}, Object{{"b", N(21)}});
     publisher_.Result(30U, Object{{"outcome", S("not_started")}});
@@ -374,11 +376,11 @@ TEST_F(FactsTest, ALateFailureKeepsItsOrder) {
 // complete.
 TEST_F(FactsTest, EveryStopGetsItsRecordInEventOrder) {
   kernel_.last_stop = 1U;
-  kernel_.stops[1U] = Object{{"complete", CanonicalValue(false)}, {"n", N(1)}};
+  kernel_.stops[1U] = Object{{"state", S("pending")}, {"n", N(1)}};
   EXPECT_EQ(Count(Drain(), kStopRecord), 1U);
-  kernel_.stops[1U] = Object{{"complete", CanonicalValue(true)}, {"n", N(1)}};
-  kernel_.stops[2U] = Object{{"complete", CanonicalValue(false)}, {"n", N(2)}};
-  kernel_.stops[3U] = Object{{"complete", CanonicalValue(false)}, {"n", N(3)}};
+  kernel_.stops[1U] = Object{{"state", S("complete")}, {"n", N(1)}};
+  kernel_.stops[2U] = Object{{"state", S("pending")}, {"n", N(2)}};
+  kernel_.stops[3U] = Object{{"state", S("pending")}, {"n", N(3)}};
   kernel_.last_stop = 3U;
   const auto frames = Drain();
   std::vector<double> order;
@@ -386,10 +388,11 @@ TEST_F(FactsTest, EveryStopGetsItsRecordInEventOrder) {
     if (frame.fact == kStopRecord) order.push_back(frame.subject.front().second.as_number());
   EXPECT_EQ(order, (std::vector<double>{1, 2, 3}));
   // Event 1 is complete: not read again; 2 changes and is pushed again.
-  kernel_.stops.erase(1U);
-  kernel_.stops[2U] = Object{{"complete", CanonicalValue(true)}, {"n", N(2)}};
+  kernel_.stop_reads.clear();
+  kernel_.stops[2U] = Object{{"state", S("complete")}, {"n", N(2)}};
   const auto later = Drain();
   ASSERT_EQ(Count(later, kStopRecord), 1U);
+  EXPECT_EQ(kernel_.stop_reads, (std::vector<std::uint64_t>{2, 3}));
 }
 
 // F9 only for jobs a request of the engine opened; never after its result.
@@ -444,6 +447,32 @@ TEST_F(FactsTest, TheRunLessSourcesReadyFactNamesANullRun) {
   EXPECT_EQ(frames.front().fact, kValueSourceReady);
   EXPECT_EQ(frames.front().subject, (Object{{"program_run_id", CanonicalValue()}}));
   EXPECT_TRUE(Drain().empty());
+}
+
+TEST_F(FactsTest, AnOperationBoundDuringAReadCutGetsItsRunningAndStoppedAssessments) {
+  Drain();
+  kernel_.operations[52U] = Object{{"state", S("executing")},
+                                    {"resident", CanonicalValue(true)},
+                                    {"recovery_assessment", CanonicalValue(nullptr)}};
+  kernel_.during_cut = [this] {
+    publisher_.Accepted(15U, Object{});
+    publisher_.BindOperation(15U, 52U);
+  };
+
+  const auto running = Drain();
+  const auto names = Names(running);
+  EXPECT_LT(Index(names, "accepted:15"), Index(names, "fact:operation_assessment"));
+  EXPECT_EQ(Count(running, kOperationAssessment), 1U);
+
+  // The operation remains resident and now has a completed Stop assessment.
+  kernel_.operations[52U] = Object{{"state", S("stopped")},
+                                    {"resident", CanonicalValue(true)},
+                                    {"recovery_assessment", CanonicalValue(Object{{"revision", N(2)}})}};
+  publisher_.Result(15U, Object{});
+  const auto stopped = Drain();
+  EXPECT_EQ(Count(stopped, kOperationAssessment), 1U);
+  const auto stopped_names = Names(stopped);
+  EXPECT_LT(Index(stopped_names, "fact:operation_assessment"), Index(stopped_names, "result:15"));
 }
 
 // A retired operation is no longer pushed, and a run no longer claimed has

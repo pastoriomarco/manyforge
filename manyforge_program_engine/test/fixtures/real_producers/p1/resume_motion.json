@@ -1,0 +1,18 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "resume_motion",
+  "request": {
+    "body": {
+      "expected_hold_revision": 5,
+      "group_ids": [
+        "arm",
+        "gripper"
+      ],
+      "program_run_id": 7,
+      "reason": "operator resume",
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "source_label": "real_producer_fixture"
+    },
+    "program_run_id": 7
+  }
+}

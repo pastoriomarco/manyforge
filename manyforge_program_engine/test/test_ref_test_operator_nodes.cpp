@@ -24,7 +24,15 @@ TEST(StopMotionGroupsReference, SucceedsOnceItsStopHasCompleted) {
   // members carry the selection as the command's `request`.
   EXPECT_EQ(Member(Member(context.Last().members, "request").as_object(), "program_run_id"), Int(7));
   const RequestRef stop = context.LastRef();
-  EXPECT_TRUE(action->Resume(context, AcceptedOf(stop)).running());  // still stopping
+  EXPECT_TRUE(
+      action
+          ->Resume(context, AcceptedOf(stop, {{"accepted", Obj({{"group_ids", Arr({Text("arm")})},
+                                                                {"selected_node_indices", Arr({Int(1)})},
+                                                                {"state", Obj({{"hold_revision", Int(2)}})}})}}))
+          .running());  // still stopping
+  context.facts[MakeFactKey(std::string(el::kFactRunScope), {{"program_run_id", Int(7)}})] = {
+      {"scope", Obj({{"hold_revision", Int(2)}, {"stopping_node_indices", Arr({})},
+                     {"faulted_node_indices", Arr({})}})}};
   EXPECT_TRUE(action->Resume(context, ResultOf(stop, {})).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }

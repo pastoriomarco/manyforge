@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","error":{"code":"operation_effect_in_flight","details":{"effect_disposition":"known_no_effect"},"message":"a Stop is settling","producer":"kernel"},"ok":false,"request_id":2,"seq":49,"type":"result"}

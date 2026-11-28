@@ -74,6 +74,13 @@ public:
     changed_.wait(lock, [&] { return released_ > index; });
     return {core::ActionOutcome::kSucceeded, std::nullopt};
   }
+  /// OD-432: one start for the whole multi-output write ("DO0+DO1").
+  [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
+                                           std::stop_token stop) override {
+    std::string names;
+    for (const auto &write : writes) names += (names.empty() ? "" : "+") + write.signal_name;
+    return SetOutput(names, true, stop);
+  }
   /// Waits until `count` writes reached the device.
   [[nodiscard]] bool WaitStarted(std::size_t count) {
     std::unique_lock lock(mutex_);
@@ -144,6 +151,16 @@ std::string SetOutput(const std::string &signal) {
       {"request", Value(Value::Object{{"origin", Value("program")},
                                       {"signal_id", Value("plc/" + signal)},
                                       {"value", Value(true)}})}}));
+}
+
+std::string SetOutputs(const std::vector<std::string> &signals) {
+  Value::Array outputs;
+  for (const auto &signal : signals)
+    outputs.emplace_back(Value::Object{{"signal_id", Value(signal)}, {"value", Value(true)}});
+  return content_identity::canonical_json(Value(Value::Object{
+      {"api_version", Value(std::string(kCommandApiVersion))},
+      {"command", Value("set_io_outputs")},
+      {"request", Value(Value::Object{{"origin", Value("program")}, {"outputs", Value(std::move(outputs))}})}}));
 }
 
 // An ordinary request the ordinary thread answers itself.
@@ -272,6 +289,23 @@ TEST_F(ExecutionHostIoOutputLaneTest, WritesReachTheDeviceInArrivalOrder) {
   EXPECT_TRUE(Succeeded(second.Answer()));
   EXPECT_TRUE(Succeeded(third.Answer()));
   EXPECT_EQ(adapter_->Started(), (std::vector<std::string>{"DO0", "DO1", "DO2"}));
+}
+
+// OD-432: a multi-output write reaches the device as one write, on the same lane.
+TEST_F(ExecutionHostIoOutputLaneTest, AMultiOutputWriteReachesTheDeviceAsOneWrite) {
+  Client first(root_, SetOutputs({"plc/DO0", "plc/DO1"}));
+  ASSERT_TRUE(adapter_->WaitStarted(1U));
+  adapter_->ReleaseAll();
+  EXPECT_TRUE(Succeeded(first.Answer()));
+  EXPECT_EQ(adapter_->Started(), (std::vector<std::string>{"DO0+DO1"}));
+}
+
+TEST_F(ExecutionHostIoOutputLaneTest, AMultiOutputWriteAcrossDevicesIsRefusedWhole) {
+  Client mixed(root_, SetOutputs({"plc/DO0", "other/DO1"}));
+  EXPECT_FALSE(Succeeded(mixed.Answer()));
+  Client twice(root_, SetOutputs({"plc/DO0", "plc/DO0"}));
+  EXPECT_FALSE(Succeeded(twice.Answer()));
+  EXPECT_TRUE(adapter_->Started().empty());
 }
 
 TEST_F(ExecutionHostIoOutputLaneTest, AFullLaneRefusesTheNextWriteWithItsBusyCode) {

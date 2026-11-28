@@ -407,6 +407,19 @@ std::variant<RequestRef, TypedError> EventLoop::SendOwnerRequest(
   frame.element = std::move(request.element);
   frame.command = std::move(request.command);
   frame.members = std::move(request.members);
+  // OD-429: a cycle-scoped host request names no run (the answer still
+  // reaches the owner that asked).
+  if (link == LinkId::kExecutionHost) {
+    const auto *kind = [&]() -> const CanonicalValue * {
+      for (const auto &[name, value] : frame.element)
+        if (name == "kind")
+          return &value;
+      return nullptr;
+    }();
+    if (kind != nullptr && kind->is_string() &&
+        engine_link::HostRequestIsCycleScoped(kind->as_string(), frame.command))
+      frame.program_run_id.reset();
+  }
   AddHostAttribution(link, frame.command, frame.members);
   auto sent = sender->Send(std::move(frame));
   if (auto *error = std::get_if<engine_link::LinkError>(&sent)) {

@@ -653,7 +653,7 @@ class ReplacingPlanningSceneSynchronizer final : public IPlanningSceneSynchroniz
       : scene_(scene), projection_(projection), successor_(std::move(successor)),
         returned_floor_(std::move(returned_floor)) {}
 
-  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning() override {
+  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning(std::span<const SceneResourceId> = {}) override {
     ++call_count;
     scene_.SetPredecessor(successor_);
     projection_.SetPredecessor(successor_);

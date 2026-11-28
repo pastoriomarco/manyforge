@@ -824,9 +824,9 @@ TEST(RefGeometry, CheckPoseDistanceExpressesPoseBInPoseAFrame) {
 // =========================================================================
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_get_object_pose_in_another_frame_is_one_owner_transform
-// One owner request (the Manager's `scene_pose_query` with the frame), no
-// scene transaction; the owner's pose in that frame is written to the key.
-// The Python record's metadata (`evaluated_at_ns`) has no engine counterpart.
+// One owner request (the `frames` element's `frame_transform` of the object's
+// own frame, executable_node_resolver.py:399-440), no scene transaction; the
+// owner's pose in that frame is written to the key.
 TEST(RefSceneQuery, GetObjectPoseInAnotherFrameIsOneOwnerTransform) {
   Rig rig({Key("part_pose", "stored_pose")});
   auto action = rig.Make("scene.get_object_pose",
@@ -835,11 +835,26 @@ TEST(RefSceneQuery, GetObjectPoseInAnotherFrameIsOneOwnerTransform) {
   auto context = rig.Context("read_table");
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  EXPECT_EQ(context.Last().command, "scene_pose_query");
-  EXPECT_EQ(Member(context.Last().members, "scene_resource_ids"), Arr({Text("table")}));
-  EXPECT_EQ(Member(context.Last().members, "frame"), BaseFrame());
+  EXPECT_EQ(context.LastRef().link, LinkId::kExecutionHost);
+  EXPECT_EQ(Member(context.Last().element, "kind"), Text("frames"));
+  EXPECT_EQ(context.Last().command, "query_target");
+  const auto &query = Member(context.Last().members, "query").as_object();
+  EXPECT_EQ(Member(query, "kind"), Text("frame_transform"));
+  EXPECT_EQ(Member(query, "source_frame"),
+            Obj({{"kind", Text("scene_resource")}, {"scene_resource_id", Text("table")}}));
+  EXPECT_EQ(Member(query, "target_frame"), BaseFrame());
   const CanonicalValue in_base = PoseIn(BaseFrame(), 0.0, 1.0, 0.5);
-  ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"pose", in_base}})).succeeded());
+  ASSERT_TRUE(
+      action
+          ->Resume(
+              context,
+              ResultOf(
+                  context.LastRef(),
+                  {{"target_observation",
+                    Obj({{"value",
+                          Obj({{"position_m", Obj({{"x_m", Num(0.0)}, {"y_m", Num(1.0)}, {"z_m", Num(0.5)}})},
+                               {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}})}})}}))
+          .succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part_pose")), in_base);
 }
@@ -850,13 +865,29 @@ TEST(RefSceneQuery, GetObjectPoseWritesTheScenePortPoseToAPoseKey) {
   auto action = rig.Make("scene.get_object_pose",
                          {{"scene_resource_id", Text("table")}, {"output_key", Text("part_pose")}}, "read_table");
   auto context = rig.Context("read_table");
+  const CanonicalValue projection = Obj({{"retained_bundle_id", Text("bundle-1")},
+                                         {"graph_revision", Text("graph-1")},
+                                         {"scene_revision", Text("scene-1")}});
+  context.facts[SceneRevisionFactKey()] = {{"projection_revision", projection}};
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "scene_pose_query");
+  EXPECT_EQ(Member(context.Last().members, "expected_projection_revision"), projection);
   EXPECT_EQ(Member(context.Last().members, "scene_resource_ids"), Arr({Text("table")}));
   EXPECT_FALSE(HasMember(context.Last().members, "frame"));
   const CanonicalValue in_cell = PoseIn(CellFrame(), 0.4, 0.0, 0.2);
-  ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"pose", in_cell}})).succeeded());
+  ASSERT_TRUE(
+      action
+          ->Resume(
+              context,
+              ResultOf(context.LastRef(),
+                       {{"poses",
+                         Arr({Obj({{"pose_in_cell",
+                                    Obj({{"orientation_xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})},
+                                         {"position_m", Obj({{"x", Num(0.4)}, {"y", Num(0.0)}, {"z", Num(0.2)}})}})},
+                                   {"scene_resource_id", Text("table")}})})},
+                        {"projection_revision", projection}}))
+          .succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part_pose")), in_cell);
 }
 

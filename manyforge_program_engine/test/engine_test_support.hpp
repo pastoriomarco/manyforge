@@ -102,6 +102,10 @@ struct LeafScript {
   /// On End: send a cancel and wait for its result (E4, "opened
   /// something"); otherwise ended at once.
   bool cancel_on_end{false};
+  /// kWaitRequest: a refused result fails as the owner's refusal (its
+  /// code, message, details and producer, as node actions' RefusalOf);
+  /// otherwise by its code alone.
+  bool owner_refusal{false};
   /// Fake time each entry / each resume takes (simulated slow work).
   Nanoseconds advance_on_enter{0};
   std::deque<Nanoseconds> advance_on_resume;
@@ -164,8 +168,10 @@ class ScriptedLeaf final : public LeafAction {
           journal_.push_back("cancelled:" + id);
         if (result->ok())
           return LeafStep::Succeeded();
-        return LeafStep::Failed(
-            NodeFailure{std::get<el::LinkError>(result->outcome).code, "", {}, {}});
+        const auto &error = std::get<el::LinkError>(result->outcome);
+        if (script_.owner_refusal)
+          return LeafStep::Failed(NodeFailure{error.code, error.message, error.details, error.producer});
+        return LeafStep::Failed(NodeFailure{error.code, "", {}, {}});
       }
       if (const auto *fact = std::get_if<el::Fact>(&frame->frame)) {
         // A fact naming its request (F4, the operation's assessment) reaches

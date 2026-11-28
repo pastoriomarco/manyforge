@@ -64,12 +64,14 @@ TEST(E4CompletesByItself, UnderAnOperatorStopItsRealResultIsRecorded) {
   auto action = rig.Make("io.set_output", {{"signal", Signal()}, {"value", Flag(true)}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"outcome", Text("succeeded")}})}}))
+                  .succeeded());
 }
 
 // --- O: opens something. ---
 
-// KEEP-AS-REFERENCE forced_end_after_a_motion_start_was_sent_cancels_what_it_started;
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// forced_end_after_a_motion_start_was_sent_cancels_what_it_started;
 // every_cancellable_leaf_adapter_reports_interrupted_and_no_other_does.
 TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
   Rig rig({Outcome()});
@@ -83,9 +85,31 @@ TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
   EXPECT_EQ(context.Last().command, "cancel");
   EXPECT_EQ(Member(context.Last().members, "target_request_id"), Int(1));
   ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"status", Text("cancelling")}})).running());
-  const LeafStep result = action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}}));
+  // D4: resident until settled F4 assessment decides closure, then closes and waits for close answer.
+  ASSERT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(
+      action
+          ->Resume(context,
+                   FactOf(submit, std::string(el::kFactOperationAssessment),
+                          {{"operation_id", Int(41)},
+                           {"resident", Flag(true)},
+                           {"operation", Obj({{"operation_id", Int(41)},
+                                              {"operation_revision", Int(4)},
+                                              {"state", Text("stopped")},
+                                              {"stop_event_id", Int(2)}})},
+                           {"recovery_assessment", Obj({{"execution_state", Text("Stopped")},
+                                                        {"status", Text("action_required")},
+                                                        {"eligible_close", Flag(true)},
+                                                        {"assessment_revision", Int(6)},
+                                                        {"control_command_epoch", Int(3)},
+                                                        {"execution_id", Int(19)}})}}))
+          .running());
+  ASSERT_EQ(context.sent.size(), 3U);
+  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  const LeafStep result =
+      action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   EXPECT_TRUE(result.interrupted());
-  EXPECT_EQ(result.failure()->code, "node_request_interrupted");
+  EXPECT_EQ(result.failure()->code, "operation_stopped");
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read(NodeOutcomeKey("n1"))), Text("none"));
 }
 
@@ -227,7 +251,9 @@ struct TreeRig {
   SetHolds holds;
 };
 
-// D4 b, Program Stop: the tree ends only once the cancelled motion's result is recorded.
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// Program Stop: the tree ends only once the cancelled motion's settled Stop
+// assessment and close answer are recorded.
 TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
   TreeRig tree;
   ::manyforge::program_engine::Run &run = tree.Open(MotionLeaf("m"));
@@ -239,6 +265,25 @@ TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
   EXPECT_EQ(tree.engine.host.sent[1].command, "cancel");
   EXPECT_FALSE(run.tree_end().has_value());
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
+  tree.engine.Settle();
+  EXPECT_FALSE(run.tree_end().has_value());
+  tree.engine.PostFact(std::string(el::kFactOperationAssessment), {{"request_id", Int(1)}},
+                       {{"operation_id", Int(41)},
+                        {"resident", Flag(true)},
+                        {"operation", Obj({{"operation_id", Int(41)},
+                                           {"operation_revision", Int(4)},
+                                           {"state", Text("stopped")},
+                                           {"stop_event_id", Int(2)}})},
+                        {"recovery_assessment", Obj({{"execution_state", Text("Stopped")},
+                                                     {"status", Text("action_required")},
+                                                     {"eligible_close", Flag(true)},
+                                                     {"assessment_revision", Int(6)},
+                                                     {"control_command_epoch", Int(3)},
+                                                     {"execution_id", Int(19)}})}});
+  tree.engine.Settle();
+  ASSERT_EQ(tree.engine.host.sent.size(), 3U);
+  EXPECT_EQ(tree.engine.host.sent[2].command, "apply_operation_recovery");
+  tree.Answer(tree.engine.host.sent[2].request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
   tree.engine.Settle();
   ASSERT_TRUE(run.tree_end().has_value());
   ASSERT_EQ(tree.observer.finished.size(), 1U);

@@ -141,11 +141,11 @@ struct SceneRig {
     engine.inbox.PostFrame(LinkId::kManager, result);
     engine.Settle();
   }
-  void Refuse(const std::string &code) {
+  void Refuse(const std::string &code, Object details = {}) {
     el::Result result;
     result.seq = ++engine.seq;
     result.request_id = Last().request_id;
-    result.outcome = el::LinkError{code, "refused", {}, "manager"};
+    result.outcome = el::LinkError{code, "refused", std::move(details), "manager"};
     engine.inbox.PostFrame(LinkId::kManager, result);
     engine.Settle();
   }
@@ -226,7 +226,7 @@ TEST(ScenePreparation, AnAuthoringRaceWaitsForThePushedChangeAndRetriesWithANewK
   const auto first_key = Find(Find(Find(rig.Last().members, "transaction")->as_object(), "request_context")
                                   ->as_object(),
                               "request_key")->as_string();
-  rig.Refuse("authoring_not_ready");
+  rig.Refuse("authoring_not_ready", {{"projection_status", T("not_attempted")}});
   EXPECT_EQ(rig.outcome.steps.back(), "waiting_for_scene_authoring");
   const std::size_t sent = rig.manager.sent.size();
   rig.engine.PostFact(std::string(el::kFactCell), {}, {{"admission_generation", IntegerValue(42)}});
@@ -319,7 +319,7 @@ TEST(SceneClear, ARefusedDetachKeepsThePart) {
                       {"scene_resource_id", T("part")}})}));
   rig.Answer(Activation());
   ASSERT_EQ(rig.Commits(), (std::vector<std::string>{"detach_carried_object:"}));
-  rig.Refuse("carried_object_attachment_stale");
+  rig.Refuse("carried_object_attachment_stale", {{"projection_status", T("not_attempted")}});
   rig.Answer(Activation());  // the last check
   ASSERT_TRUE(rig.outcome.outcome.has_value());
   const auto &scene = Find(std::get<Object>(*rig.outcome.outcome), "prepared_scene")->as_object();

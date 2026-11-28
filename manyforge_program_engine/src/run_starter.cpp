@@ -297,7 +297,11 @@ void InterruptStateReferences(const CanonicalValue &value, std::set<std::string>
       CatalogDoc::Parameter(catalog.Entry(node_id), std::get<std::string>(segments.front()));
   if (parameter == nullptr)
     return Unreadable(where, "the parameter is not in the catalog");
+  // A parameter names its type inline (`schema`) or by reference
+  // (`schema_ref`, catalog.py: both are the parameter's schema).
   const CanonicalValue *schema = Get(*parameter, "schema");
+  if (schema == nullptr && Get(*parameter, "schema_ref") != nullptr)
+    schema = parameter;
   if (const CanonicalValue *from_key = Get(catalog.Resolve(schema), "value_type_from_key")) {
     const std::string key = Text(Get(Parameters(node), Text(from_key)));
     const auto found = keys.find(key);
@@ -464,6 +468,7 @@ struct TreeParts {
     LeafCapture capture;
     capture.inputs = InputRequest(node, catalog);
     capture.hold_scope = captured->hold_scope;
+    capture.holds_failure = captured->recovery_policy == RecoveryPolicy::kPauseForOperator;
     if (spec.node_id == "motion.move_until_signal" || spec.node_id == "motion.probe_search")
       if (const CanonicalValue *key = Get(Parameters(node), "stop_pose_key"); key != nullptr && key->is_string())
         capture.stop_pose_key = key->as_string();
@@ -1307,32 +1312,47 @@ std::optional<TypedError> RequireSimulatorDependency(const CanonicalValue &progr
         simulator_node = true;
       }
       if (scope == "target_binding") {
-        const CanonicalValue *reference = Get(effective, Text(Get(requirement, "target_parameter")));
-        if (reference == nullptr || !reference->is_object()) {
-          refused = Admission("Program simulation dependency has no exact reference");
-          return;
-        }
-        if (!NonEmptyText(Get(*reference, "component_id"), std::string::npos)) {
-          refused = Admission("Program simulation dependency has an invalid component");
-          return;
-        }
-        std::string kind;
-        std::string identity;
-        if (Names(*reference) == std::set<std::string>{"component_id", "command_target_id"}) {
-          kind = "target";
-          identity = Text(Get(*reference, "command_target_id"));
-        } else if (Names(*reference) == std::set<std::string>{"component_id", "signal_name"}) {
-          kind = "signal";
-          identity = Text(Get(*reference, "signal_name"));
+        const CanonicalValue *selected = Get(effective, Text(Get(requirement, "target_parameter")));
+        // OD-432: `target_item_field` names the target field of each item of
+        // a list parameter (Set outputs); every item is a target.
+        std::vector<const CanonicalValue *> targets;
+        if (const std::string field = Text(Get(requirement, "target_item_field")); !field.empty()) {
+          if (selected == nullptr || !selected->is_array()) {
+            refused = Admission("Program simulation dependency has no exact reference");
+            return;
+          }
+          for (const auto &item : selected->as_array())
+            targets.push_back(Get(item, field));
         } else {
-          refused = Admission("Program simulation dependency reference is invalid");
-          return;
+          targets.push_back(selected);
         }
-        if (identity.empty()) {
-          refused = Admission("Program simulation dependency identity is invalid");
-          return;
+        for (const CanonicalValue *reference : targets) {
+          if (reference == nullptr || !reference->is_object()) {
+            refused = Admission("Program simulation dependency has no exact reference");
+            return;
+          }
+          if (!NonEmptyText(Get(*reference, "component_id"), std::string::npos)) {
+            refused = Admission("Program simulation dependency has an invalid component");
+            return;
+          }
+          std::string kind;
+          std::string identity;
+          if (Names(*reference) == std::set<std::string>{"component_id", "command_target_id"}) {
+            kind = "target";
+            identity = Text(Get(*reference, "command_target_id"));
+          } else if (Names(*reference) == std::set<std::string>{"component_id", "signal_name"}) {
+            kind = "signal";
+            identity = Text(Get(*reference, "signal_name"));
+          } else {
+            refused = Admission("Program simulation dependency reference is invalid");
+            return;
+          }
+          if (identity.empty()) {
+            refused = Admission("Program simulation dependency identity is invalid");
+            return;
+          }
+          references.emplace(kind, Text(Get(*reference, "component_id")), identity);
         }
-        references.emplace(kind, Text(Get(*reference, "component_id")), identity);
       }
     }
   });
@@ -2312,6 +2332,79 @@ std::variant<CarrierResolution, NodeFailure> ProgramBindingView::Carrier(const T
   return carrier;
 }
 
+std::optional<std::vector<std::string>> ProgramBindingView::StopChain(
+    const CanonicalValue::Object &participant) const {
+  // production_ports.py `_interrupt_stop_chains` (2976-3053): qualified Stop
+  // stage order of the exact Targets motion row this participant used
+  // (`command.stop_response.stages`), fenced on retained_bundle_id,
+  // graph_revision, presentation == "motion", no stop_response_error, and
+  // matching control_binding_id / control_binding_revision. Any mismatch or
+  // error yields nullopt (never borrows another target's chain).
+  const CanonicalValue *owner = Get(targets_reply_, "identity");
+  if (Text(Get(owner, "graph_revision")) != Text(Get(binding_, "graph_revision")) ||
+      Text(Get(owner, "retained_bundle_id")) != Text(Get(binding_, "retained_bundle_id")))
+    return std::nullopt;
+  const CanonicalValue *inventory = Get(targets_reply_, "targets");
+  if (Text(Get(inventory, "schema_version")) != "manyforge.execution_targets.v5")
+    return std::nullopt;
+  const CanonicalValue *comp_val = Get(participant, "controllable_component_id");
+  const CanonicalValue *target_val = Get(participant, "command_target_id");
+  const CanonicalValue *cap_val = Get(participant, "capability_id");
+  const CanonicalValue *binding_id_val = Get(participant, "control_binding_id");
+  const CanonicalValue *binding_rev_val = Get(participant, "control_binding_revision");
+  if (comp_val == nullptr || !comp_val->is_string() || target_val == nullptr || !target_val->is_string() ||
+      cap_val == nullptr || !cap_val->is_string() || binding_id_val == nullptr || !binding_id_val->is_string() ||
+      binding_rev_val == nullptr)
+    return std::nullopt;
+  const std::string &component_id = comp_val->as_string();
+  const std::string &command_target_id = target_val->as_string();
+  const std::string &capability_id = cap_val->as_string();
+  std::vector<const CanonicalValue *> matches;
+  if (const CanonicalValue *components = Get(inventory, "components");
+      components != nullptr && components->is_array()) {
+    for (const auto &component : components->as_array()) {
+      if (Text(Get(component, "controllable_component_id")) != component_id)
+        continue;
+      const CanonicalValue *targets = Get(component, "targets");
+      if (targets == nullptr || !targets->is_array())
+        continue;
+      for (const auto &row : targets->as_array())
+        if (Text(Get(row, "command_target_id")) == command_target_id &&
+            Text(Get(row, "operation_capability_id")) == capability_id)
+          matches.push_back(&row);
+    }
+  }
+  if (matches.size() != 1U || Text(Get(*matches.front(), "presentation")) != "motion")
+    return std::nullopt;
+  const CanonicalValue *command = Get(*matches.front(), "command");
+  if (command == nullptr || !command->is_object())
+    return std::nullopt;
+  if (const CanonicalValue *err = Get(*command, "stop_response_error"); err != nullptr && !err->is_null())
+    return std::nullopt;
+  const CanonicalValue *response = Get(*command, "stop_response");
+  if (response == nullptr || !response->is_object())
+    return std::nullopt;
+  const CanonicalValue *resp_binding_id = Get(*response, "control_binding_id");
+  const CanonicalValue *resp_binding_rev = Get(*response, "control_binding_revision");
+  if (resp_binding_id == nullptr || !resp_binding_id->is_string() ||
+      resp_binding_id->as_string() != binding_id_val->as_string() || resp_binding_rev == nullptr ||
+      !Same(*resp_binding_rev, *binding_rev_val))
+    return std::nullopt;
+  const CanonicalValue *stages_val = Get(*response, "stages");
+  if (stages_val == nullptr || !stages_val->is_array() || stages_val->as_array().empty())
+    return std::nullopt;
+  std::vector<std::string> stages;
+  std::set<std::string> seen;
+  stages.reserve(stages_val->as_array().size());
+  for (const auto &stage : stages_val->as_array()) {
+    const CanonicalValue *id = Get(stage, "stage_id");
+    if (id == nullptr || !id->is_string() || id->as_string().empty() || !seen.insert(id->as_string()).second)
+      return std::nullopt;
+    stages.push_back(id->as_string());
+  }
+  return stages;
+}
+
 // ===========================================================================
 // The Applied Program's stored-value facts.
 // ===========================================================================
@@ -2334,6 +2427,35 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
   auto compiled = ProgramValues::Compile(std::move(std::get<ProgramValuesInput>(input)));
   if (auto *refused = std::get_if<TypedError>(&compiled))
     return Error(codes::kPersistentKeyProgramUnavailable, "Applied Program cannot be read: " + refused->message);
+  // `program_frame_facts` (runtime.py:5394-5419, program.py:5385-5420): when
+  // the Applied selection carries committed frame facts, stored_pose writes
+  // check their target_frame against that exact snapshot.
+  using FrameCounts = std::map<std::pair<std::string, std::string>, std::int64_t>;
+  std::optional<FrameCounts> frame_facts;
+  if (const CanonicalValue *facts = Get(applied, "program_frame_facts"); facts != nullptr) {
+    if (facts->is_null())
+      return Error(codes::kPersistentKeyProgramUnavailable,
+                   "Applied Scenario " + Repr(scenario) + " has no committed program frame facts");
+    if (!facts->is_object())
+      return Error(codes::kPersistentKeyActivationUnavailable,
+                   "committed program frame facts are malformed");
+    const std::string facts_record = Text(Get(facts, "applied_record_digest"));
+    if (!facts_record.empty() && facts_record != record)
+      return Error(codes::kPersistentKeyActivationUnavailable,
+                   "committed program frame facts do not match the committed activation");
+    FrameCounts counts;
+    if (const CanonicalValue *rows = Get(facts, "frames"); rows != nullptr && rows->is_array()) {
+      for (const auto &row : rows->as_array()) {
+        const CanonicalValue *ref = Get(&row, "reference");
+        const std::string comp = Text(Get(ref, "component_id"));
+        const std::string fid = Text(Get(ref, "frame_id"));
+        const auto count = Counter(Get(&row, "match_count"));
+        if (!comp.empty() && !fid.empty() && count.has_value())
+          counts[{comp, fid}] = static_cast<std::int64_t>(*count);
+      }
+    }
+    frame_facts = std::move(counts);
+  }
   AppliedValues values;
   values.activation.record_digest = record;
   values.activation.project_path = project;
@@ -2343,7 +2465,7 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
   values.program_revision = Text(Get(applied, "program_revision"));
   // `_validate_persistent_value`: the check of a run's own write (access,
   // then the value against the declaration and the Program).
-  values.check = [program_values = values.activation.program](
+  values.check = [program_values = values.activation.program, frame_facts = std::move(frame_facts)](
                      const KeyDeclaration &declaration,
                      const CanonicalValue &value) -> std::optional<TypedError> {
     if (declaration.expression.has_value())
@@ -2353,6 +2475,23 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
       return Error(codes::kPersistentKeyValueInvalid, "blackboard key " + Repr(declaration.key) + " is not writable");
     if (auto problem = program_values->Check(declaration, value, "blackboard key " + Repr(declaration.key)))
       return Error(codes::kPersistentKeyValueInvalid, *problem);
+    if (declaration.type == "stored_pose" && frame_facts.has_value()) {
+      const CanonicalValue *frame_ref = Get(&value, "frame_ref");
+      if (Text(Get(frame_ref, "kind")) == "target_frame") {
+        const CanonicalValue *frame = Get(frame_ref, "frame");
+        const std::string comp = Text(Get(frame, "component_id"));
+        const std::string fid = Text(Get(frame, "frame_id"));
+        const auto found = frame_facts->find({comp, fid});
+        const std::int64_t count = found != frame_facts->end() ? found->second : 0;
+        if (count != 1) {
+          const std::string reason = count == 0 ? "frame_missing" : "reference_ambiguous";
+          return TypedError{std::string(codes::kPersistentKeyValueInvalid),
+                            "blackboard key " + Repr(declaration.key) + ".frame_ref: " + reason,
+                            {{"component_id", Str(comp)}, {"frame_id", Str(fid)}, {"reason", Str(reason)}},
+                            {}};
+        }
+      }
+    }
     return std::nullopt;
   };
   return values;
@@ -2575,6 +2714,26 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   described.owner.program = captured->compiled;
   described.owner.grasp_lost_keys = std::get<std::map<std::string, std::string, std::less<>>>(std::move(grasp));
   described.owner.active_tcp_components = ActiveTcpComponents(captured->program);
+  // runtime.py `_active_tcp_targets` (3834-3845).
+  if (const CanonicalValue *rows = Get(Get(applied, "program_binding"), "target_bindings");
+      rows != nullptr && rows->is_array())
+    for (const auto &row : rows->as_array()) {
+      if (Get(row, "robot_tcps") == nullptr)
+        continue;
+      const std::string robot = Text(Get(Get(row, "target"), "component_id"));
+      const std::string command = Text(Get(Get(row, "target"), "command_target_id"));
+      if (robot.empty() || command.empty())
+        continue;
+      auto &targets = described.owner.active_tcp_roles[robot];
+      if (std::find(targets.begin(), targets.end(), command) == targets.end())
+        targets.insert(std::upper_bound(targets.begin(), targets.end(), command), command);
+    }
+  for (const auto &[robot, targets] : described.owner.active_tcp_roles) {
+    static_cast<void>(targets);
+    auto &watched = described.owner.active_tcp_components;
+    if (std::find(watched.begin(), watched.end(), robot) == watched.end())
+      watched.push_back(robot);
+  }
   captured->mock_lane = UsesMockSimulation(captured->program);
   described.owner.mock_lane = captured->mock_lane;
   const CanonicalValue *source = Get(applied, "source");
@@ -2729,13 +2888,6 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
           refused = Admission(failure->message);
           return;
         }
-      if (node_id == "io.wait_for_input") {
-        const CanonicalValue *edge = Get(Parameters(node), "edge");
-        const std::string kind = edge != nullptr ? Text(edge) : std::string("level");
-        if (kind != "level")
-          refused = Admission("io_watch_condition_unsupported: wait_for_input edge '" + kind +
-                              "' is not supported; only level waits are");
-      }
     });
     if (refused.has_value())
       return std::move(*refused);

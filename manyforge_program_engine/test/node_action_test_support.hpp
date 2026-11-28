@@ -13,6 +13,7 @@
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <utility>
@@ -141,8 +142,12 @@ class PermissiveBinding final : public CapturedBinding {
     carrier.touch_body_roles = {"finger"};
     return carrier;
   }
+  std::optional<std::vector<std::string>> StopChain(const CanonicalValue::Object &) const override {
+    return stop_chain;
+  }
 
   GripperBinding gripper;
+  std::optional<std::vector<std::string>> stop_chain;
   mutable std::vector<std::string> legs;
 
  private:
@@ -236,12 +241,15 @@ struct Rig {
     capture.inputs.node_instance_id = id;
     capture.inputs.parameters = std::move(parameters);
     capture.hold_scope = "root";
+    capture.holds_failure = holding_failures.contains(id);
     captures[id] = capture;
     factory = std::make_unique<NodeActionFactory>(services, keys, captures);
     return *factory;
   }
 
   /// The action of node `id` of kind `node_id` with these parameters.
+  /// Node instances whose `recovery_policy` is `pause_for_operator`.
+  std::set<std::string, std::less<>> holding_failures;
   std::unique_ptr<LeafAction> Make(const std::string &node_id, CanonicalValue::Object parameters,
                                    const std::string &id = "n1", std::vector<std::string> reads = {},
                                    std::optional<std::string> active_tcp_key = std::nullopt,
@@ -260,6 +268,7 @@ struct Rig {
     capture.inputs.derived_active_tcp_key = std::move(active_tcp_key);
     capture.hold_scope = "root";
     capture.stop_pose_key = std::move(stop_pose_key);
+    capture.holds_failure = holding_failures.contains(id);
     captures[id] = capture;
     factory = std::make_unique<NodeActionFactory>(services, keys, captures);
     NodeSpec spec;

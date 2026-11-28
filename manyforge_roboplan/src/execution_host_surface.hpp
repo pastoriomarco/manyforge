@@ -9,6 +9,7 @@
 #include "execution_host_posix.hpp"
 #include "ros_host_composition.hpp"
 #include "manager_liveness_rpc_internal.hpp"
+#include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -17,9 +18,11 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string_view>
 #include <vector>
@@ -63,6 +66,7 @@ void PreemptManagedExecutionSurfacePlanning(
 
 
 class ExecutionCommandSurface final {
+  friend struct ExecutionHostControlEndTestAccess;
   // The Manager channel's component-lifecycle claim preempts planning as
   // the ordinary socket's does.
   friend void PreemptManagedExecutionSurfacePlanning(
@@ -262,6 +266,12 @@ private:
   /// `set_io_output`: the Kernel admits the write
   /// (`cell_latched`, `rule_holds`), then the component's adapter writes it.
   /// A refusal is an error reply; the write's outcome is `result`.
+  [[nodiscard]] CanonicalValue WriteOutputs(
+      const std::vector<core::IoSignalId> &signals, bool manual,
+      core::ResourceAddressedExecutionKernel &addressed_kernel,
+      const std::function<SetOutputResult(IIoOutputWriter &)> &write) const;
+  [[nodiscard]] CanonicalValue SetIoOutputsResponse(
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
   [[nodiscard]] CanonicalValue SetIoOutputResponse(
       const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
   /// Who reads the component model fields.
@@ -518,7 +528,9 @@ private:
   [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactCell() const;
   /// F19: today's `reset_robot_position_capability` reply as a fact.
   [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactResetPositionCapability() const;
-  [[nodiscard]] engine_facts::RunScopeRead EngineFactRunScope() const;
+  [[nodiscard]] engine_facts::RunScopeRead EngineFactRunScope();
+  /// The claimed run's scope (F3's value), whether or not it is answered.
+  [[nodiscard]] engine_facts::RunScopeRead ReadRunScope() const;
   [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactStop(std::uint64_t event_id) const;
   [[nodiscard]] std::vector<std::pair<std::uint64_t, CanonicalValue::Object>>
   EngineFactOperations(const std::vector<std::uint64_t> &operation_ids);
@@ -584,6 +596,9 @@ private:
         const CanonicalValue::Object &submit_members) noexcept override;
     engine_elements::Answer ReadServoGrasp(const CanonicalValue::Object &check) noexcept override;
     std::optional<CanonicalValue::Object> StopEnd(std::uint64_t event_id) noexcept override;
+    std::optional<CanonicalValue::Object> ControlEnd(std::uint64_t operation_id,
+                                                     const core::RequestKey &request_key,
+                                                     std::uint64_t revision_after_acceptance) noexcept override;
     engine_elements::Answer PlanJob(std::string_view command, const CanonicalValue::Object &members,
                                     const std::function<void(CanonicalValue::Object)> &accepted,
                                     std::stop_token stop) noexcept override;
@@ -591,6 +606,11 @@ private:
                                     const CanonicalValue::Object &members,
                                     engine_routing::RunCapacities &capacities) noexcept override;
     std::optional<engine_link::LinkError> CloseRunGate() noexcept override;
+    void RunAnswered(std::uint64_t program_run_id) noexcept override;
+    /// OD-429: the run's `open_run` answer was sent (its F3 may be pushed).
+    [[nodiscard]] bool RunFactsOpen(std::uint64_t program_run_id);
+    std::optional<engine_link::LinkError> RetireRunOperations(
+        std::uint64_t program_run_id, std::stop_token stop) noexcept override;
     engine_elements::Answer RegisterRuleWatch(std::uint64_t program_run_id, std::string_view rule_id,
                                               std::string_view expected_state, bool not_equal,
                                               bool edge) noexcept override;
@@ -602,6 +622,10 @@ private:
                                               const CanonicalValue::Object &members) override;
     std::variant<engine_elements::PneumaticPlan, engine_link::LinkError> ResolvePneumatic(
         std::uint64_t program_run_id, const CanonicalValue::Object &members) noexcept override;
+    std::optional<engine_link::LinkError> AdmitValves(
+        const engine_elements::PneumaticPlan &plan) noexcept override;
+    bool NodeHeld(std::uint64_t program_run_id,
+                  const engine_link::NodeAddress &node) noexcept override;
     engine_elements::Answer WriteValve(std::uint64_t program_run_id,
                                        const engine_link::NodeAddress &node,
                                        const engine_elements::PneumaticValve &valve) noexcept override;
@@ -620,9 +644,11 @@ private:
 
    private:
     /// What `open_run` registered: the verified Binding (the pneumatic
-    /// route), the run's claim generation and Binding id (its watches).
+    /// route), the captured table (its node indices), the run's claim
+    /// generation and Binding id (its watches).
     struct RunCapture {
       std::shared_ptr<const core::ProgramBindingDTO> binding;
+      std::shared_ptr<const core::ProgramExecutionTableDTO> table;
       std::uint64_t claim_generation{};
       std::string program_binding_id;
     };
@@ -639,6 +665,7 @@ private:
     ExecutionCommandSurface &surface_;
     std::mutex runs_mutex_;
     std::map<std::uint64_t, RunCapture> run_captures_;
+    std::set<std::uint64_t> answered_runs_;
   };
   EngineHostPort engine_host_{*this};
 

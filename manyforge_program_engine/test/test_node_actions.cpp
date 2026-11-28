@@ -99,7 +99,8 @@ TEST(MotionNode, AnEligibleFailureIsClosedThenRetriedAfterTheDelayWithAFreshSubm
   ASSERT_TRUE(action
                   ->Resume(context, FactOf(first, std::string(el::kFactOperationAssessment),
                                            {{"recovery_assessment",
-                                             Obj({{"eligible_close", Flag(true)},
+                                             Obj({{"execution_state", Text("Failed")},
+                                                  {"eligible_close", Flag(true)},
                                                   {"retry_eligibility", Obj({{"eligible", Flag(true)},
                                                                              {"cause", Text("planning_no_effect")}})}})}}))
                   .running());
@@ -313,7 +314,8 @@ TEST(SetOutputNode, OneWriteOfTheBoundSignal) {
   EXPECT_EQ(Member(context.Last().element, "component_id"), Text("plc"));
   EXPECT_EQ(Member(M(context.Last(), "request").as_object(), "signal_id"), Text("plc/di1"));
   EXPECT_EQ(Member(M(context.Last(), "request").as_object(), "origin"), Text("program"));
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"outcome", Text("succeeded")}})}}))
+                  .succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -324,8 +326,10 @@ TEST(SetOutputNode, AFailedOrUnknownWriteFailsWithTheHostCodeNeverResent) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep failed = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("unknown")},
-                                            {"error", Obj({{"code", Text("io_device_write_unknown")}})}}));
+      context,
+      ResultOf(context.LastRef(),
+               {{"result", Obj({{"outcome", Text("unknown")},
+                                {"error", Obj({{"code", Text("io_device_write_unknown")}})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code, "io_device_write_unknown");
   EXPECT_EQ(context.sent.size(), 1U);
@@ -845,9 +849,10 @@ TEST(AttachNode, TheActiveTcpCarrierIsTheLatestPushedActiveTcpFrameInOneCommit) 
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.LastRef().link, LinkId::kManager);
   EXPECT_EQ(context.Last().command, "scene_commit");
-  const auto &operation = M(context.Last(), "operation").as_object();
+  const auto &transaction = M(context.Last(), "transaction").as_object();
+  const auto &operation = Member(transaction, "operation").as_object();
   EXPECT_EQ(Member(operation, "frame_role_id"), Text("flange"));
-  EXPECT_EQ(M(context.Last(), "expected_admission_generation"), Int(9));
+  EXPECT_EQ(Member(transaction, "expected_admission_generation"), Int(9));
   EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
 }
 
@@ -859,11 +864,20 @@ TEST(StopGroupsNode, TheSelectionStopIsSentAtOnceAndNeverWithdrawn) {
   Rig rig;
   auto action = rig.Make("motion.stop_groups", {{"groups", Arr({Text("all")})}});
   auto context = rig.Context();
+  context.facts[MakeFactKey(std::string(el::kFactRunScope), {{"program_run_id", Int(7)}})] = {
+      {"scope", Obj({{"hold_revision", Int(2)}, {"stopping_node_indices", Arr({})},
+                     {"faulted_node_indices", Arr({})}})}};
   ASSERT_TRUE(action->Enter(context).running());
   EXPECT_EQ(context.Last().command, "stop_program_selection");
   EXPECT_FALSE(action->End(context).ended());
   EXPECT_EQ(context.sent.size(), 1U);
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
+  EXPECT_TRUE(
+      action
+          ->Resume(context, ResultOf(context.LastRef(),
+                                     {{"accepted", Obj({{"group_ids", Arr({Text("all")})},
+                                                        {"selected_node_indices", Arr({Int(1)})},
+                                                        {"state", Obj({{"hold_revision", Int(2)}})}})}}))
+          .succeeded());
 }
 
 // KEEP-AS-REFERENCE the_question_is_open_until_answered_then_the_option_decides;
@@ -1004,7 +1018,8 @@ TEST(DetachNode, TheResourcesAttachmentFromF17IsNamedInOneCommit) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "scene_commit");
-  const auto &operation = M(context.Last(), "operation").as_object();
+  const auto &transaction = M(context.Last(), "transaction").as_object();
+  const auto &operation = Member(transaction, "operation").as_object();
   EXPECT_EQ(Member(operation, "kind"), Text("detach_carried_object_at_current_pose"));
   EXPECT_EQ(Member(operation, "carried_object_attachment_id"), Text("carried-object:box"));
   EXPECT_EQ(Member(operation, "expected_carried_object_attachment_revision"), Text("rev-box"));
@@ -1137,7 +1152,7 @@ TEST(PlanningNode, EndedEarlyTheJobIsCancelledAndRecordedInterrupted) {
 // --- Every catalog kind has its action (Done-when of S2.3). ---
 
 TEST(NodeKinds, EveryLeafKindOfTheCatalogHasAnActionAndAnE4Class) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 46U);
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 47U);  // OD-432 added io.set_outputs
   for (const auto kind : NodeActionFactory::LeafKinds())
     EXPECT_TRUE(NodeActionFactory::ClassOf(kind).has_value()) << kind;
   EXPECT_FALSE(NodeActionFactory::ClassOf("example.check_frame_height").has_value());  // OD-402

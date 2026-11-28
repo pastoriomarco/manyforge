@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","fact":"reset_position_capability","seq":2,"subject":{},"type":"fact","value":{"available":true,"expected_deployment_identity":{"active_publication_generation":8,"application_start_id":"fixture-start","graph_revision":"graph.fixture","retained_bundle_id":"bundle.fixture"},"reason":null}}

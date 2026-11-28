@@ -168,7 +168,8 @@ TEST(StopOutcomeClassification, CompletedOrRunningTasksRecordNothing) {
           {"operation_id", IntegerValue(9)},
           {"recovery_assessment",
            CanonicalValue(Object{{"recovery_class", Text(recovery_class)}, {"status", Text(status)},
-                                 {"reason_code", Text(status == "waiting" ? "terminal_cleanup_pending" : "")}})},
+                                 {"reason_code", Text(status == "waiting" ? "terminal_cleanup_pending" : "")},
+                                 {"execution_state", Text("Stopped")}, {"stop_event_id", IntegerValue(5)}})},
           {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}};
 }
 

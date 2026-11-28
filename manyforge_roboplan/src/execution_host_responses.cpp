@@ -677,6 +677,79 @@ ControlAcceptedValue(const core::OperationControlAcceptedDTO &value) {
   });
 }
 
+CanonicalValue OperationControlResponseValue(const core::OperationControlAcceptedDTO &accepted,
+                                             const std::uint64_t operations_change) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"accepted", ControlAcceptedValue(accepted)},
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue(std::string(
+                      ControlName(accepted.control)))},
+      {"ok", CanonicalValue(true)},
+      // OD-213 P4: as the `submit` reply's.
+      {"operations_change",
+       CanonicalValue(static_cast<double>(operations_change))},
+  });
+}
+
+CanonicalValue ManualHandoverResponseValue(const core::ResolvedManualControlAvailability &availability,
+                                           const core::ContentDigest &intent_digest,
+                                           const core::RequestKey &request_key) {
+  CanonicalValue handover(nullptr);
+  if (availability.handover) {
+    const auto &held = *availability.handover;
+    CanonicalValue::Array indices;
+    indices.reserve(held.producer_node_indices.size());
+    for (const auto index : held.producer_node_indices) indices.emplace_back(static_cast<double>(index));
+    handover = CanonicalValue(CanonicalValue::Object{
+        {"context", CanonicalValue(CanonicalValue::Object{
+                        {"claim_generation",
+                         CanonicalValue(static_cast<double>(held.capture.claim_generation.value()))},
+                        {"program_run_id", CanonicalValue(static_cast<double>(held.capture.program_run_id.value()))},
+                        {"hold_revision", CanonicalValue(static_cast<double>(held.hold_revision))}})},
+        {"producer_node_indices", CanonicalValue(std::move(indices))}});
+  }
+  return CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue("read_manual_handover")},
+      {"availability",
+       CanonicalValue(CanonicalValue::Object{
+           {"available", CanonicalValue(availability.available)},
+           {"cleanup_required", CanonicalValue(availability.cleanup_required)},
+           {"unavailable_reason", availability.unavailable_reason ? CanonicalValue(*availability.unavailable_reason)
+                                                                  : CanonicalValue(nullptr)}})},
+      {"handover", std::move(handover)},
+      {"intent_digest", CanonicalValue(intent_digest.value())},
+      {"ok", CanonicalValue(true)},
+      {"request_key", CanonicalValue(core::RequestKeyText(request_key))}});
+}
+
+std::optional<CanonicalValue::Object> EngineControlEndValue(
+    const core::Result<core::OperationReadProjectionDTO> &read, const core::RequestKey &request_key,
+    const std::uint64_t revision_after_acceptance) {
+  // production_ports.py 4446-4473, decided where the operation's state is.
+  const auto failed = [](const std::string_view code, const std::string_view message) {
+    return CanonicalValue::Object{
+        {"error", CanonicalValue(CanonicalValue::Object{{"code", CanonicalValue(std::string(code))},
+                                                        {"message", CanonicalValue(std::string(message))}})},
+        {"outcome", CanonicalValue("failed")}};
+  };
+  if (!read.ok()) {
+    // E4: a failed read is no proof of retirement; the outcome is unknown.
+    return CanonicalValue::Object{{"error", ErrorValue(read.error())},
+                                  {"outcome", CanonicalValue("unknown")}};
+  }
+  const auto &projection = read.value();
+  const auto &last = projection.last_control;
+  if (!last.has_value() || last->request_key != request_key ||
+      last->operation_revision_after_acceptance.value() != revision_after_acceptance)
+    return failed("operation_control_superseded", "another control replaced this Reset");
+  if (projection.control_pending) return std::nullopt;
+  if (!projection.resident)
+    return CanonicalValue::Object{{"outcome", CanonicalValue("succeeded")},
+                                  {"resident", CanonicalValue(false)}};
+  return failed("operation_reset_failed", "the operation is still resident after its Reset");
+}
+
 [[nodiscard]] CanonicalValue
 StopAcceptedValue(const core::StopAcceptedDTO &value) {
   CanonicalValue::Array covered;
@@ -807,6 +880,282 @@ void AppendStopStreamFacts(CanonicalValue::Object &state,
   state.emplace_back("last_stop_event_id", StopEventIdValue(facts.last_stop_event_id));
   state.emplace_back("stop_progress_sequence",
                      CanonicalValue(static_cast<double>(facts.stop_progress_sequence)));
+}
+
+CanonicalValue IoSignalResponseValue(const TargetObservationQuery &query,
+                                      const core::IoSignalObservationDTO &observation,
+                                      const std::string_view command) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue(std::string(command))},
+      {"ok", CanonicalValue(true)},
+      {"target_observation",
+       CanonicalValue(CanonicalValue::Object{
+           {"schema_version",
+            CanonicalValue("manyforge.target_observation.v3")},
+           {"program_binding_id",
+            CanonicalValue(query.program_binding_id.value())},
+           {"signal", CanonicalValue(CanonicalValue::Object{
+               {"component_id", CanonicalValue(query.signal->component_id.value())},
+               {"signal_name", CanonicalValue(query.signal->signal_name)}})},
+           {"kind", CanonicalValue("io_signal")},
+           {"evaluated_at_ns", content_identity::nonnegative_int64_value(
+                                   observation.evaluated_at_ns)},
+           {"value", IoSignalObservationValue(observation)}})}});
+}
+
+CanonicalValue::Object EngineOpenRunValue(const std::uint64_t program_run_id,
+                                          const core::CellAdmissionClaimGeneration generation,
+                                          engine_facts::RunScopeRead scope) {
+  CanonicalValue::Object answer{
+      {"claim_generation", CanonicalValue(static_cast<double>(generation.value()))},
+      {"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
+  if (scope.program_run_id == program_run_id)
+    answer.emplace_back("run_scope", CanonicalValue(std::move(scope.value)));
+  return answer;
+}
+
+CanonicalValue::Object EngineRunScopeValue(const core::ProgramExecutionScopeStateDTO &scope,
+                                           const core::StopStreamFactsDTO &facts) {
+  CanonicalValue::Object value{{"scope", ProgramExecutionScopeValue(scope)}};
+  AppendStopStreamFacts(value, facts);
+  return value;
+}
+
+CanonicalValue::Object EngineOperationAssessmentValue(const core::OperationStateDTO &operation,
+                                                       const bool resident,
+                                                       const CanonicalValue *assessment,
+                                                       const CanonicalValue *participants) {
+  return {{"operation", OperationTableStateValue(operation)},
+          {"operation_id", CanonicalValue(static_cast<double>(operation.operation_id.value()))},
+          {"recovery_assessment", assessment != nullptr ? *assessment : CanonicalValue(nullptr)},
+          {"recovery_participants", participants != nullptr ? *participants : CanonicalValue(CanonicalValue::Array{})},
+          {"resident", CanonicalValue(resident)}};
+}
+
+CanonicalValue::Object EngineMotionEndValue(const core::OperationStateDTO &state,
+                                             const CanonicalValue &operation, std::string_view outcome,
+                                             const std::string &state_name, const bool resident) {
+  // D14, D27: a Move until signal or Probe search (its motion carries the
+  // captured rule) ended by its condition (`signal_trip`) or at the end of
+  // its path (`no_signal_trip`), from the Kernel's own rule outcome; any
+  // other motion that succeeded reached its target (`commit` is phase 4's).
+  CanonicalValue ended_by =
+      outcome == "succeeded" ? CanonicalValue("target") : CanonicalValue(nullptr);
+  // D27: where such a motion ended (its subordinate's final snapshot),
+  // turned into the stop pose on the robot's pool line.
+  CanonicalValue stop_state(nullptr);
+  // Contract §3.1: the result's own `terminal_error` (the Kernel's typed
+  // code of the failed participant, or of its failed interrupt rule).
+  CanonicalValue terminal_error(nullptr);
+  for (const auto &participant : state.participants) {
+    bool signal_motion = false;
+    if (terminal_error.is_null() && participant.terminal_error)
+      terminal_error = ErrorValue(*participant.terminal_error);
+    for (const auto &rule : participant.io_rule_outcomes) {
+      if (rule.terminal_cause == core::MotionExecutionTerminalCause::kSignalTrip) {
+        ended_by = CanonicalValue("condition");
+        signal_motion = true;
+      } else if (rule.terminal_cause == core::MotionExecutionTerminalCause::kNoSignalTrip) {
+        ended_by = CanonicalValue("end_reached");
+        signal_motion = true;
+      } else if (rule.terminal_cause == core::MotionExecutionTerminalCause::kFailed && rule.error) {
+        // A trip the Kernel could not contain as authored (beyond its
+        // success limit, an unproven stop, a lost source): the interrupt
+        // rule's failure is the motion's (interrupt_outcome.py), with
+        // its code; the operation's Stop state alone says `interrupted`.
+        terminal_error = ErrorValue(*rule.error);
+        outcome = "failed";
+        ended_by = CanonicalValue("rule_failed");
+      }
+    }
+    if (signal_motion && participant.final_state) {
+      const auto &final_state = *participant.final_state;
+      CanonicalValue::Array names;
+      CanonicalValue::Array positions;
+      for (const auto &name : final_state.joint_names) names.emplace_back(name);
+      for (const auto position : final_state.positions_rad) positions.emplace_back(position);
+      stop_state = CanonicalValue(CanonicalValue::Object{
+          {"base_frame", CanonicalValue(final_state.base_frame)},
+          {"captured_at_ns", content_identity::nonnegative_int64_value(
+                                 std::max<std::int64_t>(final_state.captured_at_ns, 0))},
+          {"joint_names", CanonicalValue(std::move(names))},
+          {"positions_rad", CanonicalValue(std::move(positions))},
+          {"tcp_frame", CanonicalValue(final_state.tcp_frame)}});
+    }
+  }
+  CanonicalValue::Object result{
+      {"ended_by", std::move(ended_by)},
+      {"operation", operation},
+      {"outcome", CanonicalValue(std::string(outcome))},
+      {"prepared_used", CanonicalValue(false)},
+      {"resident", CanonicalValue(resident)},
+      {"state", CanonicalValue(state_name)},
+      {"triggers", CanonicalValue(CanonicalValue::Array{})}};
+  if (!terminal_error.is_null()) result.emplace_back("terminal_error", std::move(terminal_error));
+  if (!stop_state.is_null()) result.emplace_back("stop_state", std::move(stop_state));
+  return result;
+}
+
+CanonicalValue::Object EngineStopResultValue(const core::StopEventStatusDTO &status) {
+  return {{"contained", CanonicalValue(status.result != core::StopEventResult::kSomeFailed)},
+          {"stop_status", StopEventStatusValue(status)}};
+}
+
+CanonicalValue IoOutputWriteResponseValue(const SetOutputResult &written) {
+  // Canonical objects list their keys in order.
+  CanonicalValue::Object result;
+  if (written.error)
+    result.emplace_back("error", CanonicalValue(CanonicalValue::Object{
+                                     {"code", CanonicalValue(written.error->code)},
+                                     {"message", CanonicalValue(written.error->message)}}));
+  result.emplace_back("outcome",
+                      CanonicalValue(std::string(core::to_string(written.outcome))));
+  return CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue("set_io_output")},
+      {"ok", CanonicalValue(true)},
+      {"result", CanonicalValue(std::move(result))}});
+}
+
+CanonicalValue ApplyOperationRecoveryResponseValue(const core::KernelRecoveryActionResultDTO &result) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+      {"command", CanonicalValue("apply_operation_recovery")},
+      {"ok", CanonicalValue(true)},
+      {"result", RecoveryActionResultValue(result)},
+  });
+}
+
+CanonicalValue::Object EngineRuleStateValue(const core::IoRuleStateFactDTO &fact) {
+  CanonicalValue::Array keys;
+  for (const auto &key : fact.read_keys) keys.emplace_back(key);
+  return {{"at_ns", CanonicalValue(static_cast<double>(fact.changed_at_ns))},
+          {"installed", CanonicalValue(true)},
+          {"read_keys", CanonicalValue(std::move(keys))},
+          {"sequence", CanonicalValue(static_cast<double>(fact.sequence))},
+          {"state", CanonicalValue(std::string(core::io_global_rule_state_token(fact.state)))}};
+}
+
+CanonicalValue::Object
+EngineResetPositionCapabilityValue(bool available, const std::optional<std::string> &reason,
+                                   CanonicalValue deployment_identity) {
+  return {{"available", CanonicalValue(available)},
+          {"expected_deployment_identity", std::move(deployment_identity)},
+          {"reason", reason ? CanonicalValue(*reason) : CanonicalValue(nullptr)}};
+}
+
+CanonicalValue::Object
+EngineCellFactValue(const core::AuthoringAdmissionDTO &authoring, CanonicalValue runtime_faults,
+                    CanonicalValue::Object component_fields) {
+  CanonicalValue::Object cell{
+      {"admission_generation", CanonicalValue(static_cast<double>(authoring.admission_generation.value()))},
+      {"authoring_allowed", CanonicalValue(authoring.authoring_allowed)},
+      {"runtime_faults", std::move(runtime_faults)}};
+  for (auto &[name, value] : component_fields)
+    if (name == "cell_latch" || name == "component_states" || name == "rule_holds" ||
+        name == "execution_blocks")
+      cell.emplace_back(std::move(name), std::move(value));
+  return cell;
+}
+
+engine_facts::SubjectValue
+EngineActiveTcpFact(CanonicalValue component, CanonicalValue entry,
+                    CanonicalValue generation, CanonicalValue sequence) {
+  return {{{"kind", CanonicalValue("active_tcp")},
+           {"target", CanonicalValue(CanonicalValue::Object{{"component_id", std::move(component)}})}},
+          {{"entry", std::move(entry)}, {"registration_generation", std::move(generation)},
+           {"sequence", std::move(sequence)}}};
+}
+
+engine_facts::SubjectValue
+EngineGraspLostFact(CanonicalValue component, CanonicalValue target,
+                    CanonicalValue object, CanonicalValue sequence) {
+  return {{{"kind", CanonicalValue("grasp_lost")},
+           {"target", CanonicalValue(CanonicalValue::Object{{"command_target_id", std::move(target)},
+                                                           {"component_id", std::move(component)}})}},
+          {{"object", std::move(object)}, {"sequence", std::move(sequence)}}};
+}
+
+namespace {
+std::string_view RuleStateName(const core::IoGlobalRuleState state) noexcept {
+  switch (state) {
+    case core::IoGlobalRuleState::kInactive: return "inactive";
+    case core::IoGlobalRuleState::kClear: return "clear";
+    case core::IoGlobalRuleState::kTripped: return "tripped";
+    case core::IoGlobalRuleState::kUnknown: return "unknown";
+  }
+  return "unknown";
+}
+
+}  // namespace
+
+CanonicalValue::Object EngineRuleWatchMatchValue(const core::IoRuleStateFactDTO &match) {
+  return CanonicalValue::Object{
+      {"matched", CanonicalValue(CanonicalValue::Object{
+                      {"at_ns", content_identity::nonnegative_int64_value(match.changed_at_ns)},
+                      {"rule_id", CanonicalValue(match.rule_id.value())},
+                      {"sequence", CanonicalValue(static_cast<double>(match.sequence))},
+                      {"state", CanonicalValue(std::string(RuleStateName(match.state)))}})}};
+}
+
+std::vector<std::pair<std::string, CanonicalValue::Object>>
+EnginePlanningJobFactValues(const CanonicalValue::Array &jobs) {
+  std::vector<std::pair<std::string, CanonicalValue::Object>> rows;
+  for (const auto &row : jobs) {
+    const auto *job_id = row.find_object_member("job_id");
+    const auto *state = row.find_object_member("state");
+    if (job_id == nullptr || state == nullptr || !job_id->is_string()) continue;
+    rows.emplace_back(job_id->as_string(), CanonicalValue::Object{{"state", *state}});
+  }
+  return rows;
+}
+
+std::optional<CanonicalValue::Object> EngineIoWatchMatchValue(const CanonicalValue::Object &response) {
+  for (const auto &[name, member] : response) {
+    if (name != "result" || !member.is_object()) continue;
+    const auto *state = member.find_object_member("state");
+    if (state == nullptr || !state->is_string() || state->as_string() != "matched")
+      return std::nullopt;
+    CanonicalValue::Object met;
+    for (const auto &[key, field] : member.as_object())
+      if (key == "matched_sample" || key == "observation") met.emplace_back(key, field);
+    return met;
+  }
+  return std::nullopt;
+}
+
+#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
+/// F18's subject and value for one gripper status (OD-422 (1)): the state,
+/// its revision, and the command scope today's Wait for gripper status
+/// compares (`gripper_wait_stale`, production_ports.py:4836-4847).
+engine_facts::SubjectValue GripperStatusFact(
+    const ros2_control_execution::Ros2GripperCommandBackend::GripperStatusChange &change) {
+  const char *state = change.state == core::GripperCommandState::kExecuting ? "executing"
+                      : change.state == core::GripperCommandState::kCompleted ? "completed"
+                      : change.state == core::GripperCommandState::kFailed    ? "failed"
+                                                                               : "idle";
+  return engine_facts::SubjectValue{
+      {{"command_target_id", CanonicalValue(change.gripper_id)},
+       {"component_id", CanonicalValue(change.identity.component_id)}},
+      {{"active_control_configuration_generation",
+        CanonicalValue(static_cast<double>(change.identity.active_control_configuration_generation))},
+       {"active_control_configuration_id",
+        CanonicalValue(change.identity.active_control_configuration_id)},
+       {"command_id", CanonicalValue(static_cast<double>(change.command_id))},
+       {"generation", CanonicalValue(static_cast<double>(change.generation))},
+       {"grasp_confirmed", change.grasp_confirmed ? CanonicalValue(*change.grasp_confirmed)
+                                                  : CanonicalValue(nullptr)},
+       {"revision", CanonicalValue(static_cast<double>(change.revision))},
+       {"source_epoch", CanonicalValue(change.identity.source_epoch)},
+       {"source_id", CanonicalValue(change.identity.source_id)},
+       {"source_revision", CanonicalValue(change.identity.source_revision)},
+       {"state", CanonicalValue(state)}}};
+}
+#endif
+
+CanonicalValue::Object EngineValueSourceReadyValue(const std::uint64_t program_run_id) {
+  return {{"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
 }
 
 namespace {

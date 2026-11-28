@@ -2,14 +2,20 @@
 
 #include <manyforge_core/types/io_activation_rule.hpp>
 #include <manyforge_core/types/motion_preview.hpp>
+#include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/runtime_collision_monitor.hpp>
 
 #include <exception>
 
 #include "execution_host_commands.hpp"
+#include "execution_host_engine_facts.hpp"
 #include <manyforge_core/stop_state.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #include <manyforge_roboplan/retained_gripper_position_limits.hpp>
+#include <manyforge_roboplan/io_output_writer.hpp>
+#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
+#include <manyforge_ros2_control_execution/ros2_gripper_command_backend.hpp>
+#endif
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -72,6 +78,18 @@ AcceptedValue(const core::OperationAcceptedDTO &value);
 [[nodiscard]] CanonicalValue
 ControlAcceptedValue(const core::OperationControlAcceptedDTO &value);
 
+[[nodiscard]] CanonicalValue OperationControlResponseValue(
+    const core::OperationControlAcceptedDTO &accepted, std::uint64_t operations_change);
+/// `read_manual_handover`'s answer (BC-4): the Kernel's availability and the
+/// held Program's proof (context and producer node indices).
+[[nodiscard]] CanonicalValue ManualHandoverResponseValue(const core::ResolvedManualControlAvailability &availability,
+                                                         const core::ContentDigest &intent_digest,
+                                                         const core::RequestKey &request_key);
+
+[[nodiscard]] std::optional<CanonicalValue::Object> EngineControlEndValue(
+    const core::Result<core::OperationReadProjectionDTO> &read, const core::RequestKey &request_key,
+    std::uint64_t revision_after_acceptance);
+
 [[nodiscard]] CanonicalValue
 StopAcceptedValue(const core::StopAcceptedDTO &value);
 
@@ -92,6 +110,50 @@ ProgramRunHoldValue(const std::optional<core::ProgramRunHoldFactsDTO> &value);
 /// `stop_progress_sequence` (K18) to a stream or `events` reply state.
 void AppendStopStreamFacts(CanonicalValue::Object &state,
                            const core::StopStreamFactsDTO &facts);
+
+[[nodiscard]] CanonicalValue::Object
+EngineRunScopeValue(const core::ProgramExecutionScopeStateDTO &scope,
+                    const core::StopStreamFactsDTO &facts);
+[[nodiscard]] CanonicalValue::Object
+EngineOpenRunValue(std::uint64_t program_run_id, core::CellAdmissionClaimGeneration generation,
+                   engine_facts::RunScopeRead scope);
+[[nodiscard]] CanonicalValue IoSignalResponseValue(const TargetObservationQuery &query,
+                                                  const core::IoSignalObservationDTO &observation,
+                                                  std::string_view command);
+
+[[nodiscard]] CanonicalValue::Object
+EngineOperationAssessmentValue(const core::OperationStateDTO &operation, bool resident,
+                               const CanonicalValue *assessment, const CanonicalValue *participants);
+
+[[nodiscard]] CanonicalValue::Object EngineStopResultValue(const core::StopEventStatusDTO &status);
+[[nodiscard]] CanonicalValue::Object
+EngineMotionEndValue(const core::OperationStateDTO &state, const CanonicalValue &operation,
+                     std::string_view outcome, const std::string &state_name, bool resident);
+[[nodiscard]] CanonicalValue::Object EngineRuleStateValue(const core::IoRuleStateFactDTO &fact);
+[[nodiscard]] CanonicalValue::Object
+EngineResetPositionCapabilityValue(bool available, const std::optional<std::string> &reason,
+                                   CanonicalValue deployment_identity);
+[[nodiscard]] CanonicalValue::Object
+EngineCellFactValue(const core::AuthoringAdmissionDTO &authoring, CanonicalValue runtime_faults,
+                    CanonicalValue::Object component_fields);
+[[nodiscard]] engine_facts::SubjectValue
+EngineActiveTcpFact(CanonicalValue component, CanonicalValue entry,
+                    CanonicalValue generation, CanonicalValue sequence);
+[[nodiscard]] engine_facts::SubjectValue
+EngineGraspLostFact(CanonicalValue component, CanonicalValue target,
+                    CanonicalValue object, CanonicalValue sequence);
+[[nodiscard]] std::optional<CanonicalValue::Object>
+EngineIoWatchMatchValue(const CanonicalValue::Object &response);
+[[nodiscard]] CanonicalValue::Object EngineRuleWatchMatchValue(const core::IoRuleStateFactDTO &match);
+[[nodiscard]] std::vector<std::pair<std::string, CanonicalValue::Object>>
+EnginePlanningJobFactValues(const CanonicalValue::Array &jobs);
+[[nodiscard]] CanonicalValue IoOutputWriteResponseValue(const SetOutputResult &written);
+[[nodiscard]] CanonicalValue ApplyOperationRecoveryResponseValue(const core::KernelRecoveryActionResultDTO &result);
+[[nodiscard]] CanonicalValue::Object EngineValueSourceReadyValue(std::uint64_t program_run_id);
+#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
+[[nodiscard]] engine_facts::SubjectValue GripperStatusFact(
+    const ros2_control_execution::Ros2GripperCommandBackend::GripperStatusChange &change);
+#endif
 
 /// The event stream `state` member `operations` (OD-205 (b), OD-213): the
 /// Kernel's change counter, its compact faulted operations and every resident

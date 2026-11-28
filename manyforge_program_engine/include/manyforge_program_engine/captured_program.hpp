@@ -57,6 +57,8 @@ inline constexpr double kMinBackgroundCycleSDefault = 0.01;
 struct CapturedNode {
   std::string instance_id;
   std::string node_id;
+  /// The catalog entry's `execution.owner_api` (for failure origin).
+  std::string owner_api;
   /// The parent's instance id; empty for the root.
   std::string parent;
   std::vector<std::string> children;

@@ -58,7 +58,10 @@ struct NodeActionFactory::Shared {
 /// A plain FAILURE without a stable reason (the runner's
 /// `program_node_failed`, program_runtime.py:298), its feedback as message.
 [[nodiscard]] NodeFailure PlainFailure(std::string feedback);
-/// A receiver's typed refusal as the node's failure.
+/// An owner failure's message with its structured cause and failed
+/// reference named once (orchestration_ports.py `describe_owner_failure`).
+[[nodiscard]] std::string DescribeOwnerFailure(const std::string &message, const Object &details);
+/// A receiver's typed refusal as the node's failure (its message described).
 [[nodiscard]] NodeFailure RefusalOf(const el::LinkError &error);
 /// The reason an interrupted request carries. A result that names its
 /// operation is projected as the runner observed a stopped operation

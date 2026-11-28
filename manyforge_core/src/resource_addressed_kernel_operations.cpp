@@ -3147,10 +3147,10 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
   // C1 Revision.
   if (expected_hold_revision != hold_revision_) {
     if (halt_release)
-      return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
+      return error(std::string(error_codes::kProgramHaltReleaseStale),
                    "the Program hold changed after Execute was prepared",
                    "program_halt_release_stale");
-    return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
+    return error(std::string(error_codes::kProgramSelectionRevisionStale),
                  "Program selection changed after Resume was prepared",
                  "program_selection_revision_stale");
   }

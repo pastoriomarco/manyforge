@@ -498,7 +498,11 @@ TEST(PickPlanning, PickOffsetsAcceptCellAndOtherRobotFramesLikeMotionReferences)
 
 /// The operation's pushed recovery assessment (F4) of `recovery_class`.
 [[nodiscard]] CanonicalValue::Object StopAssessment(const std::string &recovery_class) {
-  return {{"recovery_assessment", Obj({{"recovery_class", Text(recovery_class)}, {"stop_event_id", Int(11)}})}};
+  const Object operation = StoppedResult();
+  return {{"operation", Member(operation, "operation")}, {"operation_id", Int(4)},
+          {"recovery_assessment", Obj({{"recovery_class", Text(recovery_class)}, {"stop_event_id", Int(11)},
+                                       {"execution_state", Text("Stopped")},
+                                       {"status", Text("action_required")}})}};
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_native_motion_stop_projects_exact_operator_recovery_policy

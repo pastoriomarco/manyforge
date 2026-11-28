@@ -221,7 +221,7 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopWhileAWriteIsInFlightAndAStartF
   tree.Open(Parallel("p", "all", {write, move, stop}));
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output", "submit", "cell_stop"}));
   tree.Refuse(tree.IdOf("submit"), "program_run_stop_fence_active");
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
   ASSERT_NE(tree.FinishedOf("w"), nullptr);
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
   ASSERT_NE(tree.FinishedOf("m"), nullptr);
@@ -241,7 +241,7 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopIsNotDelayedByAWriteInFlight) {
   tree.Answer(tree.IdOf("cell_stop"), Stopped());
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.FinishedOf("w"), nullptr);
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
 }

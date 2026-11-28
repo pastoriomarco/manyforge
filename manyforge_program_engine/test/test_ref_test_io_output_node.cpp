@@ -22,7 +22,8 @@ TEST(SetOutputReference, AdapterSettlesOnTheOneCall) {
     auto action = rig.Make("io.set_output", {{"signal", OutputSignal()}, {"value", Flag(true)}});
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"outcome", Text("succeeded")}})}}))
+                    .succeeded());
     EXPECT_EQ(context.sent.size(), 1U);
   }
   {
@@ -31,9 +32,10 @@ TEST(SetOutputReference, AdapterSettlesOnTheOneCall) {
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     const LeafStep failed = action->Resume(
-        context, ResultOf(context.LastRef(), {{"outcome", Text("failed")},
-                                              {"error", Obj({{"code", Text("io_output_acceptance_unknown")},
-                                                             {"message", Text("unknown")}})}}));
+        context, ResultOf(context.LastRef(),
+                          {{"result", Obj({{"outcome", Text("failed")},
+                                           {"error", Obj({{"code", Text("io_output_acceptance_unknown")},
+                                                          {"message", Text("unknown")}})}})}}));
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(failed.failure()->code, "io_output_acceptance_unknown");
     EXPECT_EQ(context.sent.size(), 1U);

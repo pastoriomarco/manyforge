@@ -17,9 +17,10 @@
 // motion until its operation is terminal, a Stop until it is complete, a
 // planning job until it ended, a watch until it is released or cancelled, a
 // line request (the pneumatic gripper, the simulator) until its worker
-// answers. `Pump` ends what ended; it runs on its own thread
-// (`mf_engine_ends`), woken by the Kernel's change signal (no period, E6),
-// and reads memory only through the host port.
+// answers. `Pump` ends what ended, and cancels a pneumatic command whose
+// node a Stop holds (the Kernel's scope; the same cancel as the engine's); it
+// runs on its own thread (`mf_engine_ends`), woken by the Kernel's change
+// signal (no period, E6), and reads memory only through the host port.
 //
 // An `acknowledge_completed` (robot, gripper, the pneumatic element's
 // logical operation) the Kernel refuses `operation_effect_in_flight` (the
@@ -45,6 +46,7 @@
 #include "execution_host_engine_routing.hpp"
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/request_key.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -162,6 +164,9 @@ struct PneumaticPlan {
 };
 
 // ---------------------------------------------------------------------------
+/// The Stop context of an invalidated Program motion, from its submitted key.
+[[nodiscard]] CanonicalValue::Object MotionCancelStopMembers(const core::RequestKey &submit_key);
+
 // The host port the tables call. Implemented by the surface; tests use a
 // fake. Never throws; every failure is a typed refusal.
 
@@ -175,8 +180,8 @@ class EngineHost {
   /// it runs. Memory only.
   virtual std::optional<CanonicalValue::Object> MotionEnd(std::uint64_t operation_id) noexcept = 0;
   /// `cancel` of a motion: the Stop of its operation at its current
-  /// revision (production_ports.py:3590-3606 today), with the cancel's
-  /// `request_context`, `attribution` and `reason`. Never queued.
+  /// revision (production_ports.py:3538-3555), with the submitted key's
+  /// Stop context, the attribution and reason. Never queued.
   virtual Answer CancelMotion(std::uint64_t operation_id,
                               const CanonicalValue::Object &cancel_members) noexcept = 0;
   /// O16: a servo gripper `submit`'s grasp check, decided from the target
@@ -195,18 +200,32 @@ class EngineHost {
                           std::string_view component_id) noexcept = 0;
   /// A Stop's `result` value once it is complete; nullopt before. Memory only.
   virtual std::optional<CanonicalValue::Object> StopEnd(std::uint64_t event_id) noexcept = 0;
+  /// A targeted control's end (production_ports.py 4446-4473): nullopt while
+  /// the Kernel holds the control pending, then its outcome: `succeeded`
+  /// once the operation is retired, `failed` with `operation_reset_failed`
+  /// when it settled still resident, or `operation_control_superseded` when
+  /// another control replaced it.
+  virtual std::optional<CanonicalValue::Object> ControlEnd(std::uint64_t operation_id,
+                                                           const core::RequestKey &request_key,
+                                                           std::uint64_t revision_after_acceptance) noexcept = 0;
   /// A planning job (`plan_pick`, `plan_place`), planned on the calling pool
   /// worker: `accepted` is called with the job once it is admitted, and the
   /// return is the job's result.
   virtual Answer PlanJob(std::string_view command, const CanonicalValue::Object &members,
                          const std::function<void(CanonicalValue::Object)> &accepted,
                          std::stop_token stop) noexcept = 0;
-  /// `open_run`: the capture registered (`register_program_capture`), the
+  /// `open_run`: the capture registered (`register_program_run_capture`), the
   /// composition by try_lock, and `capacities` sized from its table.
   virtual Answer OpenRun(std::uint64_t program_run_id, const CanonicalValue::Object &members,
                          engine_routing::RunCapacities &capacities) noexcept = 0;
+  /// OD-429: `open_run`'s answer is on the link; the run's F3 may follow it.
+  virtual void RunAnswered(std::uint64_t /*program_run_id*/) noexcept {}
   /// `close_run`'s composition gate: try_lock; busy -> `apply_in_progress`.
   virtual std::optional<LinkError> CloseRunGate() noexcept = 0;
+  /// Reset the exact run's resident terminal operations on its line and wait
+  /// for the Kernel to retire them. No host lock is held across the wait.
+  virtual std::optional<LinkError> RetireRunOperations(std::uint64_t program_run_id,
+                                                       std::stop_token stop) noexcept = 0;
   /// `watch_value` on `interrupt_state.<rule>`: value {watch_id}.
   virtual Answer RegisterRuleWatch(std::uint64_t program_run_id, std::string_view rule_id,
                                    std::string_view expected_state, bool not_equal,
@@ -223,6 +242,15 @@ class EngineHost {
   /// The pneumatic route of `gripper_command`'s target in the run's capture.
   virtual std::variant<PneumaticPlan, LinkError> ResolvePneumatic(
       std::uint64_t program_run_id, const CanonicalValue::Object &members) noexcept = 0;
+  /// The admission of the plan's valve writes before `accepted`, as
+  /// `set_io_output` admits a Program write (`admit_output_write`): the cell
+  /// latch (`cell_latched`) and an `everything` rule's hold (`rule_holds`).
+  /// Effect-free, memory only.
+  virtual std::optional<LinkError> AdmitValves(const PneumaticPlan &plan) noexcept = 0;
+  /// The Kernel no longer runs `node` of the run: a Stop, Stop all, Halt or
+  /// rule hold covering it holds it (its scope read, §5.2 row 3). Memory only.
+  virtual bool NodeHeld(std::uint64_t program_run_id,
+                        const engine_link::NodeAddress &node) noexcept = 0;
   /// One valve write, run on the valve's device line: value {outcome, error}.
   virtual Answer WriteValve(std::uint64_t program_run_id, const engine_link::NodeAddress &node,
                             const PneumaticValve &valve) noexcept = 0;
@@ -245,6 +273,10 @@ class EngineHost {
   virtual Answer Simulate(std::string_view command, const CanonicalValue::Object &members,
                           std::stop_token cancel) noexcept = 0;
 };
+
+/// Read the captured signal once, as the runner's io.check_input does.
+[[nodiscard]] Answer ReadPneumaticInput(EngineHost &host, const std::string &program_binding_id,
+                                       const CanonicalValue &signal);
 
 /// The facts publisher's bindings (S1.6), memory hand-offs.
 struct FactHooks {
@@ -275,7 +307,8 @@ class EngineElements final {
   void Start();
   void Stop() noexcept;
   /// One pass on the calling thread (tests): ends every opened motion, Stop
-  /// and planning job that ended. True when one ended.
+  /// and planning job that ended, and cancels every pneumatic command whose
+  /// node a Stop holds. True when one ended.
   bool Pump();
   /// Sends every held acknowledgement again on the calling thread (the ends
   /// thread after each change; tests).
@@ -287,12 +320,19 @@ class EngineElements final {
   void OnPool(RoutedRequest request, Reply reply, std::stop_token stop);
 
  private:
-  enum class OpenedKind : std::uint8_t { kOperation, kStop, kIoWatch, kRuleWatch, kJob, kLine };
+  enum class OpenedKind : std::uint8_t { kOperation, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine };
   struct Opened {
     OpenedKind kind{OpenedKind::kOperation};
     std::optional<std::uint64_t> program_run_id;
     /// Operation id, Stop event id, or rule watch id.
     std::uint64_t id{};
+    /// The original submit key for the motion's addressed Stop; a targeted
+    /// control's own key.
+    std::optional<core::RequestKey> submit_key;
+    /// A cancel met this motion still in admission: its Stop was sent once.
+    bool admission_cancelled{false};
+    /// A targeted control's `operation_revision_after_acceptance`.
+    std::uint64_t control_revision{};
     /// A planning job's id.
     std::string job_id;
     /// An I/O watch's registration.
@@ -301,6 +341,9 @@ class EngineElements final {
     std::optional<Reply> reply;
     /// A line request's cancel.
     std::stop_source cancel;
+    /// A pneumatic command's node: a Stop that holds it ends the command as
+    /// its cancel does (`Pump`, contract §5.2 row 3).
+    std::optional<engine_link::NodeAddress> node;
     /// O16: a servo gripper's grasp check, read after a successful Close on
     /// the gripper's pool line, and that element.
     std::optional<CanonicalValue::Object> grasp_check;
@@ -310,6 +353,9 @@ class EngineElements final {
   /// The steps of an ended motion that read beyond memory, on its robot's or
   /// gripper's pool line (never on the ends thread), then its one result:
   /// D27's stop pose, O16's grasp evidence of a succeeded Close.
+  /// A targeted robot control (`reset`): accepted at the Kernel's
+  /// acceptance, its one result at the control's end (OD-214).
+  void ControlRequest(const CatalogRow &row, RoutedRequest request, Reply reply);
   void FinishOnPool(Opened opened, CanonicalValue::Object end);
 
   void Serve(const CatalogRow &row, RoutedRequest request, Reply reply, std::stop_token stop);
@@ -319,7 +365,7 @@ class EngineElements final {
   void PlanJob(RoutedRequest request, Reply reply, std::stop_token stop);
   void Cancel(RoutedRequest request, Reply reply);
   void OpenRun(RoutedRequest request, Reply reply);
-  void CloseRun(RoutedRequest request, Reply reply);
+  void CloseRun(RoutedRequest request, Reply reply, std::stop_token stop);
   void RegisterIoWatch(RoutedRequest request, Reply reply);
   void ReleaseIoWatch(RoutedRequest request, Reply reply);
   void WatchValue(RoutedRequest request, Reply reply);
@@ -357,6 +403,9 @@ class EngineElements final {
 
   /// Keeps `opened` under `request_id` (memory only under the lock).
   void Keep(std::uint64_t request_id, Opened opened);
+  /// Stops the motion `request_id` once it is admitted, if a cancel met it
+  /// still in admission (E4, contract §5.1 row 14). False: no such motion kept.
+  bool CancelAdmitted(std::uint64_t request_id, const CanonicalValue *attribution);
   /// Takes `request_id` out, if kept.
   [[nodiscard]] std::optional<Opened> Take(std::uint64_t request_id);
   /// The request id of the I/O watch kept with `registration`.

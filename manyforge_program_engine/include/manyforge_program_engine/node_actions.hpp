@@ -69,6 +69,10 @@ struct LeafCapture {
   /// Program v5 `stop_pose_key` of Move until signal and Probe search (D27).
   // TODO(S2.7): read from the captured node (spec 420 §9.2).
   std::optional<std::string> stop_pose_key;
+  /// The node's own `recovery_policy` is `pause_for_operator`: its failed
+  /// operation stays live for the operator instead of closing
+  /// (runner `hold_failures_for_intervention`).
+  bool holds_failure{false};
 };
 
 /// A command target of the captured Program Binding.
@@ -164,6 +168,12 @@ class CapturedBinding {
   [[nodiscard]] virtual std::variant<CarrierResolution, NodeFailure> Carrier(
       const TargetBinding &target, const CanonicalValue &frame, bool explicit_reference,
       const CanonicalValue &touch_bodies) const = 0;
+  /// production_ports.py `_interrupt_stop_chains` (2976-3053): the qualified
+  /// Stop stage order of the exact Targets motion row this operation
+  /// participant used (`command.stop_response.stages`), or nullopt when
+  /// absent, unreadable, mismatched, or carrying `stop_response_error`.
+  [[nodiscard]] virtual std::optional<std::vector<std::string>> StopChain(
+      const CanonicalValue::Object &participant) const = 0;
 };
 
 /// S2.4: bookkeeping after a node's result is recorded (contract §3.2:

@@ -2,8 +2,8 @@
 // Inventory gap 5 (zero ticks while every leaf waits; no tick from data no
 // leaf waits for; RUNNING without a declared wait cannot be written;
 // coalescing never loses an edge), the three kept tests of
-// manyforge_behavior/tests/test_program_tick_wake.py, and the two WakeSet
-// tests of manyforge_headless/test/test_gateway_events.cpp (one kept, one
+// manyforge_behavior/tests/test_program_tick_wake.py, and the two former
+// WakeSet tests of manyforge_headless/test/test_gateway_events.cpp (one kept, one
 // changed by D5: the wait ends at the earliest node deadline, not a period).
 // Also the routing rules: a late answer of an ended attempt changes no other
 // attempt (E3), a closed link reaches every run (OD-405).

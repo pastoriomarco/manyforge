@@ -66,8 +66,8 @@ prepared, after an accepted ManyForge write to that output, or with the node
 **Clear outside change** (`io.clear_outside_change`). Mock outputs report the
 written value back, so the signal exists on every lane.
 
-Interrupt rules only **read** signals. Writing an output (Set output) is a
-Program action, never the effect of a rule.
+Interrupt rules only **read** signals. Writing an output (Set output, Set
+outputs) is a Program action, never the effect of a rule.
 
 ### Blackboard keys as rule inputs
 

@@ -1,0 +1,12 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "start_run",
+  "request": {
+    "draft_program_revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "expected_applied_record_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "request_key": "0123456789abcdef0123456789abcdef",
+    "scenario_id": "demo_cell",
+    "source_document_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "source_label": "real_producer_fixture"
+  }
+}

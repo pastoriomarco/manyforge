@@ -126,6 +126,8 @@ TEST(FailureReleaseRevisionReference, ContinueThenRetryEachAdvanceOnce) {
   ASSERT_EQ(cycle.Run().state(), RunState::kInterventionRequired);
   const std::uint64_t before = cycle.Revision();
   cycle.Apply(2U, "continue_with_failure", "0123456789abcdef0123456789abcd04");
+  EXPECT_EQ(cycle.Revision(), before);
+  cycle.rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
   EXPECT_EQ(cycle.Revision(), before + 1U);
   cycle.FailTheLeaf();  // `b`, entered after `a` failed
   ASSERT_EQ(cycle.Run().state(), RunState::kInterventionRequired);
@@ -194,6 +196,10 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
               {"offer_revision", IntegerValue(static_cast<std::int64_t>(a->offer_revision))},
               {"action_id", Text(action)}},
              "0123456789abcdef0123456789abcd21");
+    if (action == "continue_with_failure") {
+      EXPECT_EQ(rig.journal.cycle().execution_control_revision, before);
+      rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
+    }
     EXPECT_EQ(rig.journal.cycle().execution_control_revision, before + 1U) << action;
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"})) << action;
     EXPECT_EQ(run.state(), RunState::kInterventionRequired) << action;

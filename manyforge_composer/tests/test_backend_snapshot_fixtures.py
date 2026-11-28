@@ -9,15 +9,24 @@ from __future__ import annotations
 import pytest
 
 from manyforge_composer.tests.backend_snapshot_fixtures import (
+    ENGINE_FIXTURES,
     FIXTURE_DIR,
     FIXTURES,
+    engine_manifest_problems,
     render,
     _stabilize,
 )
 
 
 def test_fixture_directory_holds_exactly_the_generated_files() -> None:
-    assert sorted(path.name for path in FIXTURE_DIR.glob("*.json")) == sorted(FIXTURES)
+    assert sorted(path.name for path in FIXTURE_DIR.glob("*.json")) == sorted(
+        (*FIXTURES, *ENGINE_FIXTURES))
+
+
+def test_program_cycle_fixtures_match_the_engine_producer_manifest() -> None:
+    # The engine's ProgramCycleSnapshotFixturesFresh test compares them with
+    # the built producer itself; here: unedited, and its sources unchanged.
+    assert engine_manifest_problems() == []
 
 
 @pytest.mark.parametrize("name", sorted(FIXTURES))

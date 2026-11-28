@@ -114,7 +114,8 @@ std::optional<Route> RouteOf(const ElementKind kind, const std::string_view comm
     case ElementKind::kIo:
       // One line per device for writes; reads and watches never wait
       // behind a write.
-      if (command == "set_io_output") return Route{Disposition::kLine, PoolClass::kStart, true};
+      if (command == "set_io_output" || command == "set_io_outputs")
+        return Route{Disposition::kLine, PoolClass::kStart, true};
       if (any_of({"query_target", "register_io_watch", "release_io_watch", "follow",
                   "unfollow", "clear_outside_change", "cancel"}))
         return at_once;
@@ -144,7 +145,9 @@ std::optional<Route> RouteOf(const ElementKind kind, const std::string_view comm
       if (command == "cancel") return at_once;
       return std::nullopt;
     case ElementKind::kRun:
-      if (any_of({"open_run", "close_run", "start_program_selection",
+      if (command == "close_run") return line;
+      if (command == "read_manual_handover") return at_once;  // a read: never waits
+      if (any_of({"open_run", "start_program_selection",
                   "release_program_selection", "release_halt", "stop_program_run",
                   "stop_program_selection", "set_mock_io_run_paused",
                   "check_program_node_motion_attention", "reset", "cell_admission_acquire",
@@ -539,15 +542,24 @@ void EngineRequestRouter::Route(Request request) {
                                    : std::nullopt,
                             writer ? writer->writer : std::string{}});
   const Disposition disposition = routed.route.disposition;
+  const bool accepts_before_queue =
+      routed.request.command == "close_run" && routed.request.program_run_id.has_value();
   std::optional<LinkError> refusal;
   std::optional<std::string> newly_stalled;
   Line *started_line = nullptr;
   {
-    std::lock_guard lock(state_->mutex);
+    std::unique_lock lock(state_->mutex);
     refusal = state_->AdmitLocked(reply.ticket_, writer, newly_stalled);
     if (!refusal) {
       reply.counted_ = true;
       if (disposition == Disposition::kLine) {
+        if (accepts_before_queue) {
+          // Close can wait for Kernel retirement on its line. Announce it on
+          // arrival, before that line can take it, and outside the router lock.
+          lock.unlock();
+          static_cast<void>(reply.Accepted({}));
+          lock.lock();
+        }
         auto &slot = state_->lines[CapacityKey(routed.element)];
         if (!slot) {
           slot = std::make_unique<Line>();
@@ -626,6 +638,11 @@ bool EngineRequestRouter::StopInFlight(const std::uint64_t request_id) {
   }
   // Outside the lock: the stop callbacks run here.
   return source.request_stop();
+}
+
+bool EngineRequestRouter::PoolRunningForTest(const std::uint64_t request_id) const {
+  std::lock_guard lock(state_->mutex);
+  return state_->pool_running.contains(request_id);
 }
 
 namespace {

@@ -328,6 +328,72 @@ TEST(IoSignalReference, AHaltDuringTheCallDoesNotCountTowardTheDeadline) {
   EXPECT_TRUE(action->Resume(context, FactOf(second, std::string(el::kFactWatchMatched))).succeeded());
 }
 
+// OD-423 (E4): an operator Stop holds the wait without ending it; with
+// `timeout_while_held` pause (the default) the held time is left out of
+// `timeout_s`, which still bounds the unheld wait.
+TEST(IoSignalReference, OperatorStopHoldDoesNotTurnIntoATimeoutFailure) {
+  for (const bool authored : {false, true}) {
+    Rig rig;
+    CanonicalValue::Object parameters = WaitParameters(1.0);
+    if (authored)
+      parameters.emplace_back("timeout_while_held", Text("pause"));
+    auto action = rig.Make("io.wait_for_input", std::move(parameters));
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef watch = context.LastRef();
+    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    rig.held.held = 5 * kSecond;  // held well past the 1 s timeout
+    context.now = 5 * kSecond + kSecond / 2;
+    const LeafStep still = action->Resume(context, DeadlineReached{kSecond});
+    ASSERT_TRUE(still.running()) << authored;
+    EXPECT_EQ(*still.wait()->deadline(), 6 * kSecond) << authored;
+    EXPECT_EQ(context.sent.size(), 1U) << authored;  // the watch is kept
+    context.now = 6 * kSecond;  // 1 s of unheld waiting
+    ASSERT_TRUE(action->Resume(context, DeadlineReached{6 * kSecond}).running()) << authored;
+    EXPECT_EQ(context.Last().command, "release_io_watch");
+    const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+    ASSERT_TRUE(failed.failed()) << authored;
+    EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+  }
+}
+
+// OD-423 (E4): with `timeout_while_held` count the held time counts toward
+// `timeout_s`; a match seen after it ran out is late.
+TEST(IoSignalReference, CountModeCountsOperatorStopHeldTime) {
+  {
+    Rig rig;
+    CanonicalValue::Object parameters = WaitParameters(1.0);
+    parameters.emplace_back("timeout_while_held", Text("count"));
+    auto action = rig.Make("io.wait_for_input", std::move(parameters));
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef watch = context.LastRef();
+    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    rig.held.held = 5 * kSecond;
+    context.now = 5 * kSecond;
+    ASSERT_TRUE(action->Resume(context, DeadlineReached{kSecond}).running());
+    EXPECT_EQ(context.Last().command, "release_io_watch");
+    const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+    ASSERT_TRUE(failed.failed());
+    EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+  }
+  {
+    Rig rig;
+    CanonicalValue::Object parameters = WaitParameters(1.0);
+    parameters.emplace_back("timeout_while_held", Text("count"));
+    auto action = rig.Make("io.wait_for_input", std::move(parameters));
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef watch = context.LastRef();
+    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    rig.held.held = kSecond;
+    context.now = kSecond + kSecond / 2;
+    const LeafStep late = action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched)));
+    ASSERT_TRUE(late.failed());
+    EXPECT_EQ(late.failure()->code, "io_wait_timeout");
+  }
+}
+
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_actual_stale_generation_refusal_fails_the_wait_with_its_reason:
 // the host refuses a watch whose signal identity is no longer current
 // (code `stale_generation`, reason `io_watch_generation_stale`,

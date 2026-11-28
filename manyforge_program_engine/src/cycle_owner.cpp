@@ -1,5 +1,6 @@
 #include "manyforge_program_engine/cycle_owner.hpp"
 
+#include "manyforge_program_engine/engine_surface.hpp"
 #include "manyforge_program_engine/node_actions.hpp"
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/request_keys.hpp"
@@ -8,6 +9,7 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <set>
 #include <utility>
@@ -154,34 +156,47 @@ using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string,
           if (value == nullptr || equals == nullptr || *value != *equals)
             continue;
         }
-        const Object *reference = object(effective(Text(*requirement, "target_parameter")));
-        if (reference == nullptr)
-          return refuse("effectful node has no component reference");
-        const Object *target = reference;
-        if (Member(*reference, "signal_name") != nullptr) {
-          if (signal_rows != nullptr && signals == nullptr)
-            return refuse("captured signal bindings are invalid");
-          target = nullptr;
-          std::size_t matches = 0U;
-          if (signals != nullptr)
-            for (const auto &row : *signals)
-              if (const Object *signal = object(&row);
-                  signal != nullptr && Member(*signal, "reference") != nullptr &&
-                  *Member(*signal, "reference") == CanonicalValue(*reference)) {
-                ++matches;
-                target = object(Member(*signal, "target"));
-              }
-          if (matches != 1U || target == nullptr)
-            return refuse("effectful signal has no unique captured target");
-          if (Member(*target, "component_id") == nullptr ||
-              *Member(*target, "component_id") != MemberOr(*reference, "component_id"))
-            return refuse("effectful signal target has a different component");
+        // OD-432: with `target_item_field`, each item of a list parameter.
+        std::vector<const Object *> references;
+        const CanonicalValue *selected = effective(Text(*requirement, "target_parameter"));
+        if (const std::string field = Text(*requirement, "target_item_field"); !field.empty()) {
+          const auto *items = array(selected);
+          if (items == nullptr)
+            return refuse("effectful node has no component reference");
+          for (const auto &item : *items)
+            references.push_back(object(object(&item) != nullptr ? Member(*object(&item), field) : nullptr));
+        } else {
+          references.push_back(object(selected));
         }
-        const std::string component = Text(*target, "component_id");
-        const std::string command = Text(*target, "command_target_id");
-        if (component.empty() || command.empty())
-          return refuse("effectful node target is invalid");
-        targets.emplace(component, command);
+        for (const Object *reference : references) {
+          if (reference == nullptr)
+            return refuse("effectful node has no component reference");
+          const Object *target = reference;
+          if (Member(*reference, "signal_name") != nullptr) {
+            if (signal_rows != nullptr && signals == nullptr)
+              return refuse("captured signal bindings are invalid");
+            target = nullptr;
+            std::size_t matches = 0U;
+            if (signals != nullptr)
+              for (const auto &row : *signals)
+                if (const Object *signal = object(&row);
+                    signal != nullptr && Member(*signal, "reference") != nullptr &&
+                    *Member(*signal, "reference") == CanonicalValue(*reference)) {
+                  ++matches;
+                  target = object(Member(*signal, "target"));
+                }
+            if (matches != 1U || target == nullptr)
+              return refuse("effectful signal has no unique captured target");
+            if (Member(*target, "component_id") == nullptr ||
+                *Member(*target, "component_id") != MemberOr(*reference, "component_id"))
+              return refuse("effectful signal target has a different component");
+          }
+          const std::string component = Text(*target, "component_id");
+          const std::string command = Text(*target, "command_target_id");
+          if (component.empty() || command.empty())
+            return refuse("effectful node target is invalid");
+          targets.emplace(component, command);
+        }
       }
     if (!targets.empty())
       out.emplace(Text(node, "instance_id"),
@@ -421,6 +436,23 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   // refused (`an_accepted_command_ends_refused_or_unknown_as_the_journal_
   // records_it`). A recovery action and Execute after Halt are checked by
   // the run before their acceptance, as the runner's.
+  // runtime.py `_control_effect` (5163-5175): fence runtime controls other
+  // than start_motion/resume_motion on `expected_run_revision` before
+  // acceptance so a stale write/manual_result/resume_halt ends refused with
+  // accepted_at_ns == null.
+  if (*kind == "write_runtime_blackboard" || *kind == "manual_result" || *kind == "resume_halt" ||
+      *kind == "prepare_manual_handover") {
+    if (const CanonicalValue *expected = Member(command.members, "expected_run_revision");
+        expected != nullptr &&
+        !(expected->is_number() && expected->as_number() == static_cast<double>(owner_->revision()))) {
+      End(held, TypedError{std::string(codes::kProgramRuntimeControlStale),
+                           "Program run changed before runtime control admission",
+                           {{"expected_run_revision", *expected},
+                            {"current_run_revision", Count(owner_->revision())}},
+                           {}});
+      return;
+    }
+  }
   if (*kind == "write_runtime_blackboard" || *kind == "manual_result" || *kind == "resume_motion" ||
       *kind == "start_motion" || *kind == "prepare_manual_handover")
     Accept(held, *kind == "write_runtime_blackboard" ? "applying" : "admitting");
@@ -457,6 +489,7 @@ void CycleOwner::StartRun(Row &row, const OperatorCommand &command) {
       return;
     }
   run_ = generation_;
+  start_scope_.reset();
   stop_requested_ = false;
   failure_.reset();
   prior_scene_failure_.reset();
@@ -746,6 +779,16 @@ void CycleOwner::StartAnswer(const Object &reply) {
       return;
     }
     case StartStep::kCapture:
+      // OD-429: the run exists on L1 from this answer, which carries its
+      // starting scope (F3's value); later changes come as F3.
+      if (const CanonicalValue *scope = Member(value, "run_scope"); scope != nullptr && scope->is_object()) {
+        start_scope_ = scope->as_object();
+        // JR-40: a Stop accepted during `starting` is in this scope.
+        if (const CanonicalValue *hold = Member(*start_scope_, "program_run_hold"); hold != nullptr && hold->is_object())
+          if (const CanonicalValue *frozen = Member(hold->as_object(), "frozen");
+              frozen != nullptr && frozen->is_string() && frozen->as_string() == "program_end")
+            stop_requested_ = true;
+      }
       Opened();
       return;
   }
@@ -860,23 +903,40 @@ void CycleOwner::Opened() {
   if (history_ != nullptr)
     setup_owner.utc = [history = history_] { return history->UtcNow(); };
   {
-    const auto count_at = [](const Object *object, const std::string_view name) {
-      const CanonicalValue *value = object != nullptr ? Member(*object, name) : nullptr;
-      return value != nullptr && value->is_number() ? *value : Count(0U);
-    };
+    // runtime.py `_run_recovery_fences` (2439-2467, after the claim): the
+    // Applied selection's generation and the execution host's publication
+    // generation, from the start's targets read (the runner's
+    // `kernel.identity()`), which must serve the Applied bundle and graph;
+    // otherwise the start fails after the claim.
     const CanonicalValue *source = Member(applied_selection_, "source");
-    const Object *capability = loop_.LatestFact(ResetPositionFactKey());
-    const CanonicalValue *identity =
-        capability != nullptr ? Member(*capability, "expected_deployment_identity") : nullptr;
+    const CanonicalValue *identity = Member(targets_, "identity");
+    const auto positive = [](const CanonicalValue *object, const std::string_view name) -> std::optional<CanonicalValue> {
+      const CanonicalValue *value = object != nullptr && object->is_object() ? Member(object->as_object(), name) : nullptr;
+      if (value == nullptr || !value->is_number() || value->as_number() < 1.0 ||
+          value->as_number() != static_cast<double>(static_cast<std::uint64_t>(value->as_number())))
+        return std::nullopt;
+      return *value;
+    };
+    const auto same = [&](const std::string_view name) {
+      const CanonicalValue *ours = Member(applied_selection_, name);
+      const CanonicalValue *theirs = identity != nullptr && identity->is_object() ? Member(identity->as_object(), name) : nullptr;
+      return ours != nullptr && theirs != nullptr && *ours == *theirs;
+    };
+    const auto program_generation = positive(source, "source_generation");
+    const auto deployment_generation = positive(identity, "active_publication_generation");
+    if (!same("retained_bundle_id") || !same("graph_revision") || !program_generation || !deployment_generation) {
+      // After the claim: a start that failed (StartRefused, the claim held).
+      StartRefused(Error(codes::kProgramRunRecoveryFenceUnavailable,
+                         "current owners did not provide exact recovery generations"));
+      return;
+    }
     const CanonicalValue *intent = claim_.has_value() ? Member(*claim_, "intent") : nullptr;
+    const CanonicalValue *epoch =
+        intent != nullptr && intent->is_object() ? Member(intent->as_object(), "expected_admission_generation") : nullptr;
     setup_owner.recovery_fences = {
-        {"program_generation", count_at(source != nullptr && source->is_object() ? &source->as_object() : nullptr,
-                                        "source_generation")},
-        {"deployment_generation",
-         count_at(identity != nullptr && identity->is_object() ? &identity->as_object() : nullptr,
-                  "active_publication_generation")},
-        {"scene_admission_epoch", count_at(intent != nullptr && intent->is_object() ? &intent->as_object() : nullptr,
-                                           "expected_admission_generation")},
+        {"program_generation", *program_generation},
+        {"deployment_generation", *deployment_generation},
+        {"scene_admission_epoch", epoch != nullptr && epoch->is_number() ? *epoch : Count(0U)},
         {"pose_source_apply_generation", Count(0U)}};
   }
   owner_ = std::make_unique<RunOwner>(std::move(setup_owner), requests_, *this, *this);
@@ -909,6 +969,12 @@ void CycleOwner::Opened() {
     return;
   }
   owner_->Attach(*std::get<Run *>(opened));
+  // The run's scope as the host pushed it during the start (what is held
+  // until its groups are started), before its first tick.
+  if (start_scope_.has_value())
+    owner_->StartFromScope(*start_scope_);
+  owner_->StartFromActiveTcp([this](const FactKey &key) { return loop_.LatestFact(key); });
+  start_scope_.reset();
   // The new run's `interrupt_state.*` keys start from the rules' latest F6
   // (interrupt_state_mirror.py seeds each run's store from the mirror).
   for (const auto &[rule, keys] : rule_catalog_) {
@@ -946,17 +1012,62 @@ void CycleOwner::Opened() {
 // ---------------------------------------------------------------------------
 
 void CycleOwner::StartReset(Row &row, const OperatorCommand &command) {
-  // runtime.py 7182-7192, 7242-7252: a Reset naming another cycle
-  // generation is refused before any effect.
-  if (const CanonicalValue *expected = Member(command.members, "expected_cycle_generation");
-      expected != nullptr && !expected->is_null() &&
-      !(expected->is_number() && expected->as_number() == static_cast<double>(generation_))) {
+  // runtime.py 7042-7054, 7182-7192, 7242-7252, 7417-7449: Reset must
+  // identify the current Program cycle by cycle_generation (required: absent
+  // or null is stale), program_run_id, expected_claim_generation, and
+  // terminal_reference / settlement_evidence_digest.
+  const auto absent_or_null = [&](const std::string_view name) {
+    const CanonicalValue *v = Member(command.members, name);
+    return v == nullptr || v->is_null();
+  };
+  const auto matches_uint = [&](const std::string_view name, const std::uint64_t expected) {
+    const CanonicalValue *v = Member(command.members, name);
+    return v != nullptr && v->is_number() && v->as_number() == static_cast<double>(expected);
+  };
+  const auto matches_string = [&](const std::string_view name, const std::string &expected) {
+    const CanonicalValue *v = Member(command.members, name);
+    return v != nullptr && v->is_string() && v->as_string() == expected;
+  };
+  if (!matches_uint("expected_cycle_generation", generation_)) {
     End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current Program cycle"));
     return;
   }
-  const CanonicalValue *options = Member(command.members, "options");
-  const Object empty;
-  const Object &chosen = options != nullptr && options->is_object() ? options->as_object() : empty;
+  if (!claim_.has_value() && !run_.has_value()) {
+    // Idle cycle (runtime.py 7046-7049): none of the run/claim/terminal
+    // fences may be populated.
+    if (!absent_or_null("program_run_id") || !absent_or_null("expected_claim_generation") ||
+        !absent_or_null("terminal_reference") || !absent_or_null("settlement_evidence_digest")) {
+      End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current idle cycle"));
+      return;
+    }
+  } else {
+    // Non-idle cycle (runtime.py 7418-7449).
+    const bool run_ok =
+        run_.has_value() ? matches_uint("program_run_id", *run_) : absent_or_null("program_run_id");
+    const CanonicalValue *claim_gen = claim_.has_value() ? Member(*claim_, "claim_generation") : nullptr;
+    const bool claim_ok = (claim_gen != nullptr && claim_gen->is_number())
+                              ? matches_uint("expected_claim_generation",
+                                             static_cast<std::uint64_t>(claim_gen->as_number()))
+                              : absent_or_null("expected_claim_generation");
+    bool terminal_ok = true;
+    if (state_ == CycleState::kTerminalAwaitingReset) {
+      if (terminal_reference_.has_value()) {
+        terminal_ok = matches_string("terminal_reference", *terminal_reference_) &&
+                      matches_string("settlement_evidence_digest", *terminal_reference_);
+      } else {
+        terminal_ok = absent_or_null("terminal_reference") && absent_or_null("settlement_evidence_digest");
+      }
+    } else if (state_ == CycleState::kRunning) {
+      terminal_ok = absent_or_null("terminal_reference") && absent_or_null("settlement_evidence_digest");
+    }
+    if (!run_ok || !claim_ok || !terminal_ok) {
+      End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current Program cycle"));
+      return;
+    }
+  }
+  // The Reset request's own members (`ProgramCycleResetRequest`,
+  // headless_api models.py 833-848), forwarded as sent.
+  const Object &chosen = command.members;
   reload_initial_scene_ = Flag(chosen, "reload_initial_scene");
   reset_robot_position_ = Flag(chosen, "reset_robot_position");
   reset_stored_values_ = Flag(chosen, "reset_stored_values");
@@ -1000,16 +1111,20 @@ void CycleOwner::StartReset(Row &row, const OperatorCommand &command) {
     lifecycle_kind_ = "program_reset";
     causal_key_ = reset_request_key_;
   }
+  // The phase before the state: a published Resetting frame always names
+  // its phase (headless program_cycle.py "Resetting Program cycle requires
+  // its phase").
+  phase_ = Phase::kStopping;
   SetState(CycleState::kResetting);
   Accept(row, "stopping");
-  phase_ = Phase::kStopping;
-  if (owner_ != nullptr && !RunStateTerminal(owner_->state())) {
+  if (owner_ != nullptr &&
+      (!RunStateTerminal(owner_->state()) || (claim_.has_value() && !reset_containment_settled_))) {
     // The engine's own Program Stop: the host ends the run (F3
     // `program_end`), the run owner ends the tree and reports its end.
     // Today's members (production_ports.py 3857-3865): the Reset's key with
     // its Forced Program End part (request_keys.py Part.RESET_FORCED_END = 1);
     // the reason stays local.
-    SendCycleRequest(
+    reset_stop_ = SendCycleRequest(
         LinkId::kExecutionHost, {{"kind", Str("run")}}, "stop_program_run",
         {{"request",
           CanonicalValue(Object{{"request_context",
@@ -1166,40 +1281,18 @@ void CycleOwner::ResetNext() {
       if (row != nullptr)
         OnStep(row->id, "releasing");
       if (run_.has_value()) {
-        // close_run releases everything scoped to the run (contract §3.2);
-        // the rule activation returns to its start state (RP-16).
-        releases_left_ = (claim_.has_value() || reset_claim_.has_value()) ? 4U : 3U;
-        if (reset_claim_.has_value())
-          ReleaseResetClaim();
-        if (claim_.has_value()) {
-          // The run's claim, released by this Reset (runtime.py: settlement
-          // `explicit_reset`, the terminal reference as its evidence).
-          const auto member = [&](const char *name) {
-            const CanonicalValue *value = Member(*claim_, name);
-            return value != nullptr ? *value : CanonicalValue();
-          };
-          const Row *reset_row = Current();
-          SendCycleRequest(
-              LinkId::kExecutionHost, {{"kind", Str("run")}}, "cell_admission_release",
-              {{"request",
-                CanonicalValue(Object{
-                    {"owner_role", Str("program_runner")},
-                    {"owner_transaction_id", Count(*run_)},
-                    {"request_key", reset_row != nullptr ? Str(reset_row->request_key) : CanonicalValue()},
-                    {"acquired_admission_generation", member("acquired_admission_generation")},
-                    {"claim_generation", member("claim_generation")},
-                    {"settlement", CanonicalValue(Object{
-                                       {"settlement_kind", Str("explicit_reset")},
-                                       {"evidence_digest", terminal_reference_.has_value()
-                                                               ? Str(*terminal_reference_)
-                                                               : CanonicalValue()}})}})}});
-        }
-        SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("run")}}, "close_run",
-                         {{"program_run_id", Count(*run_)}});
+        // close_run releases everything scoped to the run (contract §3.2) and
+        // retires terminal Kernel operations (runtime.py 7700-7707); claim
+        // release waits for host close_run's result so a refused or late
+        // retirement keeps the claim.
+        releases_left_ = 3U;
+        claim_release_pending_ = claim_.has_value() || reset_claim_.has_value();
+        host_close_run_ = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("run")}}, "close_run",
+                                           {{"program_run_id", Count(*run_)}});
         SendCycleRequest(LinkId::kManager, {{"kind", Str("scene")}}, "close_run",
                          {{"program_run_id", Count(*run_)}});
-        SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation",
-                         {{"program_run_id", Count(*run_)}});
+        // kernel_client.py `reset_rule_activation`: no members (every rule).
+        SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation", {});
         return;
       }
       if (reset_claim_.has_value()) {
@@ -1250,9 +1343,9 @@ void CycleOwner::ReleaseResetClaim() {
                                                            CanonicalValue(settlement))))}})}})}});
 }
 
-void CycleOwner::ResetRuleActivation(CanonicalValue::Object members) {
-  if (auto sent = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation",
-                                   std::move(members)))
+void CycleOwner::ResetRuleActivation() {
+  // kernel_client.py `reset_rule_activation`: no members (every rule).
+  if (auto sent = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation", {}))
     unawaited_.insert(*sent);
 }
 
@@ -1282,6 +1375,9 @@ void CycleOwner::FinishReset() {
   reset_claim_intent_.reset();
   reset_request_key_.clear();
   reset_payload_digest_.clear();
+  reset_containment_settled_ = false;
+  host_close_run_.reset();
+  claim_release_pending_ = false;
   ++generation_;
   SetState(CycleState::kIdleAfterReset);
   // The new Idle cycle's between-runs source (runtime.py: Reset's end).
@@ -1292,7 +1388,7 @@ void CycleOwner::FinishReset() {
   // runtime.py 7143-7147: an idle Reset, once published, returns every
   // global rule to its start state (a run's Reset did it among its releases).
   if (idle)
-    ResetRuleActivation({});
+    ResetRuleActivation();
 }
 
 void CycleOwner::IdleResetRefused(TypedError cause) {
@@ -1326,6 +1422,8 @@ CanonicalValue CycleOwner::FailureValue() const {
 
 void CycleOwner::ResetFailed(TypedError cause) {
   phase_ = Phase::kNone;
+  host_close_run_.reset();
+  claim_release_pending_ = false;
   // cycle_journal.py `fail_reset`: a prior scene preparation failure is
   // kept, nested beneath the Reset's.
   prior_scene_failure_ = SceneFailure();
@@ -1409,7 +1507,11 @@ void CycleOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame)
       StartAnswer(std::get<Object>(result->outcome));
       return;
     case Phase::kStopping:
-      return;  // the run's end (F3, the tree) moves the Reset on
+      reset_stop_.reset();
+      reset_containment_settled_ = true;
+      if (owner_ == nullptr || RunStateTerminal(owner_->state()))
+        ResetNext();
+      return;  // for a running run, the run's end (F3, the tree) moves the Reset on
     case Phase::kRestoringScene:
       if (active_tcp_reset_pending_) {
         // cycle_journal.py `update_reset_phase(scene_preparation_completed)`:
@@ -1426,8 +1528,48 @@ void CycleOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame)
       ResetNext();
       return;
     case Phase::kReleasing:
+      if (reset_stop_.has_value() && request == *reset_stop_) {
+        // The containment Stop's answer, arrived after the run's end moved the
+        // Reset on: it settles the containment, it is not a release.
+        reset_stop_.reset();
+        reset_containment_settled_ = true;
+        return;
+      }
       if (releases_left_ > 0U)
         --releases_left_;
+      if (host_close_run_.has_value() && request == *host_close_run_) {
+        host_close_run_.reset();
+        if (claim_release_pending_) {
+          claim_release_pending_ = false;
+          if (reset_claim_.has_value()) {
+            ++releases_left_;
+            ReleaseResetClaim();
+          }
+          if (claim_.has_value() && run_.has_value()) {
+            ++releases_left_;
+            const auto member = [&](const char *name) {
+              const CanonicalValue *value = Member(*claim_, name);
+              return value != nullptr ? *value : CanonicalValue();
+            };
+            const Row *reset_row = Current();
+            // After `close_run`: run 0 (the host no longer routes this run).
+            SendCycleRequest(
+                LinkId::kExecutionHost, {{"kind", Str("run")}}, "cell_admission_release",
+                {{"request",
+                  CanonicalValue(Object{
+                      {"owner_role", Str("program_runner")},
+                      {"owner_transaction_id", Count(*run_)},
+                      {"request_key", reset_row != nullptr ? Str(reset_row->request_key) : CanonicalValue()},
+                      {"acquired_admission_generation", member("acquired_admission_generation")},
+                      {"claim_generation", member("claim_generation")},
+                      {"settlement", CanonicalValue(Object{
+                                         {"settlement_kind", Str("explicit_reset")},
+                                         {"evidence_digest", terminal_reference_.has_value()
+                                                                 ? Str(*terminal_reference_)
+                                                                 : CanonicalValue()}})}})}});
+          }
+        }
+      }
       ResetNext();
       return;
     case Phase::kSettling:
@@ -1545,7 +1687,21 @@ void CycleOwner::OnFailureHoldReleased(const RunId run) {
 void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
   if (run_ != run || owner_ == nullptr)
     return;
-  const std::string snapshot = content_identity::canonical_json(CanonicalValue(owner_->StatusObject()));
+  // runtime.py `_run_end_with_cell_fault` (3194-3210): read once at the end,
+  // the latch (F8 `cell_latch`) names the run's end.
+  if (state != RunState::kSucceeded)
+    if (const Object *cell = loop_.LatestFact(CellFactKey()))
+      if (const CanonicalValue *latch = Member(*cell, "cell_latch"); latch != nullptr && latch->is_object())
+        if (const CanonicalValue *latched = Member(latch->as_object(), "latched");
+            latched != nullptr && latched->is_bool() && latched->as_bool())
+          if (const CanonicalValue *causes = Member(latch->as_object(), "causes");
+              causes != nullptr && causes->is_array() && !causes->as_array().empty() &&
+              causes->as_array().front().is_object())
+            if (const CanonicalValue *component = Member(causes->as_array().front().as_object(), "component_id");
+                component != nullptr && component->is_string() && !component->as_string().empty())
+              owner_->EndedByCellFault(component->as_string());
+  const Object status = owner_->StatusObject();
+  const std::string snapshot = content_identity::canonical_json(CanonicalValue(status));
   // The terminal reference (OD-139): the digest of the terminal run
   // snapshot, the Reset's settlement evidence and its scene authorization's.
   terminal_reference_ = content_identity::sha256_digest(snapshot);
@@ -1555,10 +1711,14 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
     // names its end gives and, for a failed run, its typed error.
     Object facts{{"run_revision", Count(owner_->revision())}};
     std::optional<TypedError> error;
-    if (const auto &reason = owner_->reason(); reason.has_value()) {
-      for (const char *name : {"stopped_by", "rule_id", "component_id", "node_instance_id"})
-        if (const CanonicalValue *value = Member(reason->details, name); value != nullptr && value->is_string())
-          facts.emplace_back(name, *value);
+    // runtime.py 3242-3253: the names the final `run_end` gives.
+    if (const CanonicalValue *end = Member(status, "run_end"); end != nullptr && end->is_object()) {
+      if (const CanonicalValue *reason = Member(end->as_object(), "end_reason"); reason != nullptr && reason->is_string())
+        facts.emplace_back("end_reason", *reason);
+      if (const CanonicalValue *details = Member(end->as_object(), "details"); details != nullptr && details->is_object())
+        for (const char *name : {"stopped_by", "rule_id", "component_id", "node_instance_id"})
+          if (const CanonicalValue *value = Member(details->as_object(), name); value != nullptr && value->is_string())
+            facts.emplace_back(name, *value);
     }
     if (state == RunState::kFailed) {
       const auto &reason = owner_->reason();
@@ -1572,13 +1732,14 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
   }
   if (state_ == CycleState::kResetting) {
     if (phase_ == Phase::kStopping || phase_ == Phase::kSettling) {
+      reset_containment_settled_ = true;
       phase_ = Phase::kSettling;
       ResetNext();
     }
   } else {
     SetState(CycleState::kTerminalAwaitingReset);
     // RP-16: every global rule returns to its start state at every run end.
-    ResetRuleActivation({{"program_run_id", Count(run)}});
+    ResetRuleActivation();
   }
   Changed();
 }
@@ -1676,8 +1837,15 @@ void CycleOwner::OnScenePrepared(std::variant<Object, TypedError> outcome) {
       const auto of = [](const CanonicalValue *object, const char *name) {
         return object != nullptr && object->is_object() ? Member(object->as_object(), name) : nullptr;
       };
+      // `revision_id` is the Manager's unsigned number (owner_publication.cpp 91).
+      const auto count = [](const CanonicalValue *value) {
+        return value != nullptr && value->is_number() && value->as_number() >= 1.0 &&
+                       std::floor(value->as_number()) == value->as_number()
+                   ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(value->as_number()))
+                   : std::nullopt;
+      };
       reset->reset_scene = ResetScene{text(Member(prepared, "program_revision")),
-                                      text(of(proof, "applied_record_digest")), text(of(revision, "revision_id")),
+                                      text(of(proof, "applied_record_digest")), count(of(revision, "revision_id")),
                                       text(of(revision, "content_hash"))};
     }
     // runtime.py `_prepare_scene_after_reset`: the Active TCP reset follows
@@ -1780,7 +1948,10 @@ Nanoseconds CycleOwner::WallNow() const {
 void CycleOwner::Accept(Row &row, const std::string_view step) {
   row.accepted_at = WallNow();
   row.step = std::string(step);
-  if (!row.replied) {
+  // runtime.py `prepare_applied_scene` returns its preparation result to
+  // Headless (the Scene clear and the Apply completion read it): its reply
+  // waits for the end; every other command is answered at acceptance.
+  if (!row.replied && row.kind != "prepare_applied_scene") {
     row.replied = true;
     replies_.Accepted(row.reply_id, View(row));
   }
@@ -1794,9 +1965,31 @@ void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
   if (row.kind == "reset_cycle" || !row.nested_reset_key.empty())
     RecordReset(row, refusal);
   // A completed stored-value request is never applied again (runtime.py
-  // `complete_persistent_value_request`).
-  if (row.persistent_request && !refusal.has_value() && !row.request_key.empty())
-    journal_.AddPersistentRequest(row.request_key, row.kind);
+  // `complete_persistent_value_request`, cycle_journal.py 127-131, 1585:
+  // action is `set` / `reset` / `clear`, matching the SQLite CHECK).
+  if (row.persistent_request && !refusal.has_value() && !row.request_key.empty()) {
+    const std::string action = row.kind == "set_persistent_value"    ? "set"
+                               : row.kind == "reset_persistent_value" ? "reset"
+                               : row.kind == "clear_persistent_values" ? "clear"
+                                                                       : row.kind;
+    journal_.AddPersistentRequest(row.request_key, action);
+  }
+  if (!row.replied && row.kind == "prepare_applied_scene" && row.accepted_at.has_value()) {
+    // The scene preparation's own reply: its result, or its refusal.
+    row.replied = true;
+    if (refusal.has_value())
+      replies_.Refused(row.reply_id, *refusal);
+    else {
+      // The runner's result, without `scene_revision` (kept on the row
+      // for the Reset's History row, OD-305; Headless checks the members).
+      CanonicalValue::Object answer;
+      if (row.result.has_value())
+        for (const auto &[name, value] : *row.result)
+          if (name != "scene_revision")
+            answer.emplace_back(name, value);
+      replies_.Answered(row.reply_id, CanonicalValue(std::move(answer)));
+    }
+  }
   if (!row.replied) {
     row.replied = true;
     if (refusal.has_value()) {
@@ -1925,12 +2118,18 @@ Object CycleOwner::StatusRow(const Row &row) {
 }
 
 CycleFrame CycleOwner::Frame() const {
+  // The operator commands only (runtime.py `_runner_commands`): Headless's
+  // reconciliation after an Apply is the engine's own step, never a row.
+  const auto listed = [](const Row &row) { return row.kind != "reconcile_persistent_values"; };
   CanonicalValue::Array ended;
   for (const Row &row : ended_)
-    ended.emplace_back(StatusRow(row));
+    if (listed(row))
+      ended.emplace_back(StatusRow(row));
   // K-6 / MR-86 (1.15.5): the run number is announced once the run's claim
   // is held, or once it is opened.
-  const bool announced = run_.has_value() && (claim_.has_value() || state_ != CycleState::kStarting);
+  // While the start is admitted the cycle is still Idle: not yet announced.
+  const bool announced = run_.has_value() && (claim_.has_value() || (state_ != CycleState::kStarting &&
+                                                                     state_ != CycleState::kIdleAfterReset));
   const CanonicalValue program_run_id = announced ? Count(*run_) : CanonicalValue();
   // runtime.py `_cycle_status_projection`: what a command names.
   const CanonicalValue target(Object{{"cycle_generation", Count(generation_)}, {"program_run_id", program_run_id}});
@@ -2056,8 +2255,9 @@ CycleFrame CycleOwner::Frame() const {
       {"causal_request_key", std::move(causal_key)},
       {"current_command_kind", std::move(current_kind)},
       {"runner_commands", CanonicalValue(Object{
-                              {"in_progress", current_.has_value() ? CanonicalValue(StatusRow(*current_))
-                                                                   : CanonicalValue()},
+                              {"in_progress", current_.has_value() && listed(*current_)
+                                                  ? CanonicalValue(StatusRow(*current_))
+                                                  : CanonicalValue()},
                               {"ended", CanonicalValue(std::move(ended))}})},
       {"failure", FailureValue()},
       {"reset_phase", phase.empty() ? CanonicalValue() : Str(phase)},
@@ -2323,8 +2523,9 @@ void CycleOwner::StartNodeAvailability(OperatorCommand command) {
             !Text(source->as_object(), "record_digest").empty();
   }
   if (!valid) {
-    TypedError refusal = Error(codes::kProgramRunnerHttpError, "Program runner returned HTTP 422");
-    refusal.producer = "program_runner";
+    TypedError refusal = Error(codes::kProgramEngineRequestInvalid,
+                               "the Program engine refused a malformed request");
+    refusal.producer = std::string(kEngineProducer);
     replies_.Refused(command.reply_id, std::move(refusal));
     return;
   }
@@ -2348,8 +2549,9 @@ void CycleOwner::StartNodePreview(OperatorCommand command) {
   // (`program_run_path_invalid`); the body's shape is the request model's.
   const auto request = DecodeNodePreviewRequest(command.program_run_id.value_or(0U), command.members);
   if (!request.has_value()) {
-    TypedError refusal = Error(codes::kProgramRunnerHttpError, "Program runner returned HTTP 422");
-    refusal.producer = "program_runner";
+    TypedError refusal = Error(codes::kProgramEngineRequestInvalid,
+                               "the Program engine refused a malformed request");
+    refusal.producer = std::string(kEngineProducer);
     replies_.Refused(command.reply_id, std::move(refusal));
     return;
   }
@@ -2548,7 +2750,8 @@ void CycleOwner::PublishValues() {
         {"edits", CanonicalValue(std::move(edits))},
     });
   }
-  values_sink_->PublishValues(Object{{"runtime_blackboard", std::move(blackboard)},
+  values_sink_->PublishValues(Object{{"persistent_register_configured", CanonicalValue(stored_values_ != nullptr)},
+                                     {"runtime_blackboard", std::move(blackboard)},
                                      {"persistent_values", std::move(persistent)}});
 }
 
@@ -2561,9 +2764,7 @@ void CycleOwner::RecordReset(const Row &row, const std::optional<TypedError> &re
     return;
   ResetOutcomeFacts facts;
   const Object empty;
-  const CanonicalValue *options =
-      row.reset_members.has_value() ? Member(*row.reset_members, "options") : nullptr;
-  const Object &chosen = options != nullptr && options->is_object() ? options->as_object() : empty;
+  const Object &chosen = row.reset_members.has_value() ? *row.reset_members : empty;
   facts.reload_initial_scene = Flag(chosen, "reload_initial_scene");
   facts.reset_robot_position = Flag(chosen, "reset_robot_position");
   facts.reset_stored_values = Flag(chosen, "reset_stored_values");

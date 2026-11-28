@@ -206,6 +206,8 @@ class ProgramBindingView final : public CapturedBinding {
   [[nodiscard]] std::variant<CarrierResolution, NodeFailure> Carrier(
       const TargetBinding &target, const CanonicalValue &frame, bool explicit_reference,
       const CanonicalValue &touch_bodies) const override;
+  [[nodiscard]] std::optional<std::vector<std::string>> StopChain(
+      const CanonicalValue::Object &participant) const override;
 
  private:
   struct Signal {

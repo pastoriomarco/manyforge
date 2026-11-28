@@ -74,9 +74,12 @@ public:
           collision_publisher);
 
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  SynchronizeBeforePlanning() override;
+  SynchronizeBeforePlanning(std::span<const core::SceneResourceId> between_nodes_resources = {}) override;
 
 private:
+  [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
+  Latch(std::span<const core::SceneResourceId> between_nodes_resources);
+
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
   Failure(std::string code, std::string message) const;
 

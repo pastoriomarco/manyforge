@@ -1421,25 +1421,29 @@ if(BUILD_TESTING)
         manyforge_deployment manyforge_component_manager manyforge_core
         manyforge_core_sqlite_operation_journal
         manyforge::content_identity manyforge::scene_value_codec
+        manyforge::private_stream
         SQLite::SQLite3 Threads::Threads GTest::gtest_main)
       add_dependencies(test_host_io_provider_installation
         manyforge_prepare_activation)
       gtest_discover_tests(test_host_io_provider_installation
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS}
           FIXTURES_REQUIRED ProgramCapturePackage)
-      # The Deployment package's fixture test isn't part of this build's
-      # tests; produce the same prepared activation here.
-      add_test(NAME ProgramCapturePackage
-        COMMAND "${CMAKE_COMMAND}" -E env
-          "PYTHONPATH=${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_behavior:${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
-          "${Python3_EXECUTABLE}"
-          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test/produce_activation_package.py"
-          --tool "$<TARGET_FILE:manyforge_prepare_activation>"
-          --workspace "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
-          --package-root "${_MANYFORGE_PROGRAM_CAPTURE_BINARY_DIR}/program_capture_package"
-          --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell")
-      set_tests_properties(ProgramCapturePackage PROPERTIES
-        FIXTURES_SETUP ProgramCapturePackage TIMEOUT 120)
+      # Produce the prepared activation here only when the Deployment
+      # package's own fixture test (a superset, same directory) is not part of
+      # this build's tests: two setups would rewrite one package directory.
+      if(NOT TARGET test_program_contract)
+        add_test(NAME ProgramCapturePackage
+          COMMAND "${CMAKE_COMMAND}" -E env
+            "PYTHONPATH=${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_behavior:${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
+            "${Python3_EXECUTABLE}"
+            "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test/produce_activation_package.py"
+            --tool "$<TARGET_FILE:manyforge_prepare_activation>"
+            --workspace "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
+            --package-root "${_MANYFORGE_PROGRAM_CAPTURE_BINARY_DIR}/program_capture_package"
+            --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell")
+        set_tests_properties(ProgramCapturePackage PROPERTIES
+          FIXTURES_SETUP ProgramCapturePackage TIMEOUT 120)
+      endif()
 
       # The real command surface with the host's sources (no main), served
       # over its ordinary socket: the output lane.
@@ -1476,6 +1480,52 @@ if(BUILD_TESTING)
         GTest::gtest_main)
       gtest_discover_tests(test_execution_host_io_output_lane
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      add_executable(generate_l1_producer_fixtures
+        test/generate_l1_producer_fixtures.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>)
+      target_include_directories(generate_l1_producer_fixtures PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+      target_compile_definitions(generate_l1_producer_fixtures PRIVATE MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+      get_target_property(_l1_fixture_link_libraries test_execution_host_io_output_lane LINK_LIBRARIES)
+      # The Core test fixture supplies the allocator hooks for this executable.
+      add_executable(test_execution_host_control_end
+        test/test_execution_host_control_end.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_production_objects>)
+      target_include_directories(test_execution_host_control_end PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+      target_include_directories(test_execution_host_control_end SYSTEM PRIVATE
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
+      target_compile_definitions(test_execution_host_control_end PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1
+        MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+      target_link_libraries(test_execution_host_control_end PRIVATE ${_l1_fixture_link_libraries})
+      gtest_discover_tests(test_execution_host_control_end
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      # E5: one table-driven test per element; the fake Kernel answers with
+      # the host's own encoders (execution_host_responses.hpp, C13).
+      add_executable(test_execution_host_engine_element_tables
+        test/test_execution_host_engine_element_tables.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>)
+      target_include_directories(test_execution_host_engine_element_tables PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+      target_compile_definitions(test_execution_host_engine_element_tables PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+      target_link_libraries(test_execution_host_engine_element_tables PRIVATE
+        ${_l1_fixture_link_libraries})
+      gtest_discover_tests(test_execution_host_engine_element_tables
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      list(REMOVE_ITEM _l1_fixture_link_libraries GTest::gtest_main)
+      target_link_libraries(generate_l1_producer_fixtures PRIVATE ${_l1_fixture_link_libraries})
+      add_test(NAME L1RealProducerFixturesFresh
+        COMMAND "${Python3_EXECUTABLE}"
+          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_program_engine/test/fixtures/generate_l1_producer_fixtures.py"
+          --check --producer "$<TARGET_FILE:generate_l1_producer_fixtures>")
     endif()
 
     add_executable(test_managed_kernel_admission_gate

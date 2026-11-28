@@ -410,7 +410,10 @@ component_stream_absent	Component data stream absent	A data stream this componen
 component_stream_stale	Component data stream stale	A data stream this component needs stopped updating in time. Check that the component and its driver or simulation are running.
 component_unavailable	Launch not ready	The launch could not confirm that all its owned processes are present and ready, so it is degraded. The details give the reason.
 component_unhealthy	Component needs attention	A component in the cell isn't healthy; fix it before running.
+io_output_named_twice	Output named twice	A Set outputs node names the same output more than once. Keep one row per output.
+io_outputs_several_devices	Outputs on several devices	A Set outputs node writes outputs of one I/O device in one write. Move the outputs of the other device to their own Set outputs node.
 node_timing_unsupported	Node timing not accepted	This node sets a timing its kind does not accept. The details name the node, the timing and the values its kind accepts; choose one of them, or remove the timing to use the kind's default.
+operation_control_superseded	Reset superseded	The Program's Reset operation node's reset was replaced by another control of the same operation before it ended. Check what else controls that robot's operation.
 program_execution_policy_unsupported	Motion group policy not supported	The Program names a synchronized motion-group policy (common_start, common_start_and_finish or sync_offset_traj) that ManyForge never supported, so the Scenario was not upgraded and nothing was changed. Remove the policy from the motion group and upgrade again.
 runtime_unavailable	Composer has no runtime	Composer does not own a runtime, so this action is unavailable. Configure the headless API to issue the owner's runtime and try again.
 composer_applied_program_validation_failed	Applied Program is not valid here	The Applied Program does not validate against the current nodes, so the Draft could not return to it. The details name the problem.
@@ -1468,7 +1471,6 @@ manual_operation_claim_stale	Manual claim out of date	The manual claim no longer
 manual_operation_in_progress	Manual operation in progress	A manual operation is in progress. Wait for it to finish or Stop it, then Execute.
 manual_operation_not_clean_terminal	Manual operation did not end cleanly	Automatic retirement requires the manual operation to have settled cleanly, and it has not. Resolve or recover the operation first.
 manual_operation_settlement_not_proven	Manual operation not settled	The manual operation has not retired with the exact settlement, so its claim cannot be released. Wait for it to finish, then try again.
-manual_recovery_failure	Operator marked the step failed	The operator resolved this step's hold by marking it failed, so the step failed.
 measured_control_path_missing	Physical control path missing	The physical control path needed to measure the robot is absent. Check the robot configuration and that its control components are loaded.
 measured_freshness_budget_required	Joint state freshness limit missing	An internal check failed: a measured joint state has no freshness limit. Collect the logs and report it.
 measured_geometry_coordinates_missing	Measured sources miss geometry joints	The measured sources of this robot do not cover every joint its geometry needs, so the robot position is unavailable. Check the robot's measured sources.
@@ -1526,7 +1528,6 @@ mock_reset_switch_unknown	Controller switch outcome unknown	The controller switc
 mock_reset_target_binding_invalid	Reset target binding invalid	An internal check failed: the Mock reset writer does not hold its exact, ordered and finite target. Collect the logs and report it.
 mock_reset_writer_activation_unobserved	Reset writer activation not seen	Reset position stopped: the reset writer was acknowledged as active but its activation was not seen. Check the arm's controllers before any further motion.
 mock_reset_writer_endpoint_unavailable	Reset writer not connected	Reset position needs exactly one stock writer subscribed to its target topic, and it does not have one. Check the arm's controllers, then try again.
-mock_run_pause_unknown	Mock pause state unknown	An internal check failed: the Run did not supply its Mock pause state. Collect the logs and report it.
 mock_simulation_ended	Mock node already ended	An internal check failed: a Mock node simulation was started after it had already ended. Collect the logs and report it.
 mock_simulation_incomplete	Mock node start not completed	An internal check failed: a Mock node simulation was used before its start completed. Collect the logs and report it.
 mock_simulation_invalid	Mock simulation request invalid	An internal check failed: a Mock simulation request for the Program Run is malformed. Collect the logs and report it.
@@ -2104,7 +2105,6 @@ owner_result_invalid	Owner result invalid	An internal check failed: the owner's 
 owner_shutdown_timeout_changed	Owner shutdown timeout already set	A different owner shutdown timeout is already set, so the new value was refused.
 owner_shutdown_timeout_invalid	Owner shutdown timeout not positive	The owner shutdown timeout must be a positive duration, so the value was refused.
 owner_stop_identity_missing	Stop identity missing	An internal check failed: an operator Stop reached the step without its exact Stop identity. Collect the logs and report it.
-owner_task_identity_changed	Owner task identity changed	An internal check failed: the owner observation selected another task than the one the step started. Collect the logs and report it.
 owner_unavailable	Unavailable through its machine	This part is unavailable because its machine is offline, not prepared or in fault.
 package_aggregate_mismatch	Installed packages do not match	The installed packages do not match the expected build, so the launcher refused to start. Rebuild or reinstall the packages.
 package_aggregate_unavailable	Installed packages could not be checked	The launcher could not check the installed packages and refused to start.
@@ -2448,7 +2448,6 @@ program_bb_source_unavailable	Program values source unavailable	The Program valu
 program_bb_update_required	Program values update expected	An internal check failed: a full set of Program values arrived where an update was expected. Collect the logs and report it.
 program_bb_value_bound_exceeded	Program values exceed the size limit	The Program values read by interrupt conditions exceed their size limit. Use shorter values or fewer keys in the conditions.
 program_bbkey_publication_failed	Program blackboard keys not published	The Runner could not publish the Program blackboard keys. The matching Apply may still be installing the source, or the cell has not yet observed the Runner's newer Program cycle. Wait for Apply to finish and try again; if it persists, collect the logs and report it.
-program_bbkey_publication_unavailable	Blackboard key publishing not available	An internal check failed: the execution connection cannot publish blackboard keys. Collect the logs and report it.
 program_capture_binding_unavailable	Program capture has no Binding	The Program execution capture has no generated Binding that exactly matches the Program and revision. Apply the Program again; if it persists, collect the logs and report it.
 program_capture_product_mismatch	Program capture does not match configuration	An internal check failed: the captured Program does not match the active configuration. Collect the logs and report it.
 program_capture_resolution_failed	Program capture could not be resolved	Resolving the Program execution capture against the runtime products failed. The details give the reason. Apply the Program again; if it persists, collect the logs and report it.
@@ -2461,12 +2460,9 @@ program_control_identity_invalid	Program control state unavailable	The Program c
 program_control_source_unavailable	Program control source unavailable	The Program control state is unavailable because the Program source reported an incident. Check the Program status and wait for it to recover.
 program_control_state_synchronizing	Program state synchronizing	The Program control state is still being synchronized. Wait a moment and try again.
 program_cycle_accepted_reset_invalid	Program reset acceptance invalid	An internal check failed: the accepted reset of a Program cycle is inconsistent with its run and claim state. Collect the logs and report it.
-program_cycle_acquire_outcome_unknown	Program start outcome unknown	Whether the Program cycle took hold of the cell is not confirmed. Reset the Program before running again.
-program_cycle_admission_unavailable	Program cell access not configured	An internal check failed: the Program runner has no cell access configured. Collect the logs and report it.
 program_cycle_draft_applied_mismatch	Program cycle Draft and applied revisions differ	An internal check failed: a Program cycle claim has a missing applied revision, or a Draft revision that differs from it. Collect the logs and report it.
 program_cycle_journal_invalid	Program cycle record inconsistent	An internal check failed: the stored Program cycle state is inconsistent. Collect the logs and report it.
 program_cycle_journal_unavailable	Program run record cannot be opened	The Program runner could not create or open its record of Program runs, so it did not start. The message gives the reason. Check the disk that holds ManyForge's run folder (free space and access rights), then start ManyForge again.
-program_cycle_owner_unknown	Program start reply lost	The reply that confirmed the Program start was lost. The Program needs recovery before it can run again.
 program_cycle_projection_invalid	Program cycle state invalid	An internal check failed: the Program cycle state read from its owner is invalid. Collect the logs and report it.
 program_cycle_projection_unavailable	Program cycle state unavailable	The Program cycle state could not be read from its owner. Check the cell status and try again.
 program_cycle_reconciliation_required	Program outcome not confirmed	The outcome of an earlier Program command is not confirmed. Only Stop and Reset are available; Reset the Program before running again.
@@ -2474,15 +2470,11 @@ program_cycle_recovery_required	Program cycle needs recovery	A Program Stop or R
 program_cycle_reset_failed	Program Reset failed	The Program Reset failed. Check the cell state and try Reset again.
 program_cycle_reset_persistent_keys_failed	Persistent values not reset	Reset could not set the persistent values back to their initial values. The details give the cause; press Reset again.
 program_cycle_reset_phase_invalid	Program Reset state unknown	An internal check failed: the Reset has an unknown stored phase. Collect the logs and report it.
-program_cycle_reset_position_failed	Robot position reset failed	The robot position reset in the simulator failed.
 program_cycle_reset_position_unavailable	Robot position reset not available	The active Deployment cannot reset the robot position. Reset without position reset or check the simulator.
 program_cycle_reset_required	Reset the Program first	The Program cycle is not idle after a Reset. Reset the Program before running it.
 program_cycle_reset_scene_preparation_failed	Scene not restored during Reset	The Scene could not be prepared during the Program Reset. Check the Scene and try Reset again.
 program_cycle_reset_stale	Reset no longer current	The Program state changed, so this Reset no longer applies. Refresh and try again.
-program_cycle_reset_stop_failed	Program Reset could not stop the Run	Reset could not stop the running Program. Check the cell state and the Program before trying Reset again.
-program_cycle_reset_stop_unsettled	Program Stop during Reset did not finish	Reset stopped the Program but the Run did not reach a final state. Check the robot and the cell state before trying again.
 program_cycle_resetting	Program cycle resetting	Cell authoring is not ready: the Program cycle is resetting, so the request must wait until the reset finishes.
-program_cycle_settlement_invalid	Program end record incomplete	An internal check failed: the record of how the Program cycle ended is incomplete. Collect the logs and report it.
 program_cycle_status_identity_invalid	Program cycle status identity invalid	An internal check failed: the Program cycle status has an invalid cycle generation or state. Collect the logs and report it.
 program_cycle_status_shape_invalid	Program cycle status malformed	An internal check failed: the fields of the Program cycle status do not fit its state. Collect the logs and report it.
 program_diagnostic_invalid	Program diagnostic invalid	An internal check failed: a Program diagnostic record is invalid or too large. Collect the logs and report it.
@@ -2508,9 +2500,6 @@ program_frame_resolution_context_invalid	Program reference context changed	The P
 program_frame_role_ambiguous	Frame role matches several frames	The Program's frame role matches more than one frame in the applied component model. Correct the component descriptor.
 program_frame_role_missing	Frame role not found	The Program's frame role is not present in the applied component model. Check the role assignment and Apply again.
 program_halt_release_stale	Program hold changed	The Program hold changed after Execute was prepared. Refresh and try again.
-program_intervention_port_unavailable	Operator intervention unavailable	An internal check failed: a step that waits for the operator has no intervention port or exact owner identity. Collect the logs and report it.
-program_intervention_record_failed	Operator intervention not recorded	The Program could not record the operator intervention, so the step failed. The details name the cause.
-program_intervention_state_unknown	Operator intervention state unknown	The state of the operator intervention could not be read, so the Program run was stopped as failed.
 program_motion_binding_stale	Motion defaults not declared	The edit sets motion defaults that the Program does not declare, for example because the Draft changed. Refresh the Draft and use only the declared fields listed in the details.
 program_motion_continuation_mismatch	Retried motion differs from original	A new attempt of the motion differs from the retained motion it continues. Start the motion again.
 program_motion_limit_conflict	Node motion limits above ceiling	Some node motion limits are above the proposed Program motion ceiling, so the change was refused. Lower those node limits first, or retry with the reduce resolution, which lowers them to the new ceiling.
@@ -2534,8 +2523,6 @@ program_node_stop_fence_active	Program node held by Stop	The node's transaction 
 program_node_unknown	Program node not found	The Program node is not present in the captured Program. Refresh and try again.
 program_not_executable	Program can't run in this Deployment	The applied Program uses a target that cannot be resolved in this Deployment. Edit the Program or the Deployment, then Apply.
 program_not_selected	No Program selected	No Program is selected; create a Program and Apply it before Execute.
-program_recovery_offer_revision_exhausted	Program recovery offer counter exhausted	An internal check failed: the Program recovery offer counter reached its limit. Collect the logs and report it.
-program_recovery_resolution_failed	Operator recovery choice not read	The operator's recovery choice could not be read, so the step failed.
 program_reference_capture_identity_mismatch	Program reference capture mismatch	An internal check failed: a Program reference capture differs from the cell scene. Collect the logs and report it.
 program_reference_cell_frame_mismatch	Reference names a foreign cell frame	The Program reference names the cell frame of another cell. Correct the reference in the Program.
 program_reference_compiled_frame_ambiguous	Frame names collide	Two different frames share one compiled frame name, so the Program reference is ambiguous. Rename one of the frames.
@@ -2573,13 +2560,10 @@ program_run_admission_invariant	Program run admission conflict	An internal check
 program_run_already_active	Program run already active	A Program run is already active, so another Run was not started. Wait until the run has ended, or Stop it.
 program_run_applied_selection_stale	Applied Program changed	The applied Program changed before the Run started. Refresh and run again.
 program_run_binding_invalid	Program component bindings invalid	The applied Program has invalid component requirements. Correct the Program and Apply.
-program_run_capture_invalid	Program run capture incomplete	An internal check failed: the Program run did not keep its captured data. Collect the logs and report it.
 program_run_cleanup_failed	Program run cleanup failed	The Program run ended, but releasing its resources failed; the message names the cause. Reset the Program to retry the cleanup; if it keeps failing, collect the logs and restart ManyForge.
-program_run_context_unavailable	Program run context not available	The motion preview needs a Program run context that is not available.
 program_run_draft_applied_mismatch	Draft differs from applied Program	The Program Draft differs from the applied Program. Apply the Draft or Revert, then run.
 program_run_history_full	Program run history full	The Program run history has no free slot, so the Run did not start.
 program_run_id_invalid	Program run identity invalid	An internal check failed: a prepared operation carries an invalid Program run identity. Collect the logs and report it.
-program_run_identity_mismatch	Program run identity lost	An internal check failed: the Program run did not keep its admitted identity. Collect the logs and report it.
 program_run_index_request_invalid	Program run list request invalid	The Program run list request has an invalid filter or limit.
 program_run_not_found	Program run not found	The Program run is not known or no longer kept.
 program_run_path_invalid	Program run request mismatch	The Program run named in the request address and body differ. The request was refused.
@@ -2589,8 +2573,6 @@ program_run_scheduling_failed	Program step not scheduled	The Program run could n
 program_run_scope_unknown	Program run activity unknown	Whether the Program run still has active operations could not be established, and its stop is not confirmed; the run stays stopping. Press Stop and check that the robot has stopped.
 program_run_started_then_failed	Run failed	The Program run started and then failed. Reset is required.
 program_run_stop_fence_active	Program run closed by Stop	The Program run is closed by an accepted Stop, so the operation was refused. Resume or start a new run.
-program_run_stop_generation_mismatch	Program Stop status does not match	The Stop status read for this Program Run belongs to a different Stop, so the Run's state is reported as unknown.
-program_run_terminal_observer_unavailable	Program end records full	The Program runner has no room to keep another pending Program end record.
 program_runner_contact_loss_invalid	Program runner contact loss report invalid	An internal check failed: a Program runner contact-loss report names an unknown failure predicate or has an invalid message. Collect the logs and report it.
 program_runner_contact_loss_stale	Runner loss report outdated	The Runner loss report does not name the Program owner currently held, so it was ignored. No action needed.
 program_runner_contact_lost	Program Runner contact lost	The Manager lost contact with the Program Runner during a run: the Runner refused or closed the connection before answering, so the run was stopped. Check that the Program Runner is running and look at its log. A Runner that is only slow to answer is not lost.
@@ -2598,17 +2580,10 @@ program_runner_manager_liveness_unavailable	Manager presence unknown	The Program
 program_runner_request_body_oversized	Program runner request too large	The request to the Program runner is larger than its 1 MiB limit and was refused.
 program_runner_response_invalid	Program runner reply invalid	An internal check failed: the Program runner returned an invalid reply. Collect the logs and report it.
 program_runner_response_oversized	Program runner reply too large	The Program runner reply exceeded its size limit and was dropped.
-program_runner_shutdown_failed	Program runner shutdown failed	The Program runner did not shut down cleanly. Collect the logs.
-program_runner_simulation_owner_unavailable	Simulation connection not available	The Program runner could not connect to the simulation at start.
 program_runner_unavailable	Program runner not available	The Program runner is not started or is closed. Check that ManyForge is running.
 program_runtime_control_outcome_unknown	Program command outcome unknown	The outcome of the Program command could not be confirmed. Further execution is blocked until the Program is Reset.
-program_runtime_control_revision_exhausted	Program control counter exhausted	An internal check failed: the runtime control counter cannot advance. Collect the logs and report it.
 program_runtime_control_stale	Program run changed	The Program run changed before this command was taken. Refresh and try again.
-program_runtime_controls_invalid	Program runtime controls invalid	An internal check failed: the runtime controls of the Program run are invalid. Collect the logs and report it.
-program_runtime_controls_unavailable	Program runtime controls not available	The retained Program run has no runtime controls available.
-program_runtime_failed	Program runner failed	The Program runner raised an error while it ran the Program, so the run was stopped and marked failed. The message gives the cause; collect the logs and report it.
 program_runtime_object_missing	Program runtime object has no binding	The Program refers to a runtime object that has no admission binding. Check the Program and Apply again.
-program_runtime_retry_count_exhausted	Retry counter exhausted	The retry counter of this node cannot advance. The retry was refused.
 program_runtime_retry_forbidden_by_policy	Retry not allowed for this node	The node recovery policy does not allow operator intervention. The retry was refused.
 program_runtime_retry_limit_reached	Retry limit reached	This node has reached its retry limit. The retry was refused.
 program_scene_attachment_mismatch	Carried resource attachment mismatch	The carried Scene resource has no retained attachment that matches its attachment revision. Apply the Program again.
@@ -2624,7 +2599,6 @@ program_selected_record_invalid	Selected Program record invalid	An internal chec
 program_selection_invalid	Program selection invalid	The Program selection is invalid, for example an exact node selected together with groups. Choose either one node or groups.
 program_selection_manual_operation_active	Manual operation on the robot	A manual operation is still running on a robot of the selection, so Resume, Run or Execute was refused. Wait until it finishes, then try again.
 program_selection_not_releasable	Program selection cannot be released	The selected Program nodes cannot be released yet. The details give the blocking reason. Resolve it, then try again.
-program_selection_observation_unavailable	Program selection state unavailable	The Program selection state could not be observed, so held nodes are not shown reliably. Refresh; if it persists, collect the logs and report it.
 program_selection_owner_missing	Program selection owner missing	An internal check failed: the Program selection owner is missing. Collect the logs and report it.
 program_selection_recovery_required	Selection needs recovery first	A selected operation needs exact recovery or retirement before the hold can be released. Recover it first.
 program_selection_revision_exhausted	Program selection counter exhausted	An internal check failed: the Program selection revision counter is exhausted. Collect the logs and report it.
@@ -3258,7 +3232,6 @@ scene_projection_commit_uncertain	Scene edit outcome uncertain	At least one plan
 scene_projection_contract_violation	Scene component reply invalid	An internal check failed: a planning or collision component returned a contradictory confirmation for a Scene edit. Collect the logs and report it.
 scene_projection_take_failed	Scene projection stopped	An internal check failed: the scene projection worker could not take its next request and stopped. Collect the logs and report it.
 scene_request_attribution_invalid	Scene request user name invalid	An internal check failed: the user name attached to a Scene request is empty or invalid. Collect the logs and report it.
-scene_resource_ids_invalid	Scene selection invalid	The scene resources selected for the between-nodes latch are empty, duplicated or unsorted. Correct the selection.
 scene_resource_missing	Scene resource not found	A Program refers to a Scene resource that is not in the Scene. Correct the reference or add the resource to the Scene.
 scene_revision_id_invalid	Scene revision id invalid	An internal check failed: a Scene revision number is out of range. Collect the logs and report it.
 scene_runtime_identity_changed	Pose source targets an old configuration	The pose source refers to a configuration that is no longer active, for example after an Apply. The Isaac pose observer reconnects to the current one.
@@ -3348,7 +3321,6 @@ simulation_not_playing	Simulation not playing	The simulator is paused or stopped
 simulation_paused	Simulation paused	The simulation is paused. Play it (Enable) to run.
 simulation_request_cancelled	Simulation request cancelled	The simulation request was cancelled when the Program run was stopped, so its result was ignored.
 simulation_request_failed	Simulator refused the request	The simulator refused the request; see its code and text.
-simulation_result_invalid	Simulation result invalid	An internal check failed: the simulation control result has no exact success flag. Collect the logs and report it.
 simulation_stopped	Simulation stopped	The simulation is stopped. Play it (Enable) to run.
 simulator_unreachable	Simulator not reachable	The simulator doesn't answer or doesn't offer the service. Check that it's running with its scene loaded.
 single_shot_ik_unsupported	Single-shot IK unsupported	This planner backend does not support single-shot inverse kinematics. Use a backend that provides it.
@@ -3861,9 +3833,6 @@ program_cycle_state_running	Not available while Program runs	This command is not
 program_cycle_state_starting	Not available while Program starts	This command is not available while the Program cycle is starting. Wait for it to finish starting.
 program_cycle_state_terminal_awaiting_reset	Program run ended, Reset needed	This command is not available because the Program run has ended and waits for Reset. Reset the Program first.
 program_execution_owner_unavailable	Execution host not reachable	The Program runner could not confirm the execution host's current state, so commands that need it are unavailable. Check that the execution host is running, then try again.
-program_halt_resume_unavailable	Resume not available after Halt	The Halt has settled, but at least one held task cannot be resumed from the robot's current state. Reset the Program to continue.
-program_halt_task_observation_pending	Halt still settling	The robot has stopped for the Halt, but accepted Program work is still being confirmed. Wait a moment before choosing Resume or Reset.
-program_halt_task_state_unknown	Halt task state unknown	While the Program run was halting, the state of its node tasks could not be determined, so the run was marked failed. Check the robot, then Reset the Program.
 program_manual_result_forbidden	Manual result not allowed	A manual result is not available for the held node attempt, so it was refused. Choose another offered recovery action or Reset the Program.
 program_node_failed	Program node failed	A Program node failed, so the Program run waits for a recovery decision. Check the node and the cell, then choose an offered recovery action or Reset.
 program_node_invalid	Program node invalid	A Program node does not match its node definition. The message names the node and field; correct the Program and Apply again.
@@ -3882,8 +3851,7 @@ program_run_state_stopping	Program run is stopping	The Program run is stopping, 
 program_run_state_succeeded	Program run has finished	The Program run has finished, so this command is not available. Start a new run.
 program_run_state_unavailable	Program run state unavailable	No Program run state is available, so this command is not available. Refresh and try again.
 program_runner_configuration_invalid	Program runner settings invalid	The Program runner did not start because its settings are invalid. The message names the problem; check the ManyForge installation and settings, then start ManyForge again.
-program_runner_http_error	Program runner refused request	An internal check failed: the Program runner refused a request as malformed. Collect the logs and report it.
-program_runtime_control_rejected	Program command refused	The Program run refused this command in its current state. The message gives the reason; refresh and try again.
+program_engine_request_invalid	Program engine refused request	An internal check failed: the Program engine refused a request as malformed. Collect the logs and report it.
 program_runtime_owner_unavailable	Program node owner unavailable	A Program node type needs a runtime owner that is not available, so nodes of that type cannot run. Check the components the Program uses and Apply again.
 recognized_stop_ingress_attribution_invalid	Malformed Stop sender invalid	A malformed Stop request carries an invalid sender, so it was recorded as unverified. The Stop was still carried out.
 recognized_stop_ingress_label_invalid	Malformed Stop label invalid	An internal check failed: a malformed Stop request carries an invalid source label. The Stop was still carried out. Collect the logs and report it.
@@ -3938,7 +3906,6 @@ scene_state_unavailable	Scene state unavailable	The Scene state was not availabl
 scheduler_detach_pending	Motion scheduler detaching	The motion scheduler is still detaching, so the request was refused. Wait a moment and try again.
 selected_owner_assessment_unavailable	Node state could not be read	The current state of a selected held node could not be read, so it cannot be resumed now. Refresh and try again.
 selected_owner_recovery_unavailable	Selected node cannot be recovered	A selected node cannot be recovered, so it cannot be resumed. Reset the Program.
-selected_owner_work_pending	Node still working	A selected node's work has not ended yet, so it cannot be resumed now. Wait until it has ended, then try again.
 selected_stop_fault_requires_recovery	Stop faulted	The Stop of a selected node did not end cleanly, so it cannot be resumed. Check the robot, then Recover or Reset the Program.
 selection_release_unavailable	Node release blocked	An internal check failed: releasing the selected held nodes is blocked for an unknown reason. Collect the logs and report it.
 snapshot_unavailable	Collision world not available	No collision world snapshot is available, so the motion could not be collision checked and was refused. Wait for the Scene to be ready, then try again.

@@ -1228,7 +1228,9 @@ TEST(PlanningRequest, ACancelledOrFailedPlanningJobEndsAsTheHostSays) {
 // --- Scene requests (production_ports.py scene cases). ---
 
 [[nodiscard]] Object SceneFacts(CanonicalValue::Array attachments) {
-  return {{"projection_revision", Obj({{"scene_revision", Text("scene-1")}})},
+  return {{"projection_revision", Obj({{"retained_bundle_id", Text(kBundleId)},
+                                               {"graph_revision", Text(kGraphId)},
+                                               {"scene_revision", Text("scene-1")}})},
           {"attachments", CanonicalValue(std::move(attachments))}};
 }
 
@@ -1250,7 +1252,7 @@ TEST(SceneRequest, SceneNodesTranslateRolesAndDetachAtCurrentPose) {
   ASSERT_EQ(attach_context.sent.size(), 1U);
   EXPECT_EQ(attach_context.LastRef().link, LinkId::kManager);
   EXPECT_EQ(attach_context.Last().command, "scene_commit");
-  const Object &attach_op = M(attach_context.Last(), "operation").as_object();
+  const Object &attach_op = Member(M(attach_context.Last(), "transaction").as_object(), "operation").as_object();
   EXPECT_EQ(Member(attach_op, "kind"), Text("attach_carried_object"));
   EXPECT_EQ(Member(attach_op, "controllable_component_id"), Text("robot.1"));
   EXPECT_EQ(Member(attach_op, "command_target_id"), Text("arm.command"));
@@ -1270,7 +1272,7 @@ TEST(SceneRequest, SceneNodesTranslateRolesAndDetachAtCurrentPose) {
             {"carried_object_attachment_revision", Text("revision-1")}})});
   ASSERT_TRUE(detaching->Enter(detach_context).running());
   ASSERT_EQ(detach_context.sent.size(), 1U);
-  const Object &detach_op = M(detach_context.Last(), "operation").as_object();
+  const Object &detach_op = Member(M(detach_context.Last(), "transaction").as_object(), "operation").as_object();
   EXPECT_EQ(Member(detach_op, "kind"), Text("detach_carried_object_at_current_pose"));
   EXPECT_EQ(Member(detach_op, "expected_scene_resource_id"), Text("graspable"));
 }
@@ -1290,7 +1292,7 @@ TEST(SceneRequest, AttachNodeEncodesOnGraspLostOnlyWhenNonDefault) {
     auto context = bench.rig.Context("attach");
     context.facts[SceneRevisionFactKey()] = SceneFacts({});
     ASSERT_TRUE(action->Enter(context).running());
-    const Object &operation = M(context.Last(), "operation").as_object();
+    const Object &operation = Member(M(context.Last(), "transaction").as_object(), "operation").as_object();
     EXPECT_EQ(FindMember(operation, "on_grasp_lost"), nullptr);
     EXPECT_EQ(FindMember(operation, "grasp_lost_bound"), nullptr);
   }
@@ -1307,7 +1309,7 @@ TEST(SceneRequest, AttachNodeEncodesOnGraspLostOnlyWhenNonDefault) {
     auto context = bench.rig.Context("attach");
     context.facts[SceneRevisionFactKey()] = SceneFacts({});
     ASSERT_TRUE(action->Enter(context).running());
-    const Object &operation = M(context.Last(), "operation").as_object();
+    const Object &operation = Member(M(context.Last(), "transaction").as_object(), "operation").as_object();
     EXPECT_EQ(Member(operation, "grasp_lost_bound"), Obj({{"translation_m", Num(0.03)}, {"rotation_rad", Num(0.26)}}));
     EXPECT_EQ(Member(operation, "on_grasp_lost"), Obj({{"raise_alarm", Flag(false)},
                                                        {"stop_motion", Flag(false)},
@@ -1330,7 +1332,9 @@ TEST(SceneRequest, SceneObjectPoseIsAReadOfOwnerTruthNeverATransaction) {
   EXPECT_EQ(context.LastRef().link, LinkId::kManager);
   EXPECT_EQ(context.Last().command, "scene_pose_query");
   EXPECT_EQ(M(context.Last(), "scene_resource_ids"), Arr({Text("old-part")}));
-  EXPECT_EQ(M(context.Last(), "expected_projection_revision"), Obj({{"scene_revision", Text("scene-1")}}));
+  EXPECT_EQ(M(context.Last(), "expected_projection_revision"), Obj({{"retained_bundle_id", Text(kBundleId)},
+                                               {"graph_revision", Text(kGraphId)},
+                                               {"scene_revision", Text("scene-1")}}));
   EXPECT_EQ(FindMember(context.Last().members, "frame"), nullptr);
 }
 
@@ -1350,7 +1354,7 @@ TEST(SceneRequest, SceneResourceRelativePoseIsForwardedToTheSceneOwner) {
   context.facts[SceneRevisionFactKey()] = SceneFacts({});
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const Object &body_operation = M(context.Last(), "operation").as_object();
+  const Object &body_operation = Member(M(context.Last(), "transaction").as_object(), "operation").as_object();
   EXPECT_EQ(Member(body_operation, "frame_ref"),
             Obj({{"kind", Text("scene_resource")}, {"scene_resource_id", Text("table")}}));
   EXPECT_EQ(Member(Member(body_operation, "pose").as_object(), "position_m"),

@@ -450,7 +450,9 @@ TEST(SetTcpNode, AdmittedSetTcpFailureKeepsItsCodeBeforeTheFailure) {
 // --- Scene commit (production_ports.py scene node cases). ---
 
 [[nodiscard]] Object SceneFacts(const std::optional<CanonicalValue> &generation = std::nullopt) {
-  Object facts{{"projection_revision", Obj({{"scene_revision", Text("scene-1")}})}, {"attachments", Arr({})}};
+  Object facts{{"projection_revision", Obj({{"retained_bundle_id", Text(kBundleId)},
+                                               {"graph_revision", Text(kGraphId)},
+                                               {"scene_revision", Text("scene-1")}})}, {"attachments", Arr({})}};
   if (generation.has_value())
     facts.emplace_back("admission_generation", *generation);
   return facts;
@@ -493,7 +495,9 @@ TEST(SceneCommitNode, SceneNodeFailureKeepsTheOwnerReason) {
                                "detach");
   auto context = bench.rig.Context("detach");
   context.facts[SceneRevisionFactKey()] = {
-      {"projection_revision", Obj({{"scene_revision", Text("scene-1")}})},
+      {"projection_revision", Obj({{"retained_bundle_id", Text(kBundleId)},
+                                               {"graph_revision", Text(kGraphId)},
+                                               {"scene_revision", Text("scene-1")}})},
       {"attachments", Arr({Obj({{"scene_resource_id", Text("graspable")},
                                 {"controllable_component_id", Text("robot.1")},
                                 {"command_target_id", Text("arm.command")},
@@ -519,7 +523,7 @@ TEST(SceneCommitNode, SceneNodeCommitKeyFollowsTheAdmissionGeneration) {
   context.facts[SceneRevisionFactKey()] = SceneFacts();
   context.facts[CellFactKey()] = {{"admission_generation", Int(9)}};
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_EQ(M(context.Last(), "expected_admission_generation"), Int(9));
+  EXPECT_EQ(Member(M(context.Last(), "transaction").as_object(), "expected_admission_generation"), Int(9));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_a_lost_scene_reply_is_an_unknown_outcome_never_resubmitted
@@ -1052,6 +1056,7 @@ TEST(PlanningNode, NamedPlanningOutputReusesResolvedNumericToolPosition) {
 [[nodiscard]] CanonicalValue::Object CloseAssessment(const std::int64_t revision, const bool eligible_close) {
   return {{"recovery_assessment",
            Obj({{"assessment_revision", Int(revision)},
+                {"execution_state", Text("Failed")},
                 {"eligible_close", Flag(eligible_close)},
                 {"retry_eligibility", Obj({{"eligible", Flag(false)}, {"cause", Text("planning_no_effect")}})}})}};
 }

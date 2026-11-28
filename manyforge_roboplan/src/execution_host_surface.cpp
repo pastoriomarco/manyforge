@@ -867,23 +867,7 @@ CanonicalValue ExecutionCommandSurface::IoSignalResponse(
     const TargetObservationQuery &query,
     const core::IoSignalObservationDTO &observation,
     std::string_view command) const {
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue(std::string(command))},
-      {"ok", CanonicalValue(true)},
-      {"target_observation",
-       CanonicalValue(CanonicalValue::Object{
-           {"schema_version",
-            CanonicalValue("manyforge.target_observation.v3")},
-           {"program_binding_id",
-            CanonicalValue(query.program_binding_id.value())},
-           {"signal", CanonicalValue(CanonicalValue::Object{
-               {"component_id", CanonicalValue(query.signal->component_id.value())},
-               {"signal_name", CanonicalValue(query.signal->signal_name)}})},
-           {"kind", CanonicalValue("io_signal")},
-           {"evaluated_at_ns", content_identity::nonnegative_int64_value(
-                                   observation.evaluated_at_ns)},
-           {"value", IoSignalObservationValue(observation)}})}});
+  return IoSignalResponseValue(query, observation, command);
 }
 
 CanonicalValue ExecutionCommandSurface::ProgramBlackboardResponse(
@@ -3125,11 +3109,11 @@ CanonicalValue ExecutionCommandSurface::SetRuntimeScaleControlResponse(
   });
 }
 
-CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
-  Require(command.io_output_signal.has_value(), "set I/O output command has no signal");
-  const auto &signal = *command.io_output_signal;
-  const auto &component_id = signal.controllable_component_id.value();
+CanonicalValue ExecutionCommandSurface::WriteOutputs(
+    const std::vector<core::IoSignalId> &signals, const bool manual,
+    core::ResourceAddressedExecutionKernel &addressed_kernel,
+    const std::function<SetOutputResult(IIoOutputWriter &)> &write) const {
+  const auto &component_id = signals.front().controllable_component_id.value();
   const auto target = composition_access_.component_runtime
                           ? composition_access_.component_runtime->AdapterForEffect(component_id)
                           : HostComponentRuntime::EffectAdapter{};
@@ -3161,10 +3145,13 @@ CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
     }
   }
 #endif
-  const auto admitted = addressed_kernel.admit_output_write(signal, command.io_output_manual);
-  if (!admitted.ok())
-    return ErrorResponse(admitted.error().code, admitted.error().message,
-                         admitted.error().details);
+  // Every output is admitted before anything is written (E4: all or nothing).
+  for (const auto &signal : signals) {
+    const auto admitted = addressed_kernel.admit_output_write(signal, manual);
+    if (!admitted.ok())
+      return ErrorResponse(admitted.error().code, admitted.error().message,
+                           admitted.error().details);
+  }
   const auto capabilities = adapter->capabilities();
   auto *const writer = dynamic_cast<IIoOutputWriter *>(adapter.get());
   if (writer == nullptr ||
@@ -3172,21 +3159,33 @@ CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
           capabilities.end())
     return ErrorResponse("component_action_unsupported",
                          "This component doesn't support writing its outputs",
-                         {{"component_id", component_id}, {"signal_name", signal.name}});
-  const auto written = writer->SetOutput(signal.name, command.io_output_value, {});
-  // Canonical objects list their keys in order.
-  CanonicalValue::Object result;
-  if (written.error)
-    result.emplace_back("error", CanonicalValue(CanonicalValue::Object{
-                                     {"code", CanonicalValue(written.error->code)},
-                                     {"message", CanonicalValue(written.error->message)}}));
-  result.emplace_back("outcome",
-                      CanonicalValue(std::string(core::to_string(written.outcome))));
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("set_io_output")},
-      {"ok", CanonicalValue(true)},
-      {"result", CanonicalValue(std::move(result))}});
+                         {{"component_id", component_id}, {"signal_name", signals.front().name}});
+  return IoOutputWriteResponseValue(write(*writer));
+}
+
+CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+  Require(command.io_output_signal.has_value(), "set I/O output command has no signal");
+  const auto &signal = *command.io_output_signal;
+  return WriteOutputs({signal}, command.io_output_manual, addressed_kernel, [&](IIoOutputWriter &writer) {
+    return writer.SetOutput(signal.name, command.io_output_value, {});
+  });
+}
+
+// OD-432: several outputs of one component in one device command.
+CanonicalValue ExecutionCommandSurface::SetIoOutputsResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+  Require(!command.io_outputs.empty(), "set I/O outputs command has no output");
+  std::vector<core::IoSignalId> signals;
+  std::vector<OutputWrite> writes;
+  signals.reserve(command.io_outputs.size());
+  writes.reserve(command.io_outputs.size());
+  for (const auto &[signal, value] : command.io_outputs) {
+    signals.push_back(signal);
+    writes.push_back(OutputWrite{signal.name, value});
+  }
+  return WriteOutputs(signals, command.io_output_manual, addressed_kernel,
+                      [&](IIoOutputWriter &writer) { return writer.SetOutputs(writes, {}); });
 }
 
 [[nodiscard]] CanonicalValue
@@ -3461,9 +3460,7 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPo
   if (!composition_lock.owns_lock()) return std::nullopt;
   auto *const current = composition_access_.current;
   const auto unavailable = [](std::string reason) {
-    return CanonicalValue::Object{{"available", CanonicalValue(false)},
-                                  {"expected_deployment_identity", CanonicalValue(nullptr)},
-                                  {"reason", CanonicalValue(std::move(reason))}};
+    return EngineResetPositionCapabilityValue(false, reason, CanonicalValue(nullptr));
   };
   if (current == nullptr) return unavailable("The execution host has no active composition");
   auto capability = composition_access_.reset_robot_position_capability
@@ -3479,10 +3476,7 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPo
         name == "retained_bundle_id" || name == "graph_revision")
       identity.emplace_back(name, value);
   const auto &value = capability.value();
-  return CanonicalValue::Object{
-      {"available", CanonicalValue(value.available)},
-      {"expected_deployment_identity", CanonicalValue(std::move(identity))},
-      {"reason", value.reason ? CanonicalValue(*value.reason) : CanonicalValue(nullptr)}};
+  return EngineResetPositionCapabilityValue(value.available, value.reason, CanonicalValue(std::move(identity)));
 }
 
 std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactCell() const {
@@ -3493,21 +3487,21 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactCell() 
   // control read takes the composition lock with try_lock only; its signal
   // samples are not part of the fact (they change at the sample rate, E6).
   const auto authoring = owner->GetAuthoringAdmission();
-  CanonicalValue::Object cell{
-      {"admission_generation",
-       CanonicalValue(static_cast<double>(authoring.admission_generation.value()))},
-      // The cell admission's `authoring_allowed` (cell_admission_command_codec
-      // `authoring_admission`): the engine's check before a scene preparation.
-      {"authoring_allowed", CanonicalValue(authoring.authoring_allowed)},
-      {"runtime_faults", RuntimeFaultsValue(*owner)}};
-  for (auto &[name, value] : ComponentModelFields(*owner, ComponentModelRead::kControl))
-    if (name == "cell_latch" || name == "component_states" || name == "rule_holds" ||
-        name == "execution_blocks")
-      cell.emplace_back(std::move(name), std::move(value));
-  return cell;
+  auto faults = RuntimeFaultsValue(*owner);
+  return EngineCellFactValue(authoring, std::move(faults), ComponentModelFields(*owner, ComponentModelRead::kControl));
 }
 
-engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() const {
+engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() {
+  auto read = ReadRunScope();
+  // OD-429: a run's F3 follows its `open_run` answer, never precedes it.
+  if (read.program_run_id && !engine_host_.RunFactsOpen(*read.program_run_id)) {
+    read.program_run_id.reset();
+    read.value.clear();
+  }
+  return read;
+}
+
+engine_facts::RunScopeRead ExecutionCommandSurface::ReadRunScope() const {
   engine_facts::RunScopeRead read;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return read;
@@ -3520,8 +3514,7 @@ engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() const {
   const auto scope = owner->get_program_execution_scope(run);
   if (!scope.ok()) return read;  // The claim ended between the two reads.
   read.program_run_id = run.value();
-  read.value.emplace_back("scope", ProgramExecutionScopeValue(scope.value()));
-  AppendStopStreamFacts(read.value, facts);
+  read.value = EngineRunScopeValue(scope.value(), facts);
   return read;
 }
 
@@ -3541,8 +3534,8 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
   std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> rows;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return rows;
-  // OD-396: which operations' participants published a newer assessment.
-  const auto owed = owner->get_operation_table().recovery_assessment_refresh_owed;
+  const auto table = owner->get_operation_table();
+  const auto &owed = table.recovery_assessment_refresh_owed;
   for (const auto id : operation_ids) {
     const core::OperationNumber operation_id(id);
     const auto projection = owner->get_operation_projection(operation_id);
@@ -3556,9 +3549,20 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
         state.stop_event_id ? std::optional<std::uint64_t>(state.stop_event_id->value())
                             : std::nullopt;
     auto cached = engine_fact_recovery_.find(id);
+    const auto published = std::lower_bound(
+        table.resident.begin(), table.resident.end(), operation_id,
+        [](const auto &row, const auto &number) { return row.projection.operation.operation_id < number; });
+    // The ordinary event stream can publish an assessment and consume OD-396's
+    // refresh before this cut. F4 must also follow the already published revision.
+    const bool newer_assessment =
+        cached != engine_fact_recovery_.end() && published != table.resident.end() &&
+        published->projection.operation.operation_id == operation_id &&
+        published->recovery_assessment &&
+        Member(cached->second.recovery_assessment, "assessment_revision").as_number() <
+            static_cast<double>(published->recovery_assessment->assessment_revision);
     const bool stale = cached == engine_fact_recovery_.end() ||
                        cached->second.operation_revision != state.operation_revision.value() ||
-                       cached->second.stop_event_id != stop ||
+                       cached->second.stop_event_id != stop || newer_assessment ||
                        std::find(owed.begin(), owed.end(), operation_id) != owed.end();
     if (stale && resident) {
       // The full assessment (D17), published by this read when it changed.
@@ -3578,19 +3582,10 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
         cached = engine_fact_recovery_.end();
       }
     }
-    CanonicalValue::Object value{
-        {"operation", OperationTableStateValue(state)},
-        {"operation_id", CanonicalValue(static_cast<double>(id))},
-        {"recovery_assessment", cached != engine_fact_recovery_.end()
-                                    ? cached->second.recovery_assessment
-                                    : CanonicalValue(nullptr)},
-        {"recovery_participants", cached != engine_fact_recovery_.end()
-                                      ? cached->second.participants
-                                      : CanonicalValue(CanonicalValue::Array{})},
-        // The operation table's `resident`: false in the operation's last F4,
-        // once the Kernel retired it (the publisher then stops pushing it).
-        {"resident", CanonicalValue(resident)}};
-    rows.emplace_back(id, std::move(value));
+    const auto *recovery = cached != engine_fact_recovery_.end() ? &cached->second : nullptr;
+    rows.emplace_back(id, EngineOperationAssessmentValue(
+                              state, resident, recovery != nullptr ? &recovery->recovery_assessment : nullptr,
+                              recovery != nullptr ? &recovery->participants : nullptr));
     if (!resident)
       engine_fact_recovery_.erase(id);
   }
@@ -3605,18 +3600,8 @@ ExecutionCommandSurface::EngineFactRuleStates() const {
   // F6: state, sequence (every change), at_ns; evaluated at the source, a
   // wait on the rule is kept there (D8). `read_keys`: the installed rule's
   // condition keys (contract F6 "the rule catalog at install").
-  for (const auto &fact : owner->read_rule_state_facts()) {
-    CanonicalValue::Array keys;
-    for (const auto &key : fact.read_keys) keys.emplace_back(key);
-    rows.emplace_back(
-        fact.rule_id.value(),
-        CanonicalValue::Object{
-            {"at_ns", CanonicalValue(static_cast<double>(fact.changed_at_ns))},
-            {"installed", CanonicalValue(true)},
-            {"read_keys", CanonicalValue(std::move(keys))},
-            {"sequence", CanonicalValue(static_cast<double>(fact.sequence))},
-            {"state", CanonicalValue(std::string(core::io_global_rule_state_token(fact.state)))}});
-  }
+  for (const auto &fact : owner->read_rule_state_facts())
+    rows.emplace_back(fact.rule_id.value(), EngineRuleStateValue(fact));
   return rows;
 }
 
@@ -3638,16 +3623,11 @@ ExecutionCommandSurface::EngineFactSystemValues() const {
       if (component == nullptr || entry == nullptr || sequence == nullptr ||
           generation == nullptr)
         continue;
-      rows.push_back(
-          {{{"kind", CanonicalValue("active_tcp")},
-            {"target", CanonicalValue(CanonicalValue::Object{{"component_id", *component}})}},
-           {{"entry", *entry},
-            {"registration_generation", *generation},
-            {"sequence", *sequence}}});
+      rows.push_back(EngineActiveTcpFact(*component, *entry, *generation, *sequence));
     }
   }
   // F7 `grasp_lost`, per carrier target: the newest loss.
-  std::map<std::pair<std::string, std::string>, CanonicalValue::Object> losses;
+  std::map<std::pair<std::string, std::string>, engine_facts::SubjectValue> losses;
   const auto lost = CarriedObjectLostSignalsValue();
   for (const auto &row : lost.as_array()) {
     const auto *component = row.find_object_member("controllable_component_id");
@@ -3658,29 +3638,20 @@ ExecutionCommandSurface::EngineFactSystemValues() const {
         !component->is_string() || !target->is_string())
       continue;
     losses.insert_or_assign({component->as_string(), target->as_string()},
-                            CanonicalValue::Object{{"object", *object}, {"sequence", *sequence}});
+                            EngineGraspLostFact(*component, *target, *object, *sequence));
   }
-  for (auto &[target, value] : losses)
-    rows.push_back({{{"kind", CanonicalValue("grasp_lost")},
-                     {"target", CanonicalValue(CanonicalValue::Object{
-                                    {"command_target_id", CanonicalValue(target.second)},
-                                    {"component_id", CanonicalValue(target.first)}})}},
-                    std::move(value)});
+  for (auto &[target, fact] : losses) {
+    static_cast<void>(target);
+    rows.push_back(std::move(fact));
+  }
   return rows;
 }
 
 std::vector<std::pair<std::string, CanonicalValue::Object>>
 ExecutionCommandSurface::EngineFactJobs() const {
-  std::vector<std::pair<std::string, CanonicalValue::Object>> rows;
-  // F9: the job table's states (its own leaf lock), never the results.
+  // F9 reads states from the job table, never the results.
   const auto jobs = PlanningJobsStreamValue(planning_jobs_.StreamRows());
-  for (const auto &row : jobs.as_array()) {
-    const auto *job_id = row.find_object_member("job_id");
-    const auto *state = row.find_object_member("state");
-    if (job_id == nullptr || state == nullptr || !job_id->is_string()) continue;
-    rows.emplace_back(job_id->as_string(), CanonicalValue::Object{{"state", *state}});
-  }
-  return rows;
+  return EnginePlanningJobFactValues(jobs.as_array());
 }
 
 CanonicalValue ExecutionCommandSurface::OperationProgressValue(
@@ -4082,43 +4053,8 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
             {"error", ErrorValue(result.error())},
             {"ok", CanonicalValue(false)}});
       }
-      CanonicalValue handover(nullptr);
-      if (result.value().handover) {
-        const auto &held = *result.value().handover;
-        const auto &capture = held.capture;
-        CanonicalValue::Array indices;
-        indices.reserve(held.producer_node_indices.size());
-        for (const auto index : held.producer_node_indices)
-          indices.emplace_back(static_cast<double>(index));
-        handover = CanonicalValue(CanonicalValue::Object{
-            {"context",
-             CanonicalValue(CanonicalValue::Object{
-                 {"claim_generation", CanonicalValue(static_cast<double>(
-                                          capture.claim_generation.value()))},
-                 {"program_run_id",
-                  CanonicalValue(static_cast<double>(capture.program_run_id.value()))},
-                 {"hold_revision", CanonicalValue(static_cast<double>(
-                                       held.hold_revision))}})},
-            {"producer_node_indices", CanonicalValue(std::move(indices))}});
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("read_manual_handover")},
-          {"availability",
-           CanonicalValue(CanonicalValue::Object{
-               {"available", CanonicalValue(result.value().available)},
-               {"cleanup_required",
-                CanonicalValue(result.value().cleanup_required)},
-               {"unavailable_reason",
-                result.value().unavailable_reason
-                    ? CanonicalValue(*result.value().unavailable_reason)
-                    : CanonicalValue(nullptr)}})},
-          {"handover", std::move(handover)},
-          {"intent_digest", CanonicalValue(command.operation_digest->value())},
-          {"ok", CanonicalValue(true)},
-          {"request_key",
-           CanonicalValue(
-               core::RequestKeyText(command.operation->request_context.request_key))}});
+      return ManualHandoverResponseValue(result.value(), *command.operation_digest,
+                                         command.operation->request_context.request_key);
     }
     if (command.kind == CommandKind::kPreviewMotion) {
       if (composition.runtime == nullptr) {
@@ -4361,12 +4297,7 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
             {"ok", CanonicalValue(false)},
         });
       }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("apply_operation_recovery")},
-          {"ok", CanonicalValue(true)},
-          {"result", RecoveryActionResultValue(result.value())},
-      });
+      return ApplyOperationRecoveryResponseValue(result.value());
     }
     const auto control_result =
         [&]() -> core::Result<core::OperationControlAcceptedDTO> {
@@ -4426,6 +4357,7 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kResetRuleActivation:
       case CommandKind::kClearOutsideChange:
       case CommandKind::kSetIoOutput:
+      case CommandKind::kSetIoOutputs:
       case CommandKind::kSetRuntimeScaleControl:
       case CommandKind::kGetRuntimeScaleControl:
       case CommandKind::kPlanPick:
@@ -4448,17 +4380,8 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           {"ok", CanonicalValue(false)},
       });
     }
-    return CanonicalValue(CanonicalValue::Object{
-        {"accepted", ControlAcceptedValue(control_result.value())},
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue(std::string(
-                        ControlName(control_result.value().control)))},
-        {"ok", CanonicalValue(true)},
-        // OD-213 P4: as the `submit` reply's.
-        {"operations_change",
-         CanonicalValue(static_cast<double>(
-             composition.active_addressed_kernel()->get_operation_change()))},
-    });
+    return OperationControlResponseValue(control_result.value(),
+                                         composition.active_addressed_kernel()->get_operation_change());
   }
 
 [[nodiscard]] std::optional<core::ErrorDTO> ExecutionCommandSurface::LastReconcileError() const {
@@ -4909,7 +4832,8 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                          command.kind == CommandKind::kResetRuleActivation ||
                          command.kind == CommandKind::kClearOutsideChange) {
                 response = RuleEffectResponse(command);
-              } else if (command.kind == CommandKind::kSetIoOutput) {
+              } else if (command.kind == CommandKind::kSetIoOutput ||
+                         command.kind == CommandKind::kSetIoOutputs) {
                 // Allowed when idle and during a pause; the Kernel refuses
                 // it during a latch or a rule's hold. Admitted and written
                 // on the output lane when it starts there, in arrival order.
@@ -5382,6 +5306,8 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
                         AtomicResponseCapacity(pending->client.get()))
               : pending->command.kind == CommandKind::kSetIoOutput
                   ? SetIoOutputResponse(pending->command, StableKernel())
+              : pending->command.kind == CommandKind::kSetIoOutputs
+                  ? SetIoOutputsResponse(pending->command, StableKernel())
               : pending->command.kind == CommandKind::kSetRuntimeScaleControl
                   ? SetRuntimeScaleControlResponse(pending->command, StableKernel())
                   : DeferredResponse(pending->command,

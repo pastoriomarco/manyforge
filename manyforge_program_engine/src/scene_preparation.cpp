@@ -60,6 +60,11 @@ using Object = CanonicalValue::Object;
                                       {"cause_message", Str(error.message)}});
 }
 
+[[nodiscard]] bool ComponentFrame(const Object &operation) {
+  const Object *frame = ObjectMember(operation, "frame_ref");
+  return frame != nullptr && Text(*frame, "kind") == "component_frame";
+}
+
 [[nodiscard]] Object Element(const std::string_view kind) { return {{"kind", Str(kind)}}; }
 
 }  // namespace
@@ -182,7 +187,9 @@ bool ScenePreparation::Matches(const View &view) const {
   if (current != ids)
     return false;
   return std::all_of(target_.operations.begin(), target_.operations.end(),
-                     [&](const Object &operation) { return ObjectMatches(view, operation); });
+                     [&](const Object &operation) {
+                       return ComponentFrame(operation) || ObjectMatches(view, operation);
+                     });
 }
 
 Object ScenePreparation::Identity(const View &view) {
@@ -246,6 +253,9 @@ void ScenePreparation::Commit(Object operation) {
       {"request_context",
        CanonicalValue(Object{{"request_key", Str(keys_.Next())},
                              {"source_label", Str("manyforge.behavior.program_scene")}})},
+      {"attribution", CanonicalValue(Object{{"assurance", Str("unverified")},
+                                            {"principal_id", CanonicalValue()},
+                                            {"transport", Str("http")}})},
       {"expected_projection_revision", CanonicalValue(expected_)},
       {"operation", CanonicalValue(Wire(operation))},
       {"expected_admission_generation", admission},
@@ -268,7 +278,9 @@ Object ScenePreparation::Wire(const Object &operation) {
 
 void ScenePreparation::Converge() {
   // `prepare_initial_scene`: always against the current objects.
-  if (Matches(view_)) {
+  // Component-frame objects still need a commit so the owner resolves
+  // their frame. Only the post-commit check can accept the resolved pose.
+  if (std::none_of(target_.operations.begin(), target_.operations.end(), ComponentFrame) && Matches(view_)) {
     proof_ = Proof(view_);
     Read(LinkId::kManager, "scene", "scene_owner_read", {}, Await::kVerifyRead);
     return;
@@ -349,7 +361,51 @@ void ScenePreparation::OnAnswer(const RequestRef request, const ReceiverAnswer &
   const Await was = std::exchange(await_, Await::kNone);
   if (!result->ok()) {
     const auto &error = std::get<el::LinkError>(result->outcome);
-    if (was == Await::kCommit && error.code == "authoring_not_ready") {
+    const std::string projection_status = Text(error.details, "projection_status");
+    const bool no_effect = projection_status == "not_attempted" || projection_status == "rejected_rollback_proven";
+    if (options_.mode == Mode::kClear && (was == Await::kClearCurrent || was == Await::kCommit)) {
+      CanonicalValue::Array remaining;
+      for (const auto &[id, object] : view_.objects) {
+        static_cast<void>(object);
+        remaining.emplace_back(id);
+      }
+      CanonicalValue::Array refused;
+      for (const auto &row : refused_)
+        refused.emplace_back(row);
+      if (was == Await::kClearCurrent) {
+        Finish({{"state", Str("failed")}, {"reason", Str("apply_status_unavailable")},
+                {"message", Str(error.message)}, {"last_observed_remaining", CanonicalValue(std::move(remaining))},
+                {"refused", CanonicalValue(std::move(refused))}});
+        return;
+      }
+      const std::string id = Text(*in_flight_, "scene_resource_id");
+      if (!no_effect) {
+        Object cause_details;
+        for (const auto &[name, value] : error.details)
+          if (name != "projection_status")
+            cause_details.emplace_back(name, value);
+        Finish({{"state", Str("unknown")}, {"resource_id", Str(id)}, {"reason", Str("scene_outcome_unknown")},
+                {"message", Str(error.message)}, {"cause_code", Str(error.code)},
+                {"cause_details", CanonicalValue(std::move(cause_details))},
+                {"last_observed_remaining", CanonicalValue(std::move(remaining))},
+                {"refused", CanonicalValue(std::move(refused))}});
+        return;
+      }
+      if (Text(*in_flight_, "kind") == "detach_carried_object") {
+        refused_.push_back({{"resource_id", Str(id)}, {"code", Str(error.code)}, {"message", Str(error.message)}});
+        std::erase_if(commits_, [&](const Object &operation) {
+          return Text(operation, "kind") == "remove_object" && Text(operation, "scene_resource_id") == id;
+        });
+        ClearNext();
+        return;
+      }
+      Finish({{"state", Str("failed")}, {"resource_id", Str(id)}, {"reason", Str(error.code)},
+              {"message", Str(error.message)}, {"owner_refused", CanonicalValue(true)},
+              {"last_observed_remaining", CanonicalValue(std::move(remaining))},
+              {"refused", CanonicalValue(std::move(refused))}});
+      return;
+    }
+    if (was == Await::kCommit && error.code == "authoring_not_ready" && no_effect) {
       // The runner re-read after a short poll; the engine waits for the
       // next pushed F8 or F17 change, visibly, with no deadline.
       sink_.OnSceneStep("waiting_for_scene_authoring");
@@ -357,23 +413,10 @@ void ScenePreparation::OnAnswer(const RequestRef request, const ReceiverAnswer &
       await_ = Await::kAuthoring;
       return;
     }
-    if (options_.mode == Mode::kClear && was == Await::kCommit) {
-      const std::string id = Text(*in_flight_, "scene_resource_id");
-      const std::string kind = Text(*in_flight_, "kind");
-      Object refused{{"resource_id", Str(id)}, {"code", Str(error.code)}, {"message", Str(error.message)}};
-      if (kind == "detach_carried_object") {
-        refused_.push_back(std::move(refused));  // kept; the rest goes on
-        ClearNext();
-        return;
-      }
-      CanonicalValue::Array list;
-      for (const auto &row : refused_)
-        list.emplace_back(row);
-      Finish({{"state", Str("failed")}, {"resource_id", Str(id)}, {"reason", Str(error.code)},
-              {"message", Str(error.message)}, {"refused", CanonicalValue(std::move(list))}});
-      return;
-    }
-    Fail(CauseOf(error, "the scene preparation was refused: " + error.message));
+    auto failure = CauseOf(error, "the scene preparation was refused: " + error.message);
+    if (was == Await::kCommit && !no_effect)
+      failure.details.emplace_back("cause_details", CanonicalValue(error.details));
+    Fail(std::move(failure));
     return;
   }
   const Object &reply = std::get<Object>(result->outcome);
@@ -547,7 +590,11 @@ void ScenePreparation::OnAnswer(const RequestRef request, const ReceiverAnswer &
         Read(LinkId::kManager, "manager", "committed_activation", {}, Await::kClearActivation);
         return;
       }
-      const Object *active = ObjectMember(value, "active");
+      // ManagerStatusProjection (applied_program_projection.cpp:997-1010)
+      // returns {schema_version, source, status: {active: {canonical_empty,
+      // retained_bundle_id, graph_revision, publication: {publication_generation}}}}.
+      const Object *status = ObjectMember(value, "status");
+      const Object *active = status != nullptr ? ObjectMember(*status, "active") : nullptr;
       const Object *publication = active != nullptr ? ObjectMember(*active, "publication") : nullptr;
       const CanonicalValue *empty = active != nullptr ? Member(*active, "canonical_empty") : nullptr;
       if (publication == nullptr || empty == nullptr || !empty->is_bool() || !empty->as_bool() ||
@@ -585,9 +632,10 @@ void ScenePreparation::OnAnswer(const RequestRef request, const ReceiverAnswer &
           return a != nullptr && b != nullptr && Same(*a, *b);
         };
         current = same("apply_id") && same("apply_generation") && same("record_digest");
-      } else if (const Object *active = ObjectMember(value, "active")) {
-        const Object *publication = ObjectMember(*active, "publication");
-        const CanonicalValue *empty = Member(*active, "canonical_empty");
+      } else if (const Object *status = ObjectMember(value, "status")) {
+        const Object *active = ObjectMember(*status, "active");
+        const Object *publication = active != nullptr ? ObjectMember(*active, "publication") : nullptr;
+        const CanonicalValue *empty = active != nullptr ? Member(*active, "canonical_empty") : nullptr;
         current = publication != nullptr && empty != nullptr && empty->is_bool() && empty->as_bool() &&
                   Member(*publication, "publication_generation") != nullptr &&
                   Same(*Member(*publication, "publication_generation"), *options_.expected_publication_generation);

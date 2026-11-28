@@ -182,7 +182,8 @@ RetainedReferencePoseResolverProxy::resolve_scene_frame(
 }
 
 core::Result<core::ProjectionRevisionDTO>
-RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning() {
+RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning(
+    const std::span<const core::SceneResourceId> between_nodes_resources) {
   std::shared_ptr<core::IPlanningSceneSynchronizer> target;
   {
     std::lock_guard lock(mutex_);
@@ -193,7 +194,7 @@ RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning() {
         "planning_scene_synchronizer_target_missing",
         "retained planning-scene synchronizer has no active target", {}});
   }
-  return target->SynchronizeBeforePlanning();
+  return target->SynchronizeBeforePlanning(between_nodes_resources);
 }
 
 RetainedExecutionHost::~RetainedExecutionHost() {

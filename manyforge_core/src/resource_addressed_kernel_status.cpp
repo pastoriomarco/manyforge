@@ -169,6 +169,17 @@ std::vector<OperationStateDTO> ResourceAddressedExecutionKernel::get_resident_op
   return operations;
 }
 
+std::optional<RequestKey> ResourceAddressedExecutionKernel::resident_operation_submit_key(
+    const OperationNumber& operation_id) const {
+  std::lock_guard state_lock(state_mutex_);
+  const auto* operation = find_active_operation_locked(operation_id);
+  if (operation == nullptr)
+    operation = find_pending_motion_operation_locked(operation_id);
+  if (operation == nullptr)
+    return std::nullopt;
+  return operation->intent.request_context.request_key;
+}
+
 namespace {
 
 [[nodiscard]] std::optional<std::string> error_reason(const ErrorDTO& error) {

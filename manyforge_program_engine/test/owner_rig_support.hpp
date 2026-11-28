@@ -86,6 +86,8 @@ class HistorySink final : public RecordSubmitter {
 
 /// S2.8 options of the rig.
 struct OwnerRigOptions {
+  bool builtin_all{false};
+  bool motion_group_states{false};
   /// The run's History producer writes into `OwnerRig::records`.
   bool history{false};
   /// The run is on the Mock lane (`set_mock_io_run_paused` with a Halt).
@@ -134,6 +136,7 @@ struct OwnerRig {
     setup.node_ids = kNodes;
     OwnedLeaf arm;
     arm.node_id = "motion.move_to_pose";
+    arm.owner_api = "kernel.operation";
     arm.groups = {"arm"};
     arm.hold_scope = "arm_move";
     arm.motion = true;
@@ -146,11 +149,13 @@ struct OwnerRig {
     tool.intervention_stop_scope = {"arm", "tools"};
     if (options.tool_asks) {  // the question is the captured node, no motion
       tool.node_id = "operator.request_choice";
+      tool.owner_api = "orchestration.operator";
       tool.motion = false;
     }
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
     setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
     setup.store = rig.store.get();
+    setup.clock = &engine.clock;
     setup.grasp_lost_keys = std::move(grasp_lost_keys);
     setup.mock_lane = options.mock_lane;
     // On the Mock lane the rig's moves author Mock rows: their requests are
@@ -172,6 +177,8 @@ struct OwnerRig {
       loose.mock_script = options.mock_lane;
       setup.leaves.emplace("free_move", loose);
     }
+    if (options.builtin_all)
+      setup.groups.emplace("all", setup.node_ids);
     if (options.arm_stop_scope.has_value())
       setup.leaves.at("arm_move").intervention_stop_scope = *options.arm_stop_scope;
     if (options.tool_stop_scope.has_value())
@@ -192,6 +199,8 @@ struct OwnerRig {
     rig.services.questions = owner.get();
     rig.services.waits = owner.get();
     rig.services.evidence = owner.get();
+    if (options.arm_policy == RecoveryPolicy::kPauseForOperator)
+      rig.holding_failures.insert("arm_move");
     rig.Register("motion.move_to_pose", Move(), "arm_move");
     if (options.tool_asks) {
       rig.Register("operator.request_choice",
@@ -234,6 +243,9 @@ struct OwnerRig {
                                      Key("choice", "string")};
     if (options.free_move)
       keys.push_back(Outcome("free_move"));
+    if (options.motion_group_states)
+      for (const auto *group : {"arm", "tools", "all"})
+        keys.push_back(Key(MotionGroupStateKey(group), "string", KeyAccess::kRead, Text("unavailable")));
     return keys;
   }
 
@@ -291,7 +303,8 @@ struct OwnerRig {
   void Scope(const std::set<std::string> &held, const std::set<std::string> &stopping,
              const std::uint64_t revision, const std::string &frozen = "none",
              const std::set<std::string> &faulted = {},
-             const std::map<std::string, std::string> &program_held = {}) {
+             const std::map<std::string, std::string> &program_held = {},
+             const std::set<std::string> &ready = {}) {
     const std::vector<std::string> &order = this->nodes;  // F3's node indices (S2.8: with free_move)
     const auto indices = [&order](const std::set<std::string> &nodes) {
       CanonicalValue::Array out;
@@ -312,7 +325,7 @@ struct OwnerRig {
                                     {"held_node_indices", indices(held)},
                                     {"stopping_node_indices", indices(stopping)},
                                     {"faulted_node_indices", indices(faulted)},
-                                    {"ready_node_indices", CanonicalValue(CanonicalValue::Array{})},
+                                    {"ready_node_indices", indices(ready)},
                                     {"program_held_nodes", CanonicalValue(std::move(pairs))}})},
                      {"program_run_hold", Obj({{"frozen", Text(frozen)}})}});
     engine.Settle();
@@ -329,6 +342,19 @@ struct OwnerRig {
                        {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})}};
     if (!pending)
       participant.emplace_back("terminal_fact", Obj({{"kind", Text("stopped")}, {"effect", Text(effect)}}));
+    Object recovery_assessment{
+        {"recovery_class", Text(recovery_class)},
+        {"status", Text(pending ? "waiting" : "action_required")},
+        {"reason_code", Text(pending ? "terminal_cleanup_pending" : "")},
+        {"execution_state", Text(state == "stopped" ? "Stopped" : state == "interrupted" ? "Interrupted" : "")},
+        {"stop_event_id", IntegerValue(stop_event)},
+        {"assessment_revision", IntegerValue(pending ? 1 : 2)},
+        {"control_command_epoch", IntegerValue(1)},
+        {"execution_id", IntegerValue(9)},
+    };
+    if (!pending && recovery_class == "ordinary_operator_stop")
+      recovery_assessment.emplace_back(
+          "allowed_actions", CanonicalValue(CanonicalValue::Array{Text("replan_from_stopped_state")}));
     Object value{{"operation", Obj({{"state", Text(state)},
                                     {"stop_event_id", IntegerValue(stop_event)},
                                     {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
@@ -336,11 +362,7 @@ struct OwnerRig {
                                     {"participants", CanonicalValue(CanonicalValue::Array{
                                                          CanonicalValue(std::move(participant))})}})},
                  {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                 {"recovery_assessment",
-                  Obj({{"recovery_class", Text(recovery_class)},
-                       {"status", Text(pending ? "waiting" : "action_required")},
-                       {"reason_code", Text(pending ? "terminal_cleanup_pending" : "")},
-                       {"assessment_revision", IntegerValue(pending ? 1 : 2)}})},
+                 {"recovery_assessment", CanonicalValue(std::move(recovery_assessment))},
                  {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}};
     if (resident.has_value())  // the host's `resident` (false in the last F4)
       value.emplace_back("resident", CanonicalValue(*resident));
@@ -454,6 +476,34 @@ struct OwnerRig {
     for (const auto &node : nodes)
       Result(Submit(node), {{"outcome", Text("interrupted")}});
     Scope(nodes, {}, revision);
+  }
+
+  /// D4 (INDUSTRIAL_EXECUTION_MODEL.md:468): settles a parent-ended motion's
+  /// interruption by delivering its real F4 `operation_assessment`
+  /// (`execution_state: "Stopped"`, `status: "action_required"`,
+  /// `eligible_close: true`) and answering the resulting `close_operation`.
+  void SettleInterrupted(const std::string &node) {
+    const std::uint64_t id = Submit(node);
+    const CanonicalValue id_val = IntegerValue(static_cast<std::int64_t>(id));
+    const std::size_t closes_before = Sent("apply_operation_recovery").size();
+    engine.PostFact(
+        std::string(el::kFactOperationAssessment), {{"request_id", id_val}},
+        {{"operation_id", id_val},
+         {"resident", CanonicalValue(true)},
+         {"operation",
+          Obj({{"operation_id", id_val}, {"operation_revision", IntegerValue(4)},
+               {"state", Text("stopped")}, {"stop_event_id", IntegerValue(2)}})},
+         {"recovery_assessment",
+          Obj({{"execution_state", Text("Stopped")},
+               {"status", Text("action_required")},
+               {"eligible_close", CanonicalValue(true)},
+               {"assessment_revision", IntegerValue(6)},
+               {"control_command_epoch", IntegerValue(3)},
+               {"execution_id", IntegerValue(19)}})}});
+    engine.Settle();
+    const auto closes = Sent("apply_operation_recovery");
+    for (std::size_t i = closes_before; i < closes.size(); ++i)
+      Result(closes[i]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   }
 
   // The rig (and its store) outlives the loop, whose runs' node actions

@@ -41,8 +41,8 @@ TEST(ResetPersistentKeysReference, AKeyResetThatCannotBeStoredRefusesTheResetBef
   CycleRig rig;
   rig.Start();
   rig.starter.reset_refusal = StorageRefusal();
-  const Object options{{"options", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)},
-                                                         {"reset_stored_values", CanonicalValue(true)}})}};
+  const Object options{{"reload_initial_scene", CanonicalValue(true)},
+                                                         {"reset_stored_values", CanonicalValue(true)}};
   const std::size_t reads = rig.manager.sent.size();
   rig.Post(2U, "reset_cycle", options, "k-reset-1");
   rig.ProgramEnd();
@@ -63,7 +63,7 @@ TEST(ResetPersistentKeysReference, AKeyResetThatCannotBeStoredRefusesTheResetBef
 TEST(ResetPersistentKeysReference, AStoredValuesOnlyIdleResetThatCannotBeStoredIsRefused) {
   CycleRig rig;
   rig.starter.reset_refusal = StorageRefusal();
-  rig.Post(1U, "reset_cycle", {{"options", CanonicalValue(Object{{"reset_stored_values", CanonicalValue(true)}})}},
+  rig.Post(1U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}},
            "k-reset-1");
   // The committed Applied Program first (runtime.py `_committed_projection`).
   rig.AnswerAppliedArtifacts();
@@ -71,7 +71,7 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyIdleResetThatCannotBeStoredI
   EXPECT_EQ(Member(LastEnd(rig), "code"), Text("program_cycle_reset_persistent_keys_failed"));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   rig.starter.reset_refusal.reset();
-  rig.Post(2U, "reset_cycle", {{"options", CanonicalValue(Object{{"reset_stored_values", CanonicalValue(true)}})}},
+  rig.Post(2U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}},
            "k-reset-2");
   rig.AnswerAppliedArtifacts();
   EXPECT_EQ(rig.starter.stored_value_resets, 2);
@@ -87,7 +87,7 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyRunResetThatCannotBeStoredRe
   CycleRig rig;
   rig.Start();
   rig.starter.reset_refusal = StorageRefusal();
-  const Object options{{"options", CanonicalValue(Object{{"reset_stored_values", CanonicalValue(true)}})}};
+  const Object options{{"reset_stored_values", CanonicalValue(true)}};
   const std::size_t reads = rig.manager.sent.size();
   rig.Post(2U, "reset_cycle", options, "k-reset-1");
   rig.ProgramEnd();

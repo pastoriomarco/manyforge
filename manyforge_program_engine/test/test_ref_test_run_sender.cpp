@@ -10,6 +10,7 @@
 // sleep.
 
 #include "ref_request_tree_support.hpp"
+#include "real_producer_fixtures.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -23,6 +24,33 @@ namespace {
 }
 
 [[nodiscard]] CanonicalValue::Object Succeeded() { return {{"outcome", Text("succeeded")}}; }
+
+[[nodiscard]] CanonicalValue::Object StoppedMotion() {
+  return std::get<CanonicalValue::Object>(
+      std::get<el::Result>(test_fixtures::LoadL1Frame("motion_interrupted_resident")).outcome);
+}
+
+[[nodiscard]] CanonicalValue::Object AcceptedRecovery() {
+  return std::get<CanonicalValue::Object>(
+      std::get<el::Result>(test_fixtures::LoadL1Frame("apply_operation_recovery_accepted")).outcome);
+}
+
+[[nodiscard]] CanonicalValue::Object StopAssessment(const bool eligible = true) {
+  auto frame = std::get<el::Fact>(test_fixtures::LoadL1Frame("operation_assessment_settled"));
+  auto assessment = Member(frame.value, "recovery_assessment").as_object();
+  test_fixtures::ReplaceFixtureMember(assessment, "eligible_close", Flag(eligible));
+  test_fixtures::ReplaceFixtureMember(frame.value, "recovery_assessment", Obj(std::move(assessment)));
+  return std::move(frame.value);
+}
+
+[[nodiscard]] CanonicalValue::Object IoSucceeded() {
+  return {{"result", Obj({{"outcome", Text("succeeded")}})}};
+}
+
+[[nodiscard]] CanonicalValue::Object IoFailed(const std::string &code) {
+  return {{"result", Obj({{"outcome", Text("failed")},
+                          {"error", Obj({{"code", Text(code)}, {"message", Text("no")}})}})}};
+}
 
 [[nodiscard]] std::string OutcomeOf(const ValueStore &store, const std::string &id) {
   return std::get<CanonicalValue>(store.Read(NodeOutcomeKey(id))).as_string();
@@ -50,7 +78,7 @@ TEST(RunSenderReference, ASentRequestCannotBeWithdrawnAndCompletes) {
   const EndResult end = action->End(context);
   ASSERT_FALSE(end.ended());
   EXPECT_EQ(context.sent.size(), 1U);
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), IoSucceeded())).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -68,7 +96,7 @@ TEST(RunSenderReference, AProgramStopFollowsAStartInFlightAndNeverWaitsForAWrite
   ASSERT_NE(tree.FinishedOf("s"), nullptr);
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.FinishedOf("w"), nullptr);  // the write is still in flight
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), IoSucceeded());
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
 }
 
@@ -84,7 +112,7 @@ TEST(RunSenderReference, TheNodeIsRunningUntilItsAnswer) {
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
+    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), IoSucceeded())).succeeded());
     EXPECT_EQ(context.sent.size(), 1U);
   }
   {
@@ -124,7 +152,7 @@ TEST(RunSenderReference, HaltAfterTheWriteWasSentWaitsForItsRealResult) {
   tree.Open(tree.Node("w", "io.set_output", Write()));
   ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
   tree.run->SetHalted(true);
-  tree.Answer(tree.IdOf("set_io_output"), Failed("io_output_write_failed"));
+  tree.Answer(tree.IdOf("set_io_output"), IoFailed("io_output_write_failed"));
   EXPECT_EQ(tree.FinishedOf("w"), nullptr);
   tree.run->SetHalted(false);
   tree.engine.Settle();
@@ -148,7 +176,7 @@ TEST(RunSenderReference, HaltBeforeTheWriteIsEnteredSendsItOnceAfterExecute) {
   tree.run->SetHalted(false);
   tree.engine.Settle();
   ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), IoSucceeded());
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
   EXPECT_EQ(tree.Commands().size(), 1U);
 }
@@ -166,7 +194,7 @@ TEST(RunSenderReference, HeldBeforeTheWriteIsEnteredItIsNeverSentWhileHeld) {
   tree.run->HoldsChanged();
   tree.engine.Settle();
   ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output"}));
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), IoSucceeded());
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
 }
 
@@ -348,7 +376,7 @@ TEST(RunSenderReference, ForcedEndAfterThePneumaticCommandWasSentReturnsItsFailu
 
 // KEEP-AS-REFERENCE test_run_sender.py::a_branch_stopped_after_its_motion_start_was_sent_cancels_and_drains_it:
 // ended after its start was sent, the motion is cancelled and recorded
-// interrupted; its operation is then acknowledged.
+// interrupted only after its resident operation's eligible close answers.
 TEST(RunSenderReference, ABranchStoppedAfterItsMotionStartWasSentCancelsAndDrainsIt) {
   Rig rig({RefOutcomeKey("n1")});
   auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
@@ -358,10 +386,63 @@ TEST(RunSenderReference, ABranchStoppedAfterItsMotionStartWasSentCancelsAndDrain
   ASSERT_FALSE(action->End(context).ended());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "cancel");
-  EXPECT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_TRUE(action->Resume(context, ResultOf(submit, StoppedMotion())).running());
+  ASSERT_EQ(context.sent.size(), 2U);
+  EXPECT_TRUE(action->Resume(context, FactOf(submit, std::string(el::kFactOperationAssessment),
+                                             StopAssessment())).running());
+  ASSERT_EQ(context.sent.size(), 3U);
+  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), AcceptedRecovery()))
+                  .interrupted());
   EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "none");
-  ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(rig.after.requests.empty());
+}
+
+// The part-lost branch fails while pick_retreat is in flight. The Fallback's
+// recovery branch uses the same robot once the Parallel has ended its children.
+TEST(RunSenderReference, ARecoveryMotionWaitsForTheStoppedBranchToDrain) {
+  RequestTree tree({RefOutcomeKey("pick_retreat"), RefOutcomeKey("safe_pose_after_loss")});
+  const auto retreat = tree.Node("pick_retreat", "motion.move_to_pose", RefMoveParameters());
+  const auto gate = tree.Node("part_lost", "io.set_output", Write());
+  const auto safe = tree.Node("safe_pose_after_loss", "motion.move_to_pose", RefMoveParameters());
+  tree.Open(Fallback("recover", {Parallel("carry", "all", {retreat, gate}), safe}));
+  const auto submit = tree.IdOf("submit");
+  tree.Answer(tree.IdOf("set_io_output"), IoFailed("part_lost"));
+  ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "set_io_output", "cancel"}));
+  tree.Answer(tree.IdOf("cancel"), {});
+  tree.Answer(submit, StoppedMotion());
+  EXPECT_EQ(tree.EnteredCount("safe_pose_after_loss"), 0U);
+  tree.engine.PostFact(std::string(el::kFactOperationAssessment), {{"request_id", Int(static_cast<std::int64_t>(submit))}},
+                       StopAssessment());
+  tree.engine.Settle();
+  ASSERT_EQ(tree.Commands(),
+            (std::vector<std::string>{"submit", "set_io_output", "cancel", "apply_operation_recovery"}));
+  const auto &members = tree.engine.host.sent.back().members;
+  EXPECT_EQ(Member(members, "operation_id"), Int(41));
+  EXPECT_EQ(Member(members, "expected_operation_revision"), Int(4));
+  EXPECT_EQ(Member(Member(members, "request").as_object(), "expected_assessment_revision"), Int(6));
+  EXPECT_EQ(tree.EnteredCount("safe_pose_after_loss"), 0U);
+  tree.Answer(tree.IdOf("apply_operation_recovery"), AcceptedRecovery());
+  EXPECT_EQ(tree.Commands(),
+            (std::vector<std::string>{"submit", "set_io_output", "cancel", "apply_operation_recovery", "submit"}));
+  ASSERT_NE(tree.FinishedOf("pick_retreat"), nullptr);
+  EXPECT_EQ(tree.FinishedOf("pick_retreat")->end, LeafEnd::kInterrupted);
+  EXPECT_EQ(tree.EnteredCount("safe_pose_after_loss"), 1U);
+}
+
+// test_motion_automatic_retry.py::an_abandoned_move_not_eligible_to_close_is_left_for_reset.
+TEST(RunSenderReference, AStoppedBranchWithoutClosePermissionIsLeftForReset) {
+  Rig rig({RefOutcomeKey("n1")});
+  auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const auto submit = context.LastRef();
+  ASSERT_FALSE(action->End(context).ended());
+  EXPECT_TRUE(action->Resume(context, ResultOf(submit, StoppedMotion())).running());
+  EXPECT_TRUE(action->Resume(context, FactOf(submit, std::string(el::kFactOperationAssessment),
+                                             StopAssessment(false))).interrupted());
+  EXPECT_EQ(context.sent.size(), 2U);
+  EXPECT_TRUE(rig.after.requests.empty());
 }
 
 // KEEP-AS-REFERENCE test_run_sender.py::a_new_attempt_waits_for_the_stopped_attempts_sent_start:
@@ -482,7 +563,9 @@ TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
   // The Kernel lets the failed operation close (v2_owner.py `_close_eligible`).
   ASSERT_TRUE(action
                   ->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
-                                           {{"recovery_assessment", Obj({{"eligible_close", Flag(true)}})}}))
+                                           {{"recovery_assessment",
+                                             Obj({{"execution_state", Text("Failed")},
+                                                  {"eligible_close", Flag(true)}})}}))
                   .running());
   const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), Failed("planning_failed")));
   ASSERT_TRUE(failed.failed());
@@ -494,9 +577,11 @@ TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
 // CHANGED-BY D17 test_run_sender.py::a_stop_while_an_undecided_failures_read_is_sent_then_interrupts:
-// no read; a motion still RUNNING when the Stop came is cancelled and
-// recorded interrupted, with no outcome written.
+// no read; a motion still RUNNING when the Stop came is cancelled, waits for
+// its settled Stop assessment and close answer, and is recorded interrupted
+// with no outcome written.
 TEST(RunSenderReference, AStopBeforeTheMotionsResultInterruptsIt) {
   Rig rig({RefOutcomeKey("n1")});
   auto action = rig.Make("motion.move_to_pose", RefMoveParameters());
@@ -504,7 +589,28 @@ TEST(RunSenderReference, AStopBeforeTheMotionsResultInterruptsIt) {
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef submit = context.LastRef();
   ASSERT_FALSE(action->End(context).ended());
-  EXPECT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).interrupted());
+  ASSERT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(
+      action
+          ->Resume(context,
+                   FactOf(submit, std::string(el::kFactOperationAssessment),
+                          {{"operation_id", Int(41)},
+                           {"resident", Flag(true)},
+                           {"operation", Obj({{"operation_id", Int(41)},
+                                              {"operation_revision", Int(4)},
+                                              {"state", Text("stopped")},
+                                              {"stop_event_id", Int(2)}})},
+                           {"recovery_assessment", Obj({{"execution_state", Text("Stopped")},
+                                                        {"status", Text("action_required")},
+                                                        {"eligible_close", Flag(true)},
+                                                        {"assessment_revision", Int(6)},
+                                                        {"control_command_epoch", Int(3)},
+                                                        {"execution_id", Int(19)}})}}))
+          .running());
+  ASSERT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_TRUE(
+      action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
+          .interrupted());
   EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "none");
 }
 
@@ -551,7 +657,7 @@ TEST(RunSenderReference, AProgramStopTouchesOnlyItsOwnTarget) {
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output", "submit", "stop"}));
   EXPECT_NE(tree.IdOf("stop", "arm_a"), 0U);
   tree.Answer(tree.IdOf("stop"), {{"result", Text("stopped")}});
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  tree.Answer(tree.IdOf("set_io_output"), IoSucceeded());
   tree.Answer(tree.IdOf("submit", "arm_b"), Succeeded());
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
   EXPECT_EQ(tree.Commands().size(), 3U);  // no cancel, nothing resent

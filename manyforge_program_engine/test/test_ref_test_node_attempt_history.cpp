@@ -45,6 +45,7 @@ TEST(NodeAttemptHistoryReference, WithoutASinkNoAttemptIsTracked) {
 // attempt once its Stop settled: one whose cancellation was refused as
 // `failed` `owner_cancellation_failed`; a cancellable one as `interrupted`
 // with `program_node_interrupted`.
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
 TEST(NodeAttemptHistoryReference, RunStopClosesEachRunningAttemptWithItsStopResult) {
   OwnerRig rig = HistoryRig();
   rig.Scope({}, {}, 2U, "program_end");
@@ -60,6 +61,7 @@ TEST(NodeAttemptHistoryReference, RunStopClosesEachRunningAttemptWithItsStopResu
   rig.Refuse(arm_cancel, "owner_unreachable");
   rig.Result(tool_cancel, {{"outcome", Text("cancelling")}});
   rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("tool_move");
   const auto arm = AttemptsOf(rig, "arm_move");
   const auto tool = AttemptsOf(rig, "tool_move");
   ASSERT_EQ(arm.size(), 1U);
@@ -218,6 +220,7 @@ TEST(NodeAttemptHistoryReference, ARequestSentBeforeTheStopRecordsItsRealResult)
   EXPECT_TRUE(Field(tool[0], "error").is_null());
 }
 
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
 // CHANGED-BY D9/E4 test_a_start_a_program_stop_withdrew_records_base_s_cancelled_attempt:
 // no withdrawn Start: a node a Program Stop prevented from being entered
 // records no attempt; the running one records its interruption.
@@ -228,6 +231,7 @@ TEST(NodeAttemptHistoryReference, ANodeAProgramStopKeptFromBeingEnteredRecordsNo
   for (const auto *cancel : rig.Sent("cancel"))
     rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
   rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("arm_move");
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
   EXPECT_TRUE(AttemptsOf(rig, "tool_move").empty());
   const auto arm = AttemptsOf(rig, "arm_move");

@@ -132,7 +132,7 @@ public:
       std::shared_ptr<core::IPlanningSceneSynchronizer> target);
 
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  SynchronizeBeforePlanning() override;
+  SynchronizeBeforePlanning(std::span<const core::SceneResourceId> between_nodes_resources = {}) override;
 
 private:
   std::mutex mutex_;

@@ -221,6 +221,22 @@ struct OutstandingRequest {
 };
 
 // ---------------------------------------------------------------------------
+// Request scope (contract §3.2, OD-429): a run exists on L1 from its
+// `open_run` answer to its `close_run`. A cycle-scoped host request belongs
+// to the Program cycle (run start, Reset, between runs) and never names a run;
+// every other host request is the run's and is sent only while it is open.
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] constexpr bool HostRequestIsCycleScoped(const std::string_view element_kind,
+                                                      const std::string_view command) noexcept {
+  if (element_kind == "run")
+    return command == "targets" || command == "cell_admission_acquire" ||
+           command == "cell_admission_release" || command == "reset_robot_position" ||
+           command == "reset_active_tcp";
+  return element_kind == "rules" && command == "reset_rule_activation";
+}
+
+// ---------------------------------------------------------------------------
 // Pushed facts (contract §4): the `fact` names. A fact that names a request
 // carries `request_id` in its subject (F14, F15 and a trigger's F16 also
 // `index`).

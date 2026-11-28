@@ -101,6 +101,7 @@ class Compiler {
     if (children == nullptr || !children->is_array())
       return Unresolved(path, "a node has no children list");
     row.leaf = children->as_array().empty() && execution->owner_api != "orchestration.control_flow";
+    row.owner_api = execution->owner_api;
     row.later_motions_depend = execution->later_motions_depend;
     row.accepted_timings = execution->accepted_timings;
     row.motion = OneOf(row.node_id, kMotionKinds);
@@ -172,6 +173,8 @@ class Compiler {
     }
     for (const auto &group : row.groups)
       program_.groups[group].push_back(row.instance_id);
+    // program.py `_resolve_execution_selections`: `all` is every node.
+    program_.groups["all"].push_back(row.instance_id);
 
     const CanonicalValue *parameters = Member(node, "parameters");
     for (const auto &[kind, key_parameter] : kValueWrites)
@@ -323,6 +326,7 @@ void FillOwnerSetup(const CapturedProgram &program, RunOwnerSetup &setup) {
       continue;
     OwnedLeaf leaf;
     leaf.node_id = node.node_id;
+    leaf.owner_api = node.owner_api;
     leaf.groups = node.groups;
     leaf.stop_policy = node.stop_policy;
     leaf.hold_scope = node.hold_scope;
@@ -334,6 +338,7 @@ void FillOwnerSetup(const CapturedProgram &program, RunOwnerSetup &setup) {
         node.own_groups_only && !node.groups.empty() ? node.groups : std::vector<std::string>{"all"};
     leaf.motion = node.motion;
     leaf.interrupt_motion = node.interrupt_motion;
+    leaf.written_key = node.written_key;
     setup.leaves.emplace(node.instance_id, std::move(leaf));
   }
 }

@@ -539,12 +539,15 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
 
 class MockPlanningSceneSynchronizer final : public IPlanningSceneSynchronizer {
  public:
-  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning() override {
+  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning(
+      const std::span<const SceneResourceId> resources = {}) override {
     ++call_count;
+    scoped_resources.assign(resources.begin(), resources.end());
     return next_result;
   }
 
   int call_count{};
+  std::vector<SceneResourceId> scoped_resources;
   Result<ProjectionRevisionDTO> next_result =
       Result<ProjectionRevisionDTO>::Ok(test_projection_revision());
 };
@@ -5885,13 +5888,51 @@ TEST_F(ExecutionKernelTest, Execute_SceneSynchronizationFailureBlocksPlanningAnd
   EXPECT_EQ(execution.execute_count, 0);
 }
 
+// KEEP-AS-REFERENCE test_production_ports.py::test_between_nodes_latch_goes_to_the_manager_with_sorted_scope
+// KEEP-AS-REFERENCE test_production_ports.py::test_between_nodes_latch_malformed_or_refused_response_fails_before_motion_dispatch
+TEST_F(ExecutionKernelTest, SceneReferencedProgramPrepareLatchesItsScopeBeforePlanning) {
+  for (const bool duplicate : {false, true}) {
+    SCOPED_TRACE(duplicate);
+    for (const std::string_view reason : {"scene_runtime_latch_failed", "stale_scene_projection"}) {
+      SCOPED_TRACE(reason);
+      auto synchronizer = std::make_shared<MockPlanningSceneSynchronizer>();
+      synchronizer->next_result = Result<ProjectionRevisionDTO>::Err(
+          ErrorDTO{"pose_source_apply_failed", "pose-source latch refused", {{"reason", std::string(reason)}}});
+      auto ports = test_execution_kernel_ports(context_owner);
+      ports.planning_scene_synchronizer = synchronizer;
+      auto kernel_storage = std::make_unique<ExecutionKernel>(
+          planner_owner, ports, execution_owner, clock_owner, scheduler, cache_owner);
+      configure_authoritative_collision_validation(*kernel_storage, collision_world_publisher_owner,
+                                                   collision_engine);
+      auto request = make_test_request("scoped_scene_latch");
+      request.action_span = make_test_action_span();
+      request.binding.program_run_id = request.action_span->program_run_id;
+      request.target_mode = MotionTargetModeDTO::kRelative;
+      request.target_reference = ReferenceDTO(ReferenceDTO::Type::kSceneResource, "zeta");
+      request.offset_reference = ReferenceDTO(ReferenceDTO::Type::kSceneResource, duplicate ? "zeta" : "alpha");
+
+      const auto prepared = kernel_storage->PrepareMotion(prepared_motion_request(std::move(request)));
+      ASSERT_FALSE(prepared.ok());
+      EXPECT_EQ(prepared.error().code, "pose_source_apply_failed");
+      EXPECT_EQ(prepared.error().details.at("reason"), reason);
+      EXPECT_EQ(synchronizer->call_count, 1);
+      const std::vector<SceneResourceId> expected = duplicate
+          ? std::vector<SceneResourceId>{SceneResourceId("zeta")}
+          : std::vector<SceneResourceId>{SceneResourceId("alpha"), SceneResourceId("zeta")};
+      EXPECT_EQ(synchronizer->scoped_resources, expected);
+      EXPECT_EQ(planner.plan_count, 0);
+      EXPECT_EQ(execution.execute_count, 0);
+    }
+  }
+}
+
 // OD-420 (A): the before-planning scene latch (the Manager round trip) is the
 // preparation's first step and runs with no Kernel lock held: a call that
 // takes this participant's lifecycle lock completes while the latch is
 // outstanding. A gate stands in for the Manager; no sleeps.
 class GatedPlanningSceneSynchronizer final : public IPlanningSceneSynchronizer {
  public:
-  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning() override {
+  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning(std::span<const SceneResourceId> = {}) override {
     std::unique_lock lock(mutex_);
     entered_ = true;
     changed_.notify_all();

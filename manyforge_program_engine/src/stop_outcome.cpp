@@ -1,5 +1,7 @@
 #include "manyforge_program_engine/stop_outcome.hpp"
 
+#include "node_action_base.hpp"
+
 #include <cmath>
 #include <utility>
 
@@ -223,23 +225,26 @@ StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts,
 std::optional<OperationSnapshot> OperationSnapshotFromFacts(
     const std::uint64_t request_id, const CanonicalValue::Object *assessment_fact,
     const CanonicalValue::Object *result_value) {
-  // The operation as last pushed: the result's (terminal) over F4's.
+  const Object *observed = assessment_fact != nullptr ? ObjectMember(*assessment_fact, "operation") : nullptr;
   const Object *operation = result_value != nullptr ? ObjectMember(*result_value, "operation") : nullptr;
-  if (operation == nullptr && assessment_fact != nullptr)
-    operation = ObjectMember(*assessment_fact, "operation");
+  if (operation == nullptr)
+    operation = observed;
   if (operation == nullptr)
     return std::nullopt;
   OperationSnapshot snapshot;
   snapshot.task_id = request_id;
   const std::string state = Text(*operation, "state");
   snapshot.stop_event_id = Integer(Member(*operation, "stop_event_id"));
-  // `resident` (the operation table's name): the motion result and the
-  // operation's last F4 carry it; false once the Kernel retired it (base
-  // `_hold_stopped_unstarted`).
-  for (const Object *carrier : {result_value, assessment_fact})
-    if (carrier != nullptr && !snapshot.resident.has_value())
-      if (const CanonicalValue *resident = Member(*carrier, "resident"); resident != nullptr && resident->is_bool())
-        snapshot.resident = resident->as_bool();
+  const auto id = Integer(Member(*operation, "operation_id"));
+  const bool same_operation =
+      observed != nullptr && id.has_value() && id == Integer(Member(*observed, "operation_id"));
+  // A last F4 can prove retirement after the terminal Result. Only the
+  // same operation can supply that proof.
+  for (const Object *carrier : {result_value, same_operation ? assessment_fact : nullptr}) {
+    const CanonicalValue *resident = carrier != nullptr ? Member(*carrier, "resident") : nullptr;
+    if (resident != nullptr && resident->is_bool() && snapshot.resident != std::optional<bool>(false))
+      snapshot.resident = resident->as_bool();
+  }
   const auto mapped = StateOf(state);
   if (!mapped.has_value())
     return std::nullopt;
@@ -248,30 +253,46 @@ std::optional<OperationSnapshot> OperationSnapshotFromFacts(
     return snapshot;
   const Object *assessment =
       assessment_fact != nullptr ? ObjectMember(*assessment_fact, "recovery_assessment") : nullptr;
+  if (assessment != nullptr && snapshot.state == OperationState::kInterrupted) {
+    const std::string execution = Text(*assessment, "execution_state");
+    const auto revision = Integer(Member(*operation, "operation_revision"));
+    if (!same_operation || !revision.has_value() || revision != Integer(Member(*observed, "operation_revision")) ||
+        StateOf(Text(*observed, "state")) != OperationState::kInterrupted || !snapshot.stop_event_id.has_value() ||
+        snapshot.stop_event_id != Integer(Member(*observed, "stop_event_id")) ||
+        snapshot.stop_event_id != Integer(Member(*assessment, "stop_event_id")) ||
+        (execution != "Stopped" && execution != "Interrupted"))
+      assessment = nullptr;
+  }
   snapshot.reason_code = "operation_" + state;
   snapshot.message = std::string(kInterruptedMessage);
-  if (assessment != nullptr) {
+  const std::string recovery_class = assessment != nullptr ? Text(*assessment, "recovery_class") : std::string();
+  if (assessment != nullptr)
     snapshot.assessment = *assessment;
-    const std::string recovery_class = Text(*assessment, "recovery_class");
-    if (recovery_class == kOrdinaryOperatorStopClass) {
-      // Only an operator's (or other non-Program) Stop holds.
-      snapshot.authored_failure_policy = "pause_for_operator";
-      snapshot.authored_failure_policy_parameter = std::string(kOperatorStopPolicy);
-    } else if (recovery_class == "ordinary_program_stop" || recovery_class == "runtime_collision") {
-      // The Program's own Stop or a collision Stop: its typed cause (OD-373),
-      // the participant's, else the one the submit's result carries (the
-      // operation then is F4's, which names none).
-      const Object *terminal = TerminalError(*operation);
-      if (terminal == nullptr && result_value != nullptr)
-        if (const Object *carried = ObjectMember(*result_value, "terminal_error");
-            carried != nullptr && !Text(*carried, "code").empty())
-          terminal = carried;
-      if (terminal != nullptr && Text(*terminal, "code") != "operation_failed") {
-        snapshot.reason_code = Text(*terminal, "code");
-        snapshot.message = Text(*terminal, "message");
-        if (const Object *details = ObjectMember(*terminal, "details"))
-          snapshot.details = *details;
+  if (recovery_class == kOrdinaryOperatorStopClass) {
+    // Only an operator's (or other non-Program) Stop holds.
+    snapshot.authored_failure_policy = "pause_for_operator";
+    snapshot.authored_failure_policy_parameter = std::string(kOperatorStopPolicy);
+  }
+  const bool failed = snapshot.state == OperationState::kFailed;
+  if (failed || recovery_class == "ordinary_program_stop" || recovery_class == "runtime_collision") {
+    // Ordinary failure and Program/collision Stop carry the exact cause of
+    // their own operation. The result can supply the error when F4 has none.
+    const Object *terminal = TerminalError(*operation);
+    if (terminal == nullptr && result_value != nullptr)
+      if (const Object *carried = ObjectMember(*result_value, "terminal_error");
+          carried != nullptr && !Text(*carried, "code").empty())
+        terminal = carried;
+    if (terminal != nullptr && (failed || Text(*terminal, "code") != "operation_failed")) {
+      snapshot.reason_code = Text(*terminal, "code");
+      snapshot.message = Text(*terminal, "message");
+      if (const Object *details = ObjectMember(*terminal, "details")) {
+        snapshot.details = *details;
+        if (failed)
+          snapshot.message = DescribeOwnerFailure(snapshot.message, *details);
       }
+    } else if (failed) {
+      snapshot.reason_code = "operation_failed";
+      snapshot.message = "native operation did not succeed";
     }
   }
   snapshot.operation_failure = FailureFact(*operation, snapshot.reason_code, snapshot.message);
@@ -300,6 +321,10 @@ std::optional<StopScope> StopScopeFromFact(const CanonicalValue::Object &run_sco
   nodes("stopping_node_indices", result.stopping_nodes);
   nodes("faulted_node_indices", result.faulted_nodes);
   nodes("ready_node_indices", result.ready_nodes);
+  // program_runtime.py 1376-1410: the held set is every phase's nodes:
+  // ready (never started), held, stopping and faulted.
+  for (const auto *phase : {&result.ready_nodes, &result.stopping_nodes, &result.faulted_nodes})
+    result.held_nodes.insert(phase->begin(), phase->end());
   return result;
 }
 

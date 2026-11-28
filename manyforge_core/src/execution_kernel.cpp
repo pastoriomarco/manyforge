@@ -1518,12 +1518,13 @@ ProjectionLeaseBindingDTO ExecutionKernel::RetainedSceneSnapshotLease::binding()
   return inventory_.projection_binding;
 }
 
-Result<std::optional<ProjectionRevisionDTO>> ExecutionKernel::synchronize_scene_before_planning() {
+Result<std::optional<ProjectionRevisionDTO>> ExecutionKernel::synchronize_scene_before_planning(
+    const std::span<const SceneResourceId> between_nodes_resources) {
   if (planning_scene_synchronizer_ == nullptr) {
     return Result<std::optional<ProjectionRevisionDTO>>::Ok(std::nullopt);
   }
   try {
-    auto synchronized = planning_scene_synchronizer_->SynchronizeBeforePlanning();
+    auto synchronized = planning_scene_synchronizer_->SynchronizeBeforePlanning(between_nodes_resources);
     if (!synchronized.ok()) {
       return Result<std::optional<ProjectionRevisionDTO>>::Err(synchronized.error());
     }
@@ -4654,7 +4655,20 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
   // `lifecycle_mutex_` or another lock); planning uses its revision. A latch
   // refusal (`scene_runtime_pose_observation_missing`, ...) is this Prepare's
   // failure, so after `accepted` it is the motion's result.
-  auto latched_scene = synchronize_scene_before_planning();
+  const auto& execution = session->authority.execution_request;
+  // The runner latched only the normalized direct target/offset references
+  // of a Program motion. The Manager now applies that same scoped policy on
+  // the queued Prepare line, before the existing before-planning latch.
+  std::vector<SceneResourceId> resources;
+  if (execution.action_span && execution.action_span->action_source == ActionSource::kProgramNode) {
+    for (const auto* reference : {&execution.target_reference, &execution.offset_reference})
+      if (*reference && (*reference)->type == ReferenceDTO::Type::kSceneResource)
+        if (const auto* id = std::get_if<SceneResourceId>(&(*reference)->id); id && !id->empty())
+          resources.push_back(*id);
+    std::sort(resources.begin(), resources.end());
+    resources.erase(std::unique(resources.begin(), resources.end()), resources.end());
+  }
+  auto latched_scene = synchronize_scene_before_planning(resources);
   if (!latched_scene.ok()) return Result<std::uint64_t>::Err(latched_scene.error());
   // Keep the owner stable while evaluating the request reference. Function
   // argument evaluation order must not allow moving `session` before the

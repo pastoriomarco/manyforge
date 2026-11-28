@@ -116,6 +116,29 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(projected.front().program_run_id, ProgramRunNumber(1U));
 }
 
+TEST(ResourceAddressedExecutionKernelTest, OriginalSubmitKeyIsAvailableOnlyWhileResident) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+
+  const auto intent = motion_operation("request.resident-submit-key");
+  const auto accepted = kernel.execute(intent);
+  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  const auto id = accepted.value().operation_id;
+  EXPECT_EQ(kernel.resident_operation_submit_key(id), intent.request_context.request_key);
+  EXPECT_FALSE(kernel.resident_operation_submit_key(OperationNumber(109U)).has_value());
+
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kCompleted);
+  ASSERT_TRUE(kernel.acknowledge_completed(control_request("request.resident-submit-key.ack", accepted.value(), 1U))
+                  .ok());
+  ASSERT_TRUE(wait_until([&] { return kernel.get_resident_operations(ProgramRunNumber(1U)).empty(); }));
+  EXPECT_FALSE(kernel.resident_operation_submit_key(id).has_value());
+}
+
 TEST(ResourceAddressedExecutionKernelTest, LateCancelUncertaintyIsJournaledForExactActiveExecution) {
   FakeClock clock;
   ManualScheduler scheduler;
@@ -4921,6 +4944,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   // Execute naming an older hold revision (the capture raised it, §3.4 L6).
   const auto stale_release = kernel.release_halt(ProgramRunNumber(1U), stopped.hold_revision);
   ASSERT_FALSE(stale_release.ok());
+  EXPECT_EQ(stale_release.error().code, "program_halt_release_stale");
   EXPECT_EQ(stale_release.error().details.at("reason"), "program_halt_release_stale");
 
   // A second Halt raises the revision (§5.2), even when the same physical
@@ -26223,6 +26247,30 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(fixture.engine.dispatch_prepared_motion_calls.load(), 0);
 }
 
+// K-6 (BX-14): the Manager's cycle can still read `starting` with no run named
+// (the claim names it) when the Run's first frame arrives; the claim admission
+// reads the run number as the cycle generation then, and so does this check.
+TEST(ResourceAddressedExecutionKernelTest,
+     BbKernelIntegrationFirstFrameAcceptedWhileStartingHasNotNamedItsRunYet) {
+  BbKernelIntegrationFixture fixture;
+  fixture.readiness.program_cycle_status->state = ProgramCycleStateDTO::kStarting;
+  fixture.readiness.program_cycle_status->program_run_id = std::nullopt;
+  fixture.readiness.program_cycle_status->cycle_claim_generation = std::nullopt;
+  ASSERT_TRUE(fixture.kernel->UpdateCellAdmissionReadiness(fixture.readiness).ok());
+  const auto claim = claim_program_execution(*fixture.kernel);
+  ASSERT_TRUE(claim.ok());
+  ASSERT_TRUE(fixture.kernel->register_program_run_capture(program_execution_capture()).ok());
+  // The Manager's next heartbeat, sent before it saw the claim: still unnamed.
+  ASSERT_TRUE(fixture.kernel->UpdateCellAdmissionReadiness(fixture.readiness).ok());
+  auto first = fixture.baseline(true);
+  first.scope.program_run_id = ProgramRunNumber(1U);
+  first.scope.claim_generation = claim.value().claim_generation;
+  EXPECT_TRUE(fixture.kernel->PublishProgramBlackboard(first).ok());
+  auto foreign = first;
+  foreign.scope.claim_generation = CellAdmissionClaimGeneration(claim.value().claim_generation.value() + 1U);
+  EXPECT_FALSE(fixture.kernel->PublishProgramBlackboard(foreign).ok());
+}
+
 TEST(ResourceAddressedExecutionKernelTest,
      BbKernelIntegrationFirstFrameRejectsDifferentCapturedBinding) {
   BbKernelIntegrationFixture fixture;
@@ -31927,6 +31975,7 @@ TEST(ResourceAddressedExecutionKernelTest, SecondHaltMakesPreparedExecuteStale) 
   EXPECT_GT(second.hold_revision, prepared);
   const auto stale = kernel.release_halt(ProgramRunNumber(1U), prepared);
   ASSERT_FALSE(stale.ok());
+  EXPECT_EQ(stale.error().code, "program_halt_release_stale");
   EXPECT_EQ(stale.error().details.at("reason"), "program_halt_release_stale");
   EXPECT_TRUE(kernel.release_halt(ProgramRunNumber(1U), second.hold_revision).ok());
 }
@@ -31953,6 +32002,7 @@ TEST(ResourceAddressedExecutionKernelTest, ResumeRacingStopNeverUndoesTheStop) {
       const auto resumed = kernel.release_program_selection(
           program_selection_request("racing.resume", "arm"), prepared);
       ASSERT_FALSE(resumed.ok());
+      EXPECT_EQ(resumed.error().code, "program_selection_revision_stale");
       EXPECT_EQ(resumed.error().details.at("reason"), "program_selection_revision_stale");
     } else {
       const auto resumed = kernel.release_program_selection(
@@ -34369,6 +34419,7 @@ TEST(ResourceAddressedExecutionKernelTest, AMultiGroupRunSucceedsForRunningGroup
   const auto stale =
       kernel.start_program_selection(request("run.all.stale", {"all"}), all_running - 1U);
   ASSERT_FALSE(stale.ok());
+  EXPECT_EQ(stale.error().code, "program_selection_revision_stale");
   EXPECT_EQ(stale.error().details.at("reason"), "program_selection_revision_stale");
 }
 }  // namespace

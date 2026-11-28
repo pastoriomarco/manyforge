@@ -905,6 +905,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] std::vector<OperationStateDTO> get_resident_operations(
       const std::optional<ProgramRunNumber>& program_run_id) const;
 
+  /// The resident operation's original submit key for its exact Reset key.
+  [[nodiscard]] std::optional<RequestKey> resident_operation_submit_key(
+      const OperationNumber& operation_id) const;
+
   /// The resolution context of the held capture when `program_run_id` names
   /// the run the Kernel holds, else null (OD-234). A pointer copy under the
   /// state lock; no I/O.

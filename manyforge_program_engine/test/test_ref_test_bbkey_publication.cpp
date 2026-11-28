@@ -779,7 +779,7 @@ TEST(BbkeyPublicationReference, AStopAfterTheWriteEndsTheNodeWithItsRealResult) 
   EXPECT_EQ(context.Last().command, "publish_program_bbkeys");
   const EndResult ended = action->End(context);
   EXPECT_FALSE(ended.ended());  // the sent frame completes by itself
-  const auto &rows = Member(context.Last().members, "values").as_array();
+  const auto &rows = Member(Member(context.Last().members, "request").as_object(), "values").as_array();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(Member(rows[0].as_object(), "value"), Text("7"));
   EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), AcceptedValue())).succeeded());
@@ -813,7 +813,7 @@ TEST(BbkeyPublicationReference, AnInvocationStoppedAfterItsSendWritesItsOutput) 
   ASSERT_TRUE(answered.running());  // its output is on its way to the host
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "publish_program_bbkeys");
-  const auto &rows = Member(context.Last().members, "values").as_array();
+  const auto &rows = Member(Member(context.Last().members, "request").as_object(), "values").as_array();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(Member(rows[0].as_object(), "value"), Flag(true));
   EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), AcceptedValue())).succeeded());

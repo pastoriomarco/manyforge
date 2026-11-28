@@ -472,8 +472,10 @@ TEST(MotionAutomaticRetryReference, ARunEndingDuringARetryWaitHasNothingResident
   EXPECT_EQ(Acknowledged(move.rig), 0U);
 }
 
-// KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_an_abandoned_active_move_is_cancelled_then_closed_before_a_new_execute
-// The cancel closes the request at its element (contract §5).
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// test_motion_automatic_retry.py::test_an_abandoned_active_move_is_cancelled_then_closed_before_a_new_execute
+// D4: the abandoned move waits for its settled Stop assessment, closes it,
+// and waits for the close answer before ending interrupted.
 TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBeforeANewExecute) {
   Move move;
   const RequestRef submit = move.context.LastRef();
@@ -482,9 +484,16 @@ TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBe
   ASSERT_EQ(move.context.sent.size(), 2U);
   EXPECT_EQ(move.context.Last().command, "cancel");
   EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), {})).running());
-  EXPECT_TRUE(move.action
-                  ->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}}))
-                  .interrupted());
+  ASSERT_TRUE(
+      move.action->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(move.action
+                  ->Resume(move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
+                  .running());
+  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  EXPECT_TRUE(
+      move.action
+          ->Resume(move.context, ResultOf(move.context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
+          .interrupted());
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
@@ -717,7 +726,8 @@ TEST(MotionAutomaticRetryReference, LiveReplayAReadFailureAfterTheTreeFailureKee
                        {{"reason", Text("lead_expired")}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code, "motion_replacement_recognition_lead_expired");
-  EXPECT_EQ(failed.failure()->message, "replacement recognition lead expired");
+  // The runner names the owner's reason in the message (describe_owner_failure).
+  EXPECT_EQ(failed.failure()->message.rfind("replacement recognition lead expired (", 0), 0U);
   EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("lead_expired"));
 }
 
@@ -818,6 +828,7 @@ TEST(MotionAutomaticRetryReference, ASuccessfulReadShowingNoResidencyIsAlreadyRe
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
+// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_an_abandoned_move_whose_assessment_stays_undecided_is_reread_until_it_closes
 TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecidedIsRereadUntilItCloses) {
   Move move;
@@ -829,7 +840,12 @@ TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecided
   ASSERT_TRUE(move.action
                   ->Resume(move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}})).interrupted());
+  ASSERT_TRUE(move.action->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  EXPECT_TRUE(
+      move.action
+          ->Resume(move.context, ResultOf(move.context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
+          .interrupted());
 }
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_stopped_move_whose_state_reads_keep_failing_waits_until_they_recover

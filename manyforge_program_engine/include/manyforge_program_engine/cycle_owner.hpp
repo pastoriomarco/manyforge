@@ -235,7 +235,10 @@ class CycleOwner final : public LoopClient,
   /// `assistant.*` node (ModelLinkPort::ConnectFor).
   void SetModelLink(ModelLinkPort &link) noexcept { model_link_ = &link; }
   /// Where the values P1's reads answer from are published (SurfaceState).
-  void SetValuesSink(ValuesSink *sink) noexcept { values_sink_ = sink; }
+  void SetValuesSink(ValuesSink *sink) {
+    values_sink_ = sink;
+    PublishValues();
+  }
   /// With both, the between-runs value source (cell_value_source.hpp) is
   /// built; `log` names its failures.
   void SetStoredValues(PersistentRegister *stored, AppliedValueSource *applied, LogSink *log = nullptr);
@@ -287,7 +290,7 @@ class CycleOwner final : public LoopClient,
   struct ResetScene {
     std::optional<std::string> program_revision;
     std::optional<std::string> applied_record_digest;
-    std::optional<std::string> scene_revision_id;
+    std::optional<std::uint64_t> scene_revision_id;
     std::optional<std::string> scene_content_hash;
   };
   struct Row {
@@ -408,7 +411,7 @@ class CycleOwner final : public LoopClient,
   void ReleaseResetClaim();
   /// Every global rule back to its start state, its answer awaited by
   /// nothing (runtime.py `_reset_rule_activation`: a failure is only logged).
-  void ResetRuleActivation(CanonicalValue::Object members);
+  void ResetRuleActivation();
   [[nodiscard]] Row *Current();
   [[nodiscard]] Row *Find(std::uint64_t row);
   void Accept(Row &row, std::string_view step);
@@ -453,6 +456,9 @@ class CycleOwner final : public LoopClient,
   std::optional<std::string> refused_reset_kind_;
   std::optional<std::string> refused_reset_key_;
   std::optional<RunId> run_;
+  /// OD-429: the run's starting scope, from its `open_run` answer, until the
+  /// run's owner takes it.
+  std::optional<CanonicalValue::Object> start_scope_;
   std::unique_ptr<RunOwner> owner_;
   std::optional<TypedError> failure_;
   /// The scene preparation's failure a later failure keeps beneath it
@@ -460,6 +466,15 @@ class CycleOwner final : public LoopClient,
   /// Reset that does not reload, cleared by a completed reload.
   std::optional<TypedError> prior_scene_failure_;
   bool stop_requested_{false};
+  /// Whether this cycle's Reset containment Stop already settled (runtime.py ~7584).
+  bool reset_containment_settled_{false};
+  /// Host `close_run` in flight during Reset `kReleasing`: claim release waits
+  /// for its result so a refused or late retirement keeps the claim (runtime.py 7700-7707).
+  std::optional<RequestRef> host_close_run_;
+  /// The Reset's containment Stop: its answer settles the containment and is
+  /// never one of the releases, however late it arrives.
+  std::optional<RequestRef> reset_stop_;
+  bool claim_release_pending_{false};
   Phase phase_{Phase::kNone};
   /// The Reset's accepted options.
   bool reload_initial_scene_{false};

@@ -96,7 +96,7 @@ using EngineRun = ::manyforge::program_engine::Run;
   return Obj({{"api_version", Text("manyforge.program.v5")},
               {"program_revision", Text("sha256:" + std::string(64, '0'))},
               {"program_profile", Text("manyforge-cell-v1")},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.0.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.1.0")}})},
               {"look_ahead_motions", Num(static_cast<double>(look_ahead))},
               {"tree", tree}});
 }

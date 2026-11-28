@@ -64,7 +64,7 @@ TEST(RuntimeReference, ARepeatedRunIsStateRejectedAndKeepsOneActiveRun) {
 // the cycle stays idle and no claim is taken.
 TEST(RuntimeReference, AnIdleReloadWithoutAnAppliedScenarioIsRefusedBeforeAnyEffect) {
   CycleRig rig;
-  rig.Post(1U, "reset_cycle", {{"options", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)}})}},
+  rig.Post(1U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            "40000000000000040000000000000009");
   EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);  // no claim before the Applied read
   ASSERT_FALSE(rig.manager.sent.empty());
@@ -99,7 +99,7 @@ namespace {
 const std::string kResetKey = "40000000000000020000000000000002";
 
 void Reset(CycleRig &rig, const std::uint64_t reply, Object options, const std::string &key = kResetKey) {
-  rig.Post(reply, "reset_cycle", {{"options", CanonicalValue(std::move(options))}}, key);
+  rig.Post(reply, "reset_cycle", std::move(options), key);
 }
 
 /// The idle Reset's Program Reset claim released, once (runtime.py 7127
@@ -197,6 +197,26 @@ TEST(RuntimeReference, HoldFactsReachTheRunAndLeaveWithItsReset) {
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(rig.owner.run_owner(), nullptr);
   EXPECT_EQ(rig.frames.frames.size(), frames);
+}
+
+// runtime.py read the run's hold after registering its capture; OD-429:
+// `open_run`'s answer carries the run's starting scope, and the run starts
+// from it (a ready node, of a group not yet started, is held, never sent).
+TEST(RuntimeReference, TheRunStartsFromTheScopeInItsOpenRunAnswer) {
+  CycleRig rig;
+  rig.StartToClaim();
+  rig.AnswerHost("cell_admission_acquire", rig.StartClaim());
+  rig.AnswerManager(CycleRig::Applied());
+  rig.AnswerHost("open_run",
+                 {{"run_scope",
+                   CanonicalValue(Object{
+                       {"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
+                                                       {"ready_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})}})},
+                       {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}})}});
+  ASSERT_NE(rig.owner.run_owner(), nullptr);
+  EXPECT_EQ(rig.owner.run_owner()->scope().hold_revision, std::optional<std::uint64_t>(2U));
+  // program_runtime.py 1376-1410: a ready (never started) node is held.
+  EXPECT_FALSE(rig.owner.run_owner()->scope().held_nodes.empty());
 }
 
 // KEEP-AS-REFERENCE test_reset_scene_reload_failure_carries_the_typed_owner_cause:
@@ -337,11 +357,20 @@ TEST(RuntimeReference, ADirectEmptyClearAcceptsTheBootstrapAndChecksItsPublicati
            "k-clear");
   ASSERT_EQ(rig.manager.sent.size(), 1U);
   EXPECT_EQ(rig.manager.sent.back().command, "manager_status");
-  rig.AnswerManager({{"active", CanonicalValue(Object{{"canonical_empty", CanonicalValue(true)},
-                                                      {"publication", CanonicalValue(Object{
-                                                                          {"publication_generation", IntegerValue(4)}})},
-                                                      {"retained_bundle_id", Text("bundle")},
-                                                      {"graph_revision", Text("graph")}})}});
+  rig.AnswerManager(
+      {{"read", Text("manager_status")},
+       {"value", CanonicalValue(Object{
+                     {"schema_version", Text("manyforge.manager_status_projection.v2")},
+                     {"source", CanonicalValue(Object{{"available", CanonicalValue(true)}, {"freshness", Text("fresh")}})},
+                     {"status",
+                      CanonicalValue(Object{
+                          {"api_version", Text("manyforge.manager_source.v2")},
+                          {"active", CanonicalValue(Object{
+                                         {"canonical_empty", CanonicalValue(true)},
+                                         {"publication", CanonicalValue(Object{
+                                                             {"publication_generation", IntegerValue(4)}})},
+                                         {"retained_bundle_id", Text("bundle")},
+                                         {"graph_revision", Text("graph")}})}})}})}});
   // A newer publication than the request names: superseded, nothing cleared.
   EXPECT_EQ(ManagerReads(rig, "scene_owner_read"), 0U);
   EXPECT_EQ(ManagerReads(rig, "applied_selection"), 0U);
@@ -365,6 +394,22 @@ TEST(RuntimeReference, AnAppliedActivationPreparesTheSceneWhileIdleWithoutARunCl
   EXPECT_EQ(Count(rig, "cell_admission_acquire"), 0U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(FailureCode(rig), "");
+  // runtime.py returns the preparation result to Headless: one reply, at
+  // completion, carrying `program_scene_preparation.v1`.
+  EXPECT_TRUE(rig.replies.accepted.empty());
+  ASSERT_EQ(rig.replies.answered.size(), 1U);
+  ASSERT_TRUE(rig.replies.answered.back().second.is_object());
+  const Object &result = rig.replies.answered.back().second.as_object();
+  EXPECT_EQ(Member(result, "schema_version"), Text("manyforge.program_scene_preparation.v1"));
+  EXPECT_EQ(Member(result, "status"), Text("prepared"));
+  // Exactly the runner's members (Headless refuses any other).
+  std::vector<std::string> names;
+  for (const auto &[name, value] : result)
+    names.push_back(name);
+  std::sort(names.begin(), names.end());
+  EXPECT_EQ(names, (std::vector<std::string>{"admission_generation", "applied_record_digest", "prepared_scene",
+                                             "program_revision", "schema_version", "status"}));
+  EXPECT_TRUE(Member(result, "admission_generation").is_number());
 }
 
 // KEEP-AS-REFERENCE test_applied_scene_preparation_precedes_run_and_run_never_checks_scene
@@ -442,17 +487,17 @@ TEST(RuntimeReference, AResetFailsTypedOnAFailedCleanupAndTheNextResetRetriesIt)
 TEST(RuntimeReference, RejectedAndCompletedResetsDoNotConsumeInflightCapacity) {
   CycleRig rig;
   rig.Start();
-  rig.Post(2U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(7)}, {"options", CanonicalValue(Object{})}},
+  rig.Post(2U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(7)}},
            "40000000000000070000000000000007");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
   EXPECT_EQ(rig.owner.state(), CycleState::kRunning);
-  rig.Post(3U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(1)}, {"options", CanonicalValue(Object{})}},
+  rig.Post(3U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(1)}},
            kResetKey);
   rig.ProgramEnd();
   rig.AnswerReleases();
   ASSERT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
-  rig.Post(4U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(1)}, {"options", CanonicalValue(Object{})}},
+  rig.Post(4U, "reset_cycle", {{"expected_cycle_generation", IntegerValue(1)}},
            "40000000000000080000000000000008");
   EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
   EXPECT_EQ(Count(rig, "cell_admission_release"), 1U);
@@ -485,7 +530,7 @@ TEST(RuntimeReference, AnExecuteDuringAResetIsRefusedBusy) {
   EXPECT_EQ(rig.replies.refused.back().first, 2U);
   EXPECT_EQ(rig.replies.refused.back().second.code, "execution_control_ingress_busy");
   EXPECT_EQ(Member(rig.replies.refused.back().second.details, "command_in_progress"), Text("reset_cycle"));
-  rig.Post(3U, "reset_cycle", {{"options", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)}})}},
+  rig.Post(3U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            kResetKey);
   ASSERT_FALSE(rig.replies.accepted.empty());
   EXPECT_EQ(rig.replies.accepted.back().first, 3U);
@@ -554,10 +599,17 @@ TEST(RuntimeReference, ResetAndRunKeysNeverSelfConflict) {
   rig.AnswerHost("open_run", {});
   ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
   Reset(rig, 2U, {});
+  ASSERT_NE(rig.Last("stop_program_run"), nullptr);
   const std::string forced_end = Member(Member(Member(rig.Last("stop_program_run")->members, "request").as_object(),
                                                "request_context").as_object(),
                                         "request_key").as_string();
   rig.ProgramEnd();
+  // The run's close is answered before its claim is released (runtime.py 7700-7707).
+  if (rig.Last("close_run") != nullptr)
+    rig.AnswerHost("close_run", {});
+  if (!rig.manager.sent.empty() && rig.manager.sent.back().command == "close_run")
+    rig.AnswerManager({});
+  ASSERT_NE(rig.Last("cell_admission_release"), nullptr);
   const std::string release =
       Member(Member(rig.Last("cell_admission_release")->members, "request").as_object(), "request_key").as_string();
   EXPECT_EQ(claim, run_key);
@@ -640,6 +692,29 @@ TEST(RuntimeReference, TheEndOfARowFollowsTheCodesOfTheContract) {
   end = Member(Ended(rig), "end").as_object();
   EXPECT_EQ(Member(end, "outcome"), Text("refused"));
   EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_required"));
+}
+
+// DX-4294 (2), DX-4292: a Reset of a running run whose end (F3) arrives
+// before the containment Stop's answer: that late answer settles the
+// containment and is never counted as a release, so the Reset still waits
+// for the run's close and its claim release; the claim release, sent after
+// the host's `close_run` answer, is outside the closed run (run 0).
+TEST(RuntimeReference, ALateContainmentStopAnswerIsNotARelease) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  Reset(rig, 2U, {});
+  ASSERT_NE(rig.Last("stop_program_run"), nullptr);
+  rig.ProgramEnd();
+  ASSERT_NE(rig.Last("close_run"), nullptr);
+  rig.AnswerHost("stop_program_run", {});  // late: after the run's end
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  EXPECT_EQ(rig.Last("cell_admission_release"), nullptr);  // not before the close
+  rig.AnswerHost("close_run", {});
+  const el::Request *release = rig.Last("cell_admission_release");
+  ASSERT_NE(release, nullptr);
+  EXPECT_TRUE(!release->program_run_id.has_value() || *release->program_run_id == 0U);
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);  // the claim release is still out
 }
 
 }  // namespace

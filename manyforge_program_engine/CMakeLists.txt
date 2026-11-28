@@ -181,6 +181,8 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_node_availability
       test_look_ahead
       test_node_actions
+      test_dx4299_node_action_shapes
+      test_dx4306_examples_fixes
       test_simulation_nodes
       test_node_e4
       test_halt_waits
@@ -448,4 +450,221 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
+endif()
+
+# S2.8 reference ports, fourth pass (test/test_ref4_*.cpp).
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  foreach(_engine_test
+      test_ref4_test_failure_release_revision
+      test_ref4_test_gripper_wait
+      test_ref4_test_run_sender
+      test_ref4_test_runtime_controls
+      test_ref5_test_runtime_R1
+      test_ref5_test_runtime_R1_owner
+      test_ref5_test_production_ports_P2
+      test_ref5_test_production_ports_P2b
+      test_ref5_test_production_ports_P1
+      test_ref5_test_production_ports_P1b
+      test_ref6_test_runtime_controls
+      test_ref6_test_failure_release_revision
+      test_ref6_test_persistent_key_writer
+      test_ref6_test_persistent_values
+      test_ref6_test_bbkey_publication
+      test_ref6_edge_wait_run_starter
+      test_ref6_test_cycle_journal
+      test_ref6_test_cycle_journal_writer
+      test_ref6_test_runtime_b2
+      test_ref6_test_runtime_b2_owner)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+endif()
+
+# Reference ports for the remaining production port cases.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  if(NOT TARGET manyforge::scene_value_codec)
+    set(_MANYFORGE_ENGINE_SCENE_BUILD_TESTING_WAS_DEFINED FALSE)
+    if(DEFINED BUILD_TESTING)
+      set(_MANYFORGE_ENGINE_SCENE_BUILD_TESTING_WAS_DEFINED TRUE)
+      set(_MANYFORGE_ENGINE_SCENE_BUILD_TESTING "${BUILD_TESTING}")
+    endif()
+    set(BUILD_TESTING OFF)
+    add_subdirectory(
+      "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_scene"
+      "${CMAKE_CURRENT_BINARY_DIR}/manyforge_scene"
+      EXCLUDE_FROM_ALL)
+    if(_MANYFORGE_ENGINE_SCENE_BUILD_TESTING_WAS_DEFINED)
+      set(BUILD_TESTING "${_MANYFORGE_ENGINE_SCENE_BUILD_TESTING}")
+    else()
+      unset(BUILD_TESTING)
+    endif()
+  endif()
+  foreach(_engine_test
+      test_ref7_test_production_ports_latch
+      test_ref7_test_production_ports_observation
+      test_ref7_test_production_ports_scene
+      test_ref7_test_production_ports_scope)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+  target_link_libraries(program_engine_test_ref7_test_production_ports_scene PRIVATE manyforge::scene_value_codec)
+endif()
+
+# S2.8 reference ports, round H (test/test_ref8_*.cpp).
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  foreach(_engine_test
+      test_ref8_test_executable_node_runtime_H14
+      test_ref8_test_interrupt_state_mirror_H07
+      test_ref8_test_interrupt_state_mirror_H08
+      test_ref8_test_interrupt_state_mirror_H09
+      test_ref8_test_interrupt_state_mirror_H10
+      test_ref8_test_interrupt_state_mirror_H11
+      test_ref8_test_io_signal_nodes_H15
+      test_ref8_test_mock_simulation_off_the_tick_H18
+      test_ref8_test_mock_simulation_runner_H16
+      test_ref8_test_mock_simulation_runner_H17
+      test_ref8_test_motion_automatic_retry_H12
+      test_ref8_test_motion_automatic_retry_H13
+      test_ref8_test_program_run_owner_H19
+      test_ref8_test_runtime_H01
+      test_ref8_test_runtime_H02
+      test_ref8_test_runtime_H03
+      test_ref8_test_runtime_H04
+      test_ref8_test_runtime_H05
+      test_ref8_test_runtime_H06)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+endif()
+
+
+# DX-4324: Real-producer conformance tests, freshness check, and lint guard.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  add_executable(program_engine_test_real_producer_conformance
+    test/test_real_producer_conformance.cpp)
+  target_include_directories(program_engine_test_real_producer_conformance PRIVATE test)
+  target_compile_definitions(program_engine_test_real_producer_conformance PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  target_link_libraries(program_engine_test_real_producer_conformance PRIVATE
+    manyforge_program_engine_core
+    GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_real_producer_conformance
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(program_engine_test_real_producer_l3_conformance
+    test/test_real_producer_l3_conformance.cpp)
+  target_include_directories(program_engine_test_real_producer_l3_conformance PRIVATE test)
+  target_compile_definitions(program_engine_test_real_producer_l3_conformance PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  target_link_libraries(program_engine_test_real_producer_l3_conformance PRIVATE
+    manyforge_program_engine_core
+    GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_real_producer_l3_conformance
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(program_engine_test_real_producer_l1_conformance
+    test/test_real_producer_l1_conformance.cpp
+    test/test_l1_stop_class.cpp)
+  target_link_libraries(program_engine_test_real_producer_l1_conformance PRIVATE
+    manyforge_program_engine_core GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_real_producer_l1_conformance
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+
+  # S2.8: the E1/E2 seeded harness (first version, phase 2: no look-ahead or
+  # blending axes yet); real producer samples, one Mock example Program.
+  add_executable(program_engine_test_seeded_harness test/test_seeded_harness.cpp)
+  target_include_directories(program_engine_test_seeded_harness PRIVATE test)
+  target_compile_definitions(program_engine_test_seeded_harness PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers"
+    MANYFORGE_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../examples")
+  target_link_libraries(program_engine_test_seeded_harness PRIVATE
+    manyforge_program_engine_core GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_seeded_harness
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+
+  if(EXISTS "/opt/manyforge/venv/bin/python3")
+    set(_MANYFORGE_TEST_PYTHON "/opt/manyforge/venv/bin/python3")
+  else()
+    find_program(_MANYFORGE_TEST_PYTHON python3 REQUIRED)
+  endif()
+  get_filename_component(_MANYFORGE_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+  add_test(
+    NAME RealProducerFixturesFresh
+    COMMAND "${_MANYFORGE_TEST_PYTHON}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_real_producer_fixtures.py"
+            --check)
+  set_tests_properties(RealProducerFixturesFresh PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${_MANYFORGE_REPO_ROOT}:${_MANYFORGE_REPO_ROOT}/manyforge_behavior"
+    TIMEOUT 30)
+  add_test(NAME L1RealProducerManifestFresh
+    COMMAND "${_MANYFORGE_TEST_PYTHON}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_l1_producer_fixtures.py"
+            --manifest-only)
+  # OD-433: the Composer's `program_cycle` snapshot fixtures, written by the
+  # cycle owner and its P2 publication (backend_snapshot_fixtures.py).
+  add_executable(program_engine_generate_program_cycle_fixtures
+    test/generate_program_cycle_fixtures.cpp)
+  target_include_directories(program_engine_generate_program_cycle_fixtures PRIVATE test)
+  target_compile_definitions(program_engine_generate_program_cycle_fixtures PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  target_link_libraries(program_engine_generate_program_cycle_fixtures PRIVATE
+    manyforge_program_engine_core GTest::gtest)
+  add_test(NAME ProgramCycleSnapshotFixturesFresh
+    COMMAND "${_MANYFORGE_TEST_PYTHON}"
+            "${_MANYFORGE_REPO_ROOT}/manyforge_composer/tests/backend_snapshot_fixtures.py"
+            --program-cycle-only
+            --engine-producer "$<TARGET_FILE:program_engine_generate_program_cycle_fixtures>")
+  set_tests_properties(ProgramCycleSnapshotFixturesFresh PROPERTIES TIMEOUT 30)
+  add_test(
+    NAME NoInventedWireShapesLint
+    COMMAND "${_MANYFORGE_TEST_PYTHON}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/test_no_invented_wire_shapes.py")
+  set_tests_properties(NoInventedWireShapesLint PROPERTIES TIMEOUT 30)
+endif()
+
+# E5: one wide Parallel meets no capacity refusal. The engine's real
+# requests go through the execution host's real router (its source compiled
+# in, ROS-free), sized by the host's own SizeRunCapacities.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  add_executable(program_engine_test_wide_parallel_capacity
+    test/test_wide_parallel_capacity.cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src/execution_host_engine_routing.cpp")
+  target_include_directories(program_engine_test_wide_parallel_capacity PRIVATE
+    test "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src")
+  target_link_libraries(program_engine_test_wide_parallel_capacity PRIVATE
+    manyforge_program_engine_core GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_wide_parallel_capacity
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+endif()
+
+# E12: the Stop outcome table on the run-owner rig (Stop kind x node state x
+# moment), its facts the real-producer samples.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  add_executable(program_engine_test_e12_stop_outcome_table
+    test/test_e12_stop_outcome_table.cpp)
+  target_include_directories(program_engine_test_e12_stop_outcome_table PRIVATE test)
+  target_compile_definitions(program_engine_test_e12_stop_outcome_table PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  target_link_libraries(program_engine_test_e12_stop_outcome_table PRIVATE
+    manyforge_program_engine_core GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_e12_stop_outcome_table
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()

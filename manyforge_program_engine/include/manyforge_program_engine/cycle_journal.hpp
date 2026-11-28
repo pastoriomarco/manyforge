@@ -174,6 +174,7 @@ class CycleJournal {
 
  private:
   void Post(JournalCommit commit);
+  void PruneFinishedHistory(JournalCommit &commit);
   void Writer(std::stop_token stop);
 
   JournalFile &file_;
@@ -188,6 +189,7 @@ class CycleJournal {
   std::map<RunId, RunRow> runs_;
   std::deque<RunId> run_order_;
   std::size_t finished_bytes_{0U};
+  std::optional<RunId> oversize_logged_;
   std::map<std::string, std::uint64_t, std::less<>> persistent_;
   std::deque<std::pair<std::uint64_t, std::string>> persistent_order_;
   std::uint64_t next_position_{1U};

@@ -1,6 +1,7 @@
 #include "manyforge_program_engine/node_actions.hpp"
 
 #include "manyforge_program_engine/pose_math.hpp"
+#include "manyforge_program_engine/stop_outcome.hpp"
 #include "node_action_base.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
@@ -57,10 +58,14 @@ constexpr std::string_view kQuerySchema = "manyforge.target_observation_query.v3
       Object details;
       if (const CanonicalValue *d = error->find_object_member("details"); d != nullptr && d->is_object())
         details = d->as_object();
-      return Failure(code, TextOf(error->find_object_member("message")), std::move(details));
+      std::string message = DescribeOwnerFailure(TextOf(error->find_object_member("message")), details);
+      std::string producer = TextOf(error->find_object_member("producer"));
+      if (producer.empty())
+        producer = "owner";
+      return NodeFailure{code, std::move(message), std::move(details), std::move(producer)};
     }
   }
-  return Failure(fallback, "the request failed");
+  return NodeFailure{std::string(fallback), "the request failed", {}, "owner"};
 }
 
 /// The participant's `action_span` (kernel_client.py `ActionSpan.as_request`;
@@ -723,9 +728,62 @@ class SetOutputAction final : public ActionBase {
     if (!result.ok())
       return Fail(RefusalOf(std::get<el::LinkError>(result.outcome)));
     const Object &value = *ValueOf(result);
-    if (TextOf(Find(value, "outcome")) == "succeeded")
+    // execution_host_surface.cpp `SetIoOutputResponse` wraps the write result
+    // under `result` (kernel_client.py:1026-1028).
+    const CanonicalValue *nested = Find(value, "result");
+    if (nested == nullptr || !nested->is_object())
+      return Fail(Failure(codes::kOwnerRequestFailed, "set_io_output reply omitted its result object"));
+    const Object &body = nested->as_object();
+    if (TextOf(Find(body, "outcome")) == "succeeded")
       return LeafStep::Succeeded();
-    return Fail(TerminalFailure(value, codes::kOwnerRequestFailed));
+    return Fail(TerminalFailure(body, codes::kOwnerRequestFailed));
+  }
+};
+
+/// `io.set_outputs` (OD-432): several outputs of ONE I/O device in one request,
+/// applied by the device in one command; one result for all (E3, E4).
+class SetOutputsAction final : public ActionBase {
+ public:
+  using ActionBase::ActionBase;
+
+ protected:
+  LeafStep Begin(LeafContext &context) override {
+    const CanonicalValue *rows = Param("outputs");
+    if (rows == nullptr || !rows->is_array() || rows->as_array().empty())
+      return Fail(Unbound("set_outputs names no output"));
+    CanonicalValue::Array outputs;
+    std::string component;
+    for (const auto &row : rows->as_array()) {
+      const CanonicalValue *signal = row.is_object() ? row.find_object_member("signal") : nullptr;
+      const CanonicalValue *value = row.is_object() ? row.find_object_member("value") : nullptr;
+      if (auto refused = binding().RequireSignal(signal != nullptr ? *signal : CanonicalValue(), true))
+        return Fail(std::move(*refused));
+      if (value == nullptr || !value->is_bool())
+        return Fail(Unbound("set_outputs values must be boolean"));
+      const std::string id = SignalComponent(signal) + "/" + SignalName(signal);
+      if (component.empty())
+        component = SignalComponent(signal);
+      else if (SignalComponent(signal) != component)
+        return Fail(Failure(codes::kIoOutputsSeveralDevices, "set_outputs names outputs of more than one device"));
+      for (const auto &seen : outputs)
+        if (TextOf(seen.find_object_member("signal_id")) == id)
+          return Fail(Failure(codes::kIoOutputNamedTwice, "set_outputs names an output twice"));
+      outputs.push_back(Obj({{"signal_id", Str(id)}, {"value", *value}}));
+    }
+    return SendAndWait(context, LinkId::kExecutionHost, IoElement(component), "set_io_outputs",
+                       {{"request", Obj({{"outputs", CanonicalValue(std::move(outputs))},
+                                         {"origin", Str("program")}})}});
+  }
+  LeafStep OnResult(LeafContext &, const el::Result &result) override {
+    if (!result.ok())
+      return Fail(RefusalOf(std::get<el::LinkError>(result.outcome)));
+    const CanonicalValue *nested = Find(*ValueOf(result), "result");
+    if (nested == nullptr || !nested->is_object())
+      return Fail(Failure(codes::kOwnerRequestFailed, "set_io_outputs reply omitted its result object"));
+    const Object &body = nested->as_object();
+    if (TextOf(Find(body, "outcome")) == "succeeded")
+      return LeafStep::Succeeded();
+    return Fail(TerminalFailure(body, codes::kOwnerRequestFailed));
   }
 };
 
@@ -794,8 +852,8 @@ class ReadInputAction final : public ActionBase {
 /// `io.wait_for_input` (v2_owner.py IoInputWaitAdapter;
 /// production_ports.py `_NativeIoWatchTaskPort`): one zero-claim watch,
 /// level or edge (D8), matched at the source and pushed (F1); released after
-/// the result. `timeout_s` counts from the Start, held time always left out
-/// (the runner's `start(exclude_held=True)`).
+/// the result. `timeout_s` counts from the Start (R7), held time per
+/// `timeout_while_held`.
 class WaitForInputAction final : public ActionBase {
  public:
   using ActionBase::ActionBase;
@@ -812,6 +870,7 @@ class WaitForInputAction final : public ActionBase {
       timeout_ = Seconds(timeout->as_number());
       SetDeadline(context.ProgramNow() + *timeout_);
     }
+    pause_ = TextOf(Param("timeout_while_held")) != "count";
     const CanonicalValue *expected = Param("expected_value");
     Object request{{"schema_version", Str("manyforge.io_watch_request.v4")},
                    {"program_binding_id", Str(binding().program_binding_id())},
@@ -857,7 +916,7 @@ class WaitForInputAction final : public ActionBase {
   LeafStep OnRequestFact(LeafContext &context, const el::Fact &fact) override {
     if (fact.fact != el::kFactWatchMatched)
       return Waiting();
-    if (!ending() && !timed_out_ && timeout_.has_value() && Elapsed(context, true) >= *timeout_) {
+    if (!ending() && !timed_out_ && timeout_.has_value() && Elapsed(context, pause_) >= *timeout_) {
       // A match taken after `timeout_s` ran out is late: the wait fails now
       // and its watch is released once, after the result (bookkeeping;
       // `a_match_returned_after_the_deadline_times_out_and_releases`,
@@ -903,7 +962,7 @@ class WaitForInputAction final : public ActionBase {
 
   LeafStep OnOther(LeafContext &context, const RunEvent &event) override {
     if (std::holds_alternative<DeadlineReached>(event) && timeout_.has_value() && !timed_out_ &&
-        !matched_ && TimeLimitReached(context, *timeout_, true)) {
+        !matched_ && TimeLimitReached(context, *timeout_, pause_)) {
       timed_out_ = true;
       if (!SendOnElement(context, "release_io_watch", Release()))
         return Fail(Failure(codes::kIoWaitTimeout, "the input did not match within timeout_s"));
@@ -932,6 +991,7 @@ class WaitForInputAction final : public ActionBase {
   Object element_;
   Object members_;
   std::optional<Nanoseconds> timeout_;
+  bool pause_{true};
   bool matched_{false};
   bool timed_out_{false};
   bool scripted_{false};
@@ -1218,17 +1278,62 @@ class SceneAction final : public ActionBase {
     const Object *revision = context.LatestFact(SceneRevisionFactKey());
     const CanonicalValue *projection = revision != nullptr ? Find(*revision, "projection_revision") : nullptr;
     if (node_id() == "scene.get_object_pose") {
-      // TODO(S1.8): the Manager's `scene_pose_query` serves the fixed and the
-      // carried object (and the frame expression) in one read.
-      Object members{{"scene_resource_ids", CanonicalValue(CanonicalValue::Array{Str(resource_id)})}};
-      if (projection != nullptr)
-        members.emplace_back("expected_projection_revision", *projection);
-      if (const CanonicalValue *frame = Param("frame"); frame != nullptr && !frame->is_null())
-        members.emplace_back("frame", *frame);
-      return SendAndWait(context, LinkId::kManager, Element("scene"), "scene_pose_query", std::move(members));
+      // executable_node_resolver.py `FramedObjectPoseQuery` (399-440): the
+      // Scene owner answers in the cell frame; any other declared frame is one
+      // `frame_transform` query of the object's own frame on the `frames`
+      // element.
+      const CanonicalValue *frame = Param("frame");
+      const bool cell_frame =
+          frame == nullptr || frame->is_null() ||
+          (frame->is_object() && frame->as_object().size() == 1U &&
+           TextOf(frame->find_object_member("kind")) == "cell_frame");
+      if (!cell_frame) {
+        pose_via_frames_ = true;
+        pose_frame_ = *frame;
+        const CanonicalValue object_frame =
+            Obj({{"kind", Str("scene_resource")}, {"scene_resource_id", Str(resource_id)}});
+        auto source = binding().Frame(object_frame, "scene_resource_id");
+        if (auto *failure = std::get_if<NodeFailure>(&source))
+          return Fail(std::move(*failure));
+        auto target = binding().Frame(*frame, "frame");
+        if (auto *failure = std::get_if<NodeFailure>(&target))
+          return Fail(std::move(*failure));
+        const CanonicalValue identity =
+            Obj({{"position_m", Obj({{"x_m", Num(0.0)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
+                 {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}});
+        return SendAndWait(
+            context, LinkId::kExecutionHost, Element("frames"), "query_target",
+            {{"query", Obj({{"schema_version", Str(kQuerySchema)},
+                            {"program_binding_id", Str(binding().program_binding_id())},
+                            {"kind", Str("frame_transform")},
+                            {"pose", identity},
+                            {"source_frame", std::move(std::get<CanonicalValue>(source))},
+                            {"target_frame", std::move(std::get<CanonicalValue>(target))}})}});
+      }
+      if (projection == nullptr)
+        return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene revision has not been pushed yet"));
+      pose_via_frames_ = false;
+      pose_frame_ = Obj({{"kind", Str("cell_frame")}});
+      // production_ports.py:6648-6651 & manager_daemon.cpp:1713-1721:
+      // `scene_pose_query` takes exactly `expected_projection_revision` and
+      // `scene_resource_ids`.
+      return SendAndWait(context, LinkId::kManager, Element("scene"), "scene_pose_query",
+                         {{"expected_projection_revision", *projection},
+                          {"scene_resource_ids", CanonicalValue(CanonicalValue::Array{Str(resource_id)})}});
     }
     if (projection == nullptr)
       return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene revision has not been pushed yet"));
+    const Object &captured = binding().IntentIdentity();
+    const auto crossed = [&](const std::string_view expected_name, const std::string_view actual_name) {
+      const std::string expected = TextOf(Find(captured, expected_name));
+      return !expected.empty() && (!projection->is_object() ||
+                                   TextOf(projection->find_object_member(actual_name)) != expected);
+    };
+    if (crossed("expected_retained_bundle_id", "retained_bundle_id") ||
+        crossed("expected_graph_revision", "graph_revision")) {
+      return Fail(Failure(codes::kSceneProgramRequestFailed,
+                          "logical-scene owner and captured Program deployment disagree"));
+    }
     Object operation;
     std::string owner_api = "scene.transaction";
     if (node_id() == "scene.add_object" || node_id() == "scene.upsert_object" ||
@@ -1279,6 +1384,9 @@ class SceneAction final : public ActionBase {
     const CanonicalValue *generation = cell != nullptr ? Find(*cell, "admission_generation") : nullptr;
     Object body{{"request_context", Obj({{"request_key", Str(minter().Next())},
                                          {"source_label", Str("manyforge.behavior.program_scene")}})},
+                {"attribution", Obj({{"assurance", Str("unverified")},
+                                     {"principal_id", CanonicalValue()},
+                                     {"transport", Str("http")}})},
                 {"expected_projection_revision", *projection},
                 {"operation", Obj(std::move(operation))},
                 {"expected_admission_generation", generation != nullptr ? *generation : CanonicalValue()},
@@ -1286,7 +1394,8 @@ class SceneAction final : public ActionBase {
     if (services().evidence != nullptr)
       if (auto evidence = services().evidence->ProgramNodeEvidence(attempt_, owner_api))
         body.emplace_back("program_node_evidence", Obj(std::move(*evidence)));
-    return SendAndWait(context, LinkId::kManager, Element("scene"), "scene_commit", std::move(body));
+    return SendAndWait(context, LinkId::kManager, Element("scene"), "scene_commit",
+                       {{"transaction", Obj(std::move(body))}});
   }
 
   LeafStep OnResult(LeafContext &context, const el::Result &result) override {
@@ -1294,16 +1403,85 @@ class SceneAction final : public ActionBase {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
         return LeafStep::NotStarted(RefusalOf(error));
-      if (node_id() != "scene.get_object_pose")
+      if (node_id() != "scene.get_object_pose") {
+        const std::string status = TextOf(Find(error.details, "projection_status"));
+        if ((status == "not_attempted" || status == "rejected_rollback_proven") &&
+            HeldBeforeAdmission(TextOf(Find(error.details, "reason"))))
+          return LeafStep::NotStarted(RefusalOf(error));
         return Fail(CommitRefusal(error));
-      return Fail(RefusalOf(error));
+      }
+      NodeFailure failure = RefusalOf(error);
+      if (pose_via_frames_ && failure.code.empty())
+        failure.code = std::string(codes::kFrameTransformFailed);
+      return Fail(std::move(failure));
     }
     if (node_id() != "scene.get_object_pose")
       return LeafStep::Succeeded();
-    const CanonicalValue *pose = Find(*ValueOf(result), "pose");
-    if (pose == nullptr || !pose->is_object())
+    const Object &value = *ValueOf(result);
+    if (pose_via_frames_) {
+      const CanonicalValue *observation = Find(value, "target_observation");
+      const CanonicalValue *pose =
+          observation != nullptr && observation->is_object() ? observation->find_object_member("value") : nullptr;
+      const CanonicalValue *position = pose != nullptr && pose->is_object() ? pose->find_object_member("position_m") : nullptr;
+      const CanonicalValue *orientation =
+          pose != nullptr && pose->is_object() ? pose->find_object_member("orientation") : nullptr;
+      if (position == nullptr || orientation == nullptr || !position->is_object() || !orientation->is_object())
+        return Fail(Failure(codes::kFrameTransformFailed, "the frame transform answer is malformed"));
+      const auto number = [](const CanonicalValue *object, const std::string_view name) {
+        return NumberOf(object->find_object_member(name)).value_or(std::nan(""));
+      };
+      auto unit = NormalizeQuaternion({number(orientation, "x"), number(orientation, "y"),
+                                       number(orientation, "z"), number(orientation, "w")});
+      const std::array<double, 3> xyz{number(position, "x_m"), number(position, "y_m"),
+                                      number(position, "z_m")};
+      if (std::holds_alternative<std::string>(unit) || !std::isfinite(xyz[0]) ||
+          !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+        return Fail(Failure(codes::kFrameTransformFailed, "the frame transform answer is malformed"));
+      const auto &q = std::get<Quaternion>(unit);
+      CanonicalValue expressed = Obj(
+          {{"frame_ref", pose_frame_},
+           {"position_m", CanonicalValue(CanonicalValue::Array{Num(xyz[0]), Num(xyz[1]), Num(xyz[2])})},
+           {"orientation",
+            Obj({{"xyzw", CanonicalValue(CanonicalValue::Array{Num(q[0]), Num(q[1]), Num(q[2]), Num(q[3])})}})}});
+      return Finish(context, LeafStep::Succeeded(), {KeyWrite{TextOf(Param("output_key")), std::move(expressed)}});
+    }
+    // manager_daemon.cpp `ScenePoseResponse` (2008-2026):
+    // `{poses: [{scene_resource_id, pose_in_cell: {position_m: {x,y,z}, orientation_xyzw: [x,y,z,w]}}],
+    //   projection_revision: ...}` (production_ports.py:6657-6684).
+    const CanonicalValue *poses = Find(value, "poses");
+    if (poses == nullptr || !poses->is_array() || poses->as_array().size() != 1U ||
+        !poses->as_array().front().is_object())
       return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene object has no pose"));
-    return Finish(context, LeafStep::Succeeded(), {KeyWrite{TextOf(Param("output_key")), *pose}});
+    const CanonicalValue &row = poses->as_array().front();
+    if (TextOf(row.find_object_member("scene_resource_id")) != TextOf(Param("scene_resource_id")))
+      return Fail(Failure(codes::kSceneProgramRequestFailed, "scene pose reply named another resource"));
+    const CanonicalValue *pose_in_cell = row.find_object_member("pose_in_cell");
+    const CanonicalValue *position =
+        pose_in_cell != nullptr && pose_in_cell->is_object() ? pose_in_cell->find_object_member("position_m") : nullptr;
+    const CanonicalValue *orientation =
+        pose_in_cell != nullptr && pose_in_cell->is_object() ? pose_in_cell->find_object_member("orientation_xyzw") : nullptr;
+    if (position == nullptr || !position->is_object() || orientation == nullptr || !orientation->is_array() ||
+        orientation->as_array().size() != 4U)
+      return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene object pose is malformed"));
+    const auto number = [](const CanonicalValue *object, const std::string_view name) {
+      return NumberOf(object->find_object_member(name)).value_or(std::nan(""));
+    };
+    const auto &q_arr = orientation->as_array();
+    auto unit = NormalizeQuaternion({NumberOf(&q_arr[0]).value_or(std::nan("")),
+                                     NumberOf(&q_arr[1]).value_or(std::nan("")),
+                                     NumberOf(&q_arr[2]).value_or(std::nan("")),
+                                     NumberOf(&q_arr[3]).value_or(std::nan(""))});
+    const std::array<double, 3> xyz{number(position, "x"), number(position, "y"), number(position, "z")};
+    if (std::holds_alternative<std::string>(unit) || !std::isfinite(xyz[0]) ||
+        !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+      return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene object pose is malformed"));
+    const auto &q = std::get<Quaternion>(unit);
+    CanonicalValue expressed = Obj(
+        {{"frame_ref", Obj({{"kind", Str("cell_frame")}})},
+         {"position_m", CanonicalValue(CanonicalValue::Array{Num(xyz[0]), Num(xyz[1]), Num(xyz[2])})},
+         {"orientation",
+          Obj({{"xyzw", CanonicalValue(CanonicalValue::Array{Num(q[0]), Num(q[1]), Num(q[2]), Num(q[3])})}})}});
+    return Finish(context, LeafStep::Succeeded(), {KeyWrite{TextOf(Param("output_key")), std::move(expressed)}});
   }
 
   // O15: the Manager keeps no result lookup for a run's own commit; a lost
@@ -1441,6 +1619,9 @@ class SceneAction final : public ActionBase {
     }
     return operation;
   }
+
+  bool pose_via_frames_{false};
+  CanonicalValue pose_frame_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1651,6 +1832,10 @@ class MotionAction final : public ActionBase {
       return AfterRetryClose(context, result);
     if (step_ == Step::kCheckingAttention)
       return AfterAttention(context, result);
+    if (step_ == Step::kClosingForInterrupt)
+      return AfterInterruptClose(context, result);
+    if (step_ == Step::kDrainingInterruption)
+      return std::move(*drained_interruption_);
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
@@ -1722,25 +1907,8 @@ class MotionAction final : public ActionBase {
         return InterruptResult(context, failed, outcome);
       }
     }
-    if (outcome == "interrupted") {
-      // A motion its parent ended: its stopped, settled operation is drained
-      // (v2_owner.py `_drain`: acknowledged once the cancel is confirmed;
-      // `a_branch_stopped_after_its_motion_start_was_sent_cancels_and_
-      // drains_it`); a held one stays for its Resume.
-      // `_drain`: settled (the stopped result with no assessment saying
-      // otherwise) is acknowledged; with an assessment, closed when the
-      // Kernel permits, else left for Reset
-      // (`an_abandoned_move_not_eligible_to_close_is_left_for_reset`).
-      if (ending()) {
-        if (Assessment() == nullptr)
-          Acknowledge(context, value);
-        else if (CloseEligible())
-          AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
-                      "apply_operation_recovery", CloseMembers(value));
-      }
-      return LeafStep::Interrupted(
-          InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment)));
-    }
+    if (outcome == "interrupted")
+      return FinishInterruption(context, value);
     if (outcome == "stopped_by_earlier_failure") {
       const CanonicalValue *caused_by = Find(value, "caused_by");
       return LeafStep::StoppedByEarlierFailure(
@@ -1775,18 +1943,117 @@ class MotionAction final : public ActionBase {
     // final failure is closed when permitted, else its operation is
     // retained for Reset. A node whose own recovery policy holds its failure
     // keeps the operation live (the run owner keeps that close).
-    if (RetryEligible()) {
+    // When automatic retries are configured, wait for a settled F4 assessment
+    // (`v2_owner.py:2692-2695`) because `mf_engine_ends` can deliver `Result`
+    // before `mf_engine_facts` pushes F4.
+    if (HasRetryBudget() && !FailureDecidable() && request().has_value() &&
+        Find(value, "operation") != nullptr) {
       failed_ = value;
-      step_ = Step::kClosingForRetry;
-      Object close = CloseMembers(value);
-      ForgetRequest();
-      return SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
-                         "apply_operation_recovery", std::move(close));
+      step_ = Step::kWaitingAssessment;
+      return LeafStep::Running(Wait::ForRequest(*request()));
     }
-    if (CloseEligible())
-      AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_), "apply_operation_recovery",
-                  CloseMembers(value));
-    return Outcome(context, Fail(TerminalFailure(value, codes::kOperationFailed)), "failed");
+    return DecideFailure(context, value);
+  }
+
+  LeafStep FinishInterruption(LeafContext &context, const Object &value) {
+    if (!IsInterruptMotion(node_id()) && request().has_value()) {
+      // A motion its parent ended (v2_owner.py `drain_invalidated`,
+      // 1909-1980, with `_close_decidable` 560-640): it waits, resident, until
+      // the Kernel's current assessment of THIS stopped execution decides
+      // its closure (close permission, a settled status, intervention
+      // evidence) or a read shows it retired; until then the next branch
+      // must not use the participant.
+      const Object *fact = RequestFact(el::kFactOperationAssessment);
+      const bool retired = fact != nullptr && BoolOf(Find(*fact, "resident")) == std::optional<bool>(false);
+      // v2_owner.py `_settle` / `_await_settled_assessment`: a result that
+      // names a resident operation waits until the Kernel's assessment of
+      // THIS stopped execution is decided. Its class is read only then: the
+      // Kernel first classes every Stopped operation an operator hold and
+      // reclassifies a Program-requested Stop once its attribution settles
+      // (resource_addressed_kernel_status.cpp 735-741), so an early class
+      // cannot decide. An ended child then closes (D4); any other node
+      // returns its result and the run owner records the Stop (E12).
+      const auto named = OperationSnapshotFromFacts(request()->request_id, fact, &value);
+      const bool resident_named = named.has_value() && named->resident != std::optional<bool>(false);
+      if (!retired && (ending() || resident_named)) {
+        const Object *current = CurrentInterruptedAssessment();
+        const bool close = current != nullptr && BoolOf(Find(*current, "eligible_close")).value_or(false);
+        const std::string status = current != nullptr ? TextOf(Find(*current, "status")) : std::string();
+        const bool settled = status == "retry_ready" || status == "action_required" || status == "reset_required";
+        if (!close && !settled && !InterventionEvidence(fact)) {
+          pending_ordinary_stop_ = value;
+          step_ = Step::kWaitingAssessment;
+          return LeafStep::Running(Wait::ForRequest(*request()));
+        }
+        // Decided: an operator hold stays resident for its Resume; an ended
+        // child (drain_invalidated) and a Program-requested Stop, fault or
+        // collision (`_fail_to_tree`: the run owner records its failure) are
+        // closed when closable, unless the node's own `pause_for_operator`
+        // holds the failed operation live; the node ends only once the close
+        // answers, so the next branch may use the same participant.
+        const bool operator_hold =
+            current != nullptr && TextOf(Find(*current, "recovery_class")) == "ordinary_operator_stop";
+        const bool program_stop = !ending() && !operator_hold;
+        const NodeFailure reason =
+            InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment));
+        LeafStep final_step = LeafStep::Interrupted(reason);
+        if (close && (ending() || (program_stop && !capture_.holds_failure))) {
+          Object members = CloseMembers(value);
+          ForgetRequest();
+          step_ = Step::kDrainingInterruption;
+          auto sent = SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                                  "apply_operation_recovery", std::move(members));
+          if (!sent.running())
+            return final_step;  // An impossible close leaves the operation for Reset.
+          drained_interruption_ = std::move(final_step);
+          return sent;
+        }
+      }
+    }
+    if (ending() && IsInterruptMotion(node_id())) {
+      if (Assessment() == nullptr)
+        Acknowledge(context, value);
+      else if (CloseEligible())
+        AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                    "apply_operation_recovery", CloseMembers(value));
+    }
+    return LeafStep::Interrupted(
+        InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment)));
+  }
+
+  LeafStep OnRequestFact(LeafContext &context, const el::Fact &fact) override {
+    if (pending_ordinary_stop_.has_value() && fact.fact == el::kFactOperationAssessment) {
+      Object value = std::move(*pending_ordinary_stop_);
+      pending_ordinary_stop_.reset();
+      step_ = Step::kSubmitted;
+      return FinishInterruption(context, value);
+    }
+    if (step_ == Step::kWaitingParticipantStops && fact.fact == el::kFactOperationAssessment &&
+        pending_interrupt_.has_value() && !InterruptStopPending(InterruptOperation(*pending_interrupt_))) {
+      step_ = Step::kSubmitted;
+      Object interrupt = std::move(*pending_interrupt_);
+      std::string outcome = std::move(pending_interrupt_outcome_);
+      pending_interrupt_.reset();
+      pending_interrupt_outcome_.clear();
+      return InterruptResult(context, interrupt, outcome);
+    }
+    if (step_ == Step::kWaitingAssessment && fact.fact == el::kFactOperationAssessment &&
+        (failed_.has_value() ? FailureDecidable() : AssessmentSettled())) {
+      step_ = Step::kSubmitted;
+      if (pending_interrupt_.has_value()) {
+        Object interrupt = std::move(*pending_interrupt_);
+        std::string outcome = std::move(pending_interrupt_outcome_);
+        pending_interrupt_.reset();
+        pending_interrupt_outcome_.clear();
+        return InterruptResult(context, interrupt, outcome);
+      }
+      if (failed_.has_value()) {
+        Object failure = std::move(*failed_);
+        failed_.reset();
+        return DecideFailure(context, failure);
+      }
+    }
+    return Waiting();
   }
 
   LeafStep OnOther(LeafContext &context, const RunEvent &event) override {
@@ -1820,12 +2087,29 @@ class MotionAction final : public ActionBase {
   }
 
   EndResult OnEnd(LeafContext &context) override {
-    if (backoff_)
-      return EndResult::Ended();  // Between two attempts nothing is sent.
+    if (pending_ordinary_stop_.has_value())
+      return EndResult::Ending(Wait::ForRequest(*request()));
+    if (backoff_ || step_ == Step::kWaitingAssessment || step_ == Step::kWaitingParticipantStops)
+      return EndResult::Ended();  // Between two attempts or after terminal result: nothing to cancel.
+    // production_ports.py `_cancel` (3512-3517): an operation whose pushed
+    // state is already terminal gets no Stop; the node waits for the result
+    // already on its way, which decides the outcome.
+    if (request().has_value() && PushedTerminal()) {
+      ClearDeadline();
+      return EndResult::Ending(Wait::ForRequest(*request()));
+    }
     return ActionBase::OnEnd(context);
   }
 
  private:
+  /// The operation's state as the request's last pushed F4 shows it is not
+  /// active (production_ports.py `_observation(pushed=True)`, `_cancel`).
+  [[nodiscard]] bool PushedTerminal() const {
+    const auto snapshot = OperationSnapshotFromFacts(request()->request_id, RequestFact(el::kFactOperationAssessment),
+                                                     nullptr);
+    return snapshot.has_value() && snapshot->state != OperationState::kActive;
+  }
+
   /// `node_outcome` is `none` again at each new attempt and each retry
   /// (S2.2 ResetNodeOutcome; v2_owner.py:2553-2569).
   [[nodiscard]] std::optional<NodeFailure> ResetOutcome() {
@@ -1968,6 +2252,17 @@ class MotionAction final : public ActionBase {
       return Outcome(context, Fail(std::move(failure)), "failed");
     }
     ForgetRequest();
+    // v2_owner.py:2623-2624 (`_begin_attempt(restart_series=False)` -> `super()._update()`):
+    // re-resolve blackboard value_sources (e.g. `trial.goal` updated by a sibling)
+    // and rebuild the motion payload before submitting the fresh retry.
+    auto resolved = ResolveAttemptInputs(store(), *services().rules, capture_.inputs);
+    if (auto *failure = std::get_if<NodeFailure>(&resolved))
+      return Outcome(context, Fail(std::move(*failure)), "failed");
+    inputs_ = std::move(std::get<AttemptInputs>(resolved));
+    auto built = Payload();
+    if (auto *failure = std::get_if<NodeFailure>(&built))
+      return Outcome(context, Fail(std::move(*failure)), "failed");
+    payload_ = std::move(std::get<CanonicalValue>(built));
     return Submit(context);
   }
 
@@ -1975,8 +2270,87 @@ class MotionAction final : public ActionBase {
     return Seconds(NumberOf(Param("automatic_retry_delay_s")).value_or(1.0));
   }
 
-  /// v2_owner.py `_retry_limit` and `_retry_for`.
-  [[nodiscard]] bool RetryEligible() const {
+  [[nodiscard]] bool AssessmentSettled() const {
+    const Object *fact = RequestFact(el::kFactOperationAssessment);
+    if (fact == nullptr)
+      return false;
+    // EngineFactPublisher pushes an initial F4 while the operation is still
+    // active (`planning` / `executing`, `recovery_assessment: null`). That
+    // pre-terminal F4 must not be mistaken for a settled terminal assessment.
+    if (const CanonicalValue *op = Find(*fact, "operation"); op != nullptr && op->is_object()) {
+      const std::string state = TextOf(Find(op->as_object(), "state"));
+      if (state == "queued" || state == "resolving" || state == "planning" || state == "validating" ||
+          state == "prepared" || state == "dispatching" || state == "executing" || state == "stopping")
+        return false;
+    }
+    const Object *assessment = Assessment();
+    return assessment == nullptr || !AssessmentPending(assessment);
+  }
+
+  /// v2_owner.py `_current_assessment` for a failed execution: the F4
+  /// assessment only when it describes this failed attempt (never an
+  /// in-flight one or a predecessor still cached while the failure refreshes).
+  [[nodiscard]] const Object *CurrentFailureAssessment() const {
+    const Object *assessment = Assessment();
+    if (assessment == nullptr)
+      return nullptr;
+    if (const CanonicalValue *eligibility = Find(*assessment, "retry_eligibility");
+        eligibility != nullptr && eligibility->is_object() &&
+        TextOf(eligibility->find_object_member("reason")) == "operation_in_flight")
+      return nullptr;
+    const std::string state = TextOf(Find(*assessment, "execution_state"));
+    return state == "Failed" || state == "InterventionRequired" ? assessment : nullptr;
+  }
+
+  /// v2_owner.py `_current_assessment` for an interrupted execution: only an
+  /// assessment of this stopped execution (`Stopped` / `Interrupted`), never
+  /// one still describing it in flight.
+  [[nodiscard]] const Object *CurrentInterruptedAssessment() const {
+    const Object *assessment = Assessment();
+    if (assessment == nullptr)
+      return nullptr;
+    if (const CanonicalValue *eligibility = Find(*assessment, "retry_eligibility");
+        eligibility != nullptr && eligibility->is_object() &&
+        TextOf(eligibility->find_object_member("reason")) == "operation_in_flight")
+      return nullptr;
+    const std::string state = TextOf(Find(*assessment, "execution_state"));
+    return state == "Stopped" || state == "Interrupted" ? assessment : nullptr;
+  }
+
+  /// v2_owner.py `_needs_intervention`: the operation or its assessment
+  /// shows an unresolved intervention; it is retained, never waited on.
+  [[nodiscard]] bool InterventionEvidence(const Object *fact) const {
+    if (fact == nullptr)
+      return false;
+    const CanonicalValue *operation = Find(*fact, "operation");
+    if (operation != nullptr && operation->is_object() &&
+        TextOf(Find(operation->as_object(), "state")) == "intervention_required")
+      return true;
+    const Object *any = Assessment();
+    return any != nullptr && TextOf(Find(*any, "execution_state")) == "InterventionRequired";
+  }
+
+  /// v2_owner.py `_close_decidable` (560-640) for a failed execution: close
+  /// permission, positive retirement (`resident: false`), a settled status,
+  /// or intervention evidence. A null or predecessor assessment is not yet
+  /// decidable: the node waits for the Kernel's republication (OD-214).
+  [[nodiscard]] bool FailureDecidable() const {
+    const Object *fact = RequestFact(el::kFactOperationAssessment);
+    if (fact == nullptr)
+      return false;
+    if (BoolOf(Find(*fact, "resident")) == std::optional<bool>(false))
+      return true;
+    if (InterventionEvidence(fact))
+      return true;
+    const Object *current = CurrentFailureAssessment();
+    if (current == nullptr)
+      return false;
+    const std::string status = TextOf(Find(*current, "status"));
+    return BoolOf(Find(*current, "eligible_close")).value_or(false) || status == "retry_ready" ||
+           status == "action_required" || status == "reset_required";
+  }
+
+  [[nodiscard]] bool HasRetryBudget() const {
     if (IsInterruptMotion(node_id()))
       return false;
     const std::string mode = Param("target_mode") != nullptr ? TextOf(Param("target_mode")) : "absolute";
@@ -1986,21 +2360,40 @@ class MotionAction final : public ActionBase {
       return false;
     const CanonicalValue *budget_value = Param("automatic_retries");
     const double budget = budget_value != nullptr ? NumberOf(budget_value).value_or(-1.0) : 3.0;
-    if (!(budget >= 0.0 && budget <= 10.0) || std::floor(budget) != budget ||
+    if (!(budget > 0.0 && budget <= 10.0) || std::floor(budget) != budget ||
         retries_used_ >= static_cast<std::uint64_t>(budget))
       return false;
     const double delay = NumberOf(Param("automatic_retry_delay_s")).value_or(1.0);
-    if (!(delay >= 0.0 && delay <= 60.0))
+    return delay >= 0.0 && delay <= 60.0;
+  }
+
+  LeafStep DecideFailure(LeafContext &context, const Object &value) {
+    if (RetryEligible()) {
+      failed_ = value;
+      step_ = Step::kClosingForRetry;
+      Object close = CloseMembers(value);
+      ForgetRequest();
+      return SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                         "apply_operation_recovery", std::move(close));
+    }
+    if (const Object *current = CurrentFailureAssessment();
+        current != nullptr && BoolOf(Find(*current, "eligible_close")).value_or(false))
+      AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_), "apply_operation_recovery",
+                  CloseMembers(value));
+    return Outcome(context, Fail(TerminalFailure(value, codes::kOperationFailed)), "failed");
+  }
+
+  /// v2_owner.py `_retry_limit` and `_retry_for`.
+  [[nodiscard]] bool RetryEligible() const {
+    if (!HasRetryBudget())
       return false;
     // v2_owner.py `_retry_for`: the Kernel's close permission first; a
     // failure it does not let close is retained, never retried.
-    if (!CloseEligible())
+    // `_close_eligible` reads the current assessment of this failed attempt.
+    const Object *assessment = CurrentFailureAssessment();
+    if (assessment == nullptr || !BoolOf(Find(*assessment, "eligible_close")).value_or(false))
       return false;
-    // The assessment pushed with the result (F4, read again at the result).
-    const Object *assessment = RequestFact(el::kFactOperationAssessment);
-    const CanonicalValue *recovery = assessment != nullptr ? Find(*assessment, "recovery_assessment") : nullptr;
-    const CanonicalValue *eligibility =
-        recovery != nullptr && recovery->is_object() ? recovery->find_object_member("retry_eligibility") : nullptr;
+    const CanonicalValue *eligibility = Find(*assessment, "retry_eligibility");
     if (eligibility == nullptr || !eligibility->is_object() ||
         !BoolOf(eligibility->find_object_member("eligible")).value_or(false))
       return false;
@@ -2008,19 +2401,331 @@ class MotionAction final : public ActionBase {
     return std::find(kRetryCauses.begin(), kRetryCauses.end(), cause) != kRetryCauses.end();
   }
 
-  /// interrupt_outcome.py, as the element now reports it: `ended_by`
-  /// condition (a trip) or end_reached, mapped by `on_signal` /
-  /// `on_no_signal`; the stop pose written to `stop_pose_key` (D27).
-  // TODO(S1.7b): the stage-containment judgment (`stop_entry_stage_id`,
-  // `success_through_stage_id`, interrupt_outcome.py:334-575) needs the
-  // result's per-participant stop facts as the v7 response carries them.
+  // --- Interrupt stage-containment judgment (interrupt_outcome.py:257-381, 428-575) ---
+
+  using ParticipantKey = std::pair<std::int64_t, std::int64_t>;
+  struct ParticipantStopEntry {
+    const Object *participant{nullptr};
+    const Object *stop{nullptr};
+  };
+  struct InterruptJudgment {
+    enum class Kind : std::uint8_t { kNone, kMapped, kFailed };
+    Kind kind{Kind::kNone};
+    bool trip{false};
+    std::string code;
+    std::string message;
+  };
+
+  /// The operation read carrying per-participant `stop` and `io_rule_outcomes`:
+  /// prefers a terminal/stopping F4 `operation` (updated as participants finish
+  /// stopping), else the Result's `operation`.
+  [[nodiscard]] const Object *InterruptOperation(const Object &result_value) const {
+    if (const Object *fact = RequestFact(el::kFactOperationAssessment)) {
+      if (const CanonicalValue *op = Find(*fact, "operation"); op != nullptr && op->is_object()) {
+        const std::string state = TextOf(Find(op->as_object(), "state"));
+        if (state != "queued" && state != "resolving" && state != "planning" && state != "validating" &&
+            state != "prepared" && state != "dispatching" && state != "executing")
+          return &op->as_object();
+      }
+    }
+    if (const CanonicalValue *op = Find(result_value, "operation"); op != nullptr && op->is_object())
+      return &op->as_object();
+    return nullptr;
+  }
+
+  /// True when `operation` carries per-participant `io_rule_outcomes` or `stop`
+  /// facts (real Host wire shape, execution_host_surface_engine.cpp:352-422).
+  [[nodiscard]] static bool HasInterruptRuleData(const Object *operation) {
+    if (operation == nullptr)
+      return false;
+    const CanonicalValue *participants = Find(*operation, "participants");
+    if (participants == nullptr || !participants->is_array() || participants->as_array().empty())
+      return false;
+    for (const auto &item : participants->as_array()) {
+      if (!item.is_object())
+        continue;
+      const Object &p = item.as_object();
+      if (const CanonicalValue *rows = Find(p, "io_rule_outcomes"); rows != nullptr && rows->is_array())
+        return true;
+      if (const CanonicalValue *stop = Find(p, "stop"); stop != nullptr && stop->is_object())
+        return true;
+    }
+    return false;
+  }
+
+  /// interrupt_outcome.py `participant_key` (257-268).
+  [[nodiscard]] static std::optional<ParticipantKey> ParticipantKeyOf(const CanonicalValue *value) {
+    if (value == nullptr || !value->is_object() || value->as_object().size() != 2U)
+      return std::nullopt;
+    const auto op_id = NumberOf(Find(value->as_object(), "operation_id"));
+    const auto ordinal = NumberOf(Find(value->as_object(), "ordinal"));
+    if (!op_id.has_value() || !ordinal.has_value() || std::floor(*op_id) != *op_id ||
+        std::floor(*ordinal) != *ordinal || *op_id < 1.0 || *ordinal < 1.0)
+      return std::nullopt;
+    return ParticipantKey{static_cast<std::int64_t>(*op_id), static_cast<std::int64_t>(*ordinal)};
+  }
+
+  /// interrupt_outcome.py `participant_stops` (271-299): per covered
+  /// participant, its validated `stop` object; nullopt when malformed.
+  [[nodiscard]] static std::optional<std::map<ParticipantKey, ParticipantStopEntry>> ParticipantStopsOf(
+      const Object &operation) {
+    static constexpr std::array<std::string_view, 9> kStopFields{
+        "phase",       "attempt",             "stop_event_id",          "mode",     "attribution_class",
+        "plan_digest", "containing_stage_id", "containing_stage_index", "escalated"};
+    static constexpr std::array<std::string_view, 4> kStopPhases{"running", "stopping", "stopped", "failed"};
+    static constexpr std::array<std::string_view, 3> kAttributionClasses{"program_own", "rule", "operator"};
+    std::map<ParticipantKey, ParticipantStopEntry> stops;
+    const CanonicalValue *participants = Find(operation, "participants");
+    if (participants == nullptr || !participants->is_array())
+      return stops;
+    for (const auto &item : participants->as_array()) {
+      if (!item.is_object())
+        continue;
+      const Object &p = item.as_object();
+      const CanonicalValue *stop_val = Find(p, "stop");
+      if (stop_val == nullptr || stop_val->is_null())
+        continue;
+      const auto key = ParticipantKeyOf(Find(p, "participant_id"));
+      if (!key.has_value() || !stop_val->is_object())
+        return std::nullopt;
+      const Object &stop = stop_val->as_object();
+      if (stop.size() != kStopFields.size())
+        return std::nullopt;
+      for (const std::string_view field : kStopFields)
+        if (Find(stop, field) == nullptr)
+          return std::nullopt;
+      const std::string phase = TextOf(Find(stop, "phase"));
+      const std::string attr = TextOf(Find(stop, "attribution_class"));
+      const CanonicalValue *escalated = Find(stop, "escalated");
+      const CanonicalValue *plan_digest = Find(stop, "plan_digest");
+      const CanonicalValue *stage = Find(stop, "containing_stage_id");
+      if (std::find(kStopPhases.begin(), kStopPhases.end(), phase) == kStopPhases.end() ||
+          std::find(kAttributionClasses.begin(), kAttributionClasses.end(), attr) == kAttributionClasses.end() ||
+          escalated == nullptr || !escalated->is_bool() ||
+          (plan_digest != nullptr && !plan_digest->is_null() && !plan_digest->is_string()) ||
+          (stage != nullptr && !stage->is_null() && !stage->is_string()))
+        return std::nullopt;
+      stops.insert_or_assign(*key, ParticipantStopEntry{&p, &stop});
+    }
+    return stops;
+  }
+
+  /// interrupt_outcome.py `interrupt_stop_pending` (302-310).
+  [[nodiscard]] static bool InterruptStopPending(const Object *operation) {
+    if (operation == nullptr)
+      return false;
+    const auto stops = ParticipantStopsOf(*operation);
+    if (!stops.has_value())
+      return false;
+    return std::any_of(stops->begin(), stops->end(), [](const auto &entry) {
+      return TextOf(Find(*entry.second.stop, "phase")) == "stopping";
+    });
+  }
+
+  /// interrupt_outcome.py `_within_one` (334-343).
+  [[nodiscard]] static std::optional<bool> WithinOneStage(const std::string &entry_param,
+                                                          const std::string &threshold,
+                                                          const std::vector<std::string> &chain,
+                                                          const std::string &contained) {
+    if (chain.empty())
+      return std::nullopt;
+    const std::string &entry = entry_param.empty() ? chain.front() : entry_param;
+    const auto index_of = [&](const std::string &id) -> std::optional<std::size_t> {
+      const auto it = std::find(chain.begin(), chain.end(), id);
+      if (it == chain.end())
+        return std::nullopt;
+      return static_cast<std::size_t>(it - chain.begin());
+    };
+    const auto entry_idx = index_of(entry);
+    const auto threshold_idx = index_of(threshold);
+    const auto contained_idx = index_of(contained);
+    if (!entry_idx.has_value() || !threshold_idx.has_value() || !contained_idx.has_value() ||
+        *threshold_idx < *entry_idx || *contained_idx < *entry_idx)
+      return std::nullopt;
+    return *contained_idx <= *threshold_idx;
+  }
+
+  /// interrupt_outcome.py `map_interrupt_result` (428-575).
+  [[nodiscard]] InterruptJudgment JudgeInterruptOperation(const Object &operation) const {
+    const auto fail = [](const std::string_view code, std::string message) {
+      return InterruptJudgment{InterruptJudgment::Kind::kFailed, false, std::string(code), std::move(message)};
+    };
+    // _rule_rows (386-405) + _ended_before_completion (417-425).
+    static constexpr std::array<std::string_view, 5> kNotCompleted{
+        "stopped", "failed", "intervention_required", "interrupted", "cancelled_pre_dispatch"};
+    const CanonicalValue *op_id = Find(operation, "operation_id");
+    std::vector<const Object *> rows;
+    bool ended_before_completion = false;
+    if (const CanonicalValue *participants = Find(operation, "participants");
+        participants != nullptr && participants->is_array()) {
+      for (const auto &item : participants->as_array()) {
+        if (!item.is_object())
+          continue;
+        const Object &p = item.as_object();
+        const std::string pstate = TextOf(Find(p, "state"));
+        if (std::find(kNotCompleted.begin(), kNotCompleted.end(), pstate) != kNotCompleted.end())
+          ended_before_completion = true;
+        const CanonicalValue *outcomes = Find(p, "io_rule_outcomes");
+        if (outcomes == nullptr || !outcomes->is_array())
+          continue;
+        for (const auto &row_val : outcomes->as_array()) {
+          if (!row_val.is_object())
+            continue;
+          const Object &row = row_val.as_object();
+          const CanonicalValue *reg = Find(row, "registration");
+          if (reg == nullptr || !reg->is_object())
+            continue;
+          const CanonicalValue *scope = Find(reg->as_object(), "scope");
+          if (scope == nullptr || !scope->is_object() || TextOf(Find(scope->as_object(), "kind")) != "operation")
+            continue;
+          const CanonicalValue *scope_op = Find(scope->as_object(), "operation_id");
+          if (op_id == nullptr || scope_op == nullptr || *scope_op != *op_id)
+            continue;
+          rows.push_back(&row);
+        }
+      }
+    }
+    if (ended_before_completion &&
+        (rows.empty() ||
+         (rows.size() == 1U &&
+          (Find(*rows[0], "terminal_cause") == nullptr || Find(*rows[0], "terminal_cause")->is_null()) &&
+          (Find(*rows[0], "stop_result") == nullptr || Find(*rows[0], "stop_result")->is_null()))))
+      return InterruptJudgment{InterruptJudgment::Kind::kNone, false, {}, {}};
+    if (rows.size() != 1U)
+      return fail(codes::kMotionInterruptResultMissing,
+                  "the operation reports no single result for the node's interrupt rule");
+
+    const Object &row = *rows[0];
+    const CanonicalValue *evidence_val = Find(row, "evidence");
+    const CanonicalValue *cause_val = Find(row, "terminal_cause");
+    const CanonicalValue *stop_result_val = Find(row, "stop_result");
+    static constexpr std::array<std::string_view, 5> kTerminalCauses{
+        "signal_trip", "no_signal_trip", "stopped", "failed", "interrupted_fault"};
+    static constexpr std::array<std::string_view, 3> kStopResults{"stopped", "stopped_escalated", "some_failed"};
+    const std::string cause = TextOf(cause_val);
+    const std::string stop_result = TextOf(stop_result_val);
+    if (evidence_val == nullptr || !evidence_val->is_object() ||
+        (cause_val != nullptr && !cause_val->is_null() &&
+         std::find(kTerminalCauses.begin(), kTerminalCauses.end(), cause) == kTerminalCauses.end()) ||
+        (stop_result_val != nullptr && !stop_result_val->is_null() &&
+         std::find(kStopResults.begin(), kStopResults.end(), stop_result) == kStopResults.end()))
+      return fail(codes::kMotionInterruptResultInvalid, "the interrupt result is malformed");
+
+    const auto stops = ParticipantStopsOf(operation);
+    if (!stops.has_value())
+      return fail(codes::kMotionInterruptResultInvalid, "the participant Stop state is malformed");
+    if (cause == "stopped" ||
+        std::any_of(stops->begin(), stops->end(), [](const auto &entry) {
+          return TextOf(Find(*entry.second.stop, "attribution_class")) == "operator";
+        }))
+      return InterruptJudgment{InterruptJudgment::Kind::kNone, false, {}, {}};
+
+    const Object &evidence = evidence_val->as_object();
+    const CanonicalValue *trip_val = Find(evidence, "trip");
+    const bool has_trip = trip_val != nullptr && !trip_val->is_null();
+    const CanonicalValue *losses_val = Find(evidence, "source_losses");
+    const bool has_losses = losses_val != nullptr && losses_val->is_array() && !losses_val->as_array().empty();
+    const CanonicalValue *eval_error = Find(evidence, "evaluation_error");
+    const bool has_eval_error = eval_error != nullptr && !eval_error->is_null();
+
+    // _interrupt_stages (313-331): every covered participant stopped under an
+    // interrupt plan with program_own or rule attribution.
+    const auto interrupt_stages = [&]() -> bool {
+      if (stops->empty())
+        return false;
+      for (const auto &[key, entry] : *stops) {
+        static_cast<void>(key);
+        const std::string phase = TextOf(Find(*entry.stop, "phase"));
+        const std::string attr = TextOf(Find(*entry.stop, "attribution_class"));
+        const std::string mode = TextOf(Find(*entry.stop, "mode"));
+        if (phase != "stopped" || (attr != "program_own" && attr != "rule") || mode != "interrupt")
+          return false;
+      }
+      return true;
+    };
+
+    // Nominal entry-stage containment (interrupt_outcome.py:511-514).
+    if (cause == "signal_trip" && has_trip && stop_result == "stopped") {
+      if (!interrupt_stages())
+        return fail(codes::kInterruptFault, "the Stop that contained the trip was not an interrupt Stop");
+      return InterruptJudgment{InterruptJudgment::Kind::kMapped, true, {}, {}};
+    }
+    // Source loss (interrupt_outcome.py:515-523).
+    if (has_losses)
+      return fail(codes::kInterruptSourceUnavailable, "interrupt guard source was lost");
+    // signal_trip without trip evidence or without stopped_escalated (524-529).
+    if (cause == "signal_trip" && (!has_trip || stop_result != "stopped_escalated"))
+      return fail(codes::kMotionInterruptResultInvalid, "a signal trip needs its trip evidence and a contained Stop");
+    // Natural completion without trip (530-531).
+    if (cause == "no_signal_trip")
+      return InterruptJudgment{InterruptJudgment::Kind::kMapped, false, {}, {}};
+    // Escalated trip containment judgment against success_through_stage_id (532-562).
+    if ((cause == "signal_trip" || cause == "failed") && has_trip && stop_result == "stopped_escalated" &&
+        !has_eval_error) {
+      if (!interrupt_stages())
+        return fail(codes::kInterruptFault, "the Stop that contained the trip was not an interrupt Stop");
+      const CanonicalValue *threshold_val = Param("success_through_stage_id");
+      if (threshold_val == nullptr || threshold_val->is_null() || !threshold_val->is_string() ||
+          threshold_val->as_string().empty())
+        return fail(codes::kMotionInterruptStopFailed,
+                    "contained only by a stage after the rule's success threshold");
+      const std::string threshold = threshold_val->as_string();
+      const std::string entry_param = TextOf(Param("stop_entry_stage_id"));
+      bool all_within = true;
+      for (const auto &[key, entry] : *stops) {
+        static_cast<void>(key);
+        const CanonicalValue *stage_val = Find(*entry.stop, "containing_stage_id");
+        const auto chain = binding().StopChain(*entry.participant);
+        if (!chain.has_value() || stage_val == nullptr || !stage_val->is_string())
+          return fail(codes::kMotionInterruptContainingStageUnproven,
+                      "the stage that contained the Stop is not proven within success_through_stage_id");
+        const auto within = WithinOneStage(entry_param, threshold, *chain, stage_val->as_string());
+        if (!within.has_value())
+          return fail(codes::kMotionInterruptContainingStageUnproven,
+                      "the stage that contained the Stop is not proven within success_through_stage_id");
+        all_within = all_within && *within;
+      }
+      if (all_within)
+        return InterruptJudgment{InterruptJudgment::Kind::kMapped, true, {}, {}};
+      return fail(codes::kMotionInterruptStopFailed,
+                  "contained only by a stage after the rule's success threshold");
+    }
+    // Remaining failure / missing terminal cause (563-575).
+    if (cause_val == nullptr || cause_val->is_null())
+      return fail(codes::kMotionInterruptResultMissing, "the interrupt result has no terminal cause");
+    std::string code;
+    if (const CanonicalValue *err = Find(row, "error"); err != nullptr && err->is_object())
+      code = TextOf(Find(err->as_object(), "code"));
+    return fail(code.empty() ? std::string(codes::kMotionInterruptStopFailed) : code,
+                "the interrupt did not end in an allowed contained trip");
+  }
+
+  /// interrupt_outcome.py: per-participant stage-containment judgment when the
+  /// operation carries `io_rule_outcomes` / `stop` facts (real Host wire), else
+  /// `ended_by` condition/end_reached mapped by `on_signal` / `on_no_signal`;
+  /// the stop pose written to `stop_pose_key` (D27).
   LeafStep InterruptResult(LeafContext &context, const Object &value, const std::string &outcome) {
-    const std::string ended_by = TextOf(Find(value, "ended_by"));
-    // The operation's bookkeeping: a completed motion is acknowledged; a
-    // stopped (contained trip) or failed one is closed on its captured
-    // assessment when the Kernel permits; without that permission an
-    // assessment that requires intervention retains the operation
-    // (`motion_interrupt_operation_retained`).
+    // v2_owner.py:2923-2958 (`_await_participant_stops`, interrupt_outcome.py:302-310):
+    // while any covered participant is still `stopping`, stay RUNNING and wait
+    // for the next pushed F4 operation update.
+    const Object *interrupt_op = InterruptOperation(value);
+    if (InterruptStopPending(interrupt_op) && request().has_value()) {
+      pending_interrupt_ = value;
+      pending_interrupt_outcome_ = outcome;
+      step_ = Step::kWaitingParticipantStops;
+      return LeafStep::Running(Wait::ForRequest(*request()));
+    }
+    // v2_owner.py:2988-2993 & 3015-3018: a stopped interrupt motion mapped to
+    // success must wait for a settled assessment and for `close_operation` to
+    // complete before returning Succeeded(), so the next motion on the same
+    // robot never hits `participant_engine_busy`.
+    if (outcome != "succeeded" && !AssessmentSettled() && request().has_value() &&
+        Find(value, "operation") != nullptr) {
+      pending_interrupt_ = value;
+      pending_interrupt_outcome_ = outcome;
+      step_ = Step::kWaitingAssessment;
+      return LeafStep::Running(Wait::ForRequest(*request()));
+    }
     if (const Object *assessment = Assessment();
         assessment != nullptr && !CloseEligible() &&
         (TextOf(Find(*assessment, "status")) == "intervention_required" ||
@@ -2030,11 +2735,89 @@ class MotionAction final : public ActionBase {
                                   "the interrupt motion's operation is retained for intervention")),
                      "failed");
     }
+    if (HasInterruptRuleData(interrupt_op)) {
+      const InterruptJudgment judgment = JudgeInterruptOperation(*interrupt_op);
+      if (judgment.kind == InterruptJudgment::Kind::kNone) {
+        return LeafStep::Interrupted(
+            InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment)));
+      }
+      if (judgment.kind == InterruptJudgment::Kind::kFailed) {
+        if (outcome == "succeeded")
+          Acknowledge(context, value);
+        else if (CloseEligible())
+          AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                      "apply_operation_recovery", CloseMembers(value));
+        return Outcome(context, Fail(Failure(judgment.code, judgment.message)), "failed");
+      }
+      // Mapped signal_trip or no_signal_trip.
+      std::string mapped = TextOf(Param(judgment.trip ? "on_signal" : "on_no_signal"));
+      if (mapped.empty())
+        mapped = judgment.trip || node_id() == "motion.move_until_signal" ? "success" : "failure";
+      if (outcome != "succeeded" && mapped == "success" && CloseEligible()) {
+        pending_interrupt_ = value;
+        pending_interrupt_outcome_ = outcome;
+        pending_interrupt_trip_ = judgment.trip;
+        step_ = Step::kClosingForInterrupt;
+        Object close = CloseMembers(value);
+        ForgetRequest();
+        return SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                           "apply_operation_recovery", std::move(close));
+      }
+      if (outcome == "succeeded")
+        Acknowledge(context, value);
+      else if (CloseEligible())
+        AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                    "apply_operation_recovery", CloseMembers(value));
+      return FinishInterruptMapped(context, value, judgment.trip, true);
+    }
+    const std::string ended_by = TextOf(Find(value, "ended_by"));
+    const bool known_end = ended_by == "condition" || ended_by == "end_reached";
+    if (known_end) {
+      const bool trip = ended_by == "condition";
+      std::string mapped = TextOf(Param(trip ? "on_signal" : "on_no_signal"));
+      if (mapped.empty())
+        mapped = trip || node_id() == "motion.move_until_signal" ? "success" : "failure";
+      if (outcome != "succeeded" && mapped == "success" && CloseEligible()) {
+        pending_interrupt_ = value;
+        pending_interrupt_outcome_ = outcome;
+        pending_interrupt_trip_ = trip;
+        step_ = Step::kClosingForInterrupt;
+        Object close = CloseMembers(value);
+        ForgetRequest();
+        return SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                           "apply_operation_recovery", std::move(close));
+      }
+    }
     if (outcome == "succeeded")
       Acknowledge(context, value);
     else if (CloseEligible())
       AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_), "apply_operation_recovery",
                   CloseMembers(value));
+    return FinishInterruptResult(context, value, outcome, true);
+  }
+
+  LeafStep AfterInterruptClose(LeafContext &context, const el::Result &result) {
+    step_ = Step::kSubmitted;
+    bool closed = false;
+    if (result.ok()) {
+      const CanonicalValue *answer = Find(*ValueOf(result), "result");
+      closed = answer != nullptr && answer->is_object() &&
+               BoolOf(answer->find_object_member("accepted")).value_or(false);
+    }
+    Object value = std::move(*pending_interrupt_);
+    std::string outcome = std::move(pending_interrupt_outcome_);
+    const std::optional<bool> trip = pending_interrupt_trip_;
+    pending_interrupt_.reset();
+    pending_interrupt_outcome_.clear();
+    pending_interrupt_trip_.reset();
+    if (trip.has_value())
+      return FinishInterruptMapped(context, value, *trip, closed);
+    return FinishInterruptResult(context, value, outcome, closed);
+  }
+
+  LeafStep FinishInterruptResult(LeafContext &context, const Object &value, const std::string &outcome,
+                                 const bool closed) {
+    const std::string ended_by = TextOf(Find(value, "ended_by"));
     if (ended_by == "rule_failed") {
       // interrupt_outcome.py: a trip not contained as authored is the
       // interrupt Stop's failure; the Kernel's code is its cause.
@@ -2056,9 +2839,18 @@ class MotionAction final : public ActionBase {
                                   "the interrupt motion completed without its rule result")),
                      "failed");
     const bool trip = ended_by == "condition";
+    return FinishInterruptMapped(context, value, trip, closed);
+  }
+
+  LeafStep FinishInterruptMapped(LeafContext &context, const Object &value, const bool trip, const bool closed) {
     std::string mapped = TextOf(Param(trip ? "on_signal" : "on_no_signal"));
     if (mapped.empty())
       mapped = trip || node_id() == "motion.move_until_signal" ? "success" : "failure";
+    if (mapped == "success" && !closed)
+      return Outcome(context,
+                     Fail(Failure(codes::kMotionInterruptOperationRetained,
+                                  "the stopped operation could not be closed (Reset releases it)")),
+                     "failed");
     std::vector<KeyWrite> writes;
     if (capture_.stop_pose_key.has_value()) {
       const CanonicalValue *stop_pose = Find(value, "stop_pose");
@@ -2111,9 +2903,22 @@ class MotionAction final : public ActionBase {
   Nanoseconds retry_wait_started_{0};
   /// Which of the leaf's own requests is out: the motion, the close before
   /// a retry, or the retry's attention check.
-  enum class Step : std::uint8_t { kSubmitted, kClosingForRetry, kCheckingAttention };
+  enum class Step : std::uint8_t {
+    kSubmitted,
+    kWaitingAssessment,
+    kWaitingParticipantStops,
+    kClosingForRetry,
+    kCheckingAttention,
+    kClosingForInterrupt,
+    kDrainingInterruption,
+  };
   Step step_{Step::kSubmitted};
   std::optional<Object> failed_;
+  std::optional<Object> pending_ordinary_stop_;
+  std::optional<LeafStep> drained_interruption_;
+  std::optional<Object> pending_interrupt_;
+  std::string pending_interrupt_outcome_;
+  std::optional<bool> pending_interrupt_trip_;
 };
 
 /// `motion.set_tcp` (production_ports.py `_start` set_tcp branch): one
@@ -2473,7 +3278,12 @@ class ControlAction final : public ActionBase {
                         {"reason", Str("Program recovery node")}});
   }
 
-  LeafStep OnResult(LeafContext &, const el::Result &result) override {
+  void OnAccepted(LeafContext &) override {
+    if (node_id() == "motion.stop_groups" && accepted().has_value())
+      CaptureSelectionAccepted(*accepted());
+  }
+
+  LeafStep OnResult(LeafContext &context, const el::Result &result) override {
     if (!result.ok())
       return Fail(RefusalOf(std::get<el::LinkError>(result.outcome)));
     const Object &value = *ValueOf(result);
@@ -2485,9 +3295,13 @@ class ControlAction final : public ActionBase {
       return Fail(Failure(codes::kStopNotContained, "the Stop was not contained"));
     }
     if (node_id() == "kernel.reset_operation") {
-      if (!BoolOf(Find(value, "resident")).value_or(true))
+      // The host answers at the control's end (production_ports.py
+      // 4446-4473): `succeeded` once retired, else its typed failure
+      // (`operation_reset_failed`, `operation_control_superseded`) or an
+      // unknown outcome.
+      if (TextOf(Find(value, "outcome")) == "succeeded")
         return LeafStep::Succeeded();
-      return Fail(Failure(codes::kOperationResetFailed, "the operation is still resident"));
+      return Fail(TerminalFailure(value, codes::kOperationResetFailed));
     }
     if (node_id() == "recovery.apply_offered_action") {
       // Today's reply carries {result: {accepted, resulting_assessment}}
@@ -2506,13 +3320,100 @@ class ControlAction final : public ActionBase {
         return LeafStep::Succeeded();
       return Fail(Failure(codes::kRecoveryRejected, "the recovery action was not accepted", value));
     }
-    // motion.stop_groups: the Stop is complete; a selected node that faulted
-    // fails the node (operator.py:254).
-    // TODO(S1.7b): the member naming a faulted node of the selection.
-    if (BoolOf(Find(value, "faulted")).value_or(false))
-      return Fail(Failure(codes::kMotionGroupStopFailed, "a stopped motion group faulted"));
+    // motion.stop_groups (nodes/operator.py:240-258): decide from the run's
+    // F3 Stop scope (`run_scope`) once `hold_revision` reaches the accepted
+    // revision: any selected node in `faulted_node_indices` fails
+    // `motion_group_stop_failed`; any selected node still in
+    // `stopping_node_indices` keeps waiting for the next F3.
+    if (!accepted_hold_revision_.has_value())
+      CaptureSelectionAccepted(value);
+    ForgetRequest();
+    return JudgeStopGroupsScope(context.LatestFact(RunScopeKey()));
+  }
+
+  LeafStep OnOther(LeafContext &, const RunEvent &event) override {
+    if (node_id() != "motion.stop_groups" || !waiting_scope_)
+      return Waiting();
+    if (const auto *frame = std::get_if<LinkFrame>(&event))
+      if (const auto *fact = std::get_if<el::Fact>(&frame->frame);
+          fact != nullptr && MakeFactKey(fact->fact, fact->subject) == RunScopeKey())
+        return JudgeStopGroupsScope(&fact->value);
+    return LeafStep::Running(Wait::ForFact(RunScopeKey()));
+  }
+
+ private:
+  [[nodiscard]] FactKey RunScopeKey() const {
+    return MakeFactKey(std::string(el::kFactRunScope),
+                       {{"program_run_id", Count(attempt_.program_run_id)}});
+  }
+
+  static std::optional<std::uint64_t> NonNegativeIndex(const CanonicalValue *value) {
+    const auto number = NumberOf(value);
+    if (!number.has_value() || !std::isfinite(*number) || *number < 0.0)
+      return std::nullopt;
+    const auto integer = static_cast<std::uint64_t>(*number);
+    if (static_cast<double>(integer) != *number)
+      return std::nullopt;
+    return integer;
+  }
+
+  void CaptureSelectionAccepted(const Object &envelope) {
+    // execution_host_surface.cpp:2786-2792 & execution_host_responses.cpp:946-967:
+    // `{"accepted": {"state": {"hold_revision": ...}, "selected_node_indices": [...], ...}}`.
+    const CanonicalValue *accepted_val = Find(envelope, "accepted");
+    if (accepted_val == nullptr || !accepted_val->is_object())
+      return;
+    const CanonicalValue *state = accepted_val->find_object_member("state");
+    if (state != nullptr && state->is_object()) {
+      if (const auto rev = NonNegativeIndex(state->find_object_member("hold_revision")))
+        accepted_hold_revision_ = *rev;
+    }
+    selected_indices_.clear();
+    if (const CanonicalValue *indices = accepted_val->find_object_member("selected_node_indices");
+        indices != nullptr && indices->is_array()) {
+      for (const auto &item : indices->as_array())
+        if (const auto idx = NonNegativeIndex(&item))
+          selected_indices_.insert(*idx);
+    }
+  }
+
+  [[nodiscard]] bool AnySelectedIn(const Object &scope, const std::string_view field) const {
+    const CanonicalValue *array = Find(scope, field);
+    if (array == nullptr || !array->is_array())
+      return false;
+    for (const auto &item : array->as_array())
+      if (const auto idx = NonNegativeIndex(&item); idx.has_value() && selected_indices_.contains(*idx))
+        return true;
+    return false;
+  }
+
+  [[nodiscard]] LeafStep JudgeStopGroupsScope(const Object *fact) {
+    if (!accepted_hold_revision_.has_value())
+      return Fail(Failure(codes::kOwnerRequestFailed,
+                          "stop_program_selection acceptance omitted its hold_revision"));
+    const CanonicalValue *scope = fact != nullptr ? Find(*fact, "scope") : nullptr;
+    if (scope == nullptr || !scope->is_object()) {
+      waiting_scope_ = true;
+      return LeafStep::Running(Wait::ForFact(RunScopeKey()));
+    }
+    const auto revision = NonNegativeIndex(Find(scope->as_object(), "hold_revision"));
+    if (!revision.has_value() || *revision < *accepted_hold_revision_) {
+      waiting_scope_ = true;
+      return LeafStep::Running(Wait::ForFact(RunScopeKey()));
+    }
+    if (AnySelectedIn(scope->as_object(), "faulted_node_indices"))
+      return Fail(Failure(codes::kMotionGroupStopFailed, "a stopped node's Stop ended uncontained"));
+    if (AnySelectedIn(scope->as_object(), "stopping_node_indices")) {
+      waiting_scope_ = true;
+      return LeafStep::Running(Wait::ForFact(RunScopeKey()));
+    }
+    waiting_scope_ = false;
     return LeafStep::Succeeded();
   }
+
+  std::optional<std::uint64_t> accepted_hold_revision_;
+  std::set<std::uint64_t> selected_indices_;
+  bool waiting_scope_{false};
 
  public:
   /// The selection Stop (program_runtime.py:1584-1621).
@@ -3462,7 +4363,7 @@ constexpr E4Class O = E4Class::kOpensSomething;
 constexpr E4Class L = E4Class::kEngineLocal;
 
 // Contract §3.1, in the catalog's order (content 4.0.0, 46 leaf kinds).
-const std::array<KindRow, 46> kKinds{{
+const std::array<KindRow, 47> kKinds{{
     {"timer", L, &Make<TimerAction>},
     {"motion.move_to_joint_target", O, &Make<MotionAction>},
     {"motion.move_to_pose", O, &Make<MotionAction>},
@@ -3482,6 +4383,7 @@ const std::array<KindRow, 46> kKinds{{
     {"logic.check_value", L, &Make<CheckValueAction>},
     {"logic.wait_for_value", O, &Make<WaitForValueAction>},
     {"io.set_output", C, &Make<SetOutputAction>},
+    {"io.set_outputs", C, &Make<SetOutputsAction>},
     {"io.get_input", C, &Make<ReadInputAction>},
     {"io.check_input", C, &Make<ReadInputAction>},
     {"io.wait_for_input", O, &Make<WaitForInputAction>},

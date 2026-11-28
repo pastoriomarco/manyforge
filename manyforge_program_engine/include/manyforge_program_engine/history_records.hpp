@@ -97,7 +97,7 @@ struct ResetOutcomeFacts {
   /// Set only when the Reset reloaded and verified the scene.
   std::optional<std::string> program_revision;
   std::optional<std::string> applied_record_digest;
-  std::optional<std::string> scene_revision_id;
+  std::optional<std::uint64_t> scene_revision_id;
   std::optional<std::string> scene_content_hash;
   std::optional<std::string> cause_code;
 };
