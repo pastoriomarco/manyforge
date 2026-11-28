@@ -119,7 +119,8 @@ Program v4 to v5, is done only by Upgrade and load.
   History retention is `manyforge.historian_retention.v4` (three partitions, each with its own
   `record_byte_limit`). The Program-cycle journal (`program-cycle.sqlite3`) is schema 13 (was 12):
   without the acquire checkpoint, the Reset's release intent and effect claim and the reconciliation
-  latch, with request keys as text; the previous-run report reads both. The control WebSocket is
+  latch, with request keys as text; the previous-run report reports the outcome of a session
+  with an older (schema 12 or earlier) journal as unknown. The control WebSocket is
   `manyforge.execution_control.v6` (v6 because its `shell.program_cycle` carries the control state
   v5 below): in `component_state` and `cell_latch` a
   component's `fault` and `stop` carry `since_utc_ns`, a fault its `details`
@@ -240,6 +241,11 @@ Program v4 to v5, is done only by Upgrade and load.
   report has no scene family (see Observability formats; a pending v2 report
   is still accepted). A scene larger than the status stream can publish is
   refused at commit with `scene_too_large`.
+- **Stale Resume and Execute refusals carry their own code.** A Run or Resume
+  prepared before the Program hold changed is refused
+  `program_selection_revision_stale`, and an Execute after a Halt
+  `program_halt_release_stale` (both HTTP 409), instead of
+  `invalid_state_transition`; the reason in the details is unchanged.
 - **Removed error codes:** `kinematic_receiver_time_skew_exceeded` (see
   Changed), `native_projection_effective_policy_mismatch`,
   `manager_scene_runtime_transport_invalid`, the separate-save codes
@@ -248,7 +254,10 @@ Program v4 to v5, is done only by Upgrade and load.
   support-contact and contact-grasp codes replaced by the collision rules
   (for example `invalid_contact_policy`, `unknown_contact_policy_id`,
   `penetration_exceeds_policy`, `support_contact_reference_exists`,
-  `motion_clearance_invalid`). Renamed codes are listed under Renamed.
+  `motion_clearance_invalid`), `program_runtime_retry_count_exhausted` (the
+  engine's retry counts never reach the bound it guarded) and
+  `program_run_context_unavailable` (a motion preview without the run is
+  refused `program_run_not_found`). Renamed codes are listed under Renamed.
 - **Removed Headless routes:** `GET /api/scene/runtime-owner`,
   `POST /api/scene/runtime-latch` and `POST /api/scene/transactions/status`;
   the Program runner reads and latches the scene at the Manager directly.
@@ -765,6 +774,9 @@ aliases: an old name is unknown, and an old environment variable is ignored.
     `lite6_product_smoke_unavailable`, `lite6_commissioning_unavailable`,
     `collision_lookup_probe_requires_docker`,
     `collision_lookup_probe_missing_build`.
+  - `program_runner_http_error` → `program_engine_request_invalid` (the
+    Program engine's answer to a malformed request, with the decode reason;
+    still HTTP 500)
 
   History records written before keep their old codes as text.
 - **Runtime snapshot** `scope.blind_spots`: `program_execution_pending_i6`,
@@ -838,6 +850,14 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   `frame_height_outside_range` are gone. Program nodes are built in only.
   The non-operative example folder `examples/external_nodes/` (OD-406) is
   removed too.
+- **The simulation-control site file options are removed.** The development
+  workbench's `--simulation-control-config` (and `MANYFORGE_DEV_SIMULATION_CONTROL_CONFIG`
+  for `compose-dev.sh`), the operator launcher's `--simulation-control-config`
+  (`standard`) and `--remote-simulation-control-config` (`isaac`), and the file
+  `manyforge_ros_bringup/config/isaac_program_simulation_site.json` are gone:
+  nothing read them since the Program engine replaced the Python runner (the
+  simulator is part of the execution host). Remove them from launch commands:
+  either option is now refused as unknown; the environment variable is ignored.
 - **The unused strict real-time profile is removed, with its setting
   `MANYFORGE_RT_RESOURCE_PROFILE` and the scheduler settings only it read.**
   Nothing changes for the normal profile; the setting is now ignored.
