@@ -135,10 +135,10 @@ class ExecutionProgressPublication final {
     bool valid = false;
     bool terminal = false;
   };
-  // One seqlock slot. The writer fills the slot readers are not directed to,
-  // then flips latest_slot_, so a reader overlapping one write still reads the
-  // previous complete cursor; a reader overlapped by a further write retries
-  // on the newer slot (see acquire()).
+  // One seqlock slot. Publication S fills slot S % 2, the one readers are not
+  // directed to, then stores S in latest_sequence_, so a reader overlapping
+  // one write still reads the previous complete cursor; a reader whose slot
+  // was rewritten during its read retries (see acquire()).
   struct Slot {
     std::atomic<std::uint64_t> epoch{0};
     std::atomic<std::uint64_t> sequence{0};
@@ -169,7 +169,10 @@ class ExecutionProgressPublication final {
   std::uint64_t next_sequence_ = 1;
   Cursor current_;
   Slot slots_[2];
-  std::atomic<unsigned> latest_slot_{0};
+  // The latest stored publication's sequence; it names slot sequence % 2.
+  // The sequence counts every store and never resets, so a slot holds the
+  // publication a reader's load named exactly when their sequences are equal.
+  std::atomic<std::uint64_t> latest_sequence_{0};
 };
 
 }  // namespace manyforge::core

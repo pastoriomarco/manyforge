@@ -654,6 +654,14 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_execution_progress_publication
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  add_executable(test_execution_progress_publication_timing
+    test/test_execution_progress_publication_timing.cpp src/execution_progress_publication.cpp)
+  target_compile_definitions(test_execution_progress_publication_timing PRIVATE
+    MANYFORGE_CORE_PROGRESS_TIMING)
+  target_link_libraries(test_execution_progress_publication_timing PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_execution_progress_publication_timing PROPERTIES TIMEOUT 30)
+
   add_executable(test_trajectory_progress_projection
     test/test_trajectory_progress_projection.cpp)
   target_link_libraries(test_trajectory_progress_projection PRIVATE
