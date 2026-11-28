@@ -46,9 +46,10 @@
 // ending an interrupted motion whose result names a resident operation
 // (node_actions.cpp FinishInterruption).
 //
-// Cells that cannot occur are listed with the reason (kNotApplicable). Cells
-// where the model is silent or ambiguous assert today's engine behaviour and
-// carry a TODO naming the question. The two defects the table found (D1: a
+// Cells that cannot occur are listed with the reason (kNotApplicable). A cell
+// where the model is silent or ambiguous asserts today's engine behaviour and
+// carries a TODO naming the question (none is left: OD-436, OD-438 and OD-439
+// decided them). The two defects the table found (D1: a
 // child its parent ended recorded as an operator hold; D2: a Program Stop
 // recorded as one) are fixed; their minimal reproductions stay at the end.
 
@@ -725,7 +726,8 @@ std::vector<Cell> Table() {
 
     // --- Held before admission (Parallel; the node is arm_move; the Kernel
     // refused its Start `program_node_stop_fence_active`). The run status
-    // shows such a node `waiting` (RunOwner::OnLeafFinished, kNotStarted). ---
+    // shows such a node `waiting` (RunOwner::OnLeafFinished, kNotStarted),
+    // or not started once the run ends (OD-438). ---
     na(k, S::kHeldBeforeAdmission, M::kAfterSend, "a Start admitted by the element is the running state");
     if (k == K::kRuleFail) {
       na(k, S::kHeldBeforeAdmission, M::kBeforeSend,
@@ -743,25 +745,18 @@ std::vector<Cell> Table() {
         na(k, S::kHeldBeforeAdmission, M::kDuringCleanup,
            "the kind's scope covers only the node's own group: no other node's cleanup to fall into");
     } else if (k == K::kHalt) {
-      constexpr const char *kHaltAdmissionTodo =
-          "TODO(E12, Halt x held before admission): does a Start the Halt held before admission need the "
-          "operator's Run after Execute (as a ready group does, test_program_run_owner.py "
-          "a_halt_before_run_then_execute_keeps_motion_ready_for_run), or does Execute re-enter it? Today: "
-          "Execute re-enters it once the released F3 no longer holds it (the cell posts that F3).";
+      constexpr const char *kHaltAdmissionCite =
+          "E4 + §2.3 table row 1, OD-438: Execute re-enters a Start the Halt held before admission once the "
+          "released F3 no longer holds it (the cell posts that F3); no Run needed";
       row(k, S::kHeldBeforeAdmission, M::kBeforeSend, O("held", "halted", "hold_admission", "execute+attempts:2"),
-          kAdmissionCite, kHaltAdmissionTodo);
+          kHaltAdmissionCite);
       row(k, S::kHeldBeforeAdmission, M::kDuringCleanup, O("held", "halted", "hold_admission", "execute+attempts:2"),
-          "as before_send; E12: also during the sibling's cleanup", kHaltAdmissionTodo);
+          "as before_send; E12: also during the sibling's cleanup");
     } else {
-      constexpr const char *kEndAdmissionTodo =
-          "TODO(E4/E12, Program Stop x held before admission): the owner records `hold before admission` for a node "
-          "whose Start the ending run's fence refused, and the ended run still shows it `waiting`; E4 says such a "
-          "node is 'not started, as if it never ran'. Should a Program Stop's end record nothing for it and show it "
-          "not started (idle)?";
-      row(k, S::kHeldBeforeAdmission, M::kBeforeSend, O("waiting", "stopped", "hold_admission", kRefusedEnded),
-          "E4: not started, as if it never ran; the run ends stopped; new work refused", kEndAdmissionTodo);
-      row(k, S::kHeldBeforeAdmission, M::kDuringCleanup, O("waiting", "stopped", "hold_admission", kRefusedEnded),
-          "as before_send", kEndAdmissionTodo);
+      row(k, S::kHeldBeforeAdmission, M::kBeforeSend, O("idle", "stopped", "none", kRefusedEnded),
+          "E4, OD-438: not started, as if it never ran: nothing recorded; the run ends stopped; new work refused");
+      row(k, S::kHeldBeforeAdmission, M::kDuringCleanup, O("idle", "stopped", "none", kRefusedEnded),
+          "as before_send");
     }
 
     // --- A motion running (Parallel; the node is arm_move). ---
@@ -797,22 +792,14 @@ std::vector<Cell> Table() {
     // --- A non-motion node running (the rig's operator question, tool_move,
     // group `tools`; the run status shows an open question `waiting`). ---
     na(k, S::kNonMotion, M::kBeforeSend, "a running node was entered and sent; before_send is the not-entered cell");
-    constexpr const char *kQuestionTodo =
-        "TODO(E4/E12, hold x Ask operator): the model's §2.3 table lists Ask operator among the requests that "
-        "'opened something that keeps going' and are 'cancelled or released' when 'a Stop that holds the node' "
-        "holds it, while E4's waits bullet says a hold does not cancel a wait and stop_outcome.hpp says 'the "
-        "question: nothing to record'. Does an operator hold cancel an open question, or does it stay open while "
-        "held? Today: it stays open, nothing is recorded, Resume releases the group and the question is still "
-        "open.";
     if (HoldKind(k)) {
       row(k, S::kNonMotion, M::kAfterSend, O("waiting+question_open", held_run, "none", "attempts:0+question_open"),
-          "stop_outcome.hpp (B's classification, kept by the model §2.8): the question has nothing to record",
-          kQuestionTodo);
+          "OD-436: an operator question stays open under a Stop (the operator can still answer; the tree acts on "
+          "the answer after Resume); stop_outcome.hpp: the question has nothing to record");
       if (k == K::kStopAll)
         row(k, S::kNonMotion, M::kDuringCleanup,
             O("waiting+question_open", "intervention_required", "none", "waits+attempts:0+question_open"),
-            "as after_send; the sibling motion's cleanup is the pending one; OD-396 the Resume waits",
-            kQuestionTodo);
+            "as after_send; the sibling motion's cleanup is the pending one; OD-396 the Resume waits");
       else
         na(k, S::kNonMotion, M::kDuringCleanup,
            "the kind's scope covers only the node's own group: no other node's cleanup to fall into");
@@ -822,15 +809,12 @@ std::vector<Cell> Table() {
           "§2.7: a `fail_node` rule acts on the motion it stops; a node that is no motion is not affected");
       na(k, S::kNonMotion, M::kDuringCleanup, "a `fail_node` rule holds nothing: no Stop cleanup to fall into");
     } else if (k == K::kHalt) {
-      constexpr const char *kHaltQuestionTodo =
-          "TODO(E4, Halt x Ask operator): E4 states what a Halt does to a wait (it pauses with the tree), not to "
-          "an open question. Today: the question stays open; Execute leaves it open.";
       row(k, S::kNonMotion, M::kAfterSend,
           O("waiting+question_open", "halted", "none", "execute+attempts:0+question_open"),
-          "OD-423/E4: a Halt pauses waits with the tree; nothing to record (§2.8)", kHaltQuestionTodo);
+          "OD-436: the question stays open under a Halt; Execute leaves it open and the tree acts on the answer "
+          "then; OD-423/E4: a Halt pauses waits with the tree; nothing to record (§2.8)");
       row(k, S::kNonMotion, M::kDuringCleanup,
-          O("waiting+question_open", "halted", "none", "execute+attempts:0+question_open"), "as after_send",
-          kHaltQuestionTodo);
+          O("waiting+question_open", "halted", "none", "execute+attempts:0+question_open"), "as after_send");
     } else {
       row(k, S::kNonMotion, M::kAfterSend, O("stopped", "stopped", "none", kRefusedEnded),
           "E4: 'Reset or a Program Stop ends it'; §2.3: the question is released; nothing held, the run ends "
@@ -854,20 +838,17 @@ std::vector<Cell> Table() {
       row(k, S::kEndedChild, M::kAfterSend, O("stopped", "stopped", "none", kRefusedEnded), kEndedChildCite);
       row(k, S::kEndedChild, M::kDuringCleanup, O("stopped", "stopped", "none", kRefusedEnded), kEndedChildCite);
     } else if (k == K::kHalt) {
-      // The Halt freezes the tree: the child's confirmed cancel (decided F4,
-      // `interrupted` result) arrives while halted and is taken by its leaf
-      // only at Execute, which then closes the operation, records the result
-      // and lets the Parallel return (the run then fails). Shown `running`
-      // while halted.
-      constexpr const char *kHaltEndedTodo =
-          "TODO(E4/D4 x Halt): E4 records an ended child's result 'once the cancel is confirmed' and D4 lets the "
-          "parent return then; a Halt pauses the tree (OD-423 states it for waits only). Today the confirmed "
-          "result is taken, and the operation closed, only at Execute, so the child shows `running` while halted. "
-          "Is taking a confirmed cancel's result a tree step a Halt defers, or should it be recorded at once?";
-      row(k, S::kEndedChild, M::kAfterSend, O("running", "halted", "none", "execute+attempts:1"), kEndedChildCite,
-          kHaltEndedTodo);
-      row(k, S::kEndedChild, M::kDuringCleanup, O("running", "halted", "none", "execute+attempts:1"),
-          kEndedChildCite, kHaltEndedTodo);
+      // OD-439: the Halt freezes what the Program does next, not its
+      // bookkeeping: the child's confirmed cancel (decided F4, `interrupted`
+      // result) is taken at once, its operation closed and its result
+      // recorded (shown `stopped`); the Parallel returns only at Execute (the
+      // run then fails).
+      constexpr const char *kHaltEndedCite =
+          "OD-439 (E4/D4): the ended child's result is recorded and its operation closed during the Halt; the "
+          "parent returns at Execute";
+      row(k, S::kEndedChild, M::kAfterSend, O("stopped", "halted", "none", "execute+attempts:1"), kHaltEndedCite);
+      row(k, S::kEndedChild, M::kDuringCleanup, O("stopped", "halted", "none", "execute+attempts:1"),
+          kHaltEndedCite);
     } else {
       row(k, S::kEndedChild, M::kAfterSend, O("stopped", "failed(owner_request_failed)", "none", kRefusedEnded),
           kEndedChildCite);
@@ -922,6 +903,44 @@ TEST(E12StopOutcomeTable, NoCellRecordsANodesOutcomeTwice) {
     const CellOutcome observed = run.Run();
     EXPECT_EQ(observed.recorded.find('*'), std::string::npos) << observed;
   }
+}
+
+// OD-439: a Halt freezes what the Program does next, not its bookkeeping. A
+// Parallel `all` whose `tool_move` is refused ends `arm_move` (D4); a Halt
+// lands before its cancel is confirmed. The confirmed cancel's result is
+// taken during the Halt: the operation's close is sent and the node shows
+// `stopped`; the Parallel returns (the run fails) only after Execute.
+TEST(E12StopOutcomeTable, AHaltRecordsAnEndedChildsResultAndReturnsTheParentAtExecute) {
+  OwnerRig rig;
+  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
+  ASSERT_EQ(rig.Sent("cancel").size(), 1U);
+  ScopeFact halt;
+  halt.held = {"arm_move", "tool_move"};
+  halt.stopping = {"arm_move"};
+  halt.frozen = "halt";
+  halt.revision = 2U;
+  PostScope(rig, halt);
+  rig.Result(rig.Sent("cancel")[0]->request_id, {{"outcome", Text("cancelling")}});
+  PostAssessment(rig, "arm_move", "ordinary_operator_stop", false);
+  PostInterrupted(rig, "arm_move");
+  halt.stopping = {};
+  PostScope(rig, halt);
+  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);  // the close, during the Halt
+  AcceptRecovery(rig, rig.Sent("apply_operation_recovery")[0]->request_id);
+  EXPECT_EQ(rig.owner->state(), RunState::kHalted);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopped");
+  EXPECT_EQ(rig.RecordedFor("arm_move"), 0U);
+  // Execute: the Halt released, the Parallel returns with tool_move's failure.
+  CanonicalValue::Object members = fx::LoadP1Members("resume_halt");
+  Set(members, "expected_run_revision", IntegerValue(static_cast<std::int64_t>(rig.owner->revision())));
+  rig.Command(1U, "resume_halt", std::move(members));
+  for (const auto *release : rig.Sent("release_halt"))
+    rig.engine.Answer(release->request_id);
+  rig.engine.Settle();
+  ScopeFact released;
+  released.revision = 3U;
+  PostScope(rig, released);
+  EXPECT_EQ(rig.owner->state(), RunState::kFailed);
 }
 
 // --- The two defects the table found (D1, D2), fixed; kept as regressions. ---

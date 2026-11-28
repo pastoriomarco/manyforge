@@ -633,6 +633,10 @@ class RunOwner final : public RunObserver,
   /// no node stopping (program_run_owner.py `reconcile_stop`).
   void FinishRun();
   [[nodiscard]] bool EndWaitsForStop() const;
+  /// The run is ending or ended (a Program Stop, Reset, its end).
+  [[nodiscard]] bool RunEnding() const {
+    return RunStateTerminal(state_) || state_ == RunState::kStopping || state_ == RunState::kFinalizing;
+  }
 
   void OnFrame(const LinkFrame &frame);
   void OnRunScope(const CanonicalValue::Object &value);

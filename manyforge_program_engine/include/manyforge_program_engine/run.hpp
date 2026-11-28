@@ -96,7 +96,10 @@ class Run {
   /// for a waiting leaf that PausesWithHalt is dropped at the resume, before
   /// the leaf is evaluated again on the current value
   /// (LeafAction::ResumeAfterHalt) in the first tick after it. Timeouts stay
-  /// frozen with the Program clock. Results and accepted frames are kept.
+  /// frozen with the Program clock. Results and accepted frames are kept,
+  /// except those for a leaf its parent ended (D4): it takes them at once, its
+  /// result is recorded and its operation closed; its parent returns at Execute
+  /// (OD-439).
   void SetHalted(bool halted);
   [[nodiscard]] bool halted() const noexcept;
 

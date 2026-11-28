@@ -234,6 +234,14 @@ struct OwnerRig {
     owner->Attach(*run);
     engine.Settle();
   }
+  /// As CycleOwner: the loop's Run (with its node actions, which tell the
+  /// owner of a question they close) is closed before the owner goes.
+  ~OwnerRig() {
+    if (owner != nullptr)
+      engine.loop.CloseRun(owner->id());  // nothing when it is closed already
+  }
+  OwnerRig(const OwnerRig &) = delete;
+  OwnerRig &operator=(const OwnerRig &) = delete;
 
   /// The run's keys: each motion's `node_outcome` (S2.8: `free_move`'s too,
   /// or its every attempt fails at its outcome reset), the rig's own.

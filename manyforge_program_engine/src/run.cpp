@@ -139,6 +139,7 @@ struct Run::Impl {
     kPacing,     // the loop `node` waits for its background cycle (D6)
     kSuspended,  // waits for its Parallel `node`
     kParked,     // held before `parked_at` (S2.4's hold gate)
+    kEnded,      // its ended leaf finished during a Halt; it finishes at Execute (OD-439)
     kDone,
   };
 
@@ -750,6 +751,13 @@ struct Run::Impl {
     node.action.reset();
     node.branch = kNone;
     if (ended) {
+      // OD-439: a Halt freezes what the Program does next, not its
+      // bookkeeping: the ended leaf's result is recorded now; its parent
+      // returns at Execute.
+      if (halted) {
+        branches[b].at = At::kEnded;
+        return;
+      }
       BranchFinished(b, false);
       return;
     }
@@ -971,6 +979,7 @@ struct Run::Impl {
         CompleteIfDone(parallel);
         return;
       }
+      case At::kEnded:  // already ending (OD-439)
       case At::kDone:
         return;
     }
@@ -1013,6 +1022,76 @@ struct Run::Impl {
                        [this](const Index leaf) { return PausedWait(leaf); });
   }
 
+  // ---------------------------------------------------------------------
+  // OD-439: a Halt freezes the tree, not the bookkeeping of what it ended.
+  // ---------------------------------------------------------------------
+
+  /// The leaves an event goes to (Dispatch's routing).
+  [[nodiscard]] std::vector<Index> Recipients(const RunEvent &event) const {
+    std::vector<Index> leaves;
+    if (const auto *frame = std::get_if<LinkFrame>(&event)) {
+      if (const auto request = NamedRequestId(frame->frame)) {
+        if (const auto found = request_waiters.find(RequestRef{frame->link, *request});
+            found != request_waiters.end())
+          leaves.push_back(found->second);
+      } else if (const auto *fact = std::get_if<engine_link::Fact>(&frame->frame)) {
+        if (const auto waiters = fact_waiters.find(MakeFactKey(fact->fact, fact->subject));
+            waiters != fact_waiters.end())
+          leaves.assign(waiters->second.begin(), waiters->second.end());
+      }
+    } else if (const auto *lost = std::get_if<LinkLost>(&event)) {
+      for (const auto &[request, leaf] : request_waiters)
+        if (request.link == lost->link)
+          leaves.push_back(leaf);
+    } else if (const auto *met = std::get_if<ValueMet>(&event)) {
+      if (const auto found = value_waiters.find(met->watch_id); found != value_waiters.end())
+        leaves.push_back(found->second);
+    } else if (const auto *command = std::get_if<Command>(&event); command != nullptr && command->node.has_value()) {
+      if (const auto found = command_waiters.find(command->node->node_attempt_id); found != command_waiters.end())
+        leaves.push_back(found->second);
+    }
+    return leaves;
+  }
+
+  /// During a Halt, the leaves their parent ended (D4) take their events: a
+  /// confirmed cancel's result is recorded and its operation closed at once.
+  /// Every other event stays, in order, for Execute.
+  void TakeEndedLeavesEvents() {
+    std::vector<RunEvent> kept;
+    for (auto &event : inbox) {
+      const std::vector<Index> leaves = Recipients(event);
+      const bool ended = !leaves.empty() && std::all_of(leaves.begin(), leaves.end(), [this](const Index leaf) {
+        return state[leaf].ending;
+      });
+      if (ended)
+        Dispatch(std::move(event));
+      else
+        kept.push_back(std::move(event));
+    }
+    inbox.swap(kept);
+    const std::size_t round = ready.size();
+    for (std::size_t i = 0U; i < round && !ready.empty(); ++i) {
+      const auto [b, token] = ready.front();
+      ready.pop_front();
+      if (!branches[b].queued || branches[b].queue_token != token)
+        continue;
+      if (!branches[b].ending || branches[b].at != At::kResume) {
+        ready.emplace_back(b, token);  // still queued, for Execute
+        continue;
+      }
+      Unqueue(b);
+      Step(b);
+    }
+  }
+
+  /// At Execute: the branches whose ended leaf finished during the Halt
+  /// finish, and their parents return.
+  void FinishEndedBranches() {
+    for (Index b = 0U; b < branches.size(); ++b)
+      if (branches[b].at == At::kEnded)
+        BranchFinished(b, false);
+  }
+
   void DropHaltReports(std::vector<RunEvent> &events) const {
     std::erase_if(events, [this](const RunEvent &event) { return HaltReport(event); });
   }
@@ -1052,13 +1131,17 @@ struct Run::Impl {
       inbox.clear();
       return;
     }
-    if (!scheduled)
-      return;  // Events stay, in order, until the tree is scheduled again.
+    if (!scheduled) {
+      if (halted)
+        TakeEndedLeavesEvents();
+      return;  // Other events stay, in order, until the tree is scheduled again.
+    }
     std::vector<RunEvent> events;
     events.swap(inbox);
     if (resume_after_halt) {
       resume_after_halt = false;
       DropHaltReports(events);
+      FinishEndedBranches();
       ResumeWaitsAfterHalt();
     }
     for (auto &event : events)

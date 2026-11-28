@@ -21,7 +21,8 @@
 // grippers stop physically: an operation the Stop ended is recorded by its
 // recovery class (`ordinary_operator_stop` holds for intervention under
 // `operator_stop_policy`; a retired take-over newcomer with no effect or a
-// settled effect while the node is held is held before admission; a Program
+// settled effect while the node is held is held before admission, except
+// once the run is ending: the owner then records nothing, OD-438; a Program
 // Stop, a collision Stop or an unknown fault fails with its typed cause). A
 // completed operation is not affected. I/O and valve writes are atomic
 // (nothing to record). Reads, waits, the question, pure and timed nodes:

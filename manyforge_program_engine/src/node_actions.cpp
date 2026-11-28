@@ -3043,9 +3043,11 @@ class GripperCommandAction final : public ActionBase {
       // parent ended (Program Stop, a finished Parallel) owes none, and its
       // next attempt runs the full dwell
       // (`program_stop_invalidates_dwell_and_retry_has_fresh_attempt`).
+      // A Stop before the first valve write prevented it (OD-434): no
+      // dwell ran, so none is counted (`valves_written` 0).
       if (ending())
         carry_.dwell_elapsed.reset();
-      else if (dwell_.has_value())
+      else if (dwell_.has_value() && NumberOf(Find(value, "valves_written")).value_or(1.0) > 0.0)
         RememberDwell(context);
       return LeafStep::Interrupted(InterruptedReason(&value, "the gripper command was stopped",
                                                     RequestFact(el::kFactOperationAssessment)));

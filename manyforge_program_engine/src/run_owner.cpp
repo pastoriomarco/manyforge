@@ -1521,6 +1521,12 @@ void RunOwner::EndRun(std::optional<TypedError> reason) {
     reason_ = std::move(reason);
   stop_requested_ = true;
   SetState(RunState::kStopping);
+  // E4, OD-438: a Start held before admission (an earlier Stop's or Halt's)
+  // shows not started once the run ends.
+  for (auto &[node, record] : nodes_)
+    if (!record.active && (record.status == "waiting" ||
+                           (record.hold.has_value() && record.hold->outcome.kind == StopOutcomeKind::kHoldAdmission)))
+      record.status = "idle";
   if (run_ == nullptr)
     return;
   // A Program Stop ends the run even while it is halted or paused: the tree
@@ -1938,9 +1944,11 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
     const auto &error = std::get<el::LinkError>(result.outcome);
     // The Stop's fence held the Start before admission (B's held
     // preparation): held before admission while the Stop holds the node.
+    // An ending run (a Program Stop, Reset) records nothing for it: not
+    // started, as if it never ran (E4, OD-438).
     if ((error.code == codes::kProgramNodeStopFenceActive ||
          error.code == codes::kProgramRunStopFenceActive) &&
-        scope_.held_nodes.contains(*node) && !record.recorded_without_event) {
+        scope_.held_nodes.contains(*node) && !record.recorded_without_event && !RunEnding()) {
       record.recorded_without_event = true;
       Record(*node, record, HeldBeforeAdmission(scope_.hold_revision, error.message));
     }
@@ -1952,7 +1960,7 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
     if (outcome == "not_started" || outcome == "held_before_admission") {
       // A Start the element held before admission while the Stop holds the
       // node (B's held preparation, `OwnerInvocationHeldError`).
-      if (scope_.held_nodes.contains(*node) && !record.recorded_without_event) {
+      if (scope_.held_nodes.contains(*node) && !record.recorded_without_event && !RunEnding()) {
         record.recorded_without_event = true;
         Record(*node, record, HeldBeforeAdmission(scope_.hold_revision));
       }
@@ -2130,6 +2138,8 @@ void RunOwner::RecordStops() {
     StopOutcome outcome = ClassifyStopOutcome(facts, nullptr, scope_);
     if (outcome.kind == StopOutcomeKind::kNone)
       continue;
+    if (outcome.kind == StopOutcomeKind::kHoldAdmission && RunEnding())
+      continue;  // E4, OD-438: not started, as if it never ran
     if (setup_.leaves.at(node).interrupt_motion && InterruptParticipantsStopping(record))
       continue;  // undecided until its participants' stops ended
     const std::int64_t event =
@@ -2341,7 +2351,9 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
       }
       break;
     case LeafEnd::kNotStarted:
-      record->status = "waiting";
+      // E4, OD-438: an ending run shows it not started; otherwise it waits
+      // for its groups' release (R21).
+      record->status = RunEnding() ? "idle" : "waiting";
       if (failure != nullptr && failure->code == codes::kSimulationNotPlaying) {
         // R21: an operator Stop of the node's groups, not a failure.
         StopGroups(leaf.groups, "simulation_not_playing", attempt.node_instance_id);

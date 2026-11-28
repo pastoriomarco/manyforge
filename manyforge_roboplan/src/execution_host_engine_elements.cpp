@@ -1456,8 +1456,15 @@ void EngineElements::GripperCommand(RoutedRequest request, Reply reply,
 
   // 1. Valves in order, each on its device line (O10 counts this node as its
   //    writer). No Stop between two valves: once the first is written the
-  //    rest are, and the cancel is honoured after the last.
+  //    rest are, and the cancel is honoured after the last. A cancel before
+  //    the first write prevents it (OD-434): nothing is written, and
+  //    `valves_written` 0 tells the engine no dwell ran.
   std::size_t written = 0U;
+  if (cancel.stop_requested()) {
+    record.emplace_back("valves_written", CanonicalValue(0.0));
+    end("interrupted");
+    return;
+  }
   for (const auto &valve : plan.valves) {
     struct Done {
       std::mutex mutex;

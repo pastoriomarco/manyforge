@@ -1084,18 +1084,42 @@ TEST_F(Bench, AStopHoldingTheNodeEndsTheDwellAsTheCancelDoes) {
   EXPECT_EQ(host.Valves().size(), 2U);  // no logical position
 }
 
-TEST_F(Bench, AStopThatHeldTheNodeBeforeTheCommandWasKeptEndsItsInputWait) {
-  // The hold came before the ends thread could see the command: the line
-  // checks once after keeping it. Its valves are one write sequence (no Stop
-  // between two valves); then the input wait ends at once.
+TEST_F(Bench, AStopBeforeTheFirstValvePreventsTheSend) {
+  // Pneumatic, accepted, no valve sent | Stop (OD-434; the hold came before
+  // the ends thread could see the command, so the line checks once after
+  // keeping it): the Stop prevents the send, nothing is written, the result
+  // is `interrupted` with `valves_written` 0 (the engine counts no dwell).
   host.plan = TwoValvesOneInput(false);
   host.inputs_wait_for_cancel = true;
   host.node_held = true;
-  router.Route(Req(126U, Gripper(), "gripper_command", GripperCommand("open", 0.0)));
+  router.Route(Req(126U, Gripper(), "gripper_command", GripperCommand("open", 2.0)));
   Expect(126U, Frame::kAccepted);
   const auto result = Expect(126U, Frame::kResult);
   EXPECT_EQ(Text(result.value, "outcome"), "interrupted");
+  EXPECT_EQ(Find(result.value, "valves_written")->as_number(), 0.0);
+  EXPECT_TRUE(host.Valves().empty());
+  EXPECT_TRUE(host.dwells.empty());
+}
+
+TEST_F(Bench, AStopAfterTheFirstValveLetsTheSequenceComplete) {
+  // Pneumatic, first valve sent | Stop holding the node (OD-434): no Stop
+  // between two valves, so both are written; then the input wait ends and
+  // the result is `interrupted` (the engine resumes the dwell, O17).
+  host.plan = TwoValvesOneInput(false);
+  host.inputs_wait_for_cancel = true;
+  Gate gate;
+  host.valve_gate = &gate;
+  router.Route(Req(127U, Gripper(), "gripper_command", GripperCommand("open", 0.0)));
+  Expect(127U, Frame::kAccepted);
+  ASSERT_TRUE(gate.Entered());
+  host.node_held = true;
+  static_cast<void>(elements_.Pump());  // the Stop's hold
+  gate.Open();
+  const auto result = Expect(127U, Frame::kResult);
+  EXPECT_EQ(Text(result.value, "outcome"), "interrupted");
+  EXPECT_EQ(Find(result.value, "valves_written")->as_number(), 2.0);
   EXPECT_FALSE(Find(result.value, "inputs_confirmed")->as_bool());
+  EXPECT_EQ(host.Valves(), (std::vector<std::string>{"io1/close_valve=0", "io1/open_valve=1"}));
 }
 
 /// A failed logical position whose participants are `participants` (the

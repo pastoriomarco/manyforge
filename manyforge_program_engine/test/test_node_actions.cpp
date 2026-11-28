@@ -631,12 +631,39 @@ TEST(PneumaticGripper, AfterAStopTheNextAttemptSendsTheRemainingDwell) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
   context.now = kSecond / 2;  // 0.5 s of the dwell ran, then a Stop cancelled it
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("interrupted")},
+                                                                    {"valves_written", Num(2.0)}}))
+                  .interrupted());
   auto again = rig.Again();
   auto later = rig.Context();
   later.now = 10 * kSecond;  // held meanwhile: `pause` leaves it out
   ASSERT_TRUE(again->Enter(later).running());
   EXPECT_NEAR(M(later.Last(), "remaining_dwell_s").as_number(), 1.5, 1e-9);
+}
+
+// OD-434: a Stop before the first valve write prevented it (the element's
+// interrupted result has `valves_written` 0): no dwell ran, so the next
+// attempt sends the full dwell.
+TEST(PneumaticGripper, AStopBeforeTheFirstValveLeavesTheFullDwellForTheNextAttempt) {
+  Rig rig;
+  rig.binding.gripper.pneumatic = true;
+  rig.binding.gripper.named_positions = {{"open", Linear(0.0)}, {"closed", Linear(1.0)}};
+  rig.binding.gripper.max_position = 1.0;
+  auto action = rig.Make("gripper.command_position",
+                         {{"target", Target("gripper", "jaw")}, {"position", Named("open")}, {"command_duration_s", Num(2.0)}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
+  context.now = kSecond / 2;  // accepted 0.5 s ago, but no valve was written
+  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("interrupted")},
+                                                                    {"position", Text("open")},
+                                                                    {"valves_written", Num(0.0)}}))
+                  .interrupted());
+  auto again = rig.Again();
+  auto later = rig.Context();
+  later.now = 10 * kSecond;
+  ASSERT_TRUE(again->Enter(later).running());
+  EXPECT_NEAR(M(later.Last(), "remaining_dwell_s").as_number(), 2.0, 1e-9);
 }
 
 // O16: the servo command is one `submit`; its grasp confirmation is the element's.

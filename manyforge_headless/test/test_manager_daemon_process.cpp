@@ -6255,7 +6255,8 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
   SceneElementBench bench;
   const std::vector<SceneCell> cells{
       {"Any", "scene_commit at the pushed revision",
-       "§5.6 row 1: compare-and-commit, real result; F17 precedes it (R8)",
+       "§5.6 row 1: validated against the current scene when applied (OD-435), real result; F17 precedes it "
+       "(R8)",
        "F17 | result:ok | names F17",
        [](SceneElementBench &b) {
          const auto id = b.Commit("table-row1", b.revision(), b.generation());
@@ -6264,13 +6265,12 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
       // Two commits sent back to back: the second runs after the first (one
       // at a time, arrival order), so it commits on the first's revision and
       // its F17 follows the first's result.
-      // TODO(contract §5.6 rows 1-2, 6): the contract (and model §2 "Logical
-      // scene") call the commit a compare-and-commit on the scene revision;
-      // today the scene owner compares only the Deployment and the Scene
-      // identity ("a request may name any revision of this Scene",
-      // logical_scene_owner_transactions.cpp ExpectedProjectionAdmitsActive;
-      // spec 210 SceneFrameResolutionContextDTO), so the second commit, sent
-      // at the first's predecessor revision, succeeds. Asserted as today.
+      // OD-435: no compare-and-commit on the scene revision; the scene owner
+      // compares only the Deployment and the Scene identity ("a request may
+      // name any revision of this Scene", logical_scene_owner_transactions.cpp
+      // ExpectedProjectionAdmitsActive; spec 210 SceneFrameResolutionContextDTO)
+      // and validates each commit against the current scene, so the second
+      // commit, sent at the first's predecessor revision, succeeds.
       {"Commit in flight", "scene_commit at the same revision",
        "§5.6 row 2: after it, in arrival order",
        "F17 | result:ok | F17 | result:ok | second after first",
@@ -6315,15 +6315,14 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
          const auto stop = b.Send("stop_program_run");
          return b.Pump({commit, stop});
        }},
-      // TODO(contract §5.6 row 6): "Admission generation or scene revision
-      // stale | Typed refusal, no effect" is not today's behaviour. The Kernel
-      // never compares a claim's expected admission generation ("claim
-      // evidence only", kernel_cell_admission_owner.cpp AcquireCellAdmission-
-      // Claim), and the scene owner does not compare the revision (above).
-      // Both cells assert today's answer (applied, F17, revision changed)
-      // until the contract or the code is decided.
+      // §5.6 row 6 (OD-435): a stale admission generation or scene revision
+      // is no refusal. The Kernel never compares a claim's expected admission
+      // generation ("claim evidence only", kernel_cell_admission_owner.cpp
+      // AcquireCellAdmissionClaim), and the scene owner does not compare the
+      // revision (above): the commit is validated against the current scene
+      // and applied (F17, revision changed).
       {"Admission generation stale", "scene_commit",
-       "§5.6 row 6 (today: applied; contract: typed refusal, no effect)",
+       "§5.6 row 6 (OD-435): applied, validated against the current scene",
        "F17 | result:ok | changed",
        [](SceneElementBench &b) {
          const auto before = b.revision();
@@ -6332,7 +6331,7 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
          return seen + (b.ReadRevision() == before ? " | unchanged" : " | changed");
        }},
       {"Scene revision stale", "scene_commit",
-       "§5.6 row 6 (today: applied; contract: typed refusal, no effect)",
+       "§5.6 row 6 (OD-435): applied, validated against the current scene",
        "F17 | result:ok | F17 | result:ok | changed",
        [](SceneElementBench &b) {
          const auto stale = b.revision();
