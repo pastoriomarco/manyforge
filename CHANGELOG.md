@@ -704,6 +704,16 @@ Program v4 to v5, is done only by Upgrade and load.
   (tree entry, operator Retry, a hold release, automatic retry); it still
   changes to the outcome when the node ends. Before, it kept the previous
   outcome until the node ended again.
+- **A node whose start a Stop held shows not started after Reset.** When a
+  Stop held a node's start before the node began, and the run then ends by
+  Reset, the run status shows the node not started (`idle`), as if it never
+  ran, and records no Stop outcome for it; before, it showed held. After a
+  Halt, Execute still starts such a node again.
+- **A Halt records the end of a node its Parallel ended.** When a Parallel
+  ends a running node and a Halt lands before the node's Stop is confirmed,
+  the node now shows stopped and its operation is closed during the Halt;
+  the Parallel goes on only after Execute. Before, the node showed running
+  until Execute.
 - **Runtime controls and recovery actions carry operator questions**
   (interface change).
   `manyforge.program_runtime_control_projection` is v11 (was v10): it adds
@@ -875,6 +885,9 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   host and the application.
 - **The look-ahead checks the other robots where they are now.** It had been
   checking with the path only, without the peers' live positions.
+- **The runtime collision look-ahead no longer briefly reads an older
+  trajectory progress.** Rarely, while progress updates arrived quickly, one
+  read could return a newer position and the next an older one.
 - **Reference validation works for a Deployment that relies on defaults**
   (it reported "unavailable" for such a Draft).
 - **Viewer:** a group stopped by a Program node no longer stretches the Motion
@@ -941,6 +954,10 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 - **The speed you set survives an Apply that rebuilds a robot.** A rebuilt
   robot's next motion had started at 100%; it now starts at the speed set
   before the Apply. A robot removed from the cell forgets its speed setting.
+- **A Stop during a motion's acceptance no longer ends in a false component
+  fault.** When the motion's cancel was already confirmed, the Stop sent it a
+  second time and then waited for a confirmation that never came; it now
+  uses the confirmation it already has.
 
 ## 0.3.1 – 2026-11-19
 
