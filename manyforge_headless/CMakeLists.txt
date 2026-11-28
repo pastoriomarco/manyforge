@@ -235,8 +235,8 @@ if(NOT TARGET manyforge::private_stream)
 endif()
 
 # The execution-path gateway core (OD-380): the one C++ client of the Manager
-# command socket and the execution host sockets, the event follower, the run
-# wake set and the Program command/status link, and (PUBLIC) the engine link
+# command socket and the execution host sockets, the event follower and the
+# Program command/status link, and (PUBLIC) the engine link
 # the Program engine holds to its receivers. ROS-free.
 add_library(manyforge_gateway
   src/gateway_owner_link.cpp
@@ -1087,6 +1087,13 @@ if(BUILD_TESTING)
       # The Program engine, the Manager's liveness receiver (S2.5, OD-416).
       MANYFORGE_HEADLESS_TEST_PROGRAM_ENGINE="$<TARGET_FILE:manyforge_program_engine>")
     add_dependencies(test_manager_daemon_process manyforge_program_engine)
+  endif()
+  if(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+    # The scene element table answers the Manager's liveness with the
+    # engine's own P3 code (EngineLiveness behind ProgramLivenessServer).
+    target_link_libraries(test_manager_daemon_process PRIVATE
+      manyforge_program_engine_core
+      manyforge::gateway)
   endif()
   target_link_libraries(test_manager_daemon_process PRIVATE
     manyforge_headless_owner_publication

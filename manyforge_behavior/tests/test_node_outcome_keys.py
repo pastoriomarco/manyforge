@@ -9,10 +9,7 @@ import pytest
 
 from manyforge_behavior.canonical_artifact import compute_content_identity, load_strict_json_yaml
 from manyforge_behavior.catalog import NodeCatalog
-from manyforge_behavior.orchestration_values import ProgramValueError, ProgramValueStore
 from manyforge_behavior.program import (
-    NODE_ENDED_OUTCOMES,
-    NODE_OUTCOME_VALUES,
     Program,
     ProgramValidationError,
     node_outcome_key,
@@ -123,29 +120,6 @@ def test_draft_declarations_include_the_forest_motion_nodes() -> None:
     assert _KEY in keys
 
 
-def test_only_the_system_writer_sets_an_outcome_and_reset_clears_it() -> None:
-    program = _program(_document())
-    store = ProgramValueStore(program)
-    assert store.read(_KEY) == "none"  # No result yet in this Run.
-    with pytest.raises(ProgramValueError, match="not writable"):
-        store.write(_KEY, "completed")
-    for refused in ("aborted", "none"):  # `none` is the start value, never an ending.
-        with pytest.raises(ProgramValueError, match="not a node outcome"):
-            store.write_node_outcome("move_to_pick", refused)
-    with pytest.raises(ProgramValueError, match="undeclared"):
-        store.write_node_outcome("remove_table", "completed")
-
-    assert NODE_OUTCOME_VALUES[-1] == "none"
-    for outcome in NODE_ENDED_OUTCOMES:
-        store.write_node_outcome("move_to_pick", outcome, metadata={"node_attempt_id": 1})
-        assert store.read(_KEY) == outcome
-    # A new run's store starts at `none` again.
-    assert ProgramValueStore(program).read(_KEY) == "none"
-    # Reset (the between-Run store) returns it to `none`; other run keys empty.
-    store.clear_run_values()
-    assert store.read(_KEY) == "none"
-
-
 @pytest.mark.parametrize("name", ["node_outcome", "interrupt_state", "node_outcome.pick", "interrupt_state.guard"])
 def test_program_parameters_cannot_use_a_system_name(name) -> None:
     document = _document()
@@ -163,16 +137,3 @@ def test_a_root_key_named_like_a_system_namespace_is_refused(name) -> None:
     blackboard["keys"].sort(key=lambda row: row["key"])
     with pytest.raises(ProgramValidationError, match=f"reserved {name} namespace"):
         _program(document)
-
-
-def test_a_new_attempt_sets_the_outcome_key_back_to_none() -> None:
-    program = _program(_document())
-    store = ProgramValueStore(program)
-    store.write_node_outcome("move_to_pick", "failed", metadata={"node_attempt_id": 1})
-    store.reset_node_outcome("move_to_pick", metadata={"node_attempt_id": 2})
-    assert store.read(_KEY) == "none"
-    # Already `none`: nothing changes.
-    store.reset_node_outcome("move_to_pick")
-    assert store.read(_KEY) == "none"
-    with pytest.raises(ProgramValueError, match="undeclared"):
-        store.reset_node_outcome("remove_table")

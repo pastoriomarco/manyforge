@@ -1,31 +1,14 @@
-"""Pure model-output helpers plus provider and output-binding cutover gates.
-
-Historical acceptance source:
-``manyforge@08222188293df8e12f90dc72e204c21f22f92ea1`` blob
-``85a3dfdfbb1e66684736fa285eae7b02ab8cda54``.  In particular, schema cases
-at lines 222-421, confidence cases at lines 571-614, structured-bundle cases
-at lines 813-884, and the atomic-write failure at lines 1010-1035 remain
-future runtime acceptance input.  These tests qualify only the retained pure
-logic and pre-effect gates.
-"""
+"""Pure model-output helpers: JSON parsing, templates, schema and confidence."""
 
 import math
 
 import pytest
 
-from manyforge_behavior.nodes.blackboard_output import (
-    BLACKBOARD_OUTPUT_UNAVAILABLE_REASON_CODE,
-    BlackboardOutputBindingUnavailableError,
-    BlackboardOutputMixin,
-)
-from manyforge_behavior.nodes.model import (
-    ModelNodeUnavailableError,
+from manyforge_behavior.model_output import (
     ModelOutputValidationError,
-    QueryModelNode,
     _MAX_OUTPUT_ARRAY_ITEMS,
     _MAX_OUTPUT_DEPTH,
     _MAX_SCHEMA_DEPTH,
-    _call_model,
     _derive_confidence,
     _parse_json_text,
     _render_prompt_template,
@@ -34,19 +17,6 @@ from manyforge_behavior.nodes.model import (
     _validate_json_schema,
     _validate_model_output,
 )
-
-
-class _PoisonInput:
-    """Raises if a cutover gate inspects, formats, or otherwise uses it."""
-
-    def __getattribute__(self, name: str) -> object:
-        raise AssertionError(f"gated input was accessed: {name}")
-
-    def __str__(self) -> str:
-        raise AssertionError("gated input was formatted")
-
-    def __repr__(self) -> str:
-        raise AssertionError("gated input was represented")
 
 
 def test_parse_json_text_accepts_plain_and_fenced_json() -> None:
@@ -338,40 +308,4 @@ def test_confidence_is_explicit_finite_and_applied_after_schema_validation() -> 
             {"choice": "left"},
             schema_without_confidence,
             min_confidence=0.5,
-        )
-
-
-def test_provider_call_and_node_fail_before_secrets_or_inputs() -> None:
-    poison = _PoisonInput()
-    with pytest.raises(
-        ModelNodeUnavailableError,
-        match="model_node_unavailable",
-    ):
-        _call_model(provider=poison, prompt=poison)
-    with pytest.raises(
-        ModelNodeUnavailableError,
-        match="model_node_unavailable",
-    ):
-        QueryModelNode(poison, endpoint=poison)
-
-
-def test_blackboard_output_gate_fails_before_binding_or_payload_access() -> None:
-    class UnboundOutput(BlackboardOutputMixin):
-        @property
-        def _bb(self) -> object:
-            raise AssertionError("blackboard was accessed before Program Binding")
-
-        @property
-        def _output_key_prefix(self) -> str:
-            raise AssertionError("output prefix was accessed before Program Binding")
-
-    poison = _PoisonInput()
-    with pytest.raises(
-        BlackboardOutputBindingUnavailableError,
-        match=BLACKBOARD_OUTPUT_UNAVAILABLE_REASON_CODE,
-    ):
-        UnboundOutput()._write_namespace_output(
-            poison,
-            status=poison,
-            confidence=poison,
         )

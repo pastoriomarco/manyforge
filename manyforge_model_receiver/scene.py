@@ -87,6 +87,77 @@ class _ManagerSceneTransport:
         return value
 
 
+def _project_vector(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping) or set(raw) != {"x_m", "y_m", "z_m"}:
+        raise ProgramAssistantPortError("Manager scene vector must contain x_m, y_m, z_m")
+    return {"x": raw["x_m"], "y": raw["y_m"], "z": raw["z_m"]}
+
+
+def _project_pose(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ProgramAssistantPortError("Manager scene pose must be an object")
+    orientation = raw.get("orientation")
+    if not isinstance(orientation, Mapping) or set(orientation) != {"x", "y", "z", "w"}:
+        raise ProgramAssistantPortError("Manager scene pose orientation must contain x, y, z, w")
+    return {
+        "position_m": _project_vector(raw.get("position_m")),
+        "orientation_xyzw": [
+            orientation["x"],
+            orientation["y"],
+            orientation["z"],
+            orientation["w"],
+        ],
+    }
+
+
+def _project_shape(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ProgramAssistantPortError("Manager scene collision shape must be an object")
+    kind = raw.get("type")
+    if kind == "box":
+        return {"type": "box", "dimensions_m": _project_vector(raw.get("box_dimensions_m"))}
+    if kind == "sphere":
+        return {"type": "sphere", "radius_m": raw.get("sphere_radius_m")}
+    if kind == "cylinder":
+        return {
+            "type": "cylinder",
+            "height_m": raw.get("cylinder_height_m"),
+            "radius_m": raw.get("cylinder_radius_m"),
+        }
+    if kind == "mesh":
+        return {
+            "type": "mesh",
+            "resource_uri": raw.get("mesh_resource_uri"),
+            "scale": _project_vector(raw.get("mesh_scale")),
+        }
+    raise ProgramAssistantPortError(f"Manager scene collision shape has unsupported type: {kind!r}")
+
+
+def _project_object(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ProgramAssistantPortError("Manager scene object must be an object")
+    projected = dict(raw)
+    raw_shapes = raw.get("collision_shapes")
+    if not isinstance(raw_shapes, list):
+        raise ProgramAssistantPortError("Manager scene object collision_shapes must be a list")
+    projected["collision_shapes"] = [_project_shape(shape) for shape in raw_shapes]
+    placement = raw.get("placement")
+    if isinstance(placement, Mapping) and placement.get("kind") == "cell_fixed":
+        fixed = dict(placement)
+        fixed["pose_in_cell"] = _project_pose(placement.get("pose_in_cell"))
+        projected["placement"] = fixed
+    return projected
+
+
+def _project_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    projected = dict(snapshot)
+    raw_objects = snapshot.get("objects")
+    if not isinstance(raw_objects, list):
+        raise ProgramAssistantPortError("Manager scene snapshot objects must be a list")
+    projected["objects"] = [_project_object(item) for item in raw_objects]
+    return projected
+
+
 class ManagerProgramSceneSource(HeadlessProgramSceneSource):
     """The port's scene source over the Manager's owner reads."""
 
@@ -114,7 +185,7 @@ class ManagerProgramSceneSource(HeadlessProgramSceneSource):
         cell_id = snapshot.get("cell_id")
         if not isinstance(cell_id, str) or not cell_id:
             raise ProgramAssistantPortError("cell_id must be bounded non-empty text")
-        return cell_id, active, snapshot
+        return cell_id, active, _project_snapshot(snapshot)
 
 
 __all__ = ["ManagerGateway", "ManagerProgramSceneSource"]

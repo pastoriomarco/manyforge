@@ -1,4 +1,4 @@
-// The gateway core's event follower, mirrors, subscriptions and wake set,
+// The gateway core's event follower, mirrors and subscriptions,
 // against a fake execution host on a temporary run root. No sleeps: the tests
 // synchronize on the host's accept/recv and on the subscription's messages.
 
@@ -401,65 +401,12 @@ TEST(PushedOperationMirror, MalformedPlanningJobsMakeBothCopiesUnavailable) {
 }
 
 // ---------------------------------------------------------------------------
-// WakeSet.
-// ---------------------------------------------------------------------------
-
-TEST(WakeSet, CoalescesWakesFromAnyThreadAndEndsAtItsDeadline) {
-  WakeSet wake;
-  EXPECT_TRUE(wake.Wait(std::chrono::steady_clock::now()).empty());
-  wake.Wake(3);
-  wake.Wake(3);
-  wake.Wake(1);
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now() + kLong),
-            (std::vector<WakeSet::RunId>{1, 3}));
-  std::thread waker([&] { wake.Wake(5); });
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now() + kLong),
-            (std::vector<WakeSet::RunId>{5}));
-  waker.join();
-  const auto started = std::chrono::steady_clock::now();
-  EXPECT_TRUE(wake.Wait(started + 20ms).empty());
-  EXPECT_GE(std::chrono::steady_clock::now() - started, 20ms);
-}
-
-TEST(WakeSet, WakesOnlyTheRunsWatchingAChange) {
-  WakeSet wake;
-  wake.WatchOperation(7, 4);
-  wake.WatchOperation(8, 5);
-  wake.WatchPlanningJob(9, "job");
-  wake.WakeOperations([](std::uint64_t operation_id) { return operation_id == 4; });
-  wake.WakePlanningJobs([](const std::string &job_id) { return job_id == "job"; });
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now()),
-            (std::vector<WakeSet::RunId>{7, 9}));
-  wake.UnwatchRun(7);
-  wake.WakeAllWatched();
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now()),
-            (std::vector<WakeSet::RunId>{8, 9}));
-  // One watch of a run ends; its other watches and other runs' stay.
-  wake.WatchOperation(8, 6);
-  wake.WatchOperation(10, 5);
-  wake.UnwatchOperation(8, 5);
-  wake.UnwatchOperation(8, 99);  // Not watched: nothing changes.
-  wake.WakeOperations([](std::uint64_t) { return true; });
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now()),
-            (std::vector<WakeSet::RunId>{8, 10}));
-  wake.UnwatchOperation(8, 6);
-  wake.WakeOperations([](std::uint64_t) { return true; });
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now()),
-            (std::vector<WakeSet::RunId>{10}));
-  wake.UnwatchPlanningJob(9, "job");
-  wake.WakePlanningJobs([](const std::string &) { return true; });
-  wake.WakeAllWatched();
-  EXPECT_EQ(wake.Wait(std::chrono::steady_clock::now()),
-            (std::vector<WakeSet::RunId>{10}));
-}
-
-// ---------------------------------------------------------------------------
 // The follower against a fake host.
 // ---------------------------------------------------------------------------
 
 TEST(ExecutionEvents, DeliversSnapshotEventStateAndProgressInOrder) {
   FakeHost host;
-  ExecutionEvents events(host.root(), nullptr, FastOptions());
+  ExecutionEvents events(host.root(), FastOptions());
   const auto subscription = events.Subscribe();
   events.Start();
   auto connection = host.Accept();
@@ -486,7 +433,7 @@ TEST(ExecutionEvents, DeliversSnapshotEventStateAndProgressInOrder) {
 
 TEST(ExecutionEvents, ResumesStrictlyAfterTheLastDeliveredCursor) {
   FakeHost host;
-  ExecutionEvents events(host.root(), nullptr, FastOptions());
+  ExecutionEvents events(host.root(), FastOptions());
   const auto subscription = events.Subscribe();
   events.Start();
   auto first = host.Accept();
@@ -517,7 +464,7 @@ TEST(ExecutionEvents, ASilentLinkIsDeadAndReconnects) {
   FakeHost host;
   auto options = FastOptions();
   options.dead_link = 50ms;
-  ExecutionEvents events(host.root(), nullptr, options);
+  ExecutionEvents events(host.root(), options);
   const auto subscription = events.Subscribe();
   events.Start();
   auto first = host.Accept();
@@ -534,7 +481,7 @@ TEST(ExecutionEvents, ASilentLinkIsDeadAndReconnects) {
 
 TEST(ExecutionEvents, AnErrorMessageEndsTheLinkWithItsCode) {
   FakeHost host;
-  ExecutionEvents events(host.root(), nullptr, FastOptions());
+  ExecutionEvents events(host.root(), FastOptions());
   const auto subscription = events.Subscribe();
   events.Start();
   auto first = host.Accept();
@@ -554,7 +501,7 @@ TEST(ExecutionEvents, AnErrorMessageEndsTheLinkWithItsCode) {
 
 TEST(ExecutionEvents, AnInvalidMessageOrTableIsNotDeliveredAndNotPassed) {
   FakeHost host;
-  ExecutionEvents events(host.root(), nullptr, FastOptions());
+  ExecutionEvents events(host.root(), FastOptions());
   const auto subscription = events.Subscribe();
   events.Start();
   auto first = host.Accept();
@@ -590,7 +537,7 @@ TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
-  ExecutionEvents events(host.root(), nullptr, options);
+  ExecutionEvents events(host.root(), options);
   const auto lagging = events.Subscribe();
   const auto other = events.Subscribe();
   events.Start();
@@ -638,7 +585,7 @@ TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
-  ExecutionEvents events(host.root(), nullptr, options);
+  ExecutionEvents events(host.root(), options);
   const auto subscription = events.Subscribe();
   events.Start();
   auto first = host.Accept();
@@ -666,7 +613,7 @@ TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
 
 TEST(ExecutionEvents, AResyncRereadsOneSubscriptionFromBeforeItsLastMessage) {
   FakeHost host;
-  ExecutionEvents events(host.root(), nullptr, FastOptions());
+  ExecutionEvents events(host.root(), FastOptions());
   const auto resyncing = events.Subscribe();
   const auto other = events.Subscribe();
   events.Start();
@@ -715,7 +662,7 @@ TEST(ExecutionEvents, ConsecutiveResyncsBackOffUntilTheConsumerAppliesAMessage) 
   auto options = FastOptions();
   options.backoff_initial = 100ms;
   options.backoff_maximum = 200ms;
-  ExecutionEvents events(host.root(), nullptr, options);
+  ExecutionEvents events(host.root(), options);
   const auto resyncing = events.Subscribe();
   events.Start();
   auto shared = host.Accept();
@@ -751,7 +698,7 @@ TEST(ExecutionEvents, AResyncDelayLeavesTheOtherSubscriptionsServed) {
   auto options = FastOptions();
   options.backoff_initial = 30s;
   options.backoff_maximum = 30s;
-  ExecutionEvents events(host.root(), nullptr, options);
+  ExecutionEvents events(host.root(), options);
   const auto resyncing = events.Subscribe();
   const auto other = events.Subscribe();
   events.Start();
@@ -773,83 +720,11 @@ TEST(ExecutionEvents, AResyncDelayLeavesTheOtherSubscriptionsServed) {
   EXPECT_LT(std::chrono::steady_clock::now() - closing, 5s);
 }
 
-TEST(ExecutionEvents, AMalformedTableWakesTheWatchers) {
-  FakeHost host;
-  const auto wake = std::make_shared<WakeSet>();
-  wake->WatchOperation(7, 4);
-  ExecutionEvents events(host.root(), wake, FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
-  auto connection = host.Accept();
-  connection->ReadSubscribe();
-  const auto now = [] { return std::chrono::steady_clock::now(); };
-  connection->Send(Snapshot(0, State(1, A{Entry(4)})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{7}));
-  // The table clears the copy: the run waiting on operation 4 must re-read.
-  connection->Send(StateMessage(WithOperations(V(O{{"change", N(6)}}))));
-  EXPECT_EQ(Code(subscription->Next(kLong)), "execution_event_stream_invalid");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{7}));
-  events.Close();
-}
-
-TEST(ExecutionEvents, WakesTheRunsWatchingWhatAMessageChanged) {
-  FakeHost host;
-  const auto wake = std::make_shared<WakeSet>();
-  wake->WatchOperation(7, 4);
-  wake->WatchOperation(8, 5);
-  wake->WatchPlanningJob(9, "job");
-  ExecutionEvents events(host.root(), wake, FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
-  auto connection = host.Accept();
-  connection->ReadSubscribe();
-  const auto now = [] { return std::chrono::steady_clock::now(); };
-  // The first snapshot makes every copy available.
-  connection->Send(Snapshot(0, State(1, A{Entry(4), Entry(5)}, A{Job("job", "planning")})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{7, 8, 9}));
-  // Operation 4 changes; 5 and the job do not.
-  connection->Send(StateMessage(
-      State(2, A{Entry(4, "completed"), Entry(5)}, A{Job("job", "planning")})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{7}));
-  connection->Send(StateMessage(
-      State(2, A{Entry(4, "completed"), Entry(5)}, A{Job("job", "done")})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{9}));
-  // OD-396: a new published recovery assessment of 5 alone wakes its watcher.
-  connection->Send(StateMessage(State(
-      2, A{Entry(4, "completed"), Entry(5, "executing", Assessment(1))},
-      A{Job("job", "done")})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{8}));
-  EXPECT_EQ(events.RecoveryAssessmentRevision(5), std::optional<std::uint64_t>(1));
-  connection->Send(StateMessage(State(
-      2, A{Entry(4, "completed"), Entry(5, "executing", Assessment(2, "retry_ready", "ready"))},
-      A{Job("job", "done")})));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "state");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{8}));
-  EXPECT_EQ(events.RecoveryAssessmentRevision(5), std::optional<std::uint64_t>(2));
-  // Progress rows wake no run (the runner reads no progress).
-  connection->Send(Progress(A{V(O{{"operation_id", N(5)}, {"progress", N(1)}})}));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "progress");
-  EXPECT_TRUE(wake->Wait(now()).empty());
-  connection->Send(Event(1));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "event");
-  EXPECT_TRUE(wake->Wait(now()).empty());
-  // A lost link wakes every watcher.
-  connection->Close();
-  EXPECT_EQ(Type(subscription->Next(kLong)), "disconnected");
-  EXPECT_EQ(wake->Wait(now()), (std::vector<WakeSet::RunId>{7, 8, 9}));
-  events.Close();
-}
-
 TEST(ExecutionEvents, CloseEndsTheFollowerAtOnce) {
   {
     // Waiting on a quiet link (dead-link limit 3 s).
     FakeHost host;
-    ExecutionEvents events(host.root(), nullptr, FastOptions());
+    ExecutionEvents events(host.root(), FastOptions());
     const auto subscription = events.Subscribe();
     events.Start();
     auto connection = host.Accept();
@@ -865,7 +740,7 @@ TEST(ExecutionEvents, CloseEndsTheFollowerAtOnce) {
     FakeHost host(false);
     auto options = FastOptions();
     options.backoff_initial = options.backoff_maximum = 60s;
-    ExecutionEvents events(host.root(), nullptr, options);
+    ExecutionEvents events(host.root(), options);
     const auto subscription = events.Subscribe();
     events.Start();
     EXPECT_EQ(Code(subscription->Next(kLong)), "execution_owner_unavailable");

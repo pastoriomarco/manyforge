@@ -272,30 +272,25 @@ _RECORDS_LOST_TABLES = {
 _INCOMPLETE_REASON = " (some records of that start could not be written)"
 
 
-# Program-cycle journal schema 13 (the C++ Program engine): the v12 columns
-# without R2's acquire checkpoint, Reset claim records and reconciliation
-# latch.
-_PROGRAM_CYCLE_V13_QUERIES = [
-    "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL LIMIT 1",
-    "SELECT 1 FROM program_cycle_inflight_commands LIMIT 1",
-]
-
-
 def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[str]]:
     """Bounded scalar diagnostics only; never decode opaque owner formats.
 
     Unknown formats
     and missing/native-WAL evidence remain unknown, independently of shutdown.
     The schema version is the journal's own metadata (user_version, or the
-    Program metadata row); it is read, not pinned. A predicate that does not
+    Program metadata row); it is read, not pinned, except that a Program
+    journal older than schema 13 (the C++ Program engine's) is an unknown
+    format. A predicate that does not
     fit the journal's layout fails and leaves that family unknown. A family
     whose writer marked a file `records_lost` is incomplete: unknown, and its
     unfinished items are not reported as unresolved.
     """
     unknown, unresolved, incomplete = [], [], []
     sources = [
+        # Program journal schema 13 (the C++ Program engine): a cycle is
+        # unresolved by its state, its run, its claim or an in-flight command.
         ("program_cycle", "program-cycle.sqlite3", None, [
-            "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL OR acquisition_pending_json IS NOT NULL LIMIT 1",
+            "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL LIMIT 1",
             "SELECT 1 FROM program_cycle_inflight_commands LIMIT 1",
         ], []),
         # Journal schema 22: no disposition, reconciliation or Stop
@@ -330,21 +325,12 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
                 if application is not None and (database.execute("PRAGMA application_id").fetchone() != (application,) or database.execute("PRAGMA user_version").fetchone()[0] < 1):
                     raise ValueError("unformatted journal schema")
                 if family == "program_cycle":
-                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 1").fetchone() is None:
-                        raise ValueError("unformatted Program journal schema")
+                    # Schema 12 and older (the removed Python runner's) is
+                    # an unknown format, like an unformatted one.
+                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 13").fetchone() is None:
+                        raise ValueError("unknown Program journal schema")
                     if database.execute("SELECT singleton FROM program_cycle").fetchall() != [(1,)]:
                         raise ValueError("Program owner row absent or invalid")
-                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 13").fetchone() is not None:
-                        # Schema 13 (the C++ Program engine): R2 dropped the
-                        # acquire checkpoint and the reconciliation latch, so
-                        # a cycle is unresolved only by its state, its run,
-                        # its claim or an in-flight command.
-                        queries = _PROGRAM_CYCLE_V13_QUERIES
-                    # A retained reconciliation bit on an idle cycle with no
-                    # run/effect is unknown evidence, not a positive
-                    # unfinished operation (schema 12 and older only).
-                    elif database.execute("SELECT 1 FROM program_cycle WHERE state='idle_after_reset' AND program_run_id IS NULL AND claim_json IS NULL AND acquisition_pending_json IS NULL AND reconciliation_required != 0 AND NOT EXISTS(SELECT 1 FROM program_cycle_inflight_commands) LIMIT 1").fetchone():
-                        unknown.append(family)
                 for query in queries:
                     if database.execute(query).fetchone() is not None:
                         unresolved.append(family)

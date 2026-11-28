@@ -21,7 +21,7 @@ at one of these error-construction sites in non-test sources:
   an optional leading underscore, or a `_PY_CALLS` name; a `"code": "..."`,
   `"reason_code": "..."` or `"error_code": "..."` member; a `code=`,
   `reason_code=` or `error_code=` keyword or assignment. Per file: the
-  `_PY_REASONS` forms and the `_PY_CONSTANTS` constants.
+  `_PY_REASONS` forms.
 - A `_CODE_VOCABULARIES` entry whose constant or quoted code a non-test,
   non-generated source references.
 - TypeScript: a code compared in a branch (`code === '...'`, `code !== '...'`).
@@ -291,44 +291,20 @@ _REASON_VARS = {
 # (`"reason": "..."`).
 _PY_REASONS = {
     "manyforge_assistant_bridge/bridge.py": ("member",),
-    "manyforge_behavior/manyforge_behavior/production_ports.py": ("member",),
-    "manyforge_behavior/manyforge_behavior/program_run_owner.py": ("assignment",),
     "manyforge_headless_api/control_state.py": ("assignment",),
     "manyforge_operator/isaac.py": ("assignment",),
-    "manyforge_program_runner/runtime.py": ("assignment", "member"),
 }
 _PY_REASON_FORMS = {
     "assignment": re.compile(r"(?<![\w.])reason\s*=\s*[\"'](" + _CODE + r")[\"']"),
     "member": re.compile(r"[\"']reason[\"']\s*:\s*[\"'](" + _CODE + r")[\"']"),
 }
-# File -> Python upper-case constants that hold codes (a `..._CODE` constant
-# needs no entry).
-_PY_CONSTANTS = {
-    "manyforge_behavior/manyforge_behavior/nodes/interruption.py": (
-        "NODE_INTERRUPTED_REASON",),
-    "manyforge_program_runner/persistent_keys.py": (
-        "REASON_NOT_DECLARED",
-        "REASON_DECLARATION_CHANGED",
-        "REASON_VALUE_INVALID",
-        "FAULT_APPLY_NOT_OBSERVED",
-    ),
-}
 # Producer file -> codes it produces at a site no pattern above can see.
 _INDIRECT_CODES = {
-    "manyforge_behavior/manyforge_behavior/program_run_owner.py": (
-        "selected_motion_stop_settling",
-        "selected_owner_assessment_unavailable",
-        "selected_owner_recovery_unavailable",
-    ),
-    "manyforge_behavior/manyforge_behavior/orchestration_values.py": (
-        "node_input_unavailable",
-        "motion_value_above_program_limit",
-    ),
     "manyforge_core/include/manyforge_core/types/carried_object_lost.hpp": (
         "carried_object_lost",
     ),
     # The other arm of a conditional whose first arm a pattern sees.
-    "manyforge_behavior/manyforge_behavior/assistant_program_port.py": (
+    "manyforge_model_receiver/service.py": (
         "model_request_failed",
         "model_response_schema_invalid",
         "model_confidence_below_threshold",
@@ -454,9 +430,6 @@ _INDIRECT_CODES = {
     "manyforge_headless_api/cli.py": (
         "headless_cli_invalid",
     ),
-    "manyforge_program_runner/cli.py": (
-        "program_runner_configuration_invalid",
-    ),
     "manyforge_core/src/io_rule_outcome_codec.cpp": (
         "io_rule_outcome_invalid",
     ),
@@ -474,13 +447,6 @@ _INDIRECT_CODES = {
         "prepared_contract_conflict",
         "prepared_replacement_conflict",
         "prepared_replacement_stale",
-    ),
-    "manyforge_program_runner/runtime.py": (
-        "program_execution_owner_unavailable",
-        "program_runtime_owner_unavailable",
-    ),
-    "manyforge_behavior/manyforge_behavior/nodes/v2_owner.py": (
-        "program_node_io_source_unavailable",
     ),
     "manyforge_roboplan/src/roboplan_cartesian_trajectory_dynamics.cpp": (
         "cartesian_trajectory_interpolant_joint_mapping_invalid",
@@ -520,13 +486,9 @@ _INDIRECT_CODES = {
 _PROGRAM_CYCLE_STATES = (  # control state v5 (control_protocol.py ProgramCycleState)
     "idle_after_reset", "starting", "running", "resetting",
     "terminal_awaiting_reset")
-_PROGRAM_RUN_STATES = (  # program_run_owner.ProgramRunState
+_PROGRAM_RUN_STATES = (  # run_owner.cpp RunStateName
     "running", "intervention_required", "halting", "halted", "stopping",
     "finalizing", "stopped", "succeeded", "failed")
-_INTERRUPTED_EXECUTION_STATES = (  # orchestration_ports.INTERRUPTED_EXECUTION_STATES
-    "stopped", "interrupted", "cancelled_pre_dispatch")
-_FAILED_EXECUTION_STATES = ("failed", "intervention_required")  # orchestration_ports
-_PREEMPTION_OUTCOMES = ("preempted", "superseded")  # v2_owner._PREEMPTION_OUTCOMES
 _STOP_STAGE_MODES = ("soft_on_path", "spring_back")  # participant_stop_stage_helper `mode`
 # ComponentOverviewFacts capture names (service.py) and the shell's required
 # sections (control_state.py).
@@ -539,10 +501,10 @@ _SHELL_SECTIONS = ("runtime", "alarms", "authoring_admission", "program_cycle")
 # every code it builds}. The codes count as used while the producer still
 # contains the template.
 _RUNTIME_FAMILIES = {
-    "manyforge_program_runner/runtime.py": {
-        'f"program_cycle_state_{cycle.state}"': tuple(
+    "manyforge_program_engine/src/cycle_owner.cpp": {
+        '"program_cycle_state_" + std::string(CycleStateName(': tuple(
             f"program_cycle_state_{state}" for state in _PROGRAM_CYCLE_STATES),
-        "f\"program_run_state_{run_state or 'unavailable'}\"": tuple(
+        '"program_run_state_" + (run_state.empty() ? std::string("unavailable") : run_state)': tuple(
             f"program_run_state_{state}" for state in (*_PROGRAM_RUN_STATES, "unavailable")),
     },
     "manyforge_headless_api/service.py": {
@@ -558,21 +520,6 @@ _RUNTIME_FAMILIES = {
         'f"{tile_id}_unavailable"': (
             "observe_render_unavailable", "plan_preview_unavailable",
             "execute_control_unavailable"),
-    },
-    "manyforge_behavior/manyforge_behavior/interrupt_outcome.py": {
-        'f"motion_{outcome}_mapped_failure"': (
-            "motion_signal_trip_mapped_failure", "motion_no_signal_trip_mapped_failure"),
-    },
-    "manyforge_behavior/manyforge_behavior/production_ports.py": {
-        'f"operation_{state}"': tuple(
-            f"operation_{state}" for state in _INTERRUPTED_EXECUTION_STATES),
-        "f\"operation_{operation['state']}\"": tuple(
-            f"operation_{state}"
-            for state in (*_INTERRUPTED_EXECUTION_STATES, *_FAILED_EXECUTION_STATES)),
-    },
-    "manyforge_behavior/manyforge_behavior/nodes/v2_owner.py": {
-        'f"motion_{self._outcome}"': tuple(
-            f"motion_{outcome}" for outcome in _PREEMPTION_OUTCOMES),
     },
     "manyforge_core/src/participant_stop_stage_helper.cpp": {
         f'mode + "_{suffix}"': tuple(f"{mode}_{suffix}" for mode in _STOP_STAGE_MODES)
@@ -910,10 +857,6 @@ def _file_codes(relative: str, suffix: str, text: str,
     if suffix == ".py":
         for form in _PY_REASONS.get(relative, ()):
             yield from (match.group(1) for match in _PY_REASON_FORMS[form].finditer(text))
-        for name in _PY_CONSTANTS.get(relative, ()):
-            constant = re.compile(
-                r"^\s*" + name + r"\s*(?::[^=\n]+)?=\s*[\"'](" + _CODE + r")[\"']", re.M)
-            yield from (match.group(1) for match in constant.finditer(text))
         yield from _py_ast_codes(relative, text)
 
 

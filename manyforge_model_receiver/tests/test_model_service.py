@@ -33,7 +33,7 @@ from manyforge_behavior.assistant_program_port import (
     ProgramSnapshotSourceError,
 )
 from manyforge_behavior.catalog import NodeCatalog
-from manyforge_behavior.nodes.selection import (
+from manyforge_behavior.scene_selection import (
     SceneSelectionError,
     build_scene_selection_context,
     validate_scene_selection,
@@ -1302,6 +1302,54 @@ def test_cancelled_task_suppresses_a_transport_that_returns_late() -> None:
 # --- The scene at the Manager (S2.6: no Headless on the run path) ------------
 
 
+def _logical_scene_codec_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Encode a Headless-shaped test snapshot in logical_scene_codec_internal.cpp's format."""
+    encoded = deepcopy(dict(snapshot))
+    for obj in encoded["objects"]:
+        encoded_shapes = []
+        for shape in obj["collision_shapes"]:
+            kind = shape["type"]
+            if kind == "box":
+                dims = shape["dimensions_m"]
+                encoded_shapes.append(
+                    {
+                        "type": "box",
+                        "box_dimensions_m": {"x_m": dims["x"], "y_m": dims["y"], "z_m": dims["z"]},
+                    }
+                )
+            elif kind == "sphere":
+                encoded_shapes.append({"type": "sphere", "sphere_radius_m": shape["radius_m"]})
+            elif kind == "cylinder":
+                encoded_shapes.append(
+                    {
+                        "type": "cylinder",
+                        "cylinder_height_m": shape["height_m"],
+                        "cylinder_radius_m": shape["radius_m"],
+                    }
+                )
+            else:
+                scale = shape["scale"]
+                encoded_shapes.append(
+                    {
+                        "type": "mesh",
+                        "mesh_resource_uri": shape["resource_uri"],
+                        "mesh_scale": {"x_m": scale["x"], "y_m": scale["y"], "z_m": scale["z"]},
+                        "mesh_content_digest": _DIGEST_A,
+                    }
+                )
+        obj["collision_shapes"] = encoded_shapes
+        placement = obj["placement"]
+        if placement["kind"] == "cell_fixed":
+            pose = placement["pose_in_cell"]
+            pos = pose["position_m"]
+            qx, qy, qz, qw = pose["orientation_xyzw"]
+            placement["pose_in_cell"] = {
+                "position_m": {"x_m": pos["x"], "y_m": pos["y"], "z_m": pos["z"]},
+                "orientation": {"x": qx, "y": qy, "z": qz, "w": qw},
+            }
+    return encoded
+
+
 class _ManagerGateway:
     """The Manager's scene owner reads, as the gateway binding returns them."""
 
@@ -1316,7 +1364,7 @@ class _ManagerGateway:
             return {
                 "api_version": "manyforge.manager_command_response.v3",
                 "ok": True,
-                "logical_scene": payload["snapshot"],
+                "logical_scene": _logical_scene_codec_snapshot(payload["snapshot"]),
                 "projection_revision": payload["access"]["active_projection"],
             }
         if command == "scene_pose_query":
@@ -1357,3 +1405,99 @@ def test_selection_reads_the_scene_owner_at_the_manager_with_the_ports_checks() 
     scene.mutate_pose_response = True
     with pytest.raises(ProgramAssistantPortError, match="changed owner revision"):
         source.selection_objects(CapturedDeployment(_DIGEST_C, _DIGEST_D), ["sphere_part"])
+
+
+def test_scene_owner_read_logical_scene_shapes_project_into_selection_context() -> None:
+    """DX-4310 item 1: real logical_scene_codec_internal.cpp shapes & poses -> build_scene_selection_context."""
+    from manyforge_behavior.scene_selection import build_scene_selection_context
+    from manyforge_model_receiver.scene import ManagerProgramSceneSource
+
+    class _RawManagerGateway:
+        def manager(self, command: str, members: dict[str, Any] | None = None) -> dict[str, Any]:
+            assert command == "scene_owner_read"
+            scene_rev = {"scene_id": "scene-1", "revision_id": 1, "content_hash": _DIGEST_A}
+            return {
+                "api_version": "manyforge.manager_command_response.v3",
+                "ok": True,
+                "projection_revision": {
+                    "retained_bundle_id": _DIGEST_C,
+                    "graph_revision": _DIGEST_D,
+                    "scene_revision": scene_rev,
+                },
+                "logical_scene": {
+                    "cell_id": "cell-a",
+                    "revision": scene_rev,
+                    "objects": [
+                        {
+                            "scene_resource_id": "red_box",
+                            "collision_shapes": [
+                                {
+                                    "type": "box",
+                                    "box_dimensions_m": {"x_m": 0.04, "y_m": 0.06, "z_m": 0.08},
+                                }
+                            ],
+                            "placement": {
+                                "kind": "cell_fixed",
+                                "cell_id": "cell-a",
+                                "pose_in_cell": {
+                                    "position_m": {"x_m": 0.4, "y_m": 0.1, "z_m": 0.04},
+                                    "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                                },
+                            },
+                        },
+                        {
+                            "scene_resource_id": "blue_sphere",
+                            "collision_shapes": [{"type": "sphere", "sphere_radius_m": 0.025}],
+                            "placement": {
+                                "kind": "cell_fixed",
+                                "cell_id": "cell-a",
+                                "pose_in_cell": {
+                                    "position_m": {"x_m": 0.3, "y_m": -0.1, "z_m": 0.025},
+                                    "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                                },
+                            },
+                        },
+                        {
+                            "scene_resource_id": "green_peg",
+                            "collision_shapes": [
+                                {
+                                    "type": "cylinder",
+                                    "cylinder_height_m": 0.12,
+                                    "cylinder_radius_m": 0.015,
+                                }
+                            ],
+                            "placement": {
+                                "kind": "cell_fixed",
+                                "cell_id": "cell-a",
+                                "pose_in_cell": {
+                                    "position_m": {"x_m": 0.5, "y_m": 0.0, "z_m": 0.06},
+                                    "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                                },
+                            },
+                        },
+                    ],
+                },
+            }
+
+    source = ManagerProgramSceneSource(_RawManagerGateway())
+    frame_id, objects = source.selection_objects(
+        CapturedDeployment(_DIGEST_C, _DIGEST_D),
+        ["red_box", "blue_sphere", "green_peg"],
+    )
+    assert frame_id == "cell-a"
+    context = build_scene_selection_context(
+        selection_request_text="pick the tallest part",
+        scene_objects=objects,
+        candidate_object_ids=["red_box", "blue_sphere", "green_peg"],
+        frame_id=frame_id,
+    )
+    assert context["candidate_object_ids"] == ["blue_sphere", "green_peg", "red_box"]
+    manifest = json.loads(context["scene_context_json"])
+    assert manifest["candidate_count"] == 3
+    by_id = {item["object_id"]: item for item in manifest["candidates"]}
+    assert by_id["red_box"]["shape"]["box_dimensions_m"] == [0.04, 0.06, 0.08]
+    assert by_id["blue_sphere"]["shape"]["sphere_radius_m"] == 0.025
+    assert by_id["green_peg"]["shape"]["cylinder_height_m"] == 0.12
+    assert by_id["green_peg"]["shape"]["cylinder_radius_m"] == 0.015
+    assert by_id["red_box"]["pose"]["position_m"] == [0.4, 0.1, 0.04]
+    assert by_id["red_box"]["pose"]["orientation_xyzw"] == [0.0, 0.0, 0.0, 1.0]

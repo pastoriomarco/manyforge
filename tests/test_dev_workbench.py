@@ -469,7 +469,7 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     assert all(set(row) == {"role", "argv", "environment", "start"} for row in document["processes"])
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
         ("headless", "immediate"),
-        ("program_runner", "immediate"),
+        ("program_runner", "after_baseline"),  # the engine needs the host and Manager links (start order approved 2026-11-28)
         ("composer", "after_baseline"),
         ("model", "after_baseline"),
     ]
@@ -743,11 +743,6 @@ def test_runtime_capability_selection_keeps_one_build_closure(
     assert workbench.ros2_control is True
     assert workbench._runtime_targets() == ros
     assert calls == ["ros"]
-    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
-    assert workbench._simulation_control_arguments() == (
-        ("--simulation-control-config", str(REPOSITORY_ROOT /
-         "manyforge_ros_bringup/config/isaac_program_simulation_site.json"))
-    )
 
 
 @pytest.mark.parametrize("build_testing", [None, "ON"])
@@ -1334,7 +1329,6 @@ def test_g_owner_start(tmp_path, monkeypatch):
         operator_instance_id="fixture-instance", canonical_empty_admission_filename="empty.json",
         package_aggregate_digest=package_aggregate_sha256(install),
         composer_bind_host="0.0.0.0")
-    monkeypatch.setattr(workbench, "_simulation_control_arguments", lambda: ())
     launched: list[tuple[tuple[str, ...], dict[str, str]]] = []
 
     def spawn_manager(command, *, environment):
@@ -1379,7 +1373,7 @@ def test_g_owner_start(tmp_path, monkeypatch):
     document = json.loads(Path(
         manager_command[manager_command.index("--application-processes") + 1]).read_text())
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
-        ("headless", "immediate"), ("program_runner", "immediate"), ("composer", "after_baseline"),
+        ("headless", "immediate"), ("program_runner", "after_baseline"), ("composer", "after_baseline"),
         ("model", "after_baseline"),
     ]
     assert workbench._vite_command is None  # No Vite in operator mode.

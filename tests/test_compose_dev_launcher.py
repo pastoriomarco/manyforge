@@ -1022,7 +1022,7 @@ def test_g_exited_status_crosses_real_ssh_boundary_as_authenticated_facts(tmp_pa
     remote = RemoteNativeConfig(target="fixture", source_root=str(workspace),
         manager_executable="/qualified/manager", install_root="/qualified/package",
         node_catalog_path="/qualified/nodes", alarm_catalog_path="/qualified/alarms",
-        state_root="/srv/state", simulation_control_config="/qualified/simulation.json",
+        state_root="/srv/state",
         # The operator defaults were removed: hosts and paths are explicit inputs.
         advertised_host="runtime-host", bridge_state_root="/srv/manyforge/bridge-state",
         ros_setup_script="/opt/ros/lyrical/setup.bash",

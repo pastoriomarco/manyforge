@@ -3,10 +3,9 @@
 // The execution-path gateway core (EXECUTION_PATH plan S1/S2, OD-380).
 //
 // One ROS-free C++ client for the Manager command socket and the execution
-// host sockets, one function per effect, and the followers, mirrors and the
-// run wake set the Program runner and Headless share. The Program runner calls
-// it in-process through `manyforge_headless_py`; Headless wraps it as a thin
-// HTTP/WebSocket adapter. The wire protocols are the existing ones: RFC 8785
+// host sockets, one function per effect, and the followers and mirrors
+// Headless uses. Headless calls it in-process through `manyforge_headless_py`
+// and wraps it as a thin HTTP/WebSocket adapter. The wire protocols are the existing ones: RFC 8785
 // canonical JSON over same-user Unix SEQPACKET sockets, one request per
 // connection. The Program engine's kept, ordered links to its receivers are
 // the engine link (`manyforge_private_stream/engine_link.hpp`), which this
@@ -20,7 +19,7 @@
 //   kind it answers); an owner refusal (`ok:false`) is returned to the caller
 //   as the owner's reply, never re-interpreted.
 // - No lock is held across a socket call or a wait on another thread; every
-//   mirror and the wake set have one leaf lock held for a memory copy.
+//   mirror has one leaf lock held for a memory copy.
 // - The core calls no Python; Python threads pull from it in blocking calls
 //   with the GIL released.
 // - A sent request has no time limit (OD-213, OD-214): only the connect is

@@ -112,7 +112,6 @@ RUN python3 -m venv --system-site-packages "${MANYFORGE_VENV}" \
     && python -m pip install --no-cache-dir -c /tmp/manyforge-cmeel-constraints.txt \
         pytest==9.0.3 \
         numpy==2.3.5 \
-        py_trees==2.4.0 \
         pybind11==3.0.3 \
         pyyaml==6.0.3 \
         rfc8785==0.1.4 \

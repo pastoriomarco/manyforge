@@ -23,7 +23,7 @@ from manyforge_behavior.program import (
     parse_active_tcp_key,
 )
 from manyforge_behavior.catalog_schema import parse_schema_registry
-from manyforge_behavior.catalog import NodeCatalog
+from manyforge_behavior.catalog import CatalogCapabilityRequirement, NodeCatalog
 from manyforge_behavior.canonical_artifact import compute_content_identity
 
 
@@ -93,7 +93,7 @@ def test_reference_object_is_not_interpreted_as_a_role_identifier():
 
 def test_active_catalog_exposes_direct_reference_parameters():
     catalog = NodeCatalog(Path(__file__).parents[1] / "resources/node_catalog.yaml")
-    assert catalog.content_version == "5.0.0"
+    assert catalog.content_version == "5.1.0"
     for node_id, parameter, semantic in (
         ("motion.move_to_joint_target", "target", "target_reference"),
         ("motion.move_to_joint_target", "base_frame", "frame_reference"),
@@ -134,11 +134,10 @@ def test_capability_selector_accepts_direct_reference(semantic, identity):
 
 
 def test_direct_target_capability_is_deferred_to_shared_validator():
-    requirement = SimpleNamespace(
-        when_parameter=None,
+    requirement = CatalogCapabilityRequirement(
+        capability_id="planning.motion.pose_goal",
         scope="target_binding",
         target_parameter="target",
-        capability_id="planning.motion.pose_goal",
     )
     entry = SimpleNamespace(
         parameters=[SimpleNamespace(id="target", has_default=False)],
@@ -159,11 +158,10 @@ def test_direct_target_capability_is_deferred_to_shared_validator():
 
 
 def test_existing_role_capability_validation_is_unchanged():
-    requirement = SimpleNamespace(
-        when_parameter=None,
+    requirement = CatalogCapabilityRequirement(
+        capability_id="planning.motion.pose_goal",
         scope="target_binding",
         target_parameter="target_role",
-        capability_id="planning.motion.pose_goal",
     )
     entry = SimpleNamespace(
         parameters=[SimpleNamespace(id="target_role", has_default=False)],

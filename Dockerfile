@@ -2,7 +2,7 @@
 #
 # Provides the complete build/test toolchain:
 #   - C++20 (g++, cmake, gtest, eigen3)
-#   - Python 3.12 (pytest, py_trees, pybind11, numpy, pyyaml)
+#   - Python 3.12 (pytest, pybind11, numpy, pyyaml)
 #   - Pinocchio (robot kinematics/dynamics/collision)
 #   - RoboPlan (motion planning: RRT, TOPPRA, IK, collision checking)
 #   - Node.js 22 (React frontend build)
@@ -98,7 +98,6 @@ RUN pip install --no-cache-dir --upgrade pip setuptools && \
     pip install --no-cache-dir -c /tmp/manyforge-cmeel-constraints.txt \
         pytest==9.0.3 \
         numpy==2.3.5 \
-        py_trees==2.4.0 \
         pybind11==3.0.3 \
         pyyaml==6.0.3 \
         rfc8785==0.1.4 \

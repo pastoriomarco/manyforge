@@ -73,7 +73,6 @@ RUN set -eu; \
         manyforge_behavior/manyforge_behavior manyforge_behavior/resources \
         manyforge_headless_api \
         manyforge_headless/resources \
-        manyforge_program_runner \
         manyforge_composer/__init__.py manyforge_composer/__main__.py \
         manyforge_composer/backend manyforge_composer/frontend/dist \
         manyforge_assistant_bridge \

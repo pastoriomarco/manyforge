@@ -78,6 +78,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -522,13 +523,17 @@ public:
     }
   }
 
-  ~CommandSocket() {
+  ~CommandSocket() { Close(); }
+
+  void Close() noexcept {
+    if (!descriptor_) return;
     struct stat current {};
     if (::lstat(path_.c_str(), &current) == 0 &&
         current.st_dev == bound_status_.st_dev &&
         current.st_ino == bound_status_.st_ino) {
       static_cast<void>(::unlink(path_.c_str()));
     }
+    descriptor_ = FileDescriptor{};
   }
 
   [[nodiscard]] int get() const noexcept { return descriptor_.get(); }
@@ -3827,10 +3832,18 @@ public:
     run_status_relay.Start();
     run_relay.Start();
     run_status_relay_ = &run_status_relay;
-    struct ClearRunStatusRelay final {
+    command_socket_ = &command_socket;
+    engine_socket_ = &engine_socket;
+    struct ClearRunHandles final {
       detail::ManagerRunStatusRelay *&relay;
-      ~ClearRunStatusRelay() { relay = nullptr; }
-    } const clear_run_status_relay{run_status_relay_};
+      CommandSocket *&command_sock;
+      CommandSocket *&engine_sock;
+      ~ClearRunHandles() {
+        relay = nullptr;
+        command_sock = nullptr;
+        engine_sock = nullptr;
+      }
+    } const clear_run_handles{run_status_relay_, command_socket_, engine_socket_};
     const std::jthread status_acceptor(
         [this, socket = status_socket.get()](const std::stop_token stop) {
           status_stream_.Run(socket, stop);
@@ -3840,6 +3853,9 @@ public:
     scene_fact_wake_fd_ =
         FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
     if (!scene_fact_wake_fd_) FailErrno("create the Manager scene-fact wake");
+    // Before the lanes, stopped after them (it reads run_status_relay_).
+    const std::jthread readiness_worker(
+        [this](const std::stop_token stop) { RunReadinessWorker(stop); });
     const int stop_fd = execution_host_adapter_.AbandonSignalFd();
     auto next_status_tick = std::chrono::steady_clock::now();
     std::string_view ended_by = "stop_signal";
@@ -3936,6 +3952,13 @@ public:
   void StopCommandLane() noexcept {
     // The abandon signal is written: the lane's waits end and it returns.
     if (command_lane_.joinable()) command_lane_.join();
+    // DX-4322: close the command/engine listening sockets and drop any pending
+    // client replies immediately after the lane stops so clients (e.g.
+    // Headless during application stop) fail fast instead of blocking forever
+    // in ReceiveManagerReply() against an unserviced kernel listen backlog.
+    if (command_socket_ != nullptr) command_socket_->Close();
+    if (engine_socket_ != nullptr) engine_socket_->Close();
+    pending_replies_.clear();
   }
 
   void RunCommandLane(const CommandSocket &socket,
@@ -3998,6 +4021,7 @@ public:
           [[maybe_unused]] const auto io_result =
               ::read(scene_fact_wake_fd_.get(), &count, sizeof(count));
         }
+        SendReadinessAnswers();
         // 0. The pending replies' packets their clients now take; a reply
         //    that is whole, or whose client is gone, leaves the set.
         {
@@ -8162,6 +8186,12 @@ private:
         return false;
       }
       case CommandKind::kRunStartRead:
+        if (command.run_start_read == "run_readiness") {
+          // It reads the host, whose scene lane reads this command lane:
+          // served off the lane, so the lane can answer the host meanwhile.
+          QueueReadiness(std::move(reply), command.run_start_members);
+          return false;
+        }
         reply.Send(RunStartReadResponse(
             command.run_start_read,
             RunStartRead(command.run_start_read, command.run_start_members)));
@@ -8418,9 +8448,9 @@ private:
       }
     }
     CanonicalValue status(nullptr);
-    if (lane_projection_ != nullptr) {
+    if (relay_projections_ != nullptr) {
       try {
-        status = lane_projection_->Status(OwnRuntimeRoot());
+        status = relay_projections_->Take()->Status(OwnRuntimeRoot());
       } catch (const OperatorAlarmError &) {
         // Unknown applied status: no binding reason.
       }
@@ -8562,6 +8592,21 @@ private:
     if (kind == nullptr || (*kind != "scene" && *kind != "manager"))
       return refuse("element",
                     "the Manager serves only the scene and manager elements");
+    // Contract §3.2: `close_run` releases everything of the run at each
+    // receiver. The scene element holds nothing run-scoped today, so it
+    // checks the run and answers success (the cycle Reset waits for it).
+    if (*kind == "scene" && request.command == "close_run") {
+      const auto *run = request.members.size() == 1U &&
+                                request.members.front().first == "program_run_id" &&
+                                request.members.front().second.is_number()
+                            ? &request.members.front().second
+                            : nullptr;
+      if (run == nullptr || run->as_number() < 1.0 ||
+          run->as_number() != static_cast<double>(static_cast<std::uint64_t>(run->as_number())))
+        return refuse("members", "close_run names exactly one program_run_id");
+      static_cast<void>(engine_link_.SendResult(request.request_id, {}));
+      return;
+    }
     // OD-427: a known simulation reset's between-nodes latch (the runner's
     // `latch_between_nodes`: the runtime identity, then the fenced latch).
     if (*kind == "scene" && request.command != "scene_commit" &&
@@ -8726,6 +8771,71 @@ private:
           ? std::make_unique<AppliedProjectionPool>(*RunStartProjectionConfig())
           : nullptr};
   detail::ManagerRunStatusRelay *run_status_relay_{};
+  CommandSocket *command_socket_{};
+  CommandSocket *engine_socket_{};
+  // Run readiness (D3) reads the host, and the host's scene-read lane reads
+  // the command lane: the readiness worker serves it, never the lane. The
+  // lane queues the read with its reply and sends the answer once the worker
+  // handed it back (it wakes the lane through scene_fact_wake_fd_). A leaf
+  // lock, held for the queues only.
+  struct ReadinessRead {
+    CommandReply reply;
+    std::optional<CanonicalValue> members;
+  };
+  struct ReadinessAnswer {
+    CommandReply reply;
+    CanonicalValue response;
+  };
+  std::mutex readiness_mutex_;
+  std::condition_variable_any readiness_wake_;
+  std::deque<ReadinessRead> readiness_reads_;
+  std::vector<ReadinessAnswer> readiness_answers_;
+
+  void QueueReadiness(CommandReply reply, std::optional<CanonicalValue> members) {
+    {
+      const std::lock_guard lock(readiness_mutex_);
+      readiness_reads_.push_back(ReadinessRead{std::move(reply), std::move(members)});
+    }
+    readiness_wake_.notify_one();
+  }
+
+  void RunReadinessWorker(const std::stop_token stop) {
+    for (;;) {
+      std::optional<ReadinessRead> read;
+      {
+        std::unique_lock lock(readiness_mutex_);
+        if (!readiness_wake_.wait(lock, stop, [this] { return !readiness_reads_.empty(); }))
+          return;
+        read.emplace(std::move(readiness_reads_.front()));
+        readiness_reads_.pop_front();
+      }
+      CanonicalValue response(nullptr);
+      try {
+        response = RunStartReadResponse("run_readiness", RunReadinessRead(read->members));
+      } catch (const std::exception &error) {
+        response = CaughtErrorResponse(error, "manager_command_rejected");
+      } catch (...) {
+        response = ErrorResponse("manager_command_rejected", "unknown Manager command failure");
+      }
+      {
+        const std::lock_guard lock(readiness_mutex_);
+        readiness_answers_.push_back(ReadinessAnswer{std::move(read->reply), std::move(response)});
+      }
+      const std::uint64_t one = 1U;
+      [[maybe_unused]] const auto io_result = ::write(scene_fact_wake_fd_.get(), &one, sizeof(one));
+    }
+  }
+
+  /// Command lane: the answers the worker handed back.
+  void SendReadinessAnswers() noexcept {
+    std::vector<ReadinessAnswer> answers;
+    {
+      const std::lock_guard lock(readiness_mutex_);
+      answers.swap(readiness_answers_);
+    }
+    for (auto &answer : answers)
+      answer.reply.Send(answer.response);
+  }
   // Command lane only (S1.10): one-shot replies whose continuation packets
   // wait for their client.
   std::vector<PendingReply> pending_replies_;

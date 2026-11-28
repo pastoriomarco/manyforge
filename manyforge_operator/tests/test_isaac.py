@@ -29,7 +29,6 @@ def _remote(tmp_path: Path) -> RemoteNativeConfig:
         node_catalog_path="/opt/manyforge/share/node_catalog.yaml",
         alarm_catalog_path="/opt/manyforge/share/alarm_catalog.yaml",
         state_root="/srv/manyforge/operator-state",
-        simulation_control_config="/srv/manyforge/manyforge/manyforge_ros_bringup/config/isaac_program_simulation_site.json",
         bridge_state_root="/srv/manyforge/bridge-state",
         ros_setup_script="/opt/ros/lyrical/setup.bash",
         ros_environment_script="/srv/manyforge/ros_env.sh",
@@ -77,7 +76,7 @@ def _isaac_arguments(config: IsaacLauncherConfig) -> list[str]:
     for field in ("source_root", "container_image_id", "container_name", "cache_root",
                   "runtime_root", "evidence_root", "manager_executable", "install_root",
                   "node_catalog_path", "alarm_catalog_path", "state_root",
-                  "simulation_control_config", "bridge_state_root", "ros_setup_script",
+                  "bridge_state_root", "ros_setup_script",
                   "ros_environment_script"):
         arguments += ["--remote-" + field.replace("_", "-"), getattr(remote, field)]
     for field in ("package_aggregate_sha256", "compiler_build_manifest_sha256",

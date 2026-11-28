@@ -22,10 +22,10 @@ namespace {
 namespace py = pybind11;
 using namespace pybind11::literals;
 
-/// The code and text Headless reported for a request the runner refused as
-/// malformed (its former HTTP 422).
-constexpr const char *kMalformedRequestCode = "program_runner_http_error";
-constexpr const char *kMalformedRequestMessage = "Program runner returned HTTP 422";
+/// The engine's answer to a malformed request (engine_surface.cpp
+/// `Malformed()`); the producer is the engine's (`kEngineProducer`).
+constexpr const char *kMalformedRequestCode = "program_engine_request_invalid";
+constexpr const char *kMalformedRequestMessage = "the Program engine refused a malformed request";
 
 std::chrono::milliseconds Milliseconds(const double seconds) {
   // poll() takes an int; a day bounds one wait call, not the caller's wait.

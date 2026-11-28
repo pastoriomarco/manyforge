@@ -1089,7 +1089,7 @@ says so (*Nothing is moving*, *Nothing is running*). While the live status feed
 is not connected and current, both stay enabled, since what the panel shows
 may be out of date.
 
-Output writes (**Set output** and a pneumatic gripper's valve writes), Scene
+Output writes (**Set output**, **Set outputs** and a pneumatic gripper's valve writes), Scene
 nodes and **Set TCP** are atomic: a Stop never cuts them off. The node waits
 for its answer while the Program tree keeps ticking. If a Stop that holds the
 node, or a Halt, comes before the request was sent, it is not sent: the node

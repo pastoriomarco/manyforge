@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -53,8 +54,17 @@
 #include <vector>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_private_stream/private_stream_server.hpp>
 
 #include "manyforge_headless/cell_admission_readiness_reducer.hpp"
+#include <functional>
+#if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+// The engine's own liveness answers (the scene element table).
+#include "manyforge_headless/program_link.hpp"
+#include <manyforge_program_engine/cycle_owner.hpp>
+#include <manyforge_program_engine/engine_liveness.hpp>
+#include <manyforge_program_engine/engine_surface.hpp>
+#endif
 
 namespace manyforge::headless {
 namespace {
@@ -5812,6 +5822,82 @@ TEST(ManagerDaemonProcess, TheRunStartReadsAreServedOnBothManagerSurfaces) {
       std::filesystem::exists(directory.manager_run_root() / "manager-run-status.sock"));
 }
 
+// The host's control_state read needs a reply on the Manager command lane
+// before the host can answer run readiness. Reproduce that crossing with
+// the real Manager and hold the host reply until its Scene read succeeded.
+TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
+  using private_stream::Fd;
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+
+  const auto listen_at = [](const std::filesystem::path &path) {
+    Fd listener(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto name = path.string();
+    if (listener.get() < 0 || name.size() >= sizeof(address.sun_path))
+      throw std::runtime_error("cannot create the host stand-in listener");
+    std::copy(name.begin(), name.end(), address.sun_path);
+    if (::bind(listener.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+        ::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0 ||
+        ::listen(listener.get(), 1) != 0)
+      throw std::runtime_error("cannot open the host stand-in listener " + name);
+    return listener;
+  };
+  const auto readable = [](const int fd) {
+    pollfd poll_fd{fd, POLLIN, 0};
+    return ::poll(&poll_fd, 1,
+                  static_cast<int>(std::chrono::milliseconds(kLaneBound).count())) == 1 &&
+           (poll_fd.revents & POLLIN) != 0;
+  };
+  const auto expect_command = [&](const int client, const std::string_view command) {
+    ASSERT_GE(client, 0);
+    ASSERT_TRUE(readable(client)) << command;
+    std::string bytes(4096U, '\0');
+    const auto count = ::recv(client, bytes.data(), bytes.size(), 0);
+    ASSERT_GT(count, 0);
+    bytes.resize(static_cast<std::size_t>(count));
+    const auto request = deployment::parse_strict_json_model_yaml(bytes).root();
+    ASSERT_EQ(RequiredMember(request, "command").as_string(), command);
+  };
+  const auto send = [](const int client, const std::string_view reply) {
+    return ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+  };
+
+  const auto component = listen_at(directory.execution_run_root() / "execution-component.sock");
+  const auto control = listen_at(directory.execution_socket_path());
+  EngineOnManager engine(directory, ApplicationStartIdOf(directory));
+  const auto id = engine.Send(
+      "run_readiness", {}, {{"kind", CanonicalValue("manager")}});
+
+  ASSERT_TRUE(readable(component.get()));
+  Fd model_client(::accept4(component.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_NO_FATAL_FAILURE(expect_command(model_client.get(), "read_component_model"));
+  constexpr std::string_view model_reply =
+      R"({"api_version":"manyforge.execution_command_response.v7","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"ok":true,"rule_holds":[],"signal_samples":[]})";
+  ASSERT_EQ(send(model_client.get(), model_reply), static_cast<ssize_t>(model_reply.size()));
+
+  ASSERT_TRUE(readable(control.get()));
+  Fd control_client(::accept4(control.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_NO_FATAL_FAILURE(expect_command(control_client.get(), "control_state"));
+  const auto scene = SendCommandWithin(directory.socket_path(), std::string(kSceneOwnerReadV5));
+  ASSERT_TRUE(scene.has_value()) << "run readiness blocked the host's Scene read";
+  const auto scene_value = deployment::parse_strict_json_model_yaml(*scene).root();
+  ASSERT_TRUE(RequiredMember(scene_value, "ok").as_bool()) << *scene;
+
+  constexpr std::string_view control_reply =
+      R"({"api_version":"manyforge.execution_command_response.v7","command":"control_state","control_state":{"manual_operations":[]},"ok":true})";
+  ASSERT_EQ(send(control_client.get(), control_reply), static_cast<ssize_t>(control_reply.size()));
+  const auto readiness = engine.NextResult();
+  ASSERT_TRUE(readiness.has_value());
+  EXPECT_EQ(readiness->request_id, id);
+  ASSERT_TRUE(readiness->ok()) << RefusalCode(*readiness);
+  const auto *read = ValueMember(*readiness, "read");
+  ASSERT_NE(read, nullptr);
+  EXPECT_EQ(read->as_string(), "run_readiness");
+}
+
 // The scene element on L2: the scene revision (F17) precedes the first
 // answer; reads are the Manager's scene reads, answered as their value
 // without the envelope; a commit is refused typed like its one-shot command
@@ -5899,6 +5985,25 @@ TEST(ManagerDaemonProcess, TheSceneElementRefusesWhatItDoesNotServe) {
   EXPECT_NE(read->find("\"ok\":true"), std::string::npos) << *read;
 }
 
+// Contract §3.2: the cycle Reset's `close_run` on the scene element is answered
+// (nothing run-scoped is held there); a malformed one is refused.
+TEST(ManagerDaemonProcess, TheSceneElementAnswersCloseRun) {
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  EngineOnManager engine(directory, ApplicationStartIdOf(directory));
+  const auto closed = engine.Send("close_run", {{"program_run_id", CanonicalValue(1.0)}});
+  const auto malformed = engine.Send("close_run", {});
+  std::map<std::uint64_t, el::Result> results;
+  while (results.size() < 2U) {
+    const auto result = engine.NextResult();
+    ASSERT_TRUE(result.has_value());
+    results.emplace(result->request_id, *result);
+  }
+  EXPECT_TRUE(results.at(closed).ok()) << RefusalCode(results.at(closed));
+  EXPECT_EQ(RefusalCode(results.at(malformed)), "invalid_request");
+}
+
 // manager_command v5 (OD-416 D6): a v4 command is refused, and the removed
 // run-only result lookup (O15) is an unknown command.
 TEST(ManagerDaemonProcess, AnOlderManagerCommandAndTheRemovedLookupAreRefused) {
@@ -5914,6 +6019,337 @@ TEST(ManagerDaemonProcess, AnOlderManagerCommandAndTheRemovedLookupAreRefused) {
         << request << ": " << *refused;
   }
 }
+
+// DX-4322: once EndApplication() calls StopCommandLane(), manager-command.sock
+// must close and unlink immediately so a supervised child (Headless) that makes
+// a Manager RPC during shutdown fails fast instead of blocking forever in
+// ReceiveManagerReply() against an unserviced listen backlog.
+TEST(ManagerDaemonProcess, CommandSocketClosesImmediatelyWhenApplicationStopBegins) {
+  DaemonDirectory directory;
+  const auto ready = directory.manager_root() / "child-ready";
+  const auto termed = directory.manager_root() / "child-termed";
+  const auto release = directory.manager_root() / "child-release";
+  std::ofstream(directory.application_processes())
+      << R"({"api_version":"manyforge.application_processes.v1","processes":[)"
+      << R"({"role":"headless","argv":["/bin/sh","-c","trap ': > )"
+      << termed.string() << R"(; while [ ! -f )" << release.string()
+      << R"( ]; do sleep 0.02; done; exit 0' TERM; : > )" << ready.string()
+      << R"(; while :; do sleep 0.05; done"],"environment":{},"start":"immediate"}]})";
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  const auto wait_for = [](const std::filesystem::path &path) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!std::filesystem::exists(path) &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return std::filesystem::exists(path);
+  };
+  ASSERT_TRUE(wait_for(ready));
+  ASSERT_EQ(::kill(manager.pid(), SIGTERM), 0);
+  ASSERT_TRUE(wait_for(termed));
+
+  // Manager is now inside EndApplication() after StopCommandLane() while the
+  // supervised child is still exiting. A command RPC must fail fast (never hang).
+  EXPECT_FALSE(std::filesystem::exists(directory.socket_path()));
+  EXPECT_THROW(
+      static_cast<void>(SendCommand(
+          directory.socket_path(),
+          R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})")),
+      std::runtime_error);
+
+  std::ofstream(release) << "ok\n";
+  const int status = manager.Wait();
+  EXPECT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+#if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+// --- E5 element table: the Manager's logical scene on L2 --------------------
+//
+// One cell per (state, request) row of the engine-receiver contract §5.6
+// (ENGINE-RECEIVER-CONTRACT.md, "5.6 Logical scene (Manager)"), driven on
+// the real Manager's L2 (`manager-engine.sock`) as the engine holds it
+// (EngineOnManager). The Manager, its scene owner and the execution host are
+// the real processes; the commit's transaction is the shape the Manager's
+// own strict decoder takes (SceneAddRequest, decoded by
+// DecodeCanonicalSceneTransactionRequest), its revision the latest pushed
+// F17 and its admission generation the Kernel's, as the engine's scene nodes
+// send them (node_actions.cpp SceneAction).
+//
+// The authoring admission opens only while the Program engine answers its
+// liveness (P3). The real engine would hold L2 itself (one link per Manager
+// lifetime), so the engine's own P3 code answers in process instead:
+// EngineLiveness behind the gateway's ProgramLivenessServer (C13: the
+// producer's own code, no hand-written replies).
+//
+// Outcomes are written as the engine sees them on L2, in arrival order:
+//   "F17"              a `scene_revision` fact
+//   "result:ok"        a request's result
+//   "refused:<code>"   its typed refusal
+// joined with " | ". A row the contract leaves open is a TODO naming why.
+
+/// The engine's liveness answers (P3), by the engine's own code.
+class EngineLivenessAnswers final {
+public:
+  EngineLivenessAnswers(const DaemonDirectory &directory, const std::string &cell_id)
+      : liveness_(program_engine::LivenessIdentity{
+                      cell_id, std::string(program_engine::kEngineOwnerId),
+                      ApplicationStartIdOf(directory)},
+                  surface_, progress_, log_, true),
+        server_(directory.program_runner_liveness_socket_path(),
+                [this](const std::string_view packet) { return liveness_.Handle(packet); }) {
+    // The engine's first publication at its start: the idle cycle of a new
+    // journal (cycle_journal.cpp, generation 1), as main.cpp publishes it
+    // before P3 is served.
+    CanonicalValue::Object kernel{
+        {"cycle_generation", CanonicalValue(1.0)},
+        {"state", CanonicalValue("idle_after_reset")},
+        {"program_run_id", CanonicalValue()},
+        {"cycle_claim_generation", CanonicalValue()},
+        {"terminal_or_settlement_reference", CanonicalValue()},
+        {"accepted_reset", CanonicalValue()}};
+    CanonicalValue::Object frame;
+    for (const auto &[name, value] : kernel)
+      if (name != "accepted_reset") frame.emplace_back(name, value);
+    surface_.SetFrame(std::make_shared<const program_engine::CycleFrame>(
+        program_engine::CycleFrame{CanonicalValue(std::move(frame)), kernel}));
+    server_.Start();
+  }
+  ~EngineLivenessAnswers() { server_.Close(); }
+  EngineLivenessAnswers(const EngineLivenessAnswers &) = delete;
+  EngineLivenessAnswers &operator=(const EngineLivenessAnswers &) = delete;
+
+private:
+  class NoLog final : public program_engine::LogSink {
+  public:
+    void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
+  };
+  program_engine::SurfaceState surface_;
+  program_engine::LoopProgress progress_;
+  NoLog log_;
+  program_engine::EngineLiveness liveness_;
+  gateway::ProgramLivenessServer server_;
+};
+
+/// One Manager with an open authoring admission and the engine's L2.
+class SceneElementBench final {
+public:
+  SceneElementBench() : fixture_(ReadManagerApplyFixtureMetadata()) {
+    std::filesystem::copy(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT,
+                          directory_.apply_package_root(),
+                          std::filesystem::copy_options::recursive);
+    const auto installed = PrepareManagerApplyInstalledTargets(directory_);
+    manager_.emplace(directory_, directory_.apply_package_root().string(),
+                     fixture_.admission_filename, installed.string(),
+                     directory_.program_runner_liveness_socket_path().string());
+    manager_->WaitReady(directory_);
+    liveness_.emplace(directory_, fixture_.cell_id);
+    generation_ = WaitForAuthoringAdmission(directory_).admission_generation;
+    const auto scene = StatusSectionReader(directory_, "logical_scene").Read();
+    if (!scene.has_value()) throw std::runtime_error("no logical_scene section");
+    cell_id_ = RequiredMember(RequiredMember(scene->payload, "snapshot"), "cell_id");
+    engine_.emplace(directory_, ApplicationStartIdOf(directory_));
+    // F17 precedes the first answer: the revision the first commit names.
+    const auto first = engine_->Send("scene_owner_read", {});
+    if (Pump({first}) != "F17 | result:ok")
+      throw std::runtime_error("the Manager pushed no scene revision first");
+  }
+
+  /// The latest pushed F17 `projection_revision` (what a commit names).
+  [[nodiscard]] const CanonicalValue &revision() const { return revision_; }
+  [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+
+  /// `scene_commit` adding `resource` at `projection` and `generation`.
+  std::uint64_t Commit(const std::string &resource, const CanonicalValue &projection,
+                       const std::uint64_t generation) {
+    StatusSection at;
+    at.payload = CanonicalValue(CanonicalValue::Object{
+        {"access", CanonicalValue(CanonicalValue::Object{{"active_projection", projection}})},
+        {"snapshot", CanonicalValue(CanonicalValue::Object{{"cell_id", cell_id_}})}});
+    return engine_->Send("scene_commit",
+                         MembersOf(SceneAddRequest(at, "scene-table." + resource,
+                                                   generation, 0.1, resource)));
+  }
+  std::uint64_t Send(std::string command, CanonicalValue::Object members = {}) {
+    return engine_->Send(std::move(command), std::move(members));
+  }
+
+  /// The frames up to the last of `ids`' results, in arrival order; keeps
+  /// each pushed revision and each result.
+  std::string Pump(const std::vector<std::uint64_t> &ids) {
+    std::string seen;
+    std::size_t open = ids.size();
+    while (open > 0U) {
+      auto frame = engine_->Next();
+      if (!frame.has_value()) return seen + (seen.empty() ? "" : " | ") + "silent";
+      std::string token;
+      if (const auto *fact = std::get_if<el::Fact>(&*frame)) {
+        if (fact->fact != el::kFactSceneRevision) continue;
+        revision_ = FactValue(*fact, "projection_revision");
+        token = "F17";
+      } else if (const auto *result = std::get_if<el::Result>(&*frame)) {
+        if (std::find(ids.begin(), ids.end(), result->request_id) == ids.end()) continue;
+        token = result->ok() ? "result:ok" : "refused:" + RefusalCode(*result);
+        results_.insert_or_assign(result->request_id, *result);
+        --open;
+      } else {
+        continue;
+      }
+      seen += (seen.empty() ? "" : " | ") + token;
+    }
+    return seen;
+  }
+  [[nodiscard]] const el::Result &result(const std::uint64_t id) const { return results_.at(id); }
+
+  /// The scene revision a read on L2 answers (its `projection_revision`).
+  CanonicalValue ReadRevision() {
+    const auto id = Send("scene_owner_read");
+    if (Pump({id}) != "result:ok") return CanonicalValue();
+    const auto *projection = ValueMember(result(id), "projection_revision");
+    return projection != nullptr ? *projection : CanonicalValue();
+  }
+
+private:
+  DaemonDirectory directory_;
+  ManagerApplyFixtureMetadata fixture_;
+  std::optional<ManagerProcess> manager_;
+  std::optional<EngineLivenessAnswers> liveness_;
+  std::optional<EngineOnManager> engine_;
+  CanonicalValue cell_id_;
+  CanonicalValue revision_;
+  std::uint64_t generation_{};
+  std::map<std::uint64_t, el::Result> results_;
+};
+
+struct SceneCell {
+  const char *state;
+  const char *request;
+  const char *cite;
+  std::string expected;
+  std::function<std::string(SceneElementBench &)> run;
+};
+
+// The committed revision a commit's result names, against the newest F17.
+std::string NamesPushedRevision(SceneElementBench &b, const std::uint64_t id) {
+  const auto *committed = ValueMember(b.result(id), "committed_projection_revision");
+  return committed != nullptr && *committed == b.revision() ? "names F17"
+                                                            : "names another revision";
+}
+
+// The scene revision id a commit's result names (0 when it names none).
+double CommittedRevisionId(SceneElementBench &b, const std::uint64_t id) {
+  const auto *committed = ValueMember(b.result(id), "committed_projection_revision");
+  if (committed == nullptr || !committed->is_object()) return 0.0;
+  const auto *scene = committed->find_object_member("scene_revision");
+  const auto *revision =
+      scene != nullptr && scene->is_object() ? scene->find_object_member("revision_id") : nullptr;
+  return revision != nullptr && revision->is_number() ? revision->as_number() : 0.0;
+}
+
+// Contract §5.6, one cell per row (and one per half of the stale row). The
+// cells run in order on one Manager (one Manager start with its host per
+// table); each reads the current revision from the latest F17 and adds its
+// own resource, so no cell depends on another's outcome.
+TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
+  SceneElementBench bench;
+  const std::vector<SceneCell> cells{
+      {"Any", "scene_commit at the pushed revision",
+       "§5.6 row 1: compare-and-commit, real result; F17 precedes it (R8)",
+       "F17 | result:ok | names F17",
+       [](SceneElementBench &b) {
+         const auto id = b.Commit("table-row1", b.revision(), b.generation());
+         return b.Pump({id}) + " | " + NamesPushedRevision(b, id);
+       }},
+      // Two commits sent back to back: the second runs after the first (one
+      // at a time, arrival order), so it commits on the first's revision and
+      // its F17 follows the first's result.
+      // TODO(contract §5.6 rows 1-2, 6): the contract (and model §2 "Logical
+      // scene") call the commit a compare-and-commit on the scene revision;
+      // today the scene owner compares only the Deployment and the Scene
+      // identity ("a request may name any revision of this Scene",
+      // logical_scene_owner_transactions.cpp ExpectedProjectionAdmitsActive;
+      // spec 210 SceneFrameResolutionContextDTO), so the second commit, sent
+      // at the first's predecessor revision, succeeds. Asserted as today.
+      {"Commit in flight", "scene_commit at the same revision",
+       "§5.6 row 2: after it, in arrival order",
+       "F17 | result:ok | F17 | result:ok | second after first",
+       [](SceneElementBench &b) {
+         const auto at = b.revision();
+         const auto first = b.Commit("table-row2-a", at, b.generation());
+         const auto second = b.Commit("table-row2-b", at, b.generation());
+         const auto seen = b.Pump({first, second});
+         return seen + (CommittedRevisionId(b, second) > CommittedRevisionId(b, first)
+                            ? " | second after first"
+                            : " | second not after first");
+       }},
+      {"Any", "Read after a commit",
+       "§5.6 row 3; R8: at the owner, after every earlier commit on L2",
+       "F17 | result:ok | result:ok | read sees the commit",
+       [](SceneElementBench &b) {
+         const auto commit = b.Commit("table-row3", b.revision(), b.generation());
+         const auto read = b.Send("scene_owner_read");
+         auto seen = b.Pump({commit, read});
+         const auto *committed =
+             ValueMember(b.result(commit), "committed_projection_revision");
+         const auto *answered = ValueMember(b.result(read), "projection_revision");
+         return seen + (committed != nullptr && answered != nullptr && *committed == *answered
+                            ? " | read sees the commit"
+                            : " | read misses the commit");
+       }},
+      // TODO(contract §5.6 row 4): "Projection gate closed | Read". The gate
+      // closes only for an uncertain native result, an unresolved intent at
+      // reload or a maintenance initialization (OD-385 (1)); none can be held
+      // closed in a process test without a new product hook (the reply would
+      // be `active_native_projection_initialization_pending`, which
+      // test_scene_admission_reconciliation.cpp covers at the owner).
+      // §5.6 row 5: the Manager carries no Stop (H1; Stops go to the host),
+      // and L2 has no cancel: a Stop-kind request on the scene element is
+      // refused as unserved, and the commit sent before it keeps its real
+      // result.
+      {"Any", "Stop (stop_program_run on the scene element)",
+       "§5.6 row 5: never cancels a sent commit",
+       "F17 | result:ok | refused:invalid_request",
+       [](SceneElementBench &b) {
+         const auto commit = b.Commit("table-row5", b.revision(), b.generation());
+         const auto stop = b.Send("stop_program_run");
+         return b.Pump({commit, stop});
+       }},
+      // TODO(contract §5.6 row 6): "Admission generation or scene revision
+      // stale | Typed refusal, no effect" is not today's behaviour. The Kernel
+      // never compares a claim's expected admission generation ("claim
+      // evidence only", kernel_cell_admission_owner.cpp AcquireCellAdmission-
+      // Claim), and the scene owner does not compare the revision (above).
+      // Both cells assert today's answer (applied, F17, revision changed)
+      // until the contract or the code is decided.
+      {"Admission generation stale", "scene_commit",
+       "§5.6 row 6 (today: applied; contract: typed refusal, no effect)",
+       "F17 | result:ok | changed",
+       [](SceneElementBench &b) {
+         const auto before = b.revision();
+         const auto id = b.Commit("table-row6-generation", before, b.generation() + 1U);
+         const auto seen = b.Pump({id});
+         return seen + (b.ReadRevision() == before ? " | unchanged" : " | changed");
+       }},
+      {"Scene revision stale", "scene_commit",
+       "§5.6 row 6 (today: applied; contract: typed refusal, no effect)",
+       "F17 | result:ok | F17 | result:ok | changed",
+       [](SceneElementBench &b) {
+         const auto stale = b.revision();
+         const auto moved = b.Commit("table-row6-revision-a", stale, b.generation());
+         auto seen = b.Pump({moved});
+         const auto current = b.revision();
+         const auto id = b.Commit("table-row6-revision-b", stale, b.generation());
+         seen += " | " + b.Pump({id});
+         return seen + (b.ReadRevision() == current ? " | unchanged" : " | changed");
+       }},
+  };
+  for (const auto &cell : cells) {
+    SCOPED_TRACE(std::string(cell.state) + " | " + cell.request + " (" + cell.cite + ")");
+    EXPECT_EQ(cell.run(bench), cell.expected);
+  }
+}
+#endif
 
 
 } // namespace

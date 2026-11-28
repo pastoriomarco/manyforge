@@ -186,7 +186,6 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id isaac --json \
   --remote-install-root "$R/package" \
   --remote-node-catalog-path "$R/manyforge/manyforge_behavior/resources/node_catalog.yaml" \
   --remote-alarm-catalog-path "$R/manyforge/manyforge_headless/resources/operator-alarm-catalog.v1.yaml" \
-  --remote-simulation-control-config "$R/manyforge/manyforge_ros_bringup/config/isaac_program_simulation_site.json" \
   --remote-manager-executable "$R/unused/manyforge_manager_daemon" \
   --remote-state-root "$R/operator-state" \
   --remote-bridge-state-root "$R/bridge-state" \
@@ -216,7 +215,6 @@ the runtime host with
 | `--remote-cache-root`, `--remote-runtime-root`, `--remote-evidence-root` | Required absolute paths: build cache, persistent runtime state (not `/tmp`, `/run` or tmpfs), evidence exports. |
 | `--remote-install-root` | Required. Package root on the runtime host; mounted read-only. Its aggregate is checked again in the container. |
 | `--remote-node-catalog-path`, `--remote-alarm-catalog-path` | Required. Catalog files on the runtime host. |
-| `--remote-simulation-control-config` | Required. Isaac simulation-control site file. |
 | `--cell-id`, `--canonical-empty-admission-filename` | Set both to a cell in the package. |
 | `--package-aggregate-sha256`, `--compiler-build-manifest-sha256`, `--node-environment-sha256` | Required digests (see above). |
 | `--remote-composer-static-dir` | Optional. Built frontend with `index.html`. Default: the build step builds `manyforge_composer/frontend/dist` from the remote checkout. |
@@ -249,8 +247,7 @@ container.
 
 Requires a host ROS 2 install (see [Profiles](#profiles)). Run in a shell where
 that ROS environment is sourced and where `manyforge_headless_api`,
-`manyforge_program_runner`, `manyforge_composer` and
-`manyforge_assistant_bridge` import from `python3` (the AI assistant
+`manyforge_composer` and `manyforge_assistant_bridge` import from `python3` (the AI assistant
 component runs the bridge).
 
 ```bash
@@ -277,7 +274,6 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id workbench --json \
 | `--cell-id`, `--canonical-empty-admission-filename` | Set both to a cell in the package. |
 | `--advertised-host` | Address used in the Composer URL (default `localhost`). |
 | `--composer-static-dir` | Optional built frontend with `index.html`. Default: `manyforge_composer/frontend/dist` in the source tree, if built (`npm ci && npm run build` there); without one Composer serves only its API. |
-| `--simulation-control-config` | Optional simulation-control site file for the Program runner. |
 | `--expected-source-fingerprint`, `--expected-head-commit`, `--expected-head-tree` | Optional; start refuses a source that differs. Also accepted by `isaac`. |
 | `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--readiness-timeout-s` is accepted but not used by `standard`. |
 

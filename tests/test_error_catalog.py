@@ -203,12 +203,10 @@ def test_python_reasons_count_only_in_listed_files_and_forms(tmp_path: Path) -> 
     }
 
 
-def test_python_constants_count_when_listed_or_named_code(tmp_path: Path) -> None:
-    relative = "manyforge_program_runner/persistent_keys.py"
-    assert "REASON_NOT_DECLARED" in checker._PY_CONSTANTS[relative]
+def test_python_constants_count_when_named_code(tmp_path: Path) -> None:
+    relative = "manyforge_example/listed.py"
     source = (
         'COMMAND: Final = "example_command_name"\n'
-        'REASON_NOT_DECLARED: Final = "example_not_declared"\n'
         'FAULT_CODE: Final = "example_publication_failed"\n'
         '_MALFORMED_CODE = "example_malformed"\n'
         'LOG_CODE: Final = "example_log_tag"\n'
@@ -216,7 +214,6 @@ def test_python_constants_count_when_listed_or_named_code(tmp_path: Path) -> Non
     _write(tmp_path, relative, source)
     _write(tmp_path, "manyforge_example/unlisted.py", source.replace("example_", "unlisted_"))
     assert set(checker.used_codes(tmp_path)) == {
-        "example_not_declared",
         "example_publication_failed",
         "example_malformed",
         "unlisted_publication_failed",
@@ -291,11 +288,11 @@ def test_runtime_families_count_while_their_template_is_present(tmp_path: Path) 
         if (REPOSITORY_ROOT / producer).is_file():
             for template, codes in families.items():
                 assert set(codes) <= set(used), template
-    relative = "manyforge_program_runner/runtime.py"
-    template = 'f"program_cycle_state_{cycle.state}"'
-    _write(tmp_path, relative, f"reason = {template}\n")
+    relative = "manyforge_program_engine/src/cycle_owner.cpp"
+    template = '"program_cycle_state_" + std::string(CycleStateName('
+    _write(tmp_path, relative, f"reason = {template}state_));\n")
     assert "program_cycle_state_running" in checker.used_codes(tmp_path)
-    _write(tmp_path, relative, "reason = None\n")
+    _write(tmp_path, relative, "reason = {};\n")
     assert "program_cycle_state_running" not in checker.used_codes(tmp_path)
 
 
@@ -325,21 +322,10 @@ def _closed_set(relative: str, name: str) -> set[str]:
 def test_runtime_family_sets_match_their_sources() -> None:
     assert set(checker._PROGRAM_CYCLE_STATES) == _closed_set(
         "manyforge_headless_api/control_protocol.py", "ProgramCycleState")
-    assert set(checker._PROGRAM_RUN_STATES) == _closed_set(
-        "manyforge_behavior/manyforge_behavior/program_run_owner.py", "ProgramRunState")
-    assert set(checker._PREEMPTION_OUTCOMES) == _closed_set(
-        "manyforge_behavior/manyforge_behavior/nodes/v2_owner.py", "_PREEMPTION_OUTCOMES")
-    ports = (REPOSITORY_ROOT / "manyforge_behavior/manyforge_behavior/orchestration_ports.py"
-             ).read_text(encoding="utf-8")
-    execution_states = _closed_set(
-        "manyforge_behavior/manyforge_behavior/kernel_client.py", "ExecutionState")
-    for name, states in (
-        ("INTERRUPTED_EXECUTION_STATES", checker._INTERRUPTED_EXECUTION_STATES),
-        ("FAILED_EXECUTION_STATES", checker._FAILED_EXECUTION_STATES),
-    ):
-        body = ports.split(f"{name}: Final = frozenset(", 1)[1].split(")\n", 1)[0]
-        members = {m.lower() for m in re.findall(r"ExecutionState\.(\w+)\.value", body)}
-        assert set(states) == members and members <= execution_states, name
+    engine = (REPOSITORY_ROOT / "manyforge_program_engine/src/run_owner.cpp").read_text(
+        encoding="utf-8")
+    names = engine.split("RunStateName(const", 1)[1].split("\n}\n", 1)[0]
+    assert set(checker._PROGRAM_RUN_STATES) == set(re.findall(r'return "(\w+)";', names))
 
 
 def test_vocabulary_entries_count_only_when_referenced(tmp_path: Path) -> None:

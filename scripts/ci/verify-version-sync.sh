@@ -81,7 +81,6 @@ for pkg in \
     manyforge_composer \
     manyforge_assistant_bridge \
     manyforge_headless_api \
-    manyforge_program_runner \
     manyforge_operator \
     manyforge_medkit_adapter; do
     file="${REPO_ROOT}/${pkg}/pyproject.toml"

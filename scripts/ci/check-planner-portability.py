@@ -1046,7 +1046,6 @@ def _run_check(root: Path, mapping: Path) -> tuple[list[str], int]:
     program_sources = (
         "manyforge_behavior/manyforge_behavior/program.py",
         "manyforge_behavior/manyforge_behavior/catalog_schema.py",
-        "manyforge_behavior/manyforge_behavior/nodes/motion_scoped.py",
     )
     for relative in program_sources:
         source = _read_or_fail(

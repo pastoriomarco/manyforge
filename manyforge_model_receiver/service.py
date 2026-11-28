@@ -1,7 +1,7 @@
 """The model nodes' behaviour, one stateless request at a time (S2.6).
 
-This is today's Program model port (``manyforge_behavior.assistant_program_
-port.ProgramAssistantPort``) without its per-run state: what the port bound
+This is the former Python Program model port (``ProgramAssistantPort``,
+deleted with the Python runner, S2.9) without its per-run state: what the port bound
 once per run (the retained assistant contract, the Program's declarations
 and scene, the captured deployment) arrives with every request, so nothing
 is kept between requests (contract §1, OD-416 D1). The behaviour is the
@@ -53,7 +53,7 @@ from manyforge_behavior.assistant_program_port import (
     validate_program_snapshot_attachment,
 )
 from manyforge_behavior.json_scalars import nonnegative_int64_value
-from manyforge_behavior.nodes.model import (
+from manyforge_behavior.model_output import (
     ModelOutputValidationError,
     _parse_json_text,
     _render_prompt_template,
@@ -61,7 +61,7 @@ from manyforge_behavior.nodes.model import (
     _resolve_response_tool_template,
     _validate_model_output,
 )
-from manyforge_behavior.nodes.selection import (
+from manyforge_behavior.scene_selection import (
     SceneSelectionError,
     build_scene_selection_context,
     validate_scene_selection,

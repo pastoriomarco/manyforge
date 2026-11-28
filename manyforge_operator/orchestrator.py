@@ -141,7 +141,6 @@ class NativeLauncherConfig:
     node_catalog_path: Path
     alarm_catalog_path: Path
     composer_static_dir: Path | None = None
-    simulation_control_config: Path | None = None
     canonical_empty_admission_filename: str = "canonical-empty-admission.json"
     cell_id: str = "cell"
     state_root: Path = DEFAULT_STATE_ROOT
@@ -195,13 +194,6 @@ class NativeLauncherConfig:
                     "composer_static_dir must be a directory containing index.html"
                 )
             object.__setattr__(self, "composer_static_dir", static_dir)
-        if self.simulation_control_config is not None:
-            simulation_config = Path(self.simulation_control_config)
-            if not simulation_config.is_absolute() or not simulation_config.is_file():
-                raise ValueError(
-                    "simulation_control_config must be an existing absolute file"
-                )
-            object.__setattr__(self, "simulation_control_config", simulation_config)
         if (
             not self.canonical_empty_admission_filename
             or Path(self.canonical_empty_admission_filename).is_absolute()
@@ -688,11 +680,6 @@ def _launch_input_digest(config: NativeLauncherConfig) -> str:
             "canonical_empty_admission_filename": config.canonical_empty_admission_filename,
             "cell_id": config.cell_id,
             "manager_timeout_seconds": config.manager_timeout_seconds,
-            "simulation_control_config": (
-                str(config.simulation_control_config)
-                if config.simulation_control_config is not None
-                else None
-            ),
             "composer_static_dir": (
                 str(config.composer_static_dir)
                 if config.composer_static_dir is not None
@@ -1356,11 +1343,6 @@ class NativeLauncher:
                 "canonical_empty_admission_filename": self.config.canonical_empty_admission_filename,
                 "cell_id": self.config.cell_id,
                 "manager_timeout_seconds": self.config.manager_timeout_seconds,
-                "simulation_control_config": (
-                    str(self.config.simulation_control_config)
-                    if self.config.simulation_control_config is not None
-                    else None
-                ),
                 "composer_static_dir": (
                     str(self.config.composer_static_dir)
                     if self.config.composer_static_dir is not None
@@ -1382,11 +1364,6 @@ class NativeLauncher:
                 "manager_run_root": str(self.config.manager_run_root),
                 "execution_state_root": str(self.config.execution_state_root),
                 "execution_run_root": str(self.config.execution_run_root),
-                "simulation_control_config": (
-                    str(self.config.simulation_control_config)
-                    if self.config.simulation_control_config is not None
-                    else None
-                ),
             },
             "processes": {
                 component: {

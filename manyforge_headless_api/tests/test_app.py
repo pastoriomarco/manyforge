@@ -17,12 +17,6 @@ import rfc8785
 from fastapi.testclient import TestClient
 
 from manyforge_behavior.canonical_artifact import compute_content_identity
-from manyforge_behavior.executable_node_resolver import build_executable_node_resolver
-from manyforge_behavior.node_availability import (
-    AvailabilityFact,
-    NodeExecutionReadiness,
-    project_node_execution_availability,
-)
 from manyforge_behavior.node_environment import build_node_environment
 from manyforge_behavior.program import Program
 
@@ -1545,20 +1539,6 @@ def _node_availability_fixture(
     applied: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     environment = build_node_environment()
-    resolver = build_executable_node_resolver(environment)
-    dispositions = resolver.dispositions
-    readiness = NodeExecutionReadiness(
-        program_binding_id=applied["program_binding_id"],
-        binding_by_node={
-            disposition.row.node_id: AvailabilityFact(True)
-            for disposition in dispositions
-        },
-        owner_by_port={
-            disposition.owner_port_name: AvailabilityFact(True)
-            for disposition in dispositions
-            if disposition.owner_port_name is not None
-        },
-    )
     required: set[str] = set()
 
     def collect(node: dict[str, Any]) -> None:
@@ -1567,11 +1547,31 @@ def _node_availability_fixture(
             collect(child)
 
     collect(applied["program"]["tree"])
-    availability = project_node_execution_availability(
-        resolver,
-        readiness,
-        required_node_ids=tuple(sorted(required)),
-    )
+    # The engine's offer (manyforge.node_execution_availability.v2) with every
+    # adapter qualified and every binding and owner available.
+    availability = {
+        "schema_version": "manyforge.node_execution_availability.v2",
+        "environment_digest": environment.manifest.environment_digest,
+        "program_binding_id": applied["program_binding_id"],
+        "required_node_ids": sorted(required),
+        "portable_authoring_available": True,
+        "execution_available": True,
+        "reason_codes": [],
+        "implementations": [
+            {
+                **row.to_dict(),
+                "authoring_available": True,
+                "adapter_build_qualified": True,
+                "binding_available": True,
+                "owner_port_name": None,
+                "owner_health_available": True,
+                "execution_available": True,
+                "implementation_identity_resolved": True,
+                "reason_codes": [],
+            }
+            for row in sorted(environment.manifest.executable_registry)
+        ],
+    }
     core_implementations = []
     for row in availability["implementations"]:
         core = {
@@ -3943,6 +3943,12 @@ def test_new_apply_does_not_mark_an_in_flight_clear_settled():
     assert status["apply_id"] == 2 and status["state"] == "unknown"
 
 
+# Each wait below ends on its event (the thread reaching the latch, or ending);
+# the bound only stops a hung test, so it is generous enough that a slow or
+# loaded machine never reaches it.
+_THREAD_BOUND_S = 120.0
+
+
 def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
     runner = _NotifiedRunner()
     service, core = _scene_completion_service(runner)
@@ -3959,12 +3965,12 @@ def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
 
     def delayed_clear(identity):
         old_selected.set()
-        assert release_old.wait(5)
+        assert release_old.wait(_THREAD_BOUND_S)
         clear(identity)
 
     def delayed_admission():
         new_latched.set()
-        assert release_new.wait(5)
+        assert release_new.wait(_THREAD_BOUND_S)
         return admission()
 
     service._clear_empty_applied = delayed_clear
@@ -3972,7 +3978,7 @@ def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
     new = threading.Thread(target=service.notify_committed_apply)
     old.start()
     try:
-        assert old_selected.wait(5)
+        assert old_selected.wait(_THREAD_BOUND_S)
         current = core.committed_activation
         current.update(apply_id=3, apply_generation=2,
                        record_digest="sha256:" + "f" * 64)
@@ -3981,9 +3987,9 @@ def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
         _set_applied_record_digest(core.applied_program, current["record_digest"])
         service.authoring_admission = delayed_admission
         new.start()
-        assert new_latched.wait(5)
+        assert new_latched.wait(_THREAD_BOUND_S)
         release_old.set()
-        old.join(5)
+        old.join(_THREAD_BOUND_S)
         assert not old.is_alive()
         assert service._apply_scene_attempted == (3, 2, current["record_digest"])
         assert service._scene_clear == {"apply_id": 2, "apply_generation": 1,
@@ -3991,9 +3997,9 @@ def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
     finally:
         release_old.set()
         release_new.set()
-        old.join(5)
+        old.join(_THREAD_BOUND_S)
         if new.ident is not None:
-            new.join(5)
+            new.join(_THREAD_BOUND_S)
     assert not new.is_alive()
     preparations = [body for kind, body in runner.calls if kind == "prepare_scene"]
     assert len(preparations) == 1
@@ -4727,7 +4733,7 @@ def test_skills_routes_use_exact_selected_environment_and_never_execute():
             },
             "program_context": {
                 "api_version": "manyforge.program.v5", "program_profile": "manyforge-cell-v1",
-                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.0.0"},
+                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.1.0"},
             },
         }
         result = client.post("/api/skills/expand", json=body)

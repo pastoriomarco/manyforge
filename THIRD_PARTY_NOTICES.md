@@ -338,7 +338,6 @@ package's licence files in its `*.dist-info` directory, except where noted.
 | cmeel-zlib (zlib) | 1.3.1 | Zlib | https://zlib.net | wheel metadata; upstream `LICENSE` (zlib v1.3.1) in `cmeel/zlib/` |
 | numpy | 2.3.5 | BSD-3-Clause; bundles OpenBLAS and LAPACK (BSD-3-Clause), libgfortran (GPL-3.0-or-later WITH GCC-exception-3.1), libquadmath (LGPL-2.1-or-later, amd64) | https://numpy.org | wheel `LICENSE.txt` |
 | pytest | 9.0.3 | MIT | https://pytest.org | wheel |
-| py_trees | 2.4.0 | BSD-3-Clause | https://github.com/splintered-reality/py_trees | wheel |
 | pybind11 | 3.0.3 | BSD-3-Clause | https://github.com/pybind/pybind11 | wheel |
 | PyYAML | 6.0.3 | MIT | https://pyyaml.org | wheel |
 | rfc8785 (also installed for the system Python) | 0.1.4 | Apache-2.0 | https://github.com/trailofbits/rfc8785.py | wheel |

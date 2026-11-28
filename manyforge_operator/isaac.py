@@ -142,7 +142,6 @@ class RemoteNativeConfig:
     package_aggregate_sha256: str = ""
     compiler_build_manifest_sha256: str = ""
     node_environment_sha256: str = ""
-    simulation_control_config: str = ""
     bridge_state_root: str = ""
     ros_setup_script: str = ""
     ros_environment_script: str = ""
@@ -172,7 +171,6 @@ class RemoteNativeConfig:
             "node_catalog_path",
             "alarm_catalog_path",
             "state_root",
-            "simulation_control_config",
             "bridge_state_root",
             "ros_setup_script",
             "ros_environment_script",
@@ -319,7 +317,7 @@ class IsaacLauncherConfig:
             inputs["remote_container"] = {name: getattr(self.remote, name) for name in
                 ("container_image_id", "container_name", "cache_root", "runtime_root", "evidence_root",
                  "install_root", "canonical_empty_admission_filename", "composer_static_dir",
-                 "simulation_control_config", "node_catalog_path", "alarm_catalog_path", "package_aggregate_sha256",
+                 "node_catalog_path", "alarm_catalog_path", "package_aggregate_sha256",
                  "compiler_build_manifest_sha256", "node_environment_sha256")}
         if self.joint_commands_topic is not None:
             inputs["joint_commands_topic"] = self.joint_commands_topic
@@ -708,7 +706,6 @@ class IsaacLauncher:
             "MANYFORGE_DEV_OPERATOR_NODE_CATALOG": remote.node_catalog_path,
             "MANYFORGE_DEV_OPERATOR_ALARM_CATALOG": remote.alarm_catalog_path,
             "MANYFORGE_DEV_COMPOSER_STATIC_DIR": remote.composer_static_dir,
-            "MANYFORGE_DEV_SIMULATION_CONTROL_CONFIG": remote.simulation_control_config,
         }
         resources = (self._remote_status or {}).get("owned_resources", [])
         if not resources:

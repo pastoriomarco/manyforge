@@ -49,7 +49,7 @@ when any of them exits:
 
 | Process | Started as | Port | Role |
 | --- | --- | --- | --- |
-| Program runner | `python -m manyforge_program_runner` (started by the Manager) | (local sockets) | Program cycle: tree ticking, Run/Reset, cycle journal; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
+| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset, cycle journal; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
 | Headless API | `python -m manyforge_headless_api serve` (started by the Manager) | 9010 | REST/WebSocket over the owners: components, cell latch, readiness, I/O, cycle, history, alarms |
 | Manager | `manyforge_manager_daemon` | (local sockets) | The application's one supervisor: mints the application start identity, starts and stops the other processes and the execution host; Apply journal and convergence |
 | Execution host | `manyforge_ros2_control_execution_host` (started by the Manager) | — | Kernel, planner, collision, component adapters and their processes (`ros2_control.launch.py`, drivers, bridges, the AI assistant's host and bridge) |
@@ -72,14 +72,14 @@ container, on the same machine or the LAN, and is reached over ROS 2.
 | `manyforge_scene`                         | C++20            | Logical-scene owner: canonical-empty bootstrap, Apply handoff, scene transactions.                                                                                                                                         |
 | `manyforge_persistence`                   | C++20            | Shared SQLite preflight primitives for the durable owners.                                                                                                                                                                 |
 | `manyforge_headless_api`                  | Python/FastAPI   | Bounded REST/WebSocket projection and one execution-control ingress over the owners; component states, cell latch, Run readiness and I/O. It owns transport freshness and delivery, not runtime, Program, scene, alarm, or robot semantics. |
-| `manyforge_program_runner`                | Python           | Program-cycle owner for one application start: exact Applied capture, tree construction/ticking, backend-owned Resetting/allowed commands, current-state idempotence, and Reset orchestration.                            |
+| `manyforge_program_engine`                | C++20            | Program-cycle owner for one application start: exact Applied capture, tree construction/ticking, backend-owned Resetting/allowed commands, current-state idempotence, and Reset orchestration.                            |
 | `manyforge_core/python`                   | pybind11         | Bindings exposing the kernel to Python (poll-based; no C++→Python callbacks).                                                                                                                                               |
 | `manyforge_collision`                     | C++20            | Planner-neutral collision-world/query implementation behind ManyForge collision ports.                                                                                                                                      |
 | `manyforge_roboplan`                      | C++ + pybind11   | The execution host: RoboPlan planning adapter and candidate worker, kernel composition, the ros2_control component adapter, the adapter registry, launch artifacts (`controller_launch_artifacts`) and the Mock, simulation and point-cloud adapter families. |
 | `manyforge_ros2_control_execution`        | C++20/ROS 2      | Controller execution backend: FollowJointTrajectory and gripper commands, feedback/settling, bounded stop/reset; the Mock lane folder (`lane/`).                                                                            |
 | `manyforge_xarm_control`                  | C++20/ROS 2      | xArm vendor adapter family (xArm 5/6/7, Lite 6, UF850): machine owner, arm and I/O members, launch contribution; vendor folder `vendor/`.                                                                                  |
 | `manyforge_isaac_adapter`                 | C++20/ROS 2      | Isaac Sim lane adapter family: lane folder `lane/`, launch contribution, topic-based ros2_control settings, gripper bridges.                                                                                               |
-| `manyforge_behavior`                      | Python           | Node catalog/environment plus Program validation, tree, admission, scheduling, and focused client mechanisms hosted by the independent runner; it does not own robot effects.                                               |
+| `manyforge_behavior`                      | Python           | Node catalog/environment, the Program format and its validation, and the model request contract the model receiver uses; it runs no Program and owns no robot effects.                                                      |
 | `manyforge_composer`                      | FastAPI + React  | Structural/operator shell, Draft authoring, server-side Apply/Load/New, transparent control/viewer proxies, and backend-state presentation. It owns no execution lifecycle.                                                 |
 | `manyforge_ros` / `manyforge_ros_bringup` | C++/Python       | ROS utilities (simulation control over `simulation_interfaces`, standard controller/gripper surfaces) and launch files (`ros2_control.launch.py`, pose source, point-cloud source, AI model, AI assistant host, simulated PLC, Isaac gripper). |
 | `manyforge_example_models`                | data             | Component packages (`component.yaml`, URDF/SRDF, meshes, lane rows) for the included robots and tools; machine models in `components/`.                                                                                    |
@@ -267,7 +267,7 @@ functions; external plant safety remains independent.
   of 160 logical bodies, 2048 active pairs and 256 joints, or qualify arbitrary
   mesh size and cold-load time.
 - **The independent Program runner owns orchestration and run identity.** It
-  hosts the validated Behavior tree/node mechanisms, captures one immutable
+  runs the validated Program tree, captures one immutable
   Program/Binding selection, sequences nodes, and mints the `ProgramRunId` that
   correlates downstream operations. The kernel consumes that attribution; it
   never invents the Program run. Recovery remains an owner-issued Headless/

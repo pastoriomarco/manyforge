@@ -1,5 +1,5 @@
-// The execution host's event-stream follower, its mirrors, the subscriptions
-// and the run wake set (EXECUTION_PATH plan S1/S2, OD-380). Ports
+// The execution host's event-stream follower, its mirrors and the
+// subscriptions (EXECUTION_PATH plan S1/S2, OD-380). Ports
 // `manyforge_headless_api/execution_event_stream.py`,
 // `manyforge_headless_api/private_stream.py` (client side) and the pushed
 // tables of `manyforge_behavior/kernel_client.py`.
@@ -146,96 +146,6 @@ CanonicalValue DecodeEventStreamMessage(std::string_view payload) {
 }
 
 // ---------------------------------------------------------------------------
-// WakeSet.
-// ---------------------------------------------------------------------------
-
-void WakeSet::WatchOperation(RunId run_id, std::uint64_t operation_id) {
-  std::lock_guard lock(mutex_);
-  operations_[operation_id].insert(run_id);
-  by_run_[run_id].first.insert(operation_id);
-}
-
-void WakeSet::WatchPlanningJob(RunId run_id, std::string job_id) {
-  std::lock_guard lock(mutex_);
-  planning_jobs_[job_id].insert(run_id);
-  by_run_[run_id].second.insert(std::move(job_id));
-}
-
-void WakeSet::UnwatchOperation(RunId run_id, std::uint64_t operation_id) {
-  std::lock_guard lock(mutex_);
-  const auto found = by_run_.find(run_id);
-  if (found == by_run_.end() || found->second.first.erase(operation_id) == 0) return;
-  auto runs = operations_.find(operation_id);
-  runs->second.erase(run_id);
-  if (runs->second.empty()) operations_.erase(runs);
-  if (found->second.first.empty() && found->second.second.empty()) by_run_.erase(found);
-}
-
-void WakeSet::UnwatchPlanningJob(RunId run_id, const std::string &job_id) {
-  std::lock_guard lock(mutex_);
-  const auto found = by_run_.find(run_id);
-  if (found == by_run_.end() || found->second.second.erase(job_id) == 0) return;
-  auto runs = planning_jobs_.find(job_id);
-  runs->second.erase(run_id);
-  if (runs->second.empty()) planning_jobs_.erase(runs);
-  if (found->second.first.empty() && found->second.second.empty()) by_run_.erase(found);
-}
-
-void WakeSet::UnwatchRun(RunId run_id) {
-  std::lock_guard lock(mutex_);
-  const auto found = by_run_.find(run_id);
-  if (found == by_run_.end()) return;
-  for (const auto operation_id : found->second.first) {
-    auto runs = operations_.find(operation_id);
-    runs->second.erase(run_id);
-    if (runs->second.empty()) operations_.erase(runs);
-  }
-  for (const auto &job_id : found->second.second) {
-    auto runs = planning_jobs_.find(job_id);
-    runs->second.erase(run_id);
-    if (runs->second.empty()) planning_jobs_.erase(runs);
-  }
-  by_run_.erase(found);
-}
-
-void WakeSet::WakeLocked(RunId run_id) {
-  if (woken_.insert(run_id).second) woken_changed_.notify_all();
-}
-
-void WakeSet::Wake(RunId run_id) {
-  std::lock_guard lock(mutex_);
-  WakeLocked(run_id);
-}
-
-std::vector<WakeSet::RunId> WakeSet::Wait(Clock::time_point deadline) {
-  std::unique_lock lock(mutex_);
-  woken_changed_.wait_until(lock, deadline, [this] { return !woken_.empty(); });
-  std::vector<RunId> woken(woken_.begin(), woken_.end());
-  woken_.clear();
-  return woken;
-}
-
-void WakeSet::WakeOperations(const std::function<bool(std::uint64_t)> &changed) {
-  std::lock_guard lock(mutex_);
-  for (const auto &[operation_id, runs] : operations_)
-    if (changed(operation_id))
-      for (const auto run_id : runs) WakeLocked(run_id);
-}
-
-void WakeSet::WakePlanningJobs(
-    const std::function<bool(const std::string &)> &changed) {
-  std::lock_guard lock(mutex_);
-  for (const auto &[job_id, runs] : planning_jobs_)
-    if (changed(job_id))
-      for (const auto run_id : runs) WakeLocked(run_id);
-}
-
-void WakeSet::WakeAllWatched() {
-  std::lock_guard lock(mutex_);
-  for (const auto &[run_id, _watches] : by_run_) WakeLocked(run_id);
-}
-
-// ---------------------------------------------------------------------------
 // PushedOperationMirror (PushedOperationTable + PushedPlanningJobs).
 // ---------------------------------------------------------------------------
 
@@ -317,9 +227,7 @@ void ReadPlanningJobs(const CanonicalValue &state, PushedOperationMirror::Table 
 
 }  // namespace
 
-std::pair<std::shared_ptr<const PushedOperationMirror::Table>,
-          std::shared_ptr<const PushedOperationMirror::Table>>
-PushedOperationMirror::ApplyState(const CanonicalValue &state) {
+void PushedOperationMirror::ApplyState(const CanonicalValue &state) {
   auto table = std::make_shared<Table>();
   try {
     ReadOperations(state, *table);
@@ -337,15 +245,13 @@ PushedOperationMirror::ApplyState(const CanonicalValue &state) {
                        std::string("pushed planning jobs are invalid: ") +
                            error.what());
   }
-  std::shared_ptr<const Table> after = std::move(table);
   std::lock_guard lock(mutex_);
-  auto before = std::exchange(table_, after);
-  return {std::move(before), std::move(after)};
+  table_ = std::move(table);
 }
 
-std::shared_ptr<const PushedOperationMirror::Table> PushedOperationMirror::StreamLost() {
+void PushedOperationMirror::StreamLost() {
   std::lock_guard lock(mutex_);
-  return std::exchange(table_, nullptr);
+  table_ = nullptr;
 }
 
 std::shared_ptr<const PushedOperationMirror::Table> PushedOperationMirror::Current() const {
@@ -603,10 +509,8 @@ struct ExecutionEvents::OwnFeed {
 };
 
 ExecutionEvents::ExecutionEvents(std::filesystem::path execution_run_root,
-                                 std::shared_ptr<WakeSet> wake_set,
                                  ExecutionEventsOptions options)
     : root_(std::move(execution_run_root)),
-      wake_set_(std::move(wake_set)),
       options_(options),
       signal_(std::make_shared<FollowerSignal>()),
       stop_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
@@ -835,35 +739,9 @@ std::optional<ExecutionEvents::LinkFailure> ExecutionEvents::Receive(
 void ExecutionEvents::Deliver(Link &link, const EventMessage &message) {
   const auto &kind = message->find_object_member("type")->as_string();
   if (kind == "snapshot" || kind == "state") {
-    auto [before, after] =
-        operations_.ApplyState(*message->find_object_member("state"));
+    operations_.ApplyState(*message->find_object_member("state"));
     if (kind == "snapshot") connected_.store(true);
-    if (wake_set_ != nullptr) {
-      if (before == nullptr) {
-        wake_set_->WakeAllWatched();
-      } else {
-        const bool active_tcp_changed = !(before->active_tcp == after->active_tcp);
-        wake_set_->WakeOperations([&](std::uint64_t operation_id) {
-          const auto was = before->entries.find(operation_id);
-          const auto now = after->entries.find(operation_id);
-          const bool had = was != before->entries.end();
-          const bool has = now != after->entries.end();
-          if (had != has) return true;
-          // Absent from both: it may have retired in between.
-          if (!has) return before->change != after->change;
-          return active_tcp_changed || !(was->second == now->second);
-        });
-        wake_set_->WakePlanningJobs([&](const std::string &job_id) {
-          const auto was = before->planning_jobs.find(job_id);
-          const auto now = after->planning_jobs.find(job_id);
-          const bool had = was != before->planning_jobs.end();
-          const bool has = now != after->planning_jobs.end();
-          return had != has || (has && was->second != now->second);
-        });
-      }
-    }
   }
-  // `progress` rows wake no run: the runner reads no progress.
   const auto cursor = MessageCursor(*message);
   EventMessage overflow;
   for (const auto &subscriber : Subscribers())
@@ -899,10 +777,9 @@ void ExecutionEvents::FeedOwn(OwnFeed &feed, const EventMessage &message) {
 
 void ExecutionEvents::SharedLost(Link &link, const LinkFailure &failure) {
   link.Lost(options_.backoff_maximum);
-  // Unavailable, never stale, until the next snapshot; the watchers wake when
-  // it stops being available (also after a malformed table cleared it).
+  // Unavailable, never stale, until the next snapshot.
   operations_.StreamLost();
-  if (connected_.exchange(false) && wake_set_ != nullptr) wake_set_->WakeAllWatched();
+  connected_.store(false);
   const auto message = Disconnected(failure.code, failure.message);
   bool detached = false;
   for (const auto &subscriber : Subscribers())

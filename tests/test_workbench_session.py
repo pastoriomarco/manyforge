@@ -493,37 +493,13 @@ def test_mounted_current_is_not_archived(tmp_path, monkeypatch):
     assert not (root / "previous-runs" / FIRST).exists()
 
 
-@pytest.mark.parametrize("condition,expected", [
-    ("idle", "unknown"), ("pending_acquire", "unresolved"),
-    ("reset_effect", "unresolved"),
-])
-def test_classifier_observes_actual_program_journal_without_instantiating_old_owner(tmp_path, condition, expected):
-    from manyforge_program_runner.cycle_journal import ProgramCycleJournal
-
+# The schema version is read from the journal's own metadata row. A journal
+# older than schema 13 (the removed Python runner's, here its schema-7 owner
+# columns and request tables, 85893f0c^) is an unknown format, as is an
+# unformatted one, even with an unfinished cycle in it.
+@pytest.mark.parametrize("schema", [7, 12, 0])
+def test_classifier_reports_a_pre_engine_program_journal_as_unknown(tmp_path, schema):
     path = tmp_path / "program-cycle.sqlite3"
-    # Build the fixture through the real producer and close it before the
-    # offline read. The classifier must never reopen it through that owner.
-    owner = ProgramCycleJournal(path)
-    if condition == "pending_acquire":
-        owner.begin_acquire(expected_generation=1, provisional_run_id=1, evidence={"request_id": "acquire.1"})
-    if condition == "reset_effect":
-        owner.begin_idle_resetting(expected_generation=1, causal_request_key=bytes(16),
-            phase="restoring_position")
-        owner.remember_reset_effect_claim(expected_generation=1, expected=None,
-            retained={"intent": {"expected_admission_generation": 41}, "claim": None, "release_intent": None})
-    owner.close()
-    original = {p.name: (p.read_bytes(), p.stat().st_ino) for p in tmp_path.iterdir() if p.is_file()}
-    assert sessions.run_session.classify_effects(tmp_path) == expected
-    assert {p.name: (p.read_bytes(), p.stat().st_ino) for p in tmp_path.iterdir() if p.is_file()} == original
-
-
-# The schema version is read from the journal's own metadata row, not pinned:
-# any formatted version is classified by its rows; an unformatted row is unknown.
-@pytest.mark.parametrize("schema,expected", [(7, "unresolved"), (9, "unresolved"), (0, "unknown")])
-def test_classifier_reads_program_journal_schema_from_its_metadata_row(tmp_path, schema, expected):
-    path = tmp_path / "program-cycle.sqlite3"
-    # These are the schema-7 owner columns and two request tables read by the
-    # cold-session classifier (85893f0c^). Schema 8 only added the Reset claim.
     with closing(sqlite3.connect(path)) as database, database:
         database.executescript("""
             CREATE TABLE program_cycle_metadata(singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL);
@@ -548,9 +524,10 @@ def test_classifier_reads_program_journal_schema_from_its_metadata_row(tmp_path,
              acquisition_pending_json,execution_control_revision)
             VALUES(1,1,'starting','fixture.old','run.1',0,'{}',1)""")
     original = path.read_bytes()
-    _, unknown, unresolved, _ = sessions.run_session._effect_observations(tmp_path)
-    assert ("program_cycle" in unresolved and "program_cycle" not in unknown) is (expected == "unresolved")
-    assert ("program_cycle" in unknown) is (expected == "unknown")
+    effects, unknown, unresolved, _ = sessions.run_session._effect_observations(tmp_path)
+    assert "program_cycle" in unknown
+    assert "program_cycle" not in unresolved
+    assert effects == "unknown"
     assert path.read_bytes() == original
 
 
@@ -558,8 +535,7 @@ def test_classifier_reads_program_journal_schema_from_its_metadata_row(tmp_path,
 # cycle_journal.cpp `kSchemaSql`): R2 dropped the acquire checkpoint, the
 # Reset's release intent and effect claim and the reconciliation latch. A
 # cycle is unresolved by its state, its run, its claim or an in-flight
-# command; an idle cycle with none of them is closed (the v12 "retained
-# reconciliation bit" unknown has no column left to read).
+# command; an idle cycle with none of them is closed.
 _PROGRAM_CYCLE_V13 = """
 CREATE TABLE program_cycle_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   schema_version INTEGER NOT NULL CHECK(schema_version=13),
@@ -601,13 +577,30 @@ def test_classifier_reads_the_engines_schema_13_program_journal(tmp_path, condit
     assert ("program_cycle" in incomplete) is (condition == "lost")
 
 
-def test_classifier_never_mistakes_uncheckpointed_wal_for_closed_owner_facts(tmp_path):
-    from manyforge_program_runner.cycle_journal import ProgramCycleJournal
+def _engine_program_journal(path: Path, *, program_run_id: int | None = None,
+                            inflight: bool = False) -> None:
+    """A schema 13 Program journal (the C++ engine's) with an idle cycle."""
+    with closing(sqlite3.connect(path)) as database, database:
+        database.executescript(_PROGRAM_CYCLE_V13)
+        database.execute("INSERT INTO program_cycle_metadata VALUES(1, 13, 0)")
+        database.execute(
+            "INSERT INTO program_cycle(singleton,cycle_generation,state,program_run_id,execution_control_revision) "
+            "VALUES(1,1,'idle_after_reset',?,1)", (program_run_id,))
+        if inflight:
+            database.execute("INSERT INTO program_cycle_inflight_commands VALUES('k-1','start_run','{}',1)")
 
+
+def test_idle_cycle_with_a_named_run_is_never_diagnosed_as_empty(tmp_path):
+    _engine_program_journal(tmp_path / "program-cycle.sqlite3", program_run_id=1)
+    effects, _unknown, unresolved, _ = sessions.run_session._effect_observations(tmp_path)
+    assert effects == "unresolved"
+    assert "program_cycle" in unresolved
+
+
+def test_classifier_never_mistakes_uncheckpointed_wal_for_closed_owner_facts(tmp_path):
     path = tmp_path / "program-cycle.sqlite3"
-    owner = ProgramCycleJournal(path)
-    owner.begin_acquire(expected_generation=1, provisional_run_id=1, evidence={"request_id": "acquire.1"})
-    owner.close()
+    # An in-flight command: an unfinished item in the file.
+    _engine_program_journal(path, inflight=True)
     wal = path.with_name(path.name + "-wal")
     wal.write_bytes(b"uncheckpointed evidence cannot be ignored")
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
@@ -746,15 +739,11 @@ def _mark_records_lost(path: Path, table: str) -> None:
 
 @pytest.mark.parametrize("lost", [False, True])
 def test_report_marks_the_program_family_incomplete_from_its_writer_mark(tmp_path, lost):
-    from manyforge_program_runner.cycle_journal import ProgramCycleJournal
-
     root = tmp_path / "runtime"
     select(root, FIRST)
     path = root / "current/program-cycle.sqlite3"
-    owner = ProgramCycleJournal(path)
-    # A pending acquisition: an unfinished item in the file.
-    owner.begin_acquire(expected_generation=1, provisional_run_id=1, evidence={"request_id": "acquire.1"})
-    owner.close()
+    # An in-flight command: an unfinished item in the file.
+    _engine_program_journal(path, inflight=True)
     if lost:
         _mark_records_lost(path, "program_cycle_metadata")
     report = select(root, SECOND)["previous_session"]

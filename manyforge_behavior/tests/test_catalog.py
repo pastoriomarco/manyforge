@@ -1204,3 +1204,67 @@ def test_schema_default_must_satisfy_its_schema(tmp_path: Path) -> None:
     path = _write_recomputed(tmp_path, mutate)
     with pytest.raises(CatalogValidationError):
         NodeCatalog(path)
+
+
+def test_set_outputs_binds_each_list_item_signal_as_target() -> None:
+    entry = NodeCatalog(CATALOG_PATH).get("io.set_outputs")
+    (requirement,) = entry.required_capabilities
+
+    assert (requirement.capability_id, requirement.scope, requirement.effectful) == (
+        "io.gpio.set_output", "target_binding", True,
+    )
+    assert (requirement.target_parameter, requirement.target_item_field) == ("outputs", "signal")
+    first = {"component_id": "bank", "signal_name": "q0"}
+    second = {"component_id": "bank", "signal_name": "q1"}
+    assert requirement.selected_targets(
+        [{"signal": first, "value": True}, {"signal": second, "value": False}]
+    ) == (first, second)
+
+
+def _set_outputs_requirement(data: dict[str, object]) -> dict[str, object]:
+    entry = next(entry for entry in data["entries"] if entry["id"] == "io.set_outputs")
+    return entry["required_capabilities"][0]
+
+
+def test_recomputed_catalog_rejects_target_item_field_on_non_list_parameter(
+    tmp_path: Path,
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        output = next(entry for entry in data["entries"] if entry["id"] == "io.set_output")
+        output["required_capabilities"][0]["target_item_field"] = "signal"
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match="list of objects"):
+        NodeCatalog(path)
+
+
+def test_recomputed_catalog_rejects_target_item_field_outside_target_binding(
+    tmp_path: Path,
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        move = next(entry for entry in data["entries"] if entry["id"] == "motion.move_to_pose")
+        collision = next(
+            requirement
+            for requirement in move["required_capabilities"]
+            if requirement["capability_id"] == "collision.query.pre_execution"
+        )
+        collision["target_item_field"] = "signal"
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match="requires target_binding"):
+        NodeCatalog(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [("value", "must select a target_role parameter"), ("missing", "required item field")],
+)
+def test_recomputed_catalog_rejects_target_item_field_that_is_not_a_target(
+    tmp_path: Path, field: str, message: str
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        _set_outputs_requirement(data)["target_item_field"] = field
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match=message):
+        NodeCatalog(path)

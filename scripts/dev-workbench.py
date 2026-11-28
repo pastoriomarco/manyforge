@@ -77,7 +77,6 @@ RELEASE_CXX_FLAGS = "-O3 -DNDEBUG -g"
 SERVED_PYTHON_PACKAGES = (
     "manyforge_behavior/manyforge_behavior",
     "manyforge_headless_api",
-    "manyforge_program_runner",
     "manyforge_composer/backend",
     "manyforge_assistant_bridge",
     "manyforge_ros",
@@ -839,7 +838,6 @@ class Workbench:
         canonical_empty_admission_filename: str | None = None,
         composer_static_dir: Path | None = None,
         composer_bind_host: str = "127.0.0.1",
-        simulation_control_config: Path | None = None,
         site_settings: Path | None = None,
         package_aggregate_digest: str | None = None,
         operator_instance_id: str | None = None,
@@ -858,7 +856,6 @@ class Workbench:
         self.operator_admission = canonical_empty_admission_filename
         self.composer_static_dir = composer_static_dir
         self.composer_bind_host = composer_bind_host
-        self.simulation_control_config = simulation_control_config
         self.site_settings = site_settings
         self.package_aggregate_digest = package_aggregate_digest
         self.operator_instance_id = operator_instance_id
@@ -930,13 +927,6 @@ class Workbench:
 
     def _runtime_targets(self) -> tuple[Path, ...]:
         return _current_ros_backend(_ros_backend_environment())
-
-    def _simulation_control_arguments(self) -> tuple[str, ...]:
-        if not self.ros2_control:
-            return ()
-        config = self.simulation_control_config or WORKSPACE / "manyforge_ros_bringup/config/isaac_program_simulation_site.json"
-        _regular_file(config, "Isaac Program simulation site configuration")
-        return ("--simulation-control-config", str(config))
 
     def _site_manager_arguments(self) -> tuple[str, ...]:
         # Machine facts only (manyforge.site.v2); the Manager validates the file.
@@ -1122,7 +1112,10 @@ class Workbench:
                 "--activation-preparer-activation-root",
                 str(paths["artifacts"]),
             ), {"MANYFORGE_FS_ROOTS": read_roots}),
-            # The Program engine (C++, no HTTP): its sockets are in the
+            # The Program engine (C++, no HTTP), started after the baseline
+            # (as Composer is): the execution host then serves L1 and the
+            # Manager L2, which the engine connects to at its start.
+            # Its sockets are in the
             # Manager run root and its run-start reads come from the Manager
             # (contract 1, O13, O21); the simulator nodes are the execution
             # host's element and the model calls the model receiver's (S2.6).
@@ -1140,7 +1133,7 @@ class Workbench:
                 cell_id,
                 "--persistent-key-register-directory",
                 str(_persistent_key_register_directory()),
-            )),
+            ), {}, START_AFTER_BASELINE),
             ApplicationProcess(
                 "composer",
                 tuple(self._composer_command(base_url)),
@@ -1436,7 +1429,6 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--composer-static-dir", type=Path,
                                  help="built frontend Composer serves; no Vite runs")
             command.add_argument("--composer-bind-host", default="127.0.0.1")
-            command.add_argument("--simulation-control-config", type=Path)
             command.add_argument("--site-settings", type=Path)
             command.add_argument("--package-aggregate-sha256")
     return parser
@@ -1483,7 +1475,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             canonical_empty_admission_filename=args.canonical_empty_admission_filename,
             composer_static_dir=args.composer_static_dir,
             composer_bind_host=args.composer_bind_host,
-            simulation_control_config=args.simulation_control_config,
             site_settings=args.site_settings,
             package_aggregate_digest=args.package_aggregate_sha256,
             operator_instance_id=args.operator_instance_id,

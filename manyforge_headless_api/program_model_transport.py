@@ -18,55 +18,12 @@ from manyforge_behavior.assistant_program_port import (
     validate_program_snapshot_attachment,
 )
 from manyforge_headless_api.internal_http import INTERNAL_HTTP_CLIENT_LIMITS
-from manyforge_headless_api.native import HeadlessCorePort
 
 
 _MAX_RESPONSE_BYTES: Final = 4 * 1024 * 1024
 _MAX_REQUEST_BYTES: Final = 8 * 1024 * 1024
 _STREAM_CHUNK_BYTES: Final = 64 * 1024
 _TOOL_CALL_FAMILY: Final = "openai_chat_tools"
-
-
-class ProgramModelAuditCommitError(RuntimeError):
-    """The synchronous Historian boundary rejected an attempt record."""
-
-
-class HeadlessProgramModelAuditSink:
-    """Commit every terminal model attempt before its task can advance."""
-
-    def __init__(self, core: HeadlessCorePort) -> None:
-        if not callable(getattr(core, "commit_program_model_attempt", None)):
-            raise TypeError("core must expose the Program model-attempt boundary")
-        self._core = core
-
-    def commit(self, record: Mapping[str, Any]) -> None:
-        if not isinstance(record, Mapping):
-            raise TypeError("Program model-attempt record must be a mapping")
-        model_attempt_id = record.get("model_attempt_id")
-        if not isinstance(model_attempt_id, str) or not model_attempt_id:
-            raise ProgramModelAuditCommitError(
-                "Program model-attempt identity is absent"
-            )
-        response = self._core.commit_program_model_attempt(record)
-        if (
-            not isinstance(response, Mapping)
-            or set(response)
-            != {
-                "event_id",
-                "model_attempt_id",
-                "schema_version",
-                "status",
-            }
-            or response.get("schema_version")
-            != "manyforge.program_model_attempt_commit.v1"
-            or response.get("model_attempt_id") != model_attempt_id
-            or response.get("status") not in {"stored", "duplicate"}
-            or not isinstance(response.get("event_id"), str)
-            or not response["event_id"]
-        ):
-            raise ProgramModelAuditCommitError(
-                "Historian returned an invalid Program model-attempt receipt"
-            )
 
 
 def _strict_object(raw: bytes, *, label: str) -> dict[str, Any]:
@@ -341,7 +298,5 @@ class OpenAICompatibleProgramModelTransport:
 
 
 __all__ = [
-    "HeadlessProgramModelAuditSink",
     "OpenAICompatibleProgramModelTransport",
-    "ProgramModelAuditCommitError",
 ]

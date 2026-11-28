@@ -572,8 +572,7 @@ run_headless_python_tests() {
         httpx \
         pydantic \
         uvicorn \
-        manyforge_headless_py \
-        manyforge_program_runner; then
+        manyforge_headless_py; then
         echo -e "${RED}  FAIL: missing headless Python or native binding dependencies${NC}"
         FAIL=$((FAIL + 1))
         return
@@ -603,7 +602,6 @@ run_headless_python_tests() {
         pytest \
             manyforge_headless_api/tests/ \
             manyforge_headless_api/process_tests/ \
-            manyforge_program_runner/tests/ \
             "${MOCK_CELL_ROS_PROCESS_TESTS[@]/#/--ignore=}" \
             -p no:cacheprovider \
             -p no:launch_testing -p no:launch_ros \
@@ -658,7 +656,6 @@ run_python_tests() {
         manyforge_behavior/tests/ \
         manyforge_operator/tests/ \
         tests/test_source_identity.py \
-        tests/test_benchmark.py \
         tests/test_public_contract_entrypoint_reconciliation.py \
         tests/test_regen.py \
         tests/test_ros_qualification_helpers.py \

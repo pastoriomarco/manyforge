@@ -2,7 +2,7 @@
 
 // The execution host's event stream in the gateway core (EXECUTION_PATH plan
 // S1/S2, OD-380): one C++ follower per process, the mirrors it keeps, the
-// per-consumer subscriptions and the run wake set.
+// per-consumer subscriptions.
 //
 // - `ExecutionEvents` keeps one subscription to `execution-events.sock` in the
 //   execution run root (the protocol of `execution_event_stream.v5`): it sends
@@ -11,10 +11,8 @@
 //   from 0.1 s doubling to 2 s (back to 0.1 s after every delivered message),
 //   resuming strictly after the last delivered cursor.
 // - It keeps the pushed operations table and planning jobs of every `snapshot`
-//   and `state` (`PushedOperationMirror`), wakes the runs that watch an
-//   operation or a planning job a message changed (for an operation also a
-//   change of its published recovery assessment, v5), and hands every message
-//   in order to each subscription.
+//   and `state` (`PushedOperationMirror`) and hands every message in order to
+//   each subscription.
 // - A subscription is a bounded FIFO and loses nothing. The shared
 //   connection never waits for a consumer: a subscription it finds full (also
 //   for its `disconnected`) gets `disconnected` in place of its backlog and
@@ -27,8 +25,8 @@
 //   consecutive resyncs (back to none once the consumer applied a message).
 //   The other subscriptions are undisturbed.
 //
-// Rules: one leaf lock per mirror, per subscription, per subscriber list and
-// in the wake set, each held for a memory copy; no lock across a socket call;
+// Rules: one leaf lock per mirror, per subscription and per subscriber list,
+// each held for a memory copy; no lock across a socket call;
 // the follower takes no GIL and calls no Python. One thread serves every
 // connection with one poll. `Close()` ends the follower at once through an
 // eventfd (a connect in progress ends within its limit).
@@ -40,12 +38,9 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -79,49 +74,6 @@ inline constexpr std::string_view kEventSubscriptionOverflow =
 [[nodiscard]] CanonicalValue DecodeEventStreamMessage(std::string_view payload);
 
 // ---------------------------------------------------------------------------
-// The run wake set (S2, D3).
-// ---------------------------------------------------------------------------
-
-/// Run ids woken since the last `Wait`, and which runs watch which operation
-/// or planning job. One leaf lock; thread-safe.
-class WakeSet {
- public:
-  using RunId = std::uint64_t;
-
-  void WatchOperation(RunId run_id, std::uint64_t operation_id);
-  void WatchPlanningJob(RunId run_id, std::string job_id);
-  /// Removes one watch of `run_id` (a pending wake stays).
-  void UnwatchOperation(RunId run_id, std::uint64_t operation_id);
-  void UnwatchPlanningJob(RunId run_id, const std::string &job_id);
-  /// Removes every watch of `run_id` (a pending wake stays).
-  void UnwatchRun(RunId run_id);
-  /// Marks `run_id` woken (coalesced) from any thread.
-  void Wake(RunId run_id);
-  /// Returns the woken run ids (ascending) and clears them; waits until one
-  /// is woken or `deadline` passes ([] then).
-  [[nodiscard]] std::vector<RunId> Wait(
-      std::chrono::steady_clock::time_point deadline);
-
-  // The follower's side. Each predicate is memory work only and runs under
-  // the wake lock.
-  void WakeOperations(const std::function<bool(std::uint64_t)> &changed);
-  void WakePlanningJobs(const std::function<bool(const std::string &)> &changed);
-  /// Wakes every run with a watch (a mirror became available or unavailable).
-  void WakeAllWatched();
-
- private:
-  void WakeLocked(RunId run_id);
-
-  std::mutex mutex_;
-  std::condition_variable woken_changed_;
-  std::set<RunId> woken_;
-  std::map<std::uint64_t, std::set<RunId>> operations_;
-  std::map<std::string, std::set<RunId>, std::less<>> planning_jobs_;
-  std::map<RunId, std::pair<std::set<std::uint64_t>, std::set<std::string>>>
-      by_run_;
-};
-
-// ---------------------------------------------------------------------------
 // The pushed operations table and planning jobs (OD-213, OD-213 (1)).
 // ---------------------------------------------------------------------------
 
@@ -141,12 +93,10 @@ class PushedOperationMirror {
 
   /// One `snapshot` or `state` object. A malformed table or planning-job
   /// list makes the copy unavailable and throws GatewayError
-  /// (`execution_event_stream_invalid`). Returns the table before and after.
-  std::pair<std::shared_ptr<const Table>, std::shared_ptr<const Table>>
-  ApplyState(const CanonicalValue &state);
-  /// Unavailable, never stale, until the next snapshot. Returns the table
-  /// that was current.
-  std::shared_ptr<const Table> StreamLost();
+  /// (`execution_event_stream_invalid`).
+  void ApplyState(const CanonicalValue &state);
+  /// Unavailable, never stale, until the next snapshot.
+  void StreamLost();
 
   /// The operation as a `read` reply shows it ({ok, command: "read",
   /// operation, resident: true, last_control, control_pending, active_tcp}).
@@ -277,7 +227,6 @@ class ExecutionEvents {
  public:
   /// Pins `execution_run_root` (throws GatewayError like PinnedRunRoot).
   explicit ExecutionEvents(std::filesystem::path execution_run_root,
-                           std::shared_ptr<WakeSet> wake_set = nullptr,
                            ExecutionEventsOptions options = {});
   ~ExecutionEvents();
   ExecutionEvents(const ExecutionEvents &) = delete;
@@ -304,7 +253,6 @@ class ExecutionEvents {
       std::string_view job_id) const {
     return operations_.PlanningJobState(job_id);
   }
-  /// A change of it wakes the runs that watch the operation.
   [[nodiscard]] std::optional<std::uint64_t> RecoveryAssessmentRevision(
       std::uint64_t operation_id) const {
     return operations_.RecoveryAssessmentRevision(operation_id);
@@ -338,7 +286,6 @@ class ExecutionEvents {
   [[nodiscard]] std::vector<std::shared_ptr<EventSubscription>> Subscribers();
 
   PinnedRunRoot root_;
-  std::shared_ptr<WakeSet> wake_set_;
   ExecutionEventsOptions options_;
   PushedOperationMirror operations_;
   std::shared_ptr<FollowerSignal> signal_;

@@ -1,16 +1,8 @@
-"""Pure model-output authoring helpers and the model-node gate.
+"""Pure model-output helpers: bounded JSON parsing, schema validation,
+confidence derivation, and template resolution.
 
-Provider HTTP calls, shared executors/clients, environment secrets, scene
-snapshot transport, retry policy, output commits, and pause/recovery ownership
-were coupled inside the legacy py_trees node.  They return through the
-qualified assistant settings/provider boundary.  Bounded JSON parsing,
-schema validation, confidence derivation, and template resolution remain as
-transport-neutral authoring inputs.
-
-Historical source: ``manyforge@08222188293df8e12f90dc72e204c21f22f92ea1``
-blob ``e5385b4e22a75c2049fb55bef5a0cd85868f5403``.  The retained validator and
-confidence responsibilities were previously concentrated at lines 1123-1173;
-the provider/runtime body remains restoration input only.
+The model receiver (``manyforge_model_receiver``) and the shared model request
+contract (``assistant_program_port``) use them.
 """
 
 from __future__ import annotations
@@ -21,9 +13,6 @@ import re
 from typing import Any, Final, NoReturn, Optional
 
 
-MODEL_NODE_UNAVAILABLE_REASON_CODE: Final = (
-    "model_node_unavailable"
-)
 _MAX_TEMPLATE_CHARS: Final = 1_000_000
 _MAX_TEMPLATE_VARIABLES: Final = 256
 _MAX_SCHEMA_DEPTH: Final = 16
@@ -54,24 +43,8 @@ _FENCED_JSON_RE = re.compile(
 )
 
 
-class ModelNodeUnavailableError(RuntimeError):
-    """Raised before environment, provider, network, thread, or scene access."""
-
-
 class ModelOutputValidationError(ValueError):
     """A model-output schema or instance is invalid or outside safe bounds."""
-
-
-def _raise_model_node_unavailable() -> NoReturn:
-    raise ModelNodeUnavailableError(
-        f"{MODEL_NODE_UNAVAILABLE_REASON_CODE}: qualified model provider and "
-        "Program-Binding execution are not available"
-    )
-
-
-def _call_model(*_args: object, **_kwargs: object) -> NoReturn:
-    """Fail before reading provider configuration, credentials, or payloads."""
-    _raise_model_node_unavailable()
 
 
 def _reject_nonfinite_json_constant(value: str) -> NoReturn:
@@ -738,9 +711,3 @@ def _resolve_response_tool_template(
     )
     return resolved
 
-
-class QueryModelNode:
-    """Unavailable legacy provider node; no shared client or executor is built."""
-
-    def __init__(self, *_args: object, **_kwargs: object) -> None:
-        _raise_model_node_unavailable()

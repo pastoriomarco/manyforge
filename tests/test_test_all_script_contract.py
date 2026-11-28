@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 import pytest
 import yaml
@@ -15,18 +14,12 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TEST_ALL = _REPO_ROOT / "scripts" / "test-all.sh"
-_BENCHMARK = _REPO_ROOT / "tests" / "test_benchmark.py"
 _COLLISION_MAPPER_PERF = _REPO_ROOT / "scripts" / "run-collision-mapper-perf.sh"
 _UNAVAILABLE_MESSAGE = (
     "runtime_unavailable: this legacy aggregate entrypoint has "
     "no single qualified current replacement; use the Component Manager, "
     "Headless, Program runner, and Composer entrypoints for maintained "
     "ManyForge-only runtime functions."
-)
-_BENCHMARK_UNAVAILABLE_MESSAGE = (
-    "runtime_unavailable: the addressed native benchmark "
-    "requires the build-qualified process fixture; run its RoboPlan process "
-    "test in Docker."
 )
 _COLLISION_LOOKUP_DOCKER_MESSAGE = (
     "collision_lookup_probe_requires_docker: rerun with "
@@ -91,45 +84,11 @@ def test_reduced_aggregate_has_an_explicit_retained_selector() -> None:
     assert "run_composer_frontend_build" in retained_body
     assert "run_composer_frontend_tests" in retained_body
     assert "manyforge_headless_api/process_tests/" in source
-    assert "manyforge_program_runner/tests/" in source
     assert "-p no:cacheprovider" in source
     assert "tests/test_public_contract_entrypoint_reconciliation.py" in source
     assert "tests/test_source_identity.py" in source
     assert "tests/test_grouped_gtest_runner.py" in source
     assert retained_body.count("run_roboplan_tests") == 1
-
-
-def test_direct_benchmark_entrypoint_fails_before_product_import(
-    tmp_path: Path,
-) -> None:
-    source = _BENCHMARK.read_text(encoding="utf-8")
-    marker = tmp_path / "product-imported"
-    poison_root = tmp_path / "poison"
-    package = poison_root / "manyforge_behavior"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text(
-        (
-            "from pathlib import Path\n"
-            f"Path({str(marker)!r}).write_text('imported', encoding='utf-8')\n"
-            "raise AssertionError('direct benchmark imported product code')\n"
-        ),
-        encoding="utf-8",
-    )
-
-    completed = subprocess.run(
-        [sys.executable, str(_BENCHMARK)],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(poison_root)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert source.index('if __name__ == "__main__":') < source.index("from manyforge_behavior")
-    assert completed.returncode == 78
-    assert completed.stdout == ""
-    assert completed.stderr.strip() == _BENCHMARK_UNAVAILABLE_MESSAGE
-    assert not marker.exists()
 
 
 def test_collision_lookup_perf_successor_is_docker_only_and_executable() -> None:
@@ -559,7 +518,6 @@ def test_current_build_lanes_use_fresh_container_local_products() -> None:
     assert 'cache_volume="manyforge-local-ci-build-' not in local_ci
 
 
-
 def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() -> None:
     script = _REPO_ROOT / "scripts" / "ci" / "ros-image-inputs.sh"
     paths = subprocess.run(["bash", str(script), "--paths"], check=True,
@@ -742,7 +700,6 @@ def test_ros2_control_builder_selects_only_current_runtime_products() -> None:
         assert forbidden not in source
 
 
-
 @pytest.mark.parametrize("name", ("Dockerfile.ros-jazzy", "Dockerfile.ros-jazzy-full", "Dockerfile.ros-lyrical-full"))
 def test_ros_images_build_the_selected_picknik_source(name: str) -> None:
     source = (_REPO_ROOT / name).read_text(encoding="utf-8")
@@ -789,7 +746,6 @@ def test_isaac_upstream_source_marker_is_required_before_selection(
     assert completed.returncode == (0 if selected == "correct" else 2)
     if selected != "correct":
         assert "missing or has the wrong source pin" in completed.stderr
-
 
 
 @pytest.mark.parametrize("relative", ("scripts/ros/build-ros2-control-runtime.sh",))
@@ -943,7 +899,7 @@ def test_retained_bridge_suite_qualifies_protocol_without_live_bridge() -> None:
 def test_deployment_package_participates_in_repository_version_guard() -> None:
     source = (_REPO_ROOT / "scripts/ci/verify-version-sync.sh").read_text(encoding="utf-8")
     assert 'check "manyforge_deployment CMakeLists.txt"' in source
-    assert "manyforge_program_runner" in source
+    assert "manyforge_program_runner" not in source
 
 
 def test_ros_services_share_the_official_full_lyrical_image() -> None:

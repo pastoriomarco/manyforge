@@ -5,12 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "manyforge_behavior"
 version = "0.4.0"
-description = "ManyForge orchestration runner (py_trees-based)"
+description = "ManyForge orchestration runner"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Marco Pastorio" }]
 requires-python = ">=3.11"
 dependencies = [
-    "py_trees==2.4.0",
     "pyyaml>=6.0",
     "rfc8785==0.1.4",
 ]

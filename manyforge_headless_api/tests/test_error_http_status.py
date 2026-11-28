@@ -79,7 +79,7 @@ def _reference_status(code: str) -> int:
         "assistant_mode_projection_invalid",
     }:
         return 502
-    if code == "headless_api_internal_failure":
+    if code in {"headless_api_internal_failure", "program_engine_request_invalid"}:
         return 500
     if code.endswith("_not_found") or code in {
         "missing_reference",

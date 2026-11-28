@@ -9,9 +9,7 @@ import pytest
 
 from manyforge_behavior.canonical_artifact import compute_content_identity, load_strict_json_yaml
 from manyforge_behavior.catalog import NodeCatalog
-from manyforge_behavior.orchestration_values import ProgramValueError, ProgramValueStore
 from manyforge_behavior.program import (
-    MOTION_GROUP_STATE_VALUES,
     Program,
     ProgramValidationError,
     motion_group_state_key,
@@ -148,22 +146,3 @@ def test_draft_declarations_include_the_forest_groups() -> None:
     document["forest"] = [document.pop("tree")]
     _parameters, keys = program_value_declarations(document, catalog=_CATALOG)
     assert {_ALL, _ARM} <= set(keys)
-
-
-def test_only_the_system_writer_sets_a_group_state() -> None:
-    program = _program(_document(arm_group=True))
-    store = ProgramValueStore(program)
-    assert store.read(_ARM) == "unavailable"
-    with pytest.raises(ProgramValueError, match="not writable"):
-        store.write(_ARM, "held")
-    with pytest.raises(ProgramValueError, match="not a motion group state"):
-        store.write_motion_group_state("arm", "stopped")
-    with pytest.raises(ProgramValueError, match="undeclared"):
-        store.write_motion_group_state("tools", "held")
-    for state in MOTION_GROUP_STATE_VALUES:
-        store.write_motion_group_state("arm", state)
-        assert store.read(_ARM) == state
-    # The owner is its only writer: a value reset leaves it as written.
-    store.write_motion_group_state("arm", "held")
-    store.clear_run_values()
-    assert store.read(_ARM) == "held"

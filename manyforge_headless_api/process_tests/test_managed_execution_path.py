@@ -843,31 +843,34 @@ def test_program_operation_query_rejects_wrong_or_missing_context(
 ) -> None:
     import manyforge_headless_py as core
 
-    from manyforge_behavior.kernel_client import ExecutionCommandError, KernelClient
-
     with _managed_cell(monkeypatch) as stack:
         binding = _program_binding(stack)
-        # The Program runner's client over its gateway.
+        # The Program engine's internal gateway.
         gateway = core.Gateway(str(stack.execution_run_root), None, attribution="internal")
-        client = KernelClient(gateway)
-        client.identity()  # Ready before the read-only queries.
+        assert gateway.identity({})["ok"] is True  # Ready before the read-only queries.
         query = {
             "schema_version": "manyforge.program_operation_query.v3",
             "program_binding_id": binding["program_binding_id"],
             "program_run_id": 1,
             "target": _arm_binding(binding)["target"],
         }
-        # The operation events, not the page's time-varying samples.
-        before = client.read_interrupt_rule_state_events(0)["events"]
+
+        def events() -> list:
+            # The operation events, not the page's time-varying samples.
+            reply = gateway.events({"after_sequence": 0, "limit": 16})
+            assert reply["ok"] is True
+            return reply["events"]
+
+        before = events()
         for change, code in [
             ({}, "execution_operation_context_unavailable"),
             ({"target": {**query["target"], "command_target_id": "foreign"}},
              "execution_operation_target_unavailable"),
         ]:
-            with pytest.raises(ExecutionCommandError) as error:
-                client.query_operation({**query, **change})
-            assert error.value.code == code
-        assert client.read_interrupt_rule_state_events(0)["events"] == before
+            reply = gateway.query_operation({"query": {**query, **change}})
+            assert reply["ok"] is False
+            assert reply["error"]["code"] == code
+        assert events() == before
 
 
 def test_cell_admission_crosses_real_execution_seqpacket_surface(
