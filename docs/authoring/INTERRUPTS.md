@@ -438,8 +438,9 @@ What happens:
   whose `result` is `failure`, the node fails with `operator_choice_failed`
   ("The operator chose <label>"), and its parent handles the failure like any
   other.
-- Reset or Stop all ends the question. Halt pauses the node like any other
-  node.
+- An operator Stop, Stop all or Halt leaves the question open: the operator
+  can still answer it, and the Program acts on the answer after **Resume**
+  or **Execute**. A Stop by the Program itself, or Reset, ends the question.
 - The question and the answer are recorded in the runtime-control events
   (History).
 

@@ -159,6 +159,10 @@ PINOCCHIO_PREFIX=$(dirname "$(dirname "$(dirname "${PINOCCHIO_CMAKE_DIR}")")")
 export CMAKE_PREFIX_PATH="${TOPIC_INSTALL}:/usr/local:${PINOCCHIO_PREFIX}:${CMAKE_PREFIX_PATH:-}"
 
 mkdir -p "${ROBOPLAN_BUILD}" "${ROS_OVERLAY}"
+# --symlink-install leaves a link to every source file in the build tree; a
+# file deleted from the source since the last build leaves a dangling link
+# that stops the next incremental build. Build output only, never source.
+find "${ROS_OVERLAY}/build" -xtype l -delete 2>/dev/null || true
 
 # The ROS prefix path without cmeel's Boost/TinyXML stack, for the ament-only
 # overlay packages.

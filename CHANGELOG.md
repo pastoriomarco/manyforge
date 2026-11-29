@@ -874,6 +874,13 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Fixed
 
+- **A refused node `timing` names the authored value.** The refusal of a
+  timing a node kind does not accept showed the value as `''` on some
+  platforms (x86); it now names it.
+- **An incremental build after an update that deletes files.** The
+  development workbench's ROS overlay build no longer stops on links to
+  source files that were deleted since the last build; it removes them
+  from the build tree first.
 - **A move a rule refused before it was sent no longer blocks the robot's
   next move.** When a rule refused a prepared move just as the Kernel's
   periodic check found it, the refused operation stayed open until Reset,

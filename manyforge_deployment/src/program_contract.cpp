@@ -2547,10 +2547,13 @@ void verify_node_timing(const CanonicalValue::Object &node,
       allowed += (allowed.empty() ? "" : ", ") + value;
     auto authored =
         spelling != nullptr ? *spelling : canonical_json(*timing);
+    // The message is built before `authored` is moved into the typed details:
+    // the order the two arguments are evaluated in is unspecified.
+    std::string message = timing_path + ": " + node_id + " (instance " + instance +
+                          ") accepts no timing '" + authored + "'; it accepts: " +
+                          (allowed.empty() ? "none" : allowed);
     throw ProgramContractError(
-        timing_path + ": " + node_id + " (instance " + instance +
-            ") accepts no timing '" + authored + "'; it accepts: " +
-            (allowed.empty() ? "none" : allowed),
+        std::move(message),
         ProgramContractError::NodeTimingUnsupported{
             node_id, instance, std::move(authored), std::move(accepted)});
   }
