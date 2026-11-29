@@ -1838,6 +1838,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   mutable std::mutex prepared_command_mutex_;
   std::optional<KernelEvent> event_during_execute;
   bool defer_prepare_completion{};
+  bool withhold_prepared_event{};
   bool supports_motion_replacement{};
   bool cold_backend_prepared{};
   std::optional<StopEventId> settled_stop_event_id;
@@ -2228,6 +2229,9 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
             {{"prepared_contract_digest", retained->prepared_contract_digest.value()}}});
       }
     }
+    // The Kernel then finds the prepared product by its reconcile pass only.
+    if (withhold_prepared_event && event->type == KernelEventType::kParticipantPrepared)
+      return Result<void>::Ok();
     const auto snapshot = CallbackSnapshot();
     for (const auto& [id, callback] : snapshot) {
       (void)id;

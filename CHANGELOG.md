@@ -874,6 +874,13 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Fixed
 
+- **A move a rule refused before it was sent no longer blocks the robot's
+  next move.** When a rule refused a prepared move just as the Kernel's
+  periodic check found it, the refused operation stayed open until Reset,
+  and the robot's next move (for example a Fallback's recovery move) was
+  refused `participant_engine_busy`. The refusal now ends the operation at
+  once, and its end becomes visible only together with the robot being
+  free, so a move sent right after it is admitted.
 - A global I/O rule that holds at the final send check no longer leaves the
   move stuck Prepared with its robot blocked: the move ends with its typed
   `rule_holds` refusal, nothing is sent and the robot is free (OD-426).

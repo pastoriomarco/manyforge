@@ -309,7 +309,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
   std::vector<const ActiveOperation*> active;
   for (const auto& [operation_id, operation] : active_operations_) {
     static_cast<void>(operation_id);
-    if (terminal(operation->state.state)) {
+    if (operation->ended()) {
       continue;
     }
     bool matches = false;
@@ -1381,7 +1381,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
     auto* operation = find_active_operation_locked(operation_id);
     if (operation == nullptr ||
         operation->participants.front().stop_owns_reconciliation() ||
-        operation->state.stop_event_id.has_value() || terminal(operation->state.state)) {
+        operation->state.stop_event_id.has_value() || operation->ended()) {
       if (operation != nullptr) {
         operation->participants.front().prepare_in_flight = false;
         settle_completed_control_locked(operation_id);
@@ -3198,7 +3198,7 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
       std::vector<std::uint32_t>(scope_nodes.begin(), scope_nodes.end()));
   for (const auto& [id, operation] : active_operations_) {
     (void)id;
-    if (operation->state.program_run_id.has_value() || terminal(operation->state.state)) continue;
+    if (operation->state.program_run_id.has_value() || operation->ended()) continue;
     for (const auto& participant : operation->participants)
       for (const auto& resource : participant.resources)
         if (std::binary_search(released_resources.begin(), released_resources.end(), resource))
@@ -3958,7 +3958,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
     // reconcile pass when the commit guard is busy): the latest value
     // overwrites a pending one.
     const auto selected_live = [&](const ActiveOperation& operation) {
-      return !terminal(operation.state.state) && operation.runtime_scale_status.has_value() &&
+      return !operation.ended() && operation.runtime_scale_status.has_value() &&
              std::any_of(operation.participants.begin(), operation.participants.end(),
                          [&](const auto& participant) {
                            return participant.payload_kind ==

@@ -2315,6 +2315,13 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     });
   }
 
+  /// Terminal, or a pre-dispatch refusal between its two sections: its end is
+  /// published only with its retirement (OD-258), and until then the Kernel
+  /// treats it as ended.
+  [[nodiscard]] bool ended() const noexcept {
+    return terminal(state.state) || pre_dispatch_cancellation_in_flight;
+  }
+
   [[nodiscard]] bool reconciliation_in_flight() const noexcept {
     return std::any_of(participants.begin(), participants.end(), [](const auto& participant) {
       return participant.reconciliation_in_flight;

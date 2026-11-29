@@ -483,18 +483,10 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
       }
       reservation_rows.push_back({participant.slot_owner, participant.resources});
     }
-    // An admission refusal takes the same no-effect failure outcome as a
-    // failed preparation.
-    for (auto& row : operation->state.participants) {
-      row.state = OperationStateKind::kInterventionRequired;
-      row.progress = 0.0;
-      row.terminal_error = failure;
-    }
-    operation->state.state = OperationStateKind::kInterventionRequired;
-    operation->state.updated_at_ns = clock_.now();
-    stamp_operation_capture_locked(*operation, operation->state);
-    // No row in this section: the stream learns it from memory.
-    note_operation_change_locked();
+    // Nothing is published here: the refusal's end becomes visible only in
+    // the section below that retires it, so a reader that sees the end can
+    // move the robot at once (OD-258). Until then the Kernel treats it as
+    // ended (`ActiveOperation::ended`).
   }
 
   std::optional<ErrorDTO> cancellation_failure;
@@ -519,6 +511,16 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
     commit.release();
     return discard_uncommitted_ordinary_preparations(operation_id, failure);
   }
+  // An admission refusal takes the same no-effect failure outcome as a
+  // failed preparation.
+  for (auto& row : operation->state.participants) {
+    row.state = OperationStateKind::kInterventionRequired;
+    row.progress = 0.0;
+    row.terminal_error = failure;
+  }
+  operation->state.state = OperationStateKind::kInterventionRequired;
+  operation->state.updated_at_ns = clock_.now();
+  stamp_operation_capture_locked(*operation, operation->state);
   if (cancellation_failure.has_value()) {
     for (auto& row : operation->state.participants) {
       if (row.state == OperationStateKind::kCancelledPreDispatch) {
@@ -544,7 +546,12 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   }
   if (!durable.value()) return Result<void>::Ok();
   operation->state = std::move(captured);
-  if (operation->dispatch_effect_in_flight() || operation->reconciliation_in_flight() ||
+  // A reconcile pass's claim is no borrow: before dispatch the pass only
+  // advances the preparation, whose own borrow is counted below, and it reads
+  // the operation again by id afterwards. Counting it kept a refusal the pass
+  // itself found (or overlapped) resident, and the robot's next move was
+  // refused `participant_engine_busy` (OD-258).
+  if (operation->dispatch_effect_in_flight() ||
       std::any_of(operation->participants.begin(), operation->participants.end(),
                   [](const auto& participant) {
                     return participant.preparation_borrow_in_flight();
@@ -601,7 +608,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
         participant->subordinate_id == 0U || participant->prepared_dispatch_released ||
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
         operation->dispatch_barrier_released ||
-        (terminal(operation->state.state) && !operation->state.stop_event_id.has_value())) {
+        (operation->ended() && !operation->state.stop_event_id.has_value())) {
       return Result<void>::Ok();
     }
     if (!operation->pending_motion_takeover.empty() && operation->state.preemption &&
@@ -861,7 +868,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       stop_wakeup = stopping_participant_token(*participant);
       if (stop_wakeup) stop_control_executor_->ArmDeadline(*stop_wakeup, clock_.now());
     } else if (participant->slot_state != ResourceSlotState::kReserved ||
-               participant->stop_cancelled_pre_dispatch || terminal(operation->state.state)) {
+               participant->stop_cancelled_pre_dispatch || operation->ended()) {
       cancel_instead = true;
       non_motion_cancel = participant->non_motion_transaction();
       // The read's borrow continues through disposal of its prepared product.
@@ -1500,7 +1507,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
         participant->subordinate_id == 0U || participant->prepared_dispatch_released ||
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
         operation->dispatch_barrier_released ||
-        (terminal(operation->state.state) && !operation->state.stop_event_id.has_value())) {
+        (operation->ended() && !operation->state.stop_event_id.has_value())) {
       return Result<void>::Ok();
     }
     const auto state_row =
@@ -2113,7 +2120,7 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
       auto* operation =
           operation_id.has_value() ? find_active_operation_locked(*operation_id) : nullptr;
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
-      if (operation != nullptr && participant != nullptr && !terminal(operation->state.state)) {
+      if (operation != nullptr && participant != nullptr && !operation->ended()) {
         auto collision_details = event.details;
         // Lost or stale measured robot state, and (OD-217) collision checks
         // that did not run in time, stop motion through the same containment,
@@ -2209,7 +2216,7 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
       auto* operation =
           operation_id.has_value() ? find_active_operation_locked(*operation_id) : nullptr;
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
-      if (operation != nullptr && participant != nullptr && !terminal(operation->state.state) &&
+      if (operation != nullptr && participant != nullptr && !operation->ended() &&
           !operation->state.stop_event_id.has_value()) {
         hold_stop = OperationStop{
             owned_kernel_request_key(participant->zero_speed_hold_stop_key,

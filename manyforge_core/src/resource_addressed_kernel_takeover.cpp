@@ -1560,7 +1560,7 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
     std::lock_guard lock(state_mutex_);
     auto* candidate = find_active_operation_locked(candidate_id);
     if (candidate == nullptr || candidate->participants.front().stop_owns_reconciliation() ||
-        candidate->state.stop_event_id.has_value() || terminal(candidate->state.state)) {
+        candidate->state.stop_event_id.has_value() || candidate->ended()) {
       if (candidate != nullptr) {
         candidate->participants.front().prepare_in_flight = false;
         wake_stop_after_preparation_borrow_locked(candidate_id);

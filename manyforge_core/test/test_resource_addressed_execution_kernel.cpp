@@ -30593,6 +30593,91 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_TRUE(next.ok()) << next.error().message;
 }
 
+// OD-258 when the reconcile pass, not the prepared event, finds the prepared
+// motion (live: mock_lite6_part_lost_recovery, `participant_engine_busy` on
+// the Fallback's next move): the pass's own polling claim does not keep the
+// refused move resident, so the same robot's next move is admitted.
+TEST(ResourceAddressedExecutionKernelTest,
+     GlobalRuleRefusalFoundByTheReconcilePassEndsTheMoveAndFreesTheRobot) {
+  GlobalMotionRuleFixture fixture(true, true, IoRuleOnTripDTO::kNotify);
+  ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
+  ensure_default_program(*fixture.kernel);
+  fixture.engine.defer_prepare_completion = true;
+  fixture.engine.withhold_prepared_event = true;
+  const auto accepted = fixture.kernel->execute(fixture.Intent(false, "global.reconcile"));
+  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  fixture.clock.advance(101);  // The reading goes stale: the rule can't watch.
+  ASSERT_TRUE(fixture.engine.complete_preparation().ok());
+  ASSERT_TRUE(fixture.kernel->get_operation_projection(accepted.value().operation_id).value().resident);
+  static_cast<void>(fixture.kernel->reconcile_subordinate_state());
+  const auto projection = fixture.kernel->get_operation_projection(accepted.value().operation_id);
+  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  EXPECT_FALSE(projection.value().resident);
+  EXPECT_EQ(fixture.engine.dispatch_prepared_motion_calls, 0);
+  EXPECT_EQ(fixture.engine.execute_calls, 0);
+  EXPECT_EQ(fixture.engine.cancel_prepared_motion_calls, 1);
+  const auto state = fixture.kernel->get_operation_state(accepted.value().operation_id);
+  ASSERT_TRUE(state.ok()) << state.error().message;
+  ASSERT_EQ(state.value().participants.size(), 1U);
+  EXPECT_EQ(state.value().participants.front().state, OperationStateKind::kInterventionRequired);
+  ASSERT_TRUE(state.value().participants.front().terminal_error.has_value());
+  EXPECT_EQ(state.value().participants.front().terminal_error->code, "rule_holds");
+  for (const auto& slot : fixture.kernel->resource_snapshot()) {
+    EXPECT_EQ(slot.state, ResourceSlotState::kFree);
+    EXPECT_FALSE(slot.owner);
+  }
+
+  ASSERT_TRUE(fixture.Publish(false).ok());
+  ASSERT_TRUE(fixture.kernel->ProcessIoRuleEvidence().ok());
+  ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
+  const auto next = fixture.kernel->execute(fixture.Intent(false, "global.reconcile.next"));
+  EXPECT_TRUE(next.ok()) << next.error().message;
+}
+
+// OD-258: a refused move's end is published only together with its
+// retirement. While its prepared product is being cancelled (between the
+// refusal's two sections) a reader sees it not ended; once a reader sees the
+// end, the robot is free, and the next move is admitted at once.
+TEST(ResourceAddressedExecutionKernelTest, GlobalRuleRefusalEndIsObservableOnlyOnceTheRobotIsFree) {
+  GlobalMotionRuleFixture fixture(true, true, IoRuleOnTripDTO::kNotify);
+  ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
+  ensure_default_program(*fixture.kernel);
+  fixture.engine.defer_prepare_completion = true;
+  const auto accepted = fixture.kernel->execute(fixture.Intent(false, "global.publish"));
+  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  std::optional<OperationReadProjectionDTO> during;
+  fixture.engine.cancel_prepared_motion_hook = [&] {
+    if (auto read = fixture.kernel->get_operation_projection(accepted.value().operation_id); read.ok())
+      during = std::move(read.value());
+  };
+  fixture.clock.advance(101);  // The reading goes stale: the rule can't watch.
+  ASSERT_TRUE(fixture.engine.complete_preparation().ok());
+  std::optional<OperationReadProjectionDTO> ended;
+  ASSERT_TRUE(wait_until([&] {
+    auto read = fixture.kernel->get_operation_projection(accepted.value().operation_id);
+    if (!read.ok() || !terminal(read.value().operation.state)) return false;
+    ended = std::move(read.value());
+    return true;
+  }));
+  fixture.engine.cancel_prepared_motion_hook = nullptr;
+  ASSERT_TRUE(during.has_value());
+  EXPECT_TRUE(during->resident);
+  EXPECT_FALSE(terminal(during->operation.state));
+  // The first read that shows the end shows the robot free.
+  EXPECT_FALSE(ended->resident);
+  EXPECT_EQ(ended->operation.state, OperationStateKind::kInterventionRequired);
+  for (const auto& slot : fixture.kernel->resource_snapshot()) {
+    EXPECT_EQ(slot.state, ResourceSlotState::kFree);
+    EXPECT_FALSE(slot.owner);
+  }
+
+  ASSERT_TRUE(fixture.Publish(false).ok());
+  ASSERT_TRUE(fixture.kernel->ProcessIoRuleEvidence().ok());
+  ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
+  const auto next = fixture.kernel->execute(fixture.Intent(false, "global.publish.next"));
+  EXPECT_TRUE(next.ok()) << next.error().message;
+}
+
 // Any active rule (stop or notify) that loses its signals while motion in its
 // scope moves issues the operator's Stop on that scope: the row stays Stopped
 // for Resume and its fact names the rule; disjoint motion keeps moving; then

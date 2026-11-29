@@ -933,7 +933,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
                                ? &program_cycle_claim_run_->program_run_id
                                : nullptr;
     for (auto& [operation_id, operation] : active_operations_) {
-      if (terminal(operation->state.state)) continue;
+      if (operation->ended()) continue;
       for (auto& participant : operation->participants) {
         if (participant.ownership_transferred ||
             !global_io_rule_applies_locked(policy, participant.binding.value())) continue;
@@ -1169,7 +1169,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
       return Result<void>::Err(global_rule_error("io_global_rule_response_membership_invalid"));
     previous = &selected;
     const auto* operation = find_active_operation_locked(selected.operation_id);
-    if (!operation || terminal(operation->state.state))
+    if (!operation || operation->ended())
       return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
     const auto participant = std::find_if(operation->participants.begin(), operation->participants.end(),
         [&](const auto& value) { return value.slot_owner.participant_id == selected.participant_id; });
