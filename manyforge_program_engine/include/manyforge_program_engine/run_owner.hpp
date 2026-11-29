@@ -415,6 +415,7 @@ class RunOwner final : public RunObserver,
   /// under an operator Stop's hold is carried up (test_nodes.py
   /// `held_repeat_consumes_each_completed_action_only_once`; S2.8).
   [[nodiscard]] bool HoldsResult(const NodeSpec &node) const override;
+  [[nodiscard]] bool NotStartedWaits(const NodeSpec &node) const override;
 
   // --- HeldTimeSource. ---
   [[nodiscard]] Nanoseconds HeldNanoseconds(std::string_view hold_scope) const override;
@@ -483,8 +484,11 @@ class RunOwner final : public RunObserver,
     /// next attempt (`begin`), `interrupted` with `program_node_interrupted`
     /// at the run's end (`close_finished`). Stamped when it is written, as
     /// the runner's `_close` (its attempt runs through the hold; S2.8 step 1).
+    /// A Start held before admission is kept here too, with its cause:
+    /// `not_started` at the node's next attempt or the run's end (OD-440).
     struct HeldAttempt {
       NodeAttempt attempt;
+      std::optional<NodeFailure> not_started;
     };
     std::optional<HeldAttempt> held_attempt;
   };

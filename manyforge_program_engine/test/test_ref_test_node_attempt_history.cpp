@@ -3,7 +3,9 @@
 // History sink. Expected results kept.
 
 #include "owner_rig_support.hpp"
+#include "real_producer_fixtures.hpp"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -238,6 +240,148 @@ TEST(NodeAttemptHistoryReference, ANodeAProgramStopKeptFromBeingEnteredRecordsNo
   ASSERT_EQ(arm.size(), 1U);
   EXPECT_EQ(Field(arm[0], "outcome"), Text("interrupted"));
   EXPECT_EQ(Field(Field(arm[0], "error"), "code"), Text("program_node_interrupted"));
+}
+
+// OD-440: a Start held before admission is recorded `not_started` once its
+// hold ends: from when the Program reached the node to then, with its cause.
+void ExpectNotStarted(const CanonicalValue &attempt, const std::string &code, const double duration_ms,
+                      const Nanoseconds finished_at) {
+  EXPECT_EQ(Field(attempt, "outcome"), Text("not_started"));
+  EXPECT_EQ(Field(Field(attempt, "error"), "code"), Text(code));
+  EXPECT_EQ(Field(attempt, "duration_ms"), CanonicalValue(duration_ms));
+  EXPECT_EQ(Field(attempt, "finished_at_ns"), Text(std::to_string(finished_at)));
+  EXPECT_TRUE(Field(attempt, "caused_by").is_null());
+}
+
+/// The Program Stop's end of the rig's Parallel: the running tool motion's
+/// cancel answered and its interruption settled.
+void EndByProgramStop(OwnerRig &rig) {
+  rig.Scope({}, {}, 3U, "program_end");
+  for (const auto *cancel : rig.Sent("cancel"))
+    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("tool_move");
+  ASSERT_EQ(rig.owner->state(), RunState::kStopped);
+}
+
+// OD-440 (a): an operator Stop held the Start before admission; a Program
+// Stop ends the run: `not_started` with the Stop's fence and hold revision,
+// finished at the run's end. The run status shows it not started (`idle`).
+TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedWhenAProgramStopEndsTheRun) {
+  OwnerRig rig = HistoryRig();
+  rig.Scope({"arm_move"}, {}, 2U);
+  rig.Refuse(rig.Submit("arm_move"), "program_node_stop_fence_active");
+  ASSERT_EQ(rig.owner->recorded().back().outcome.kind, StopOutcomeKind::kHoldAdmission);
+  EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());  // written when the hold ends
+  rig.engine.clock.Advance(40 * kMs);
+  EndByProgramStop(rig);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "idle");
+  const auto arm = AttemptsOf(rig, "arm_move");
+  ASSERT_EQ(arm.size(), 1U);
+  ExpectNotStarted(arm[0], "program_node_stop_fence_active", 40.0, rig.engine.clock.Now());
+  EXPECT_EQ(Field(Field(Field(arm[0], "error"), "details"), "hold_revision"), CanonicalValue(2.0));
+  ASSERT_EQ(AttemptsOf(rig, "tool_move").size(), 1U);
+  EXPECT_EQ(Field(AttemptsOf(rig, "tool_move")[0], "outcome"), Text("interrupted"));
+}
+
+// OD-440 (d), R21: a Start refused because the simulation is not playing is
+// not started with that cause; the run's end ends its hold.
+TEST(NodeAttemptHistoryReference, AStartRefusedWhileTheSimulationIsNotPlayingIsNotStarted) {
+  OwnerRig rig = HistoryRig();
+  rig.Refuse(rig.Submit("arm_move"), "simulation_not_playing");
+  EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());
+  rig.engine.clock.Advance(15 * kMs);
+  EndByProgramStop(rig);
+  const auto arm = AttemptsOf(rig, "arm_move");
+  ASSERT_EQ(arm.size(), 1U);
+  ExpectNotStarted(arm[0], "simulation_not_playing", 15.0, rig.engine.clock.Now());
+  EXPECT_EQ(Field(Field(Field(arm[0], "error"), "details"), "hold_revision"), CanonicalValue());
+}
+
+// OD-440: the hold released, the node is entered again: the held attempt is
+// `not_started`, finished when the next attempt begins; the real request is
+// the second attempt.
+TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedAtTheNextAttempt) {
+  OwnerRig rig = HistoryRig();
+  rig.Scope({"arm_move"}, {}, 2U);
+  rig.Refuse(rig.Submit("arm_move"), "program_node_stop_fence_active");
+  rig.engine.clock.Advance(30 * kMs);
+  rig.Scope({}, {}, 3U);
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+  const auto arm = AttemptsOf(rig, "arm_move");
+  ASSERT_EQ(arm.size(), 1U);
+  ExpectNotStarted(arm[0], "program_node_stop_fence_active", 30.0, rig.engine.clock.Now());
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  const auto after = AttemptsOf(rig, "arm_move");
+  ASSERT_EQ(after.size(), 2U);
+  EXPECT_EQ(Field(after[1], "outcome"), Text("succeeded"));
+  EXPECT_NE(Field(after[1], "node_attempt_id"), Field(after[0], "node_attempt_id"));
+}
+
+/// F3 `run_scope` as the host sends it (sample `run_scope_settled`): the
+/// held nodes, the hold revision and the freeze, on the run hold too.
+void PostRunScope(OwnerRig &rig, const std::set<std::string> &held, const std::int64_t revision,
+                  const std::string &frozen) {
+  namespace fx = test_fixtures;
+  auto frame = std::get<el::Fact>(fx::LoadL1Frame("run_scope_settled"));
+  frame.seq = ++rig.engine.seq;
+  const auto object = [](const CanonicalValue::Object &value, const std::string_view name) {
+    for (const auto &[key, member] : value)
+      if (key == name)
+        return member.as_object();
+    return CanonicalValue::Object{};
+  };
+  CanonicalValue::Array indices;
+  for (std::size_t i = 0U; i < rig.nodes.size(); ++i)
+    if (held.contains(rig.nodes[i]))
+      indices.push_back(IntegerValue(static_cast<std::int64_t>(i)));
+  auto hold = object(frame.value, "program_run_hold");
+  fx::ReplaceFixtureMember(hold, "frozen", Text(frozen));
+  fx::ReplaceFixtureMember(hold, "hold_revision", IntegerValue(revision));
+  fx::ReplaceFixtureMember(hold, "held_by_rule", CanonicalValue());
+  fx::ReplaceFixtureMember(frame.value, "program_run_hold", CanonicalValue(std::move(hold)));
+  auto scope = object(frame.value, "scope");
+  fx::ReplaceFixtureMember(scope, "hold_revision", IntegerValue(revision));
+  fx::ReplaceFixtureMember(scope, "frozen", Text(frozen));
+  fx::ReplaceFixtureMember(scope, "held_node_indices", CanonicalValue(std::move(indices)));
+  fx::ReplaceFixtureMember(scope, "stopping_node_indices", CanonicalValue(CanonicalValue::Array{}));
+  fx::ReplaceFixtureMember(scope, "ready_node_indices", CanonicalValue(CanonicalValue::Array{}));
+  fx::ReplaceFixtureMember(scope, "rule_id", CanonicalValue());
+  fx::ReplaceFixtureMember(scope, "stopped_by", CanonicalValue());
+  fx::ReplaceFixtureMember(scope, "program_held_nodes", CanonicalValue(CanonicalValue::Array{}));
+  fx::ReplaceFixtureMember(frame.value, "scope", CanonicalValue(std::move(scope)));
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
+  rig.engine.Settle();
+}
+
+// OD-440 (c), OD-438: a Halt held the Start before admission; the refusal is
+// taken at Execute, on Execute's own F3, which no longer holds the node: it
+// is entered again at once, `not_started` at that re-entry (its hold
+// revision the Halt's), the real request a second attempt.
+TEST(NodeAttemptHistoryReference, AStartAHaltHeldIsNotStartedWhenExecuteEntersItAgain) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, SequenceWithHistory());
+  PostRunScope(rig, {"arm_move", "tool_move"}, 2, "halt");
+  rig.Refuse(rig.Submit("arm_move"), "program_node_stop_fence_active");
+  EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());
+  rig.engine.clock.Advance(25 * kMs);
+  CanonicalValue::Object members = test_fixtures::LoadP1Members("resume_halt");
+  for (auto &[name, value] : members)
+    if (name == "expected_run_revision")
+      value = IntegerValue(static_cast<std::int64_t>(rig.owner->revision()));
+  rig.Command(1U, "resume_halt", std::move(members));
+  for (const auto *release : rig.Sent("release_halt"))
+    rig.engine.Answer(release->request_id);
+  rig.engine.Settle();
+  // Execute's F3: the fence's refusal, kept while the tree was halted,
+  // reaches the node now, after the hold revision moved: it is entered
+  // again at once, with no further F3.
+  rig.engine.clock.Advance(5 * kMs);
+  PostRunScope(rig, {}, 3, "none");
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+  const auto arm = AttemptsOf(rig, "arm_move");
+  ASSERT_EQ(arm.size(), 1U);
+  ExpectNotStarted(arm[0], "program_node_stop_fence_active", 30.0, rig.engine.clock.Now());
+  EXPECT_EQ(Field(Field(Field(arm[0], "error"), "details"), "hold_revision"), CanonicalValue(2.0));
 }
 
 }  // namespace

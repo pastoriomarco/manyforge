@@ -2631,7 +2631,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   };
   const auto action = [&](const std::string &outcome, CanonicalValue failure) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("component_action")},
         {"subject", CanonicalValue("lite6_arm")},
         {"action", CanonicalValue("enable")},
@@ -2651,7 +2651,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
           .storage()));
   EXPECT_TRUE(std::get<bool>(
       Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
-                 {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+                 {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
                  {"kind", CanonicalValue("apply")},
                  {"subject", CanonicalValue("scenario_load")},
                  {"action", CanonicalValue(nullptr)},
@@ -2726,7 +2726,7 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
   const auto reset = [](const std::string &outcome, CanonicalValue failure,
                         CanonicalValue reset_facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("program_reset")},
         {"subject", CanonicalValue("program_reset")},
         {"action", CanonicalValue(nullptr)},
@@ -2844,7 +2844,7 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   const auto attempt = [](const std::string &outcome, CanonicalValue failure,
                           CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("program_node_attempt")},
         {"subject", CanonicalValue("scene.add_object")},
         {"action", CanonicalValue(nullptr)},
@@ -2872,7 +2872,7 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   const auto change = [](const std::string &subject, const std::string &outcome,
                          CanonicalValue failure, CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("scene_change")},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -2992,7 +2992,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
                          const std::string &facts_name, Object facts,
                          std::optional<CanonicalValue> who = std::nullopt) {
     Object fields{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -3030,7 +3030,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
   };
   // Any kind may name its caller.
   auto component = CanonicalValue(Object{
-      {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+      {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
       {"kind", CanonicalValue("component_action")},
       {"subject", CanonicalValue("lite6_arm")},
       {"action", CanonicalValue("enable")},
@@ -3144,7 +3144,7 @@ TEST(HeadlessApiCore, LostRecordsAndCapturedMotionTracesAreRecordedAsWarnOrInfo)
                          const std::string &outcome, CanonicalValue failure,
                          const std::string &facts_name, Object facts) {
     return CanonicalValue(Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v3")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},

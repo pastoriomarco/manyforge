@@ -109,6 +109,15 @@ class HoldGate {
   /// and only the next start waits (test_nodes.py
   /// `held_transaction_completes_visibly_...`, `held_repeat_...`; S2.8).
   [[nodiscard]] virtual bool HoldsResult(const NodeSpec &node) const { return Held(node); }
+  /// Whether a leaf held before admission (not started) waits for the next
+  /// change of its holds before it is entered again. By default it does
+  /// (its element holds Starts until the hold revision moves); the run
+  /// owner answers on the current run scope: a refusal taken only after the
+  /// hold revision it answered in has moved does not wait (E4, OD-438).
+  [[nodiscard]] virtual bool NotStartedWaits(const NodeSpec &node) const {
+    static_cast<void>(node);
+    return true;
+  }
 };
 
 /// How a run's tree ended.

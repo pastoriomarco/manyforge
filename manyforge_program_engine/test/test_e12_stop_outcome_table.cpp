@@ -602,14 +602,22 @@ class CellRun {
       // The operator holds survive the Halt's release; a Start the Halt
       // held before admission was never admitted and is not held.
       std::set<std::string> held;
-      for (const auto &node : after.held)
-        if (rig.owner->NodeStatuses().at(node) == "held" && rig.RecordedFor(node) > 0U &&
-            rig.owner->recorded().back().outcome.kind != StopOutcomeKind::kHoldAdmission)
+      for (const auto &node : after.held) {
+        // The node's own latest record decides (not the run's last one).
+        std::optional<StopOutcomeKind> kind;
+        for (const auto &recorded : rig.owner->recorded())
+          if (recorded.node_instance_id == node)
+            kind = recorded.outcome.kind;
+        if (rig.owner->NodeStatuses().at(node) == "held" && kind.has_value() &&
+            *kind != StopOutcomeKind::kHoldAdmission)
           held.insert(node);
+      }
       after.held = held;
       PostScope(rig, after);
       const std::size_t submits = rig.Submits(target_);
-      if (held.empty())
+      // OD-438: a Start the Halt held before admission is entered again on
+      // Execute's own F3, before any other node's Run (no later F3 needed).
+      if (held.empty() || cell_.state == State::kHeldBeforeAdmission)
         return "execute+attempts:" + std::to_string(submits);
       StartResume();
       return "execute+" + FinishResume(*resume_row_, false);

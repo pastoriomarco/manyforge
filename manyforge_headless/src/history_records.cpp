@@ -443,7 +443,7 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       : node_attempt
           ? std::set<std::string>{"succeeded", "failed", "interrupted",
                                   "stopped", "preempted",
-                                  "stopped_by_earlier_failure"}
+                                  "stopped_by_earlier_failure", "not_started"}
           : std::set<std::string>{"succeeded", "accepted", "failed", "refused"};
   Require(run_event ? identifier(outcome, false) : outcomes.contains(outcome),
           code, "activity record outcome is unsupported");
@@ -724,9 +724,11 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   }
   const bool has_error = error_value(RequiredMember(record, "error"));
   // A node attempt carries its error only when it failed or was interrupted
-  // (a Stop or a preemption is no error).
+  // (a Stop or a preemption is no error), or its cause when it was not
+  // started (OD-440).
   Require(has_error == (node_attempt
-                            ? outcome == "failed" || outcome == "interrupted"
+                            ? outcome == "failed" || outcome == "interrupted" ||
+                                  outcome == "not_started"
                         : run_event ? outcome == "failed"
                         : records_lost ? false
                             : outcome != "succeeded" && outcome != "accepted"),
@@ -1106,7 +1108,7 @@ CanonicalValue Scalar(const CanonicalValue &value) {
 
 CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
   const auto outcome = Str(Get(facts, "outcome"));
-  const auto typed = outcome == "failed" || outcome == "interrupted"
+  const auto typed = outcome == "failed" || outcome == "interrupted" || outcome == "not_started"
                          ? TypedError(Get(facts, "error"))
                          : CanonicalValue(nullptr);
   Object attempt;
@@ -1118,7 +1120,10 @@ CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
   std::vector<std::string> parts{
       Line("Node " + Str(Get(facts, "node_instance_id")) + " (" +
                Str(Get(facts, "node_id")) + ")",
-           outcome, typed),
+           outcome == "not_started"                  ? "not started"
+           : outcome == "stopped_by_earlier_failure" ? "stopped by an earlier failure"
+                                                     : outcome,
+           typed),
       "run " + Str(Get(facts, "program_run_id")) + " attempt " +
           Str(Get(facts, "node_attempt_id")),
       Duration(Get(facts, "duration_ms").is_number() ? Get(facts, "duration_ms").as_number()

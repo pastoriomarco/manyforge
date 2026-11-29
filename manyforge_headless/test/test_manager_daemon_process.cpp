@@ -2173,9 +2173,12 @@ TEST(ManagerDaemonProcess, OneStoreWriterDrainsBeforeTheStoresClose) {
   // writer and the status stream's acceptor (OD-216; no status reader is
   // connected and no liveness socket is configured here), and Headless's run
   // path to the Program engine (S1.10, OD-416 M1 and M2): the run relay's
-  // listener and intake, the run-status relay's acceptor and relay. No
-  // History directory is configured here (S1.10b: no History threads).
-  EXPECT_EQ(threads, 9U);
+  // listener and intake, the run-status relay's acceptor and relay, and the
+  // run-readiness worker (S2.9: a run's `run_readiness` read is served off
+  // the command lane, since it reads the execution host, whose scene lane
+  // reads the command lane). No History directory is configured here
+  // (S1.10b: no History threads).
+  EXPECT_EQ(threads, 10U);
   const auto stopped = manager.Stop(SIGTERM);
   ASSERT_TRUE(WIFEXITED(stopped));
   EXPECT_EQ(WEXITSTATUS(stopped), 0);
@@ -6260,7 +6263,8 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
        "F17 | result:ok | names F17",
        [](SceneElementBench &b) {
          const auto id = b.Commit("table-row1", b.revision(), b.generation());
-         return b.Pump({id}) + " | " + NamesPushedRevision(b, id);
+         const auto seen = b.Pump({id});
+         return seen + " | " + NamesPushedRevision(b, id);
        }},
       // Two commits sent back to back: the second runs after the first (one
       // at a time, arrival order), so it commits on the first's revision and

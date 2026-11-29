@@ -6,7 +6,7 @@
 // Headless (`manyforge_headless_api/models.py` ProgramNodeAttemptFacts,
 // ProgramRunEventFacts).
 //
-// The batch (`manyforge.program_node_attempt_batch.v3`) is composed by the
+// The batch (`manyforge.program_node_attempt_batch.v4`) is composed by the
 // RecordsWriter (records_writer.hpp): `{application_start_id, attempts[],
 // run_events[], lost_since_last_batch, schema_version}`. This file builds
 // its entries, checked against the format so that a malformed entry is never
@@ -22,6 +22,11 @@
 // - `triggers`: the motion's trigger record as its result carried it (D30,
 //   D35), null when the node has none.
 // Every v2 member keeps its name and meaning. The run event is unchanged.
+//
+// v4 against v3 (OD-440): `outcome` adds `not_started`, a Start held before
+// admission, from when the Program reached the node to when its hold ended
+// (the node's next attempt, the run's end); its `error` is the cause (the
+// Stop's fence with its `hold_revision`, or `simulation_not_playing`).
 
 #include "manyforge_program_engine/clock.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
@@ -49,9 +54,9 @@ struct AttemptRecordFacts {
   std::int64_t finished_at_utc_ns{};
   double duration_ms{};
   /// succeeded | failed | interrupted | stopped | preempted |
-  /// stopped_by_earlier_failure.
+  /// stopped_by_earlier_failure | not_started.
   std::string outcome;
-  /// Exactly when failed or interrupted.
+  /// Exactly when failed, interrupted or not_started (its cause).
   std::optional<TypedError> error;
   std::optional<std::string> scene_operation;
   std::optional<std::string> scene_resource_id;

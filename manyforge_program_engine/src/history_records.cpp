@@ -75,7 +75,7 @@ std::string WallTime(const std::int64_t utc_ns) {
 std::variant<CanonicalValue, std::string> NodeAttemptRecord(const AttemptRecordFacts &facts) {
   static const std::set<std::string> kOutcomes{
       "succeeded", "failed", "interrupted", "stopped", "preempted",
-      "stopped_by_earlier_failure"};
+      "stopped_by_earlier_failure", "not_started"};
   static const std::set<std::string> kEndedBy{"target", "commit", "condition", "end_reached"};
   if (!RunNumber(facts.attempt.program_run_id) || !RunNumber(facts.attempt.node_attempt_id))
     return std::string("the attempt's run or attempt number is out of range");
@@ -83,10 +83,12 @@ std::variant<CanonicalValue, std::string> NodeAttemptRecord(const AttemptRecordF
     return std::string("the attempt's node identity is empty, oversized or not NFC");
   if (!kOutcomes.contains(facts.outcome))
     return "unknown node attempt outcome '" + facts.outcome + "'";
-  const bool errored = facts.outcome == "failed" || facts.outcome == "interrupted";
+  // v4: a `not_started` attempt carries its cause as its error (OD-440).
+  const bool errored = facts.outcome == "failed" || facts.outcome == "interrupted" ||
+                       facts.outcome == "not_started";
   if (facts.error.has_value() != errored)
     return std::string(
-        "a node attempt carries its error exactly when it failed or was interrupted");
+        "a node attempt carries its error exactly when it failed, was interrupted or was not started");
   if (facts.error.has_value() && !Identity(facts.error->code))
     return std::string("the attempt's error code is empty or oversized");
   const bool caused = facts.outcome == "stopped_by_earlier_failure";

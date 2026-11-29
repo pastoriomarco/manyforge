@@ -6,6 +6,7 @@
 // own typed code, its cause the code beneath.
 
 #include "cycle_rig_support.hpp"
+#include "real_producer_fixtures.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -113,6 +114,61 @@ TEST(ResetHistoryReference, ALostHistoryRowNeverChangesTheResetResult) {
   EXPECT_EQ(losing.lost, 1U);
   ASSERT_FALSE(rig.replies.accepted.empty());
   EXPECT_TRUE(rig.replies.refused.empty());
+}
+
+// OD-440 (b): a Start an operator Stop held before admission, then a Reset
+// ends the run: History records the attempt `not_started`, from when the
+// Program reached the node to the run's end, with the Stop's fence and its
+// hold revision as its cause.
+TEST(ResetHistoryReference, AResetEndsAStartHeldBeforeAdmissionAsNotStarted) {
+  CycleRig rig;
+  rig.WithHistory();
+  LeafScript &script = rig.engine.leaves.scripts["a"];
+  script.kind = LeafScript::Kind::kWaitRequest;
+  script.not_started_codes = {"program_node_stop_fence_active"};
+  rig.Start();
+  {
+    // F3 (sample `run_scope_settled`): an operator Stop holds `a`.
+    auto frame = std::get<el::Fact>(test_fixtures::LoadL1Frame("run_scope_settled"));
+    frame.seq = ++rig.engine.seq;
+    test_fixtures::ReplaceFixtureMember(frame.subject, "program_run_id", IntegerValue(1));
+    Object scope = Field(CanonicalValue(frame.value), "scope").as_object();
+    test_fixtures::ReplaceFixtureMember(scope, "hold_revision", IntegerValue(2));
+    test_fixtures::ReplaceFixtureMember(scope, "program_run_id", IntegerValue(1));
+    test_fixtures::ReplaceFixtureMember(scope, "held_node_indices",
+                                        CanonicalValue(CanonicalValue::Array{IntegerValue(0)}));
+    test_fixtures::ReplaceFixtureMember(scope, "ready_node_indices", CanonicalValue(CanonicalValue::Array{}));
+    test_fixtures::ReplaceFixtureMember(scope, "program_held_nodes", CanonicalValue(CanonicalValue::Array{}));
+    test_fixtures::ReplaceFixtureMember(scope, "rule_id", CanonicalValue());
+    test_fixtures::ReplaceFixtureMember(scope, "stopped_by", CanonicalValue());
+    test_fixtures::ReplaceFixtureMember(frame.value, "scope", CanonicalValue(std::move(scope)));
+    Object hold = Field(CanonicalValue(frame.value), "program_run_hold").as_object();
+    test_fixtures::ReplaceFixtureMember(hold, "hold_revision", IntegerValue(2));
+    test_fixtures::ReplaceFixtureMember(hold, "program_run_id", IntegerValue(1));
+    test_fixtures::ReplaceFixtureMember(frame.value, "program_run_hold", CanonicalValue(std::move(hold)));
+    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
+    rig.engine.Settle();
+  }
+  const el::Request *start = rig.Last("test_command");
+  ASSERT_NE(start, nullptr);
+  el::Result refused;
+  refused.seq = ++rig.engine.seq;
+  refused.request_id = start->request_id;
+  refused.outcome = el::LinkError{"program_node_stop_fence_active", "held by a Stop", {}, "kernel"};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  rig.engine.Settle();
+  ASSERT_TRUE(rig.records.attempts.empty());  // written when the hold ends
+  rig.engine.clock.Advance(20 * kMs);
+  rig.Post(2U, "reset_cycle", {}, kKey);
+  rig.ProgramEnd();
+  ASSERT_EQ(rig.records.attempts.size(), 1U);
+  const CanonicalValue &attempt = rig.records.attempts[0];
+  EXPECT_EQ(Field(attempt, "node_instance_id"), Text("a"));
+  EXPECT_EQ(Field(attempt, "outcome"), Text("not_started"));
+  EXPECT_EQ(Field(Field(attempt, "error"), "code"), Text("program_node_stop_fence_active"));
+  EXPECT_EQ(Field(Field(Field(attempt, "error"), "details"), "hold_revision"), CanonicalValue(2.0));
+  EXPECT_EQ(Field(attempt, "duration_ms"), CanonicalValue(20.0));
+  EXPECT_EQ(Field(attempt, "finished_at_ns"), Text(std::to_string(rig.engine.clock.Now())));
 }
 
 }  // namespace

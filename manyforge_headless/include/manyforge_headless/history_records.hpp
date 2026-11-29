@@ -20,21 +20,23 @@
 
 namespace manyforge::headless {
 
-/// `manyforge.activity_event.v3` (contract §7): v2 plus the node attempt's
+/// `manyforge.activity_event.v4` (contract §7): v2 plus the node attempt's
 /// `caused_by`, `ended_by` and `triggers` and the outcome
-/// `stopped_by_earlier_failure`.
+/// `stopped_by_earlier_failure` (v3), and the outcome `not_started` with its
+/// cause as its error (v4, OD-440). Stored events keep their own version:
+/// History reads payloads as recorded and checks only what it writes.
 inline constexpr std::string_view kActivityEventSchemaVersion =
-    "manyforge.activity_event.v3";
+    "manyforge.activity_event.v4";
 /// The P4 record kinds the historian takes (program_link.hpp P4).
 inline constexpr std::string_view kNodeAttemptBatchSchemaVersion =
-    "manyforge.program_node_attempt_batch.v3";
+    "manyforge.program_node_attempt_batch.v4";
 inline constexpr std::string_view kProgramResetOutcomeSchemaVersion =
     "manyforge.program_reset_outcome.v1";
 /// The producer name of the engine's lost records (as the runner's).
 inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
 
-/// One activity record (`activity_event.v3`) as its History event; the
+/// One activity record (`activity_event.v4`) as its History event; the
 /// event is stamped `now` unless the record carries its own end time.
 [[nodiscard]] HistorianEvent
 ActivityRecordEvent(content_identity::CanonicalValue record,

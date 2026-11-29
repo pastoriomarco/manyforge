@@ -273,7 +273,7 @@ and the report that lists it as unfinished.
 
 History also records what was asked of the components and the cell, once per
 terminal, with the typed error code and message (each payload's
-`schema_version` is `manyforge.activity_event.v3`):
+`schema_version` is `manyforge.activity_event.v4`):
 
 - `component_action_finished` — one per component action (Prepare, Enable,
   Disable, Recover, Reset position, Power off, Reboot, Sim reset), whoever
@@ -308,9 +308,11 @@ terminal, with the typed error code and message (each payload's
   event's time is the attempt's end on the runner's clocks (`clock_owner`
   `program_runner:<start>`), not the time History received it. The
   payload has `subject` (the node type, for example `motion.move_to_pose`),
-  `outcome` (`succeeded`, `failed`, `interrupted`, `stopped`, `preempted`),
+  `outcome` (`succeeded`, `failed`, `interrupted`, `stopped`, `preempted`,
+  `not_started`),
   `error` (only when `failed` or `interrupted`: `code`, `message` and the
-  node's bounded `details` when it has them), and `attempt`: the
+  node's bounded `details` when it has them; for `not_started`, its cause),
+  and `attempt`: the
   `program_run_id`, `node_instance_id`, `node_attempt_id`, `started_at_wall`,
   `finished_at_ns`, `finished_at_wall`, `duration_ms` and, for a scene node,
   `scene_operation` and `scene_resource_id` (null otherwise). The runner
@@ -321,6 +323,17 @@ terminal, with the typed error code and message (each payload's
   `node_attempt_id`). The line reads like
   `Node pick_1 (motion.move_to_pose) failed: <code>: <message> · run 3 attempt 12 · 1.24 s`,
   with `· add object box_1` for a scene node.
+
+  A node whose start a Stop, Stop all or Halt held before the start was
+  admitted (or that waited because the simulation was not playing) records
+  one `not_started` attempt when its hold ends: when the node starts again,
+  or when the run ends by Program Stop or Reset. The attempt runs from when
+  the Program reached the node to that moment; its `error` is the cause,
+  `program_node_stop_fence_active` (or `program_run_stop_fence_active`) with
+  the Stop's `hold_revision` in `details`, or `simulation_not_playing`.
+  Nothing was sent to the robot for it. A node that starts again records
+  its real request as the next attempt. The line reads like
+  `Node pick_1 (motion.move_to_pose) not started: program_node_stop_fence_active: <message> · run 3 attempt 12 · 2.10 s`.
 - `scene_change_finished` — one per scene change made outside a Program node
   (component `manyforge.scene`), whoever made it: Composer, the assistant,
   MCP, any HTTP caller of `POST /api/scene/transactions`, the Program

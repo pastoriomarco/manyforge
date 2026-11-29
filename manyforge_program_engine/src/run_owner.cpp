@@ -2228,10 +2228,14 @@ void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
   }
   // S2.8 step 1: the held attempt's History record, now that its hold ended
   // by the node's next attempt: `stopped`, no error, as the runner's
-  // `_NodeAttemptHistory.begin` closed it (program_runtime.py:350-356).
+  // `_NodeAttemptHistory.begin` closed it (program_runtime.py:350-356); a
+  // Start held before admission `not_started` with its cause (OD-440).
   if (record->held_attempt.has_value()) {
     const NodeRecord::HeldAttempt &held = *record->held_attempt;
-    RecordAttempt(held.attempt, LeafEnd::kEnded, nullptr, *record);
+    if (held.not_started.has_value())
+      RecordAttempt(held.attempt, LeafEnd::kNotStarted, &*held.not_started, *record);
+    else
+      RecordAttempt(held.attempt, LeafEnd::kEnded, nullptr, *record);
   }
   const bool had_offer = record->offer_id != 0U;
   *record = NodeRecord{};
@@ -2308,10 +2312,29 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   }
   // S2.8 step 1: an attempt a Stop holds is recorded once its hold ends
   // (OnLeafEntered, OnTreeFinished), with the outcome and the time the hold
-  // ends in, as the runner's attempt runs through its hold.
-  if (record->hold.has_value() && !ended_by_parent &&
-      (end == LeafEnd::kInterrupted || end == LeafEnd::kStoppedByEarlierFailure)) {
-    record->held_attempt = NodeRecord::HeldAttempt{attempt};
+  // ends in, as the runner's attempt runs through its hold. A Start held
+  // before admission likewise: `not_started` with its cause when the hold
+  // ends (its next attempt, the run's end), at once when the tree ended it
+  // (OD-440).
+  if (end == LeafEnd::kNotStarted) {
+    NodeFailure cause = failure != nullptr
+                            ? *failure
+                            : Error(codes::kProgramNodeStopFenceActive, "held before admission");
+    // The Stop that held it: the hold revision its fence answered in.
+    const std::optional<std::uint64_t> hold_revision =
+        record->hold.has_value() && record->hold->outcome.kind == StopOutcomeKind::kHoldAdmission
+            ? record->hold->outcome.hold_revision
+            : scope_.hold_revision;
+    if ((cause.code == codes::kProgramNodeStopFenceActive || cause.code == codes::kProgramRunStopFenceActive) &&
+        hold_revision.has_value() && Member(cause.details, "hold_revision") == nullptr)
+      cause.details.emplace_back("hold_revision", Count(*hold_revision));
+    if (ended_by_parent || RunEnding())
+      RecordAttempt(attempt, end, &cause, *record);
+    else
+      record->held_attempt = NodeRecord::HeldAttempt{attempt, std::move(cause)};
+  } else if (!ended_by_parent && record->hold.has_value() &&
+             (end == LeafEnd::kInterrupted || end == LeafEnd::kStoppedByEarlierFailure)) {
+    record->held_attempt = NodeRecord::HeldAttempt{attempt, std::nullopt};
   } else if (ended_by_parent && end == LeafEnd::kInterrupted) {
     // Ended by the tree (a Program Stop, a Reset, its parent): the runner's
     // `terminate` records the one reason for every such interruption
@@ -2450,8 +2473,12 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
       facts.caused_by = std::move(cause);
       break;
     }
-    case LeafEnd::kEnded:
     case LeafEnd::kNotStarted:
+      // OD-440: held before admission, with its cause.
+      facts.outcome = "not_started";
+      facts.error = error(codes::kProgramNodeStopFenceActive);
+      break;
+    case LeafEnd::kEnded:
       facts.outcome = "stopped";
       break;
   }
@@ -2574,6 +2601,12 @@ void RunOwner::FinishRun() {
   // NODE_INTERRUPTED_REASON); its held attempt is recorded once with it.
   for (auto &[node, record] : nodes_) {
     static_cast<void>(node);
+    // A Start held before admission: `not_started`, its hold ended with the
+    // run (OD-440).
+    if (record.held_attempt.has_value() && record.held_attempt->not_started.has_value()) {
+      RecordAttempt(record.held_attempt->attempt, LeafEnd::kNotStarted, &*record.held_attempt->not_started, record);
+      record.held_attempt.reset();
+    }
     if (!record.hold.has_value() || record.status != "held")
       continue;
     record.status = "stopped";  // run status v6: interrupted
@@ -2612,6 +2645,19 @@ bool RunOwner::Held(const NodeSpec &node) const {
     // policy `continue`; S2.8).
     return record != nullptr && record->hold.has_value() && scope_.held_nodes.contains(node.node_instance_id);
   return scope_.held_nodes.contains(node.node_instance_id);
+}
+
+bool RunOwner::NotStartedWaits(const NodeSpec &node) const {
+  // E4, OD-438: the Start was held at the hold revision recorded with it;
+  // once the current run scope has moved past that revision, the element no
+  // longer holds the Start for it, and the tree decides on the scope it has
+  // (a refusal taken late, at Execute after a Halt, needs no further F3).
+  const NodeRecord *record = Node(node.node_instance_id);
+  if (record == nullptr || !record->hold.has_value() ||
+      record->hold->outcome.kind != StopOutcomeKind::kHoldAdmission)
+    return true;
+  const auto &held_at = record->hold->outcome.hold_revision;
+  return !held_at.has_value() || !scope_.hold_revision.has_value() || *scope_.hold_revision <= *held_at;
 }
 
 bool RunOwner::HoldsResult(const NodeSpec &node) const {

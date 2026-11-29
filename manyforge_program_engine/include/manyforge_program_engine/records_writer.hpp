@@ -53,9 +53,10 @@ inline constexpr std::string_view kRecordsStreamSchema =
 inline constexpr std::string_view kProgramResetOutcomeSchema =
     "manyforge.program_reset_outcome.v1";
 /// The batch of finished node attempts and run events (contract §7: v2 → v3
-/// on P4, read by the Manager's historian, S1.10).
+/// on P4, read by the Manager's historian, S1.10; v4 adds the outcome
+/// `not_started`, OD-440).
 inline constexpr std::string_view kNodeAttemptBatchSchema =
-    "manyforge.program_node_attempt_batch.v3";
+    "manyforge.program_node_attempt_batch.v4";
 /// P4 uses P2's bound with the same continuation packets (O24).
 inline constexpr std::size_t kMaximumRecordFrameBytes = 16U * 1024U * 1024U;
 

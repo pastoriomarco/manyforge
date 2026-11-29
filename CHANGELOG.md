@@ -62,9 +62,10 @@ Program v4 to v5, is done only by Upgrade and load.
   members of ports it no longer has. Its History records go to the Manager on
   the new records socket `program-records.sock`, as
   `manyforge.program_records_stream.v1` frames, each carrying one record:
-  `manyforge.program_node_attempt_batch.v3` (an attempt also carries
-  `caused_by`, `ended_by` and `triggers`; outcome
-  `stopped_by_earlier_failure`), the forensic captures, and the new
+  `manyforge.program_node_attempt_batch.v4` (an attempt also carries
+  `caused_by`, `ended_by` and `triggers`; outcomes
+  `stopped_by_earlier_failure` and `not_started`, the latter with its cause
+  as its `error`), the forensic captures, and the new
   `manyforge.program_reset_outcome.v1` (one per Reset, the former
   `POST /api/execution/history/program-reset-outcomes` body). New error codes:
   `program_engine_internal_error`, `program_engine_silent`.
@@ -587,9 +588,11 @@ Program v4 to v5, is done only by Upgrade and load.
   and the Program engine's records reach it from its records socket. The
   History routes are unchanged; a large History reply comes from the Manager
   in pages and is answered whole, as before. History records are
-  `manyforge.activity_event.v3`: a Program node attempt also carries
-  `caused_by`, `ended_by` and `triggers`, and its outcome may be
-  `stopped_by_earlier_failure`.
+  `manyforge.activity_event.v4`: a Program node attempt also carries
+  `caused_by`, `ended_by` and `triggers` (v3), and its outcome may be
+  `stopped_by_earlier_failure` (v3) or `not_started`, with its cause as its
+  `error` (v4). Events already stored keep the version they were recorded
+  with and read as before.
 - **Execution event stream v5 (`manyforge.execution_event_stream.v5`).** Each
   resident operation in `state.operations.resident` also carries
   `recovery_assessment`: null before the operation's recovery assessment was
@@ -704,11 +707,18 @@ Program v4 to v5, is done only by Upgrade and load.
   (tree entry, operator Retry, a hold release, automatic retry); it still
   changes to the outcome when the node ends. Before, it kept the previous
   outcome until the node ended again.
-- **A node whose start a Stop held shows not started after Reset.** When a
-  Stop held a node's start before the node began, and the run then ends by
-  Reset, the run status shows the node not started (`idle`), as if it never
-  ran, and records no Stop outcome for it; before, it showed held. After a
-  Halt, Execute still starts such a node again.
+- **A node whose start a Stop held shows not started.** When a Stop, Stop
+  all or Halt held a node's start before it was admitted (or the node waited
+  because the simulation was not playing), History records that attempt as
+  `not_started` when the hold ends: when the node starts again (its real
+  request is then the next attempt), or when the run ends by Program Stop or
+  Reset. The attempt runs from when the Program reached the node to the end
+  of its hold, and its `error` names the cause (the Stop's fence with its
+  `hold_revision`, or `simulation_not_playing`); nothing was sent for it.
+  Before, History listed it `stopped` at the moment its start was held.
+  When the run ends by Program Stop or Reset, the run status shows such a
+  node not started (`idle`) and records no Stop outcome for it; before, it
+  showed held. After a Halt, Execute still starts such a node again.
 - **A Halt records the end of a node its Parallel ended.** When a Parallel
   ends a running node and a Halt lands before the node's Stop is confirmed,
   the node now shows stopped and its operation is closed during the Halt;
@@ -877,10 +887,6 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 - **A refused node `timing` names the authored value.** The refusal of a
   timing a node kind does not accept showed the value as `''` on some
   platforms (x86); it now names it.
-- **An incremental build after an update that deletes files.** The
-  development workbench's ROS overlay build no longer stops on links to
-  source files that were deleted since the last build; it removes them
-  from the build tree first.
 - **A move a rule refused before it was sent no longer blocks the robot's
   next move.** When a rule refused a prepared move just as the Kernel's
   periodic check found it, the refused operation stayed open until Reset,
@@ -888,6 +894,10 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   refused `participant_engine_busy`. The refusal now ends the operation at
   once, and its end becomes visible only together with the robot being
   free, so a move sent right after it is admitted.
+- **An incremental build after an update that deletes files.** The
+  development workbench's ROS overlay build no longer stops on links to
+  source files that were deleted since the last build; it removes them
+  from the build tree first.
 - A global I/O rule that holds at the final send check no longer leaves the
   move stuck Prepared with its robot blocked: the move ends with its typed
   `rule_holds` refusal, nothing is sent and the robot is free (OD-426).

@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -106,6 +107,9 @@ struct LeafScript {
   /// code, message, details and producer, as node actions' RefusalOf);
   /// otherwise by its code alone.
   bool owner_refusal{false};
+  /// kWaitRequest: a refusal with one of these codes is not started (E4: a
+  /// Start held before admission), with the refusal as its reason.
+  std::set<std::string, std::less<>> not_started_codes;
   /// Fake time each entry / each resume takes (simulated slow work).
   Nanoseconds advance_on_enter{0};
   std::deque<Nanoseconds> advance_on_resume;
@@ -169,6 +173,8 @@ class ScriptedLeaf final : public LeafAction {
         if (result->ok())
           return LeafStep::Succeeded();
         const auto &error = std::get<el::LinkError>(result->outcome);
+        if (script_.not_started_codes.contains(error.code))
+          return LeafStep::NotStarted(NodeFailure{error.code, error.message, error.details, error.producer});
         if (script_.owner_refusal)
           return LeafStep::Failed(NodeFailure{error.code, error.message, error.details, error.producer});
         return LeafStep::Failed(NodeFailure{error.code, "", {}, {}});

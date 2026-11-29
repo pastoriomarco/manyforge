@@ -1,4 +1,4 @@
-// S2.5: the entries of `manyforge.program_node_attempt_batch.v3` the engine
+// S2.5: the entries of `manyforge.program_node_attempt_batch.v4` the engine
 // sends on P4 (contract §7). Reference: models.py ProgramNodeAttemptFacts and
 // ProgramRunEventFacts (the v2 shapes the Headless route checked), and the
 // kept test_diagnostics.py `program_run_event_is_stamped_at_production`.
@@ -80,6 +80,20 @@ TEST(HistoryRecords, AnAttemptCarriesItsErrorExactlyWhenItFailedOrWasInterrupted
   AttemptRecordFacts stray = Facts("succeeded");
   stray.error = failed.error;
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(stray)));
+}
+
+// v4 (OD-440): a `not_started` attempt carries its cause as its error, and
+// only with it.
+TEST(HistoryRecords, ANotStartedAttemptCarriesItsCause) {
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts("not_started"))));
+  AttemptRecordFacts held = Facts("not_started");
+  held.error = TypedError{"program_node_stop_fence_active", "held", Object{{"hold_revision", CanonicalValue(2.0)}}, {}};
+  const auto built = NodeAttemptRecord(held);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
+  const CanonicalValue &record = std::get<CanonicalValue>(built);
+  EXPECT_EQ(At(record, "outcome"), CanonicalValue("not_started"));
+  EXPECT_EQ(At(At(record, "error"), "code"), CanonicalValue("program_node_stop_fence_active"));
+  EXPECT_EQ(At(At(At(record, "error"), "details"), "hold_revision"), CanonicalValue(2.0));
 }
 
 TEST(HistoryRecords, AnEntryThatDoesNotFitTheFormatIsRefusedWithItsReason) {

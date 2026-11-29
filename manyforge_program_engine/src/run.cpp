@@ -442,6 +442,9 @@ struct Run::Impl {
   [[nodiscard]] bool HoldsResult(const Index node) const {
     return setup.holds != nullptr && setup.holds->HoldsResult(*nodes[node].spec);
   }
+  [[nodiscard]] bool NotStartedWaits(const Index node) const {
+    return setup.holds == nullptr || setup.holds->NotStartedWaits(*nodes[node].spec);
+  }
 
   void Park(const Index b, const At resume_at, const Index node,
             const bool result) {
@@ -768,6 +771,13 @@ struct Run::Impl {
     // revision moves). An interruption that is no hold is the node's failure.
     // TODO(S5.1): `stopped_by_earlier_failure` fails the causing node in its
     // place (D33); until phase 5 sends in-flow effects it is an interruption.
+    // The owner decides on the run scope it has when the result is taken:
+    // a hold that already moved on enters the node again at once (Enter
+    // parks it if another hold holds it).
+    if (end == LeafEnd::kNotStarted && !NotStartedWaits(leaf)) {
+      Continue(b, leaf);
+      return;
+    }
     if (end == LeafEnd::kNotStarted ||
         ((end == LeafEnd::kInterrupted ||
           end == LeafEnd::kStoppedByEarlierFailure) &&

@@ -54,7 +54,7 @@ TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndADisplayLine) {
             "Node pick_1 (motion.move_to_pose) failed: motion_plan_failed: No path"
             " \xC2\xB7 run 3 attempt 12 \xC2\xB7 1.24 s");
   EXPECT_EQ(failed.find_object_member("schema_version")->as_string(),
-            "manyforge.activity_event.v3");
+            "manyforge.activity_event.v4");
   // Only a failed or interrupted attempt carries an error.
   const auto stopped = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("stopped")},
@@ -75,7 +75,9 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
        {"caused_by", CanonicalValue(Object{{"node_attempt_id", CanonicalValue(4.0)},
                                            {"node_instance_id", Text("grip_1")}})}}));
   EXPECT_TRUE(record.find_object_member("error")->is_null());
-  EXPECT_NE(Message(record).find("stopped after node grip_1 failed"), std::string::npos);
+  EXPECT_EQ(Message(record),
+            "Node pick_1 (motion.move_to_pose) stopped by an earlier failure \xC2\xB7 run 3 attempt 12 "
+            "\xC2\xB7 1.24 s \xC2\xB7 stopped after node grip_1 failed");
   const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
   EXPECT_EQ(event.event_type, "program_node_attempt_finished");
   // A cause without that outcome is refused.
@@ -84,6 +86,31 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
                        {{"caused_by", CanonicalValue(Object{
                                           {"node_attempt_id", CanonicalValue(4.0)},
                                           {"node_instance_id", Text("grip_1")}})}})),
+                   "3f9a0000000000a1", 1, "x")),
+               OperatorAlarmError);
+}
+
+// OD-440 (batch v4): a Start held before admission is `not_started`, its
+// cause as its error; INFO, as any attempt that did not fail.
+TEST(HistoryRecords, AnAttemptNotStartedCarriesItsCause) {
+  const auto record = NodeAttemptActivityRecord(Attempt(
+      {{"outcome", Text("not_started")},
+       {"error", CanonicalValue(Object{
+                     {"code", Text("program_node_stop_fence_active")},
+                     {"message", Text("held by a Stop")},
+                     {"details", CanonicalValue(Object{{"hold_revision", CanonicalValue(2.0)}})}})}}));
+  EXPECT_EQ(Message(record),
+            "Node pick_1 (motion.move_to_pose) not started: program_node_stop_fence_active: "
+            "held by a Stop \xC2\xB7 run 3 attempt 12 \xC2\xB7 1.24 s");
+  const auto &error = *record.find_object_member("error");
+  EXPECT_EQ(error.find_object_member("code")->as_string(), "program_node_stop_fence_active");
+  EXPECT_EQ(error.find_object_member("details")->find_object_member("hold_revision")->as_number(), 2.0);
+  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
+  EXPECT_EQ(event.event_type, "program_node_attempt_finished");
+  EXPECT_EQ(event.severity, "INFO");
+  // Not started without its cause is refused.
+  EXPECT_THROW(static_cast<void>(ActivityRecordEvent(
+                   NodeAttemptActivityRecord(Attempt({{"outcome", Text("not_started")}})),
                    "3f9a0000000000a1", 1, "x")),
                OperatorAlarmError);
 }
@@ -133,7 +160,7 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
                              {"first_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")},
                              {"last_lost_wall", Text("2026-11-24T10:00:01.125000+00:00")}})},
       {"run_events", CanonicalValue(CanonicalValue::Array{})},
-      {"schema_version", Text("manyforge.program_node_attempt_batch.v3")}});
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v4")}});
   std::vector<std::string> failures;
   const auto events = ProgramRecordEvents(
       batch, "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z",
