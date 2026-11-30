@@ -384,6 +384,8 @@ StopHandoff& ResourceAddressedExecutionKernel::thread_stop_handoff() {
       (stop_component_count_.load(std::memory_order_acquire) + 63U) / 64U;
   if (handoff.interrupt_components.size() < component_words)
     handoff.interrupt_components.resize(component_words, 0U);
+  if (handoff.unconfirmed_components.size() < component_words)
+    handoff.unconfirmed_components.resize(component_words, 0U);
   return handoff;
 }
 
@@ -477,6 +479,15 @@ void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handof
           handoff.component_table.get()});
     }
   }
+  // (4b) OD-452: the components whose Stop ended uncontained, no lock, no copy.
+  if (handoff.unconfirmed) {
+    if (auto* listener = stop_listener_.load(std::memory_order_acquire)) {
+      listener->OnStopUnconfirmed(StopComponentInterrupts{
+          handoff.unconfirmed_all_components,
+          std::span<const std::uint64_t>(handoff.unconfirmed_components),
+          handoff.component_table.get()});
+    }
+  }
   // (5) Wake the journal writer for the Stop-lane records posted under the lock.
   if (handoff.journal_pending) wake_journal_writer();
   // Clear for reuse; nothing is freed but the table reference.
@@ -486,6 +497,9 @@ void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handof
   handoff.accepted = false;
   handoff.interrupt_all_components = false;
   std::fill(handoff.interrupt_components.begin(), handoff.interrupt_components.end(), 0U);
+  handoff.unconfirmed = false;
+  handoff.unconfirmed_all_components = false;
+  std::fill(handoff.unconfirmed_components.begin(), handoff.unconfirmed_components.end(), 0U);
   handoff.component_table.reset();
   handoff.journal_pending = false;
 }
@@ -1417,8 +1431,17 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
   // F2: the component is stop-unconfirmed until its controller reports
   // idle in a state arriving after now; the existing latch holds meanwhile.
   if (const auto index =
-          stop_component_index_locked(participant.binding.value().controllable_component_id))
+          stop_component_index_locked(participant.binding.value().controllable_component_id)) {
     stop_unconfirmed_.marked[*index] = 1U;
+    // OD-452: the host forwards this component's next state report, so an
+    // already-idle controller's own fresh idle report clears the mark.
+    handoff.unconfirmed = true;
+    if (!handoff.component_table) handoff.component_table = stop_component_table_;
+    if (*index / 64U < handoff.unconfirmed_components.size())
+      handoff.unconfirmed_components[*index / 64U] |= 1ULL << (*index % 64U);
+    else
+      handoff.unconfirmed_all_components = true;  // the cell grew after the sizing
+  }
   refresh_cell_latch_locked(true);
   // F1: a failed Stop raises a Halt, once per failure; a failure of an
   // attempt started by such a Halt raises none (one-level bound). Admission
@@ -2104,6 +2127,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
         handoff.journal_pending = true;
         if (!operation_stopping) {
           operation_settled = operation_id;
+          // OD-450: a completion this Stop held back is settled now.
+          if (!operation.pending_control.has_value()) note_completed_retirement_locked(operation);
           // P4 (3): settle a pending control (unchanged).
           if (operation.pending_control.has_value() && !operation.has_pending_io_rule_response()) {
             auto& pending = *operation.pending_control;
@@ -2325,6 +2350,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           static_cast<void>(process_global_io_rule_evidence_locked(handoff));
       }
       complete_stop_handoff(handoff);
+      // OD-450: after every lock of this pass.
+      retire_completed_operations();
     }
   } catch (...) {
     // Only a defect throws here. A half-made pass changes the lane's state

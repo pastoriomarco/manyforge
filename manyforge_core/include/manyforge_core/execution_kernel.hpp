@@ -667,15 +667,27 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   void stamp_active_request_correlation(std::map<std::string, std::string>& details) const;
   void stamp_active_request_correlation(ExecutionSnapshot& snapshot) const;
 
-  /// Record the participant fact of the current execution (first fact wins),
-  /// publish its final snapshot and emit kParticipantSettled. Returns false
-  /// when the execution already carries a fact.
+  /// Record the participant fact of the current execution (first fact wins)
+  /// with its error, final progress, final state and final snapshot in one
+  /// step under the state machine's one lock (OD-444); then emit kErrorRaised (when
+  /// `raise_error`) and kParticipantSettled. Returns false, publishing and
+  /// emitting nothing, when the execution already carries a fact.
   bool settle_execution(std::uint64_t exec_id, const std::string& move_id,
                         ParticipantExecutionFact fact, const char* reason,
-                        std::optional<ExecutionSnapshot> final_snapshot = std::nullopt);
+                        std::optional<ExecutionSnapshot> final_snapshot = std::nullopt,
+                        std::optional<double> final_progress = std::nullopt,
+                        bool raise_error = false);
 
-  /// Publish an observer-safe execution snapshot.
-  void publish_execution_snapshot(ExecutionSnapshot snapshot);
+  /// The status as observers see it: a computed completion stays masked
+  /// until its publication guard is released.
+  ExecutionStatus masked_completion_status(ExecutionStatus status) const;
+  /// Publish an observer-safe execution snapshot, with the execution's
+  /// progress when given. Refused (nothing published) once the execution has
+  /// ended: its final snapshot stays the last one (OD-444).
+  void publish_execution_snapshot(ExecutionSnapshot snapshot,
+                                  std::optional<double> progress = std::nullopt);
+  /// Flight recorder note and metric of a published snapshot.
+  void note_published_snapshot(const ExecutionStateMachine::PublishedIdentity& published);
   struct CollisionMonitoringStart {
     std::uint64_t generation = 0;
     std::optional<ErrorDTO> prepare_error;
@@ -725,8 +737,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   Result<std::optional<ProjectionRevisionDTO>> synchronize_scene_before_planning(
       std::span<const SceneResourceId> between_nodes_resources = {});
   /// D27: the executing motion's joint names and TCP frames (set at
-  /// admission), and where its last execution ended (set at its settlement
-  /// from the final snapshot). Atomic swaps, no lock.
+  /// admission; an atomic swap, no lock). Where its execution ended is
+  /// recorded with its fact (`ExecutionStatus::final_state`).
   struct ExecutingFrames {
     std::uint64_t execution_id{};
     std::vector<std::string> joint_names;
@@ -734,8 +746,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
     std::string base_frame;
   };
   std::atomic<std::shared_ptr<const ExecutingFrames>> executing_frames_;
-  std::atomic<std::shared_ptr<const std::pair<std::uint64_t, ParticipantFinalStateDTO>>>
-      settled_final_state_;
   /// Judge per-body freshness (source timestamp against its declared budget)
   /// on the latest published scene. Typed refusal when a source is stale or
   /// the latest scene is unavailable.
@@ -848,7 +858,9 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   void settle_local_failure(const ExecuteRequestDTO& request, std::uint64_t exec_id,
                             ActiveMotionExecution& motion_state, ErrorDTO error,
                             ParticipantEffectKnowledge effect, const char* reason,
-                            std::optional<ExecutionSnapshot> final_snapshot = std::nullopt);
+                            std::optional<ExecutionSnapshot> final_snapshot = std::nullopt,
+                            std::optional<double> final_progress = std::nullopt,
+                            bool raise_error = false);
 
   /// The backend refused the committed send (or its tool-context step)
   /// because a Stop stage of this participant came first, and an addressed
@@ -1070,9 +1082,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   KernelEventPublisher event_publisher_;
   // Dispatch-order event sequence (loss detection downstream); wait-free.
   std::atomic<std::uint64_t> event_sequence_{0};
-
-  // Observer-facing execution snapshot storage and sequence owner.
-  ExecutionSnapshotPublisher snapshot_publisher_;
 
   // Bounded in-process flight ring of recent events, dumped by the
   // fail-closed teardown paths. Telemetry only: fixed-cost recording behind

@@ -588,8 +588,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
 
   [[nodiscard]] Result<OperationControlAcceptedDTO> reset(
       const OperationControlRequestDTO& request);
-  [[nodiscard]] Result<OperationControlAcceptedDTO> acknowledge_completed(
-      const OperationControlRequestDTO& request) override;
 
   // ---- Stop requests (stop state model §3.2). A Stop is never refused: an
   // invalid request is widened (PD-1) and the reply says so. Each entry
@@ -1145,6 +1143,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramRunNumber& program_run_id, std::size_t index) const;
   [[nodiscard]] bool program_node_non_motion_locked(
       const ProgramRunNumber& program_run_id, std::size_t index) const;
+  /// OD-446: the participant is a pneumatic logical position record (a
+  /// pneumatic gripper command whose target has no gripper output); its
+  /// held node's Stop fence does not refuse its admission.
+  [[nodiscard]] bool pneumatic_logical_record_locked(
+      const OperationParticipantIntentDTO& participant) const;
   /// E11 call (1) for the run's held prepared non-motion commands, under
   /// the lock; the engines whose gates closed are added to
   /// `handoff.fence_completions` for call (2) after the unlock. Manual work
@@ -1381,9 +1384,23 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// release the reservation.
   [[nodiscard]] Result<void> fail_pre_dispatch(const OperationNumber& operation_id,
                                                ErrorDTO failure);
+  /// `completion_settlement` (OD-450): the Kernel's own retirement of a
+  /// completed operation (`retire_completed_operations`); it never waits for
+  /// the operation's commit gate.
   [[nodiscard]] Result<OperationControlAcceptedDTO> apply_control(
       const OperationControlRequestDTO& request, OperationControlKind control,
-      bool automatic_manual_retirement = false);
+      bool automatic_manual_retirement = false, bool completion_settlement = false);
+  /// OD-450: marks a recorded Completed operation (or a pneumatic final
+  /// failure) with no settlement for the Kernel's own retirement. Memory
+  /// only, under state_mutex_.
+  void note_completed_retirement_locked(ActiveOperation& operation) noexcept;
+  /// OD-450: starts the settlement of every operation marked by
+  /// `note_completed_retirement_locked` through the internal operation
+  /// control (Kernel key and source label; journal and History as before).
+  /// Called with no Kernel lock held, after the section that recorded the
+  /// completion or cleared the gate that held it back; an operation whose
+  /// commit gate is held is left marked for that gate's release.
+  void retire_completed_operations() noexcept;
   void CompleteOperationControlEffect(OperationControlEffectResult result) noexcept;
   [[nodiscard]] OperationStateDTO publish_settlement_fault_locked(ActiveOperation& operation);
   [[nodiscard]] Result<void> settle_control_operation_locked(const OperationNumber& operation_id,
@@ -1583,9 +1600,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// §4.2 node display state (stored hold, else derived stopping/faulted).
   [[nodiscard]] ProgramNodeHoldStateDTO node_display_state_locked(
       const ProgramCycleClaimRun& run, std::uint32_t node_index) const noexcept;
-  /// §4.2 "run stopping": any node stopping, or a handover participant of
-  /// the run stopping.
-  [[nodiscard]] bool run_stopping_locked(const ProgramCycleClaimRun& run) const noexcept;
   /// §4.2 "cell stopping": `stopping_count_ > 0`.
   [[nodiscard]] bool cell_stopping_locked() const noexcept;
   /// §4.2 Halt releasable: frozen at Halt or runner loss and nothing in the
@@ -1600,6 +1614,20 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] std::optional<ErrorDTO> program_release_refusal_locked(
       const ProgramCycleClaimRun& run, std::span<const std::uint32_t> scope_nodes,
       std::uint64_t expected_hold_revision, bool halt_release) const;
+  /// OD-446: the one predicate behind that check and the scope read's
+  /// advisory `selection_release_block_reason` (over every node that is not
+  /// running, the nodes a Resume releases): why a release of `scope_nodes`
+  /// is refused. Memory only; C4 allocates the released resource set.
+  [[nodiscard]] std::optional<ProgramSelectionReleaseBlockReasonDTO>
+  program_release_blocker_locked(const ProgramCycleClaimRun& run,
+                                 std::span<const std::uint32_t> scope_nodes,
+                                 bool halt_release, bool advisory = false) const;
+  /// OD-451: an admission of `run` is in progress for a node of the
+  /// Resume's groups: a node of `scope_nodes`, or one sharing a captured
+  /// group with a node of `scope_nodes`. An admission whose node is not
+  /// known blocks the whole run, as before. Memory only, no allocation.
+  [[nodiscard]] bool program_admission_pending_in_scope_locked(
+      const ProgramCycleClaimRun& run, std::span<const std::uint32_t> scope_nodes) const;
 
   RuntimeParticipantRegistry registry_;
   std::shared_ptr<std::recursive_mutex> admission_mutex_;
@@ -1662,6 +1690,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Raised (state_mutex_) at every change of an operation's state, residence
   /// or pending control; the stream's `operations.change`.
   std::uint64_t operation_change_{0U};
+  /// OD-450: numbers the passes of `retire_completed_operations` (state_mutex_).
+  std::uint64_t retirement_pass_counter_{0U};
   struct ProgramCycleClaimRun final {
     ProgramRunNumber program_run_id;
     CellAdmissionClaimGeneration claim_generation{0U};
@@ -1698,8 +1728,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       bool allow_node_release = false) const;
   [[nodiscard]] ProgramExecutionScopeStateDTO program_execution_scope_locked(
       const ProgramCycleClaimRun& run) const;
-  [[nodiscard]] std::optional<ProgramSelectionReleaseBlockReasonDTO>
-  program_selection_release_block_reason_locked(const ProgramCycleClaimRun& run) const;
   // Whether a captured node can have physical effects. Unknown capture or
   // index is treated as effectful, so containment is never skipped.
   [[nodiscard]] bool program_node_effectful_locked(const ProgramRunNumber& program_run_id,
@@ -1735,6 +1763,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   // historical).
   IndexedLedger<OperationStateDTO, HistoricalOperationIndex> historical_operations_;
   std::optional<ProgramRunNumber> pending_program_run_admission_;
+  // OD-451: the captured node index of that admission (absent when the
+  // intent names no captured node): a Resume is blocked only while it is in
+  // the Resume's groups.
+  std::optional<std::uint32_t> pending_program_run_admission_node_;
   // Program-cycle acquisition is synchronous and precedes all Run effects.
   // Its transaction identity is the exact ProgramRunNumber, so Stop never waits
   // for the asynchronously refreshed Manager status projection to know a run.

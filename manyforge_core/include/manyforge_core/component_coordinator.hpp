@@ -131,6 +131,13 @@ class ComponentCoordinator final {
   template <typename Named>
   void InterruptActionsOf(const Named& named);
 
+  /// OD-452: the next Refresh publishes even when nothing changed, once,
+  /// for every component `named(component_id)` selects (its Stop ended
+  /// uncontained: the Kernel clears "stop unconfirmed" only on a state report
+  /// arriving after the failure). Memory only under the lock; no allocation.
+  template <typename Named>
+  void ForwardNextStateOf(const Named& named);
+
   /// Close action admission and wait for every accepted action to finish.
   [[nodiscard]] bool CloseAndDrainActions(std::chrono::steady_clock::time_point deadline);
 
@@ -157,6 +164,8 @@ class ComponentCoordinator final {
     std::optional<ComponentActionInProgress> action;
     std::optional<ActionResult> last_action;
     bool interrupted{};
+    /// OD-452: publish this component's next read even when unchanged.
+    bool forward_next{};
     std::jthread worker;
     bool composite_reserved{};
   };
@@ -214,6 +223,13 @@ class ComponentCoordinator final {
   /// runs under it and must not call Submit or Refresh.
   std::mutex refresh_mutex_;
 };
+
+template <typename Named>
+void ComponentCoordinator::ForwardNextStateOf(const Named& named) {
+  std::lock_guard lock(mutex_);
+  for (auto& entry : entries_)
+    if (named(std::string_view(entry.component_id))) entry.forward_next = true;
+}
 
 template <typename Named>
 void ComponentCoordinator::InterruptActionsOf(const Named& named) {

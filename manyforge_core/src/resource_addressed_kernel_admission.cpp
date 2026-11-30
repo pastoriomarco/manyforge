@@ -369,9 +369,10 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
           manual_claim_operation(manual_operation_claim_->intent.owner_transaction_id);
       auto* operation =
           manual_operation_id ? find_active_operation_locked(*manual_operation_id) : nullptr;
+      // OD-450: a Completed manual operation is retired by the Kernel itself
+      // (`retire_completed_operations`); a stopped one is Reset here.
       if (operation != nullptr &&
-          (operation->state.state == OperationStateKind::kCompleted ||
-           operation->state.state == OperationStateKind::kStopped ||
+          (operation->state.state == OperationStateKind::kStopped ||
            operation->state.state == OperationStateKind::kCancelledPreDispatch)) {
         // This is only a candidate. Clean-terminal eligibility is decided
         // once, inside apply_control's operation commit/state guard.
@@ -400,11 +401,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
         terminal->operation_revision,
         "retire owner-confirmed clean terminal manual operation",
         {}};
-    const auto retired = apply_control(request,
-                                       terminal->state == OperationStateKind::kCompleted
-                                           ? OperationControlKind::kAcknowledgeCompleted
-                                           : OperationControlKind::kReset,
-                                       true);
+    const auto retired = apply_control(request, OperationControlKind::kReset, true);
     if (!retired.ok()) {
       const auto reason = retired.error().details.find("reason");
       // The existing exact operation-control gate wins a concurrent Stop or

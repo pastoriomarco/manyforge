@@ -1943,6 +1943,10 @@ struct ActiveOperationParticipant final {
   bool prepare_in_flight{};
   bool prepared_advance_in_flight{};
   bool prepared_dispatch_released{};
+  /// OD-450: this participant's completion cleanup (the subordinate's
+  /// `acknowledge_completed`) was accepted; a retried settlement of the
+  /// operation sends it only to the others.
+  bool completion_cleaned{};
   bool dispatch_effect_in_flight{};
   std::optional<ErrorDTO> last_subordinate_error;
   std::optional<ExecuteRequestDTO> motion_request;
@@ -1986,6 +1990,8 @@ struct ActiveOperationParticipant final {
   };
   std::optional<DeferredPreDispatchCancelSettlement> deferred_cancel_settlement{};
   GripperActuationKind gripper_actuation{GripperActuationKind::kPositionCommanded};
+  /// The command target's output choice, read with its actuation.
+  GripperOutputMode gripper_output{GripperOutputMode::kCommanded};
 
   // Set only by actual selected moving containment, including partial Stops.
   bool stop_containment_owned{};
@@ -2011,6 +2017,14 @@ struct ActiveOperationParticipant final {
            gripper_actuation == GripperActuationKind::kPneumatic && stop_readiness &&
            stop_readiness->value().resolved_stop_base_plan.gripper_actuation_kind ==
                GripperActuationKind::kPneumatic;
+  }
+  /// OD-446: a pneumatic no-output command records the logical position of
+  /// a node whose valves its node wrote before submitting it (OD-434: once
+  /// the first valve is written the command completes). It completes by
+  /// itself and is never cancelled by a Stop fence (an atomic action is
+  /// never cancelled after its send).
+  [[nodiscard]] bool pneumatic_logical_record() const noexcept {
+    return non_motion_transaction() && gripper_output == GripperOutputMode::kNone;
   }
   [[nodiscard]] bool stop_owns_reconciliation() const noexcept {
     return stop_containment_owned;
@@ -2097,6 +2111,11 @@ struct PendingOperationControl final {
   bool superseded_by_stop{};
   bool effects_dispatched{};
   std::optional<ProgramNodeExecutionScopeDTO> execution_scope;
+  /// OD-450: a participant's cleanup was refused for now (worker still
+  /// retiring, publication in progress, pneumatic command not final): the
+  /// settlement ends without a fault and is started again on the
+  /// operation's next state change.
+  bool retry_refused{};
 };
 
 /// The accepted candidate's immutable link to the sole physical Stop owner.
@@ -2118,6 +2137,13 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   std::vector<ActiveOperationParticipant> participants;
   OperationStateDTO state;
   std::optional<PendingOperationControl> pending_control;
+  /// OD-450: recorded Completed (or a pneumatic final failure) with no
+  /// settlement yet: the Kernel starts its own after the state lock
+  /// (`retire_completed_operations`). Set and cleared under state_mutex_.
+  bool retirement_due{};
+  /// The retirement pass that last tried this operation: a pass tries each
+  /// operation once (a refused try stays marked for a later pass).
+  std::uint64_t retirement_pass{};
   bool stop_effect_in_flight{};
   bool dispatch_barrier_released{};
   std::optional<RuntimeScaleStatusDTO> runtime_scale_status;
@@ -2355,11 +2381,38 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
            never_dispatched_and_quiescent();
   }
 
+  /// A failure the Kernel recorded as a local failure with no effect while a
+  /// claim that only advances an unreleased preparation is still out: the
+  /// reconcile pass's claim (`reconciliation_in_flight`; for a motion whose
+  /// dispatch was never released it only advances the preparation,
+  /// `reconcile_subordinate_state`) and that advance's borrow
+  /// (`prepared_advance_in_flight`). Neither can dispatch an ended operation
+  /// (`release_prepared_dispatch_barrier` cancels it instead), so it has no
+  /// physical effect for a Stop to contain.
+  [[nodiscard]] bool failed_before_dispatch_under_preparation_claim() const noexcept {
+    return state.state == OperationStateKind::kInterventionRequired && !state.stop_event_id.has_value() &&
+           !stop_effect_in_flight && !recovery_effect_in_flight && !pre_dispatch_cancellation_in_flight &&
+           !dispatch_barrier_released && !pending_control.has_value() &&
+           std::all_of(participants.begin(), participants.end(),
+                       [](const auto& participant) {
+                         return participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
+                                !participant.prepared_dispatch_released &&
+                                !participant.dispatch_effect_in_flight && !participant.prepare_in_flight &&
+                                participant.slot_state == ResourceSlotState::kTerminal;
+                       }) &&
+           !state.participants.empty() &&
+           std::all_of(state.participants.begin(), state.participants.end(), [](const auto& row) {
+             return row.terminal_fact.has_value() &&
+                    row.terminal_fact->kind == ParticipantExecutionFactKind::kLocalFailure &&
+                    row.terminal_fact->effect == ParticipantEffectKnowledge::kNoEffect;
+           });
+  }
+
   [[nodiscard]] bool containment_effect_uncertain() const noexcept {
     return stop_effect_in_flight || dispatch_effect_in_flight() ||
            state.state == OperationStateKind::kInterrupted ||
            (state.state == OperationStateKind::kInterventionRequired &&
-            !held_without_physical_effect());
+            !held_without_physical_effect() && !failed_before_dispatch_under_preparation_claim());
   }
 
   /// Keys of the requests the Kernel itself makes for this operation, stored
@@ -3066,6 +3119,9 @@ inline void ResourceAddressedExecutionKernel::OperationCommitGuard::release() no
     // unwinding. No provider call or storage retry belongs in this guard.
   }
   lock_.unlock();
+  // OD-450: a completed operation that waited for this gate is retired now,
+  // after every lock of this guard is released.
+  owner_.retire_completed_operations();
 }
 
 struct ResourceAddressedExecutionKernel::EngineSubscription final {

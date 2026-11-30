@@ -79,7 +79,14 @@ enum class ProgramSelectionReleaseBlockReasonDTO : std::uint8_t {
   kProgramRunAdmissionPending,
   kProgramHaltActive,
   /// A participant in the release scope is still stopping (C2).
-  kStopping
+  kStopping,
+  /// A Stop in the release scope ended uncontained: Recover or Reset (C3).
+  kStopUncontained,
+  /// An operation of the release scope is still resident: it needs its
+  /// recovery or retirement first (C3').
+  kOperationResident,
+  /// A manual operation is on a robot of the release scope (C4).
+  kManualOperationActive
 };
 
 [[nodiscard]] inline constexpr std::string_view program_selection_release_block_reason_token(
@@ -93,6 +100,12 @@ enum class ProgramSelectionReleaseBlockReasonDTO : std::uint8_t {
       return "program_halt_active";
     case ProgramSelectionReleaseBlockReasonDTO::kStopping:
       return "stopping";
+    case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
+      return "stop_uncontained";
+    case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
+      return "operation_resident";
+    case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
+      return "manual_operation_active";
   }
   return "selection_release_unavailable";
 }

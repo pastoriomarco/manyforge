@@ -1328,36 +1328,38 @@ Result<void> ExecutionKernel::detach(std::chrono::steady_clock::time_point deadl
   return Result<void>::Ok();
 }
 
+void ExecutionKernel::note_published_snapshot(
+    const ExecutionStateMachine::PublishedIdentity& published) {
+  flight_recorder_.note_published_snapshot(published.sequence_number, published.timestamp_ns,
+                                           published.execution_id, published.state);
+  std::lock_guard<std::mutex> mlock(metrics_mutex_);
+  metrics_.snapshots_published++;
+}
+
 bool ExecutionKernel::settle_execution(const std::uint64_t exec_id, const std::string& move_id,
                                        ParticipantExecutionFact fact, const char* reason,
-                                       std::optional<ExecutionSnapshot> final_snapshot) {
+                                       std::optional<ExecutionSnapshot> final_snapshot,
+                                       const std::optional<double> final_progress,
+                                       const bool raise_error) {
   const auto phase = sm_.status().state;
   const auto kind = fact.kind;
   const auto effect = fact.effect;
   const auto error = fact.error;
-  if (!sm_.settle(fact).ok()) {
-    return false;
-  }
-  // An ended execution changes the recovery inputs. This function is
-  // reached both with and without lifecycle_mutex_ held, and std::mutex
-  // try_lock by the owning thread is UB; enqueue a coalesced refresh.
-  recovery_assessment_dirty_.store(true, std::memory_order_release);
-  schedule_recovery_assessment_refresh("participant_settled");
-  auto snapshot = final_snapshot.has_value() ? std::move(*final_snapshot) : get_execution_snapshot();
+  // Without a final snapshot the execution ends with its last published one.
+  auto snapshot =
+      final_snapshot.has_value() ? std::move(*final_snapshot) : sm_.latest_snapshot();
   snapshot.timestamp_ns = clock_.now();
-  // D27: where this execution ended, from its final snapshot (memory only;
-  // an atomic swap, no lock). Names come from the motion's compiled group,
-  // the order the backend executes; a size mismatch leaves it unknown.
+  // D27: where this execution ended, from its final snapshot. Names come from
+  // the motion's compiled group, the order the backend executes; a size
+  // mismatch leaves it unknown.
+  std::optional<ParticipantFinalStateDTO> final_state;
   if (const auto frames = executing_frames_.load(std::memory_order_acquire);
       frames != nullptr && frames->execution_id == exec_id &&
       frames->joint_names.size() == snapshot.joint_positions_rad.size() &&
       !snapshot.joint_positions_rad.empty()) {
-    settled_final_state_.store(
-        std::make_shared<const std::pair<std::uint64_t, ParticipantFinalStateDTO>>(
-            exec_id, ParticipantFinalStateDTO{frames->joint_names, snapshot.joint_positions_rad,
-                                              frames->tcp_frame, frames->base_frame,
-                                              snapshot.timestamp_ns}),
-        std::memory_order_release);
+    final_state = ParticipantFinalStateDTO{frames->joint_names, snapshot.joint_positions_rad,
+                                           frames->tcp_frame, frames->base_frame,
+                                           snapshot.timestamp_ns};
   }
   snapshot.execution_id = exec_id;
   snapshot.move_id = move_id;
@@ -1366,7 +1368,26 @@ bool ExecutionKernel::settle_execution(const std::uint64_t exec_id, const std::s
   if (kind == ParticipantExecutionFactKind::kComputedCompletion) {
     snapshot.progress = 1.0;
   }
-  publish_execution_snapshot(std::move(snapshot));
+  // OD-444: the end, its error, final progress, final state and final
+  // snapshot become visible in one step, under the state machine's one lock.
+  // The first fact wins; a later settler publishes nothing, and no working
+  // snapshot replaces this one until retirement.
+  stamp_active_request_correlation(snapshot);
+  const auto settled = sm_.settle(fact, std::move(snapshot), std::int64_t{0}, final_progress,
+                                  std::move(final_state));
+  if (!settled.ok()) {
+    return false;
+  }
+  note_published_snapshot(settled.value());
+  MANYFORGE_SETTLE_PUBLICATION_TEST_POINT();
+  // An ended execution changes the recovery inputs. This function is
+  // reached both with and without lifecycle_mutex_ held, and std::mutex
+  // try_lock by the owning thread is UB; enqueue a coalesced refresh.
+  recovery_assessment_dirty_.store(true, std::memory_order_release);
+  schedule_recovery_assessment_refresh("participant_settled");
+  if (raise_error && error.has_value()) {
+    emit_event({KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, *error, {}});
+  }
   {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
     if (kind == ParticipantExecutionFactKind::kComputedCompletion) {
@@ -1628,17 +1649,12 @@ void ExecutionKernel::request_active_planning_cancel() {
   planner_.request_cancel();
 }
 
-void ExecutionKernel::publish_execution_snapshot(ExecutionSnapshot snapshot) {
+void ExecutionKernel::publish_execution_snapshot(ExecutionSnapshot snapshot,
+                                                 const std::optional<double> progress) {
   stamp_active_request_correlation(snapshot);
   const auto fallback_timestamp_ns = snapshot.timestamp_ns == 0 ? clock_.now() : std::int64_t{0};
-  const auto published = snapshot_publisher_.publish(std::move(snapshot), fallback_timestamp_ns);
-  flight_recorder_.note_published_snapshot(published.sequence_number, published.timestamp_ns,
-                                           published.execution_id, published.state);
-
-  {
-    std::lock_guard<std::mutex> mlock(metrics_mutex_);
-    metrics_.snapshots_published++;
-  }
+  if (const auto published = sm_.publish(std::move(snapshot), fallback_timestamp_ns, progress))
+    note_published_snapshot(*published);
 }
 
 bool ExecutionKernel::wait_for_completion(int64_t timeout_ns) {
@@ -2389,12 +2405,14 @@ void ExecutionKernel::settle_local_failure(const ExecuteRequestDTO& request,
                                            ActiveMotionExecution& motion_state, ErrorDTO error,
                                            const ParticipantEffectKnowledge effect,
                                            const char* reason,
-                                           std::optional<ExecutionSnapshot> final_snapshot) {
+                                           std::optional<ExecutionSnapshot> final_snapshot,
+                                           const std::optional<double> final_progress,
+                                           const bool raise_error) {
   motion_state.record_terminal(error);
   (void)settle_execution(
       exec_id, request.move_id,
       ParticipantExecutionFact{ParticipantExecutionFactKind::kLocalFailure, effect, std::move(error)},
-      reason, std::move(final_snapshot));
+      reason, std::move(final_snapshot), final_progress, raise_error);
 }
 
 bool ExecutionKernel::send_refused_by_addressed_stop(const std::uint64_t exec_id,
@@ -2502,9 +2520,9 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
         return result;
       }
       const auto error = cached_request.error();
-      emit_event(make_error_raised_event(exec_id, clock_.now(), error));
       settle_local_failure(request, exec_id, motion_state, error,
-                           ParticipantEffectKnowledge::kNoEffect, "cached_plan_request_failed");
+                           ParticipantEffectKnowledge::kNoEffect, "cached_plan_request_failed",
+                           std::nullopt, std::nullopt, /*raise_error=*/true);
       result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return result;
     }
@@ -2569,13 +2587,13 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
     const ErrorDTO planning_error =
         planning_timed_out ? ErrorDTO{kErrorPlanningTimeout, "Planning timed out", {}}
                            : plan_result.error();
-    emit_event(make_error_raised_event(exec_id, clock_.now(), planning_error));
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
       metrics_.plans_failed++;
     }
     settle_local_failure(request, exec_id, motion_state, planning_error,
-                         ParticipantEffectKnowledge::kNoEffect, "planning_failed");
+                         ParticipantEffectKnowledge::kNoEffect, "planning_failed", std::nullopt,
+                         std::nullopt, /*raise_error=*/true);
     result.status = ExecuteWorkerPhaseStatus::kTerminal;
     return result;
   }
@@ -2641,10 +2659,9 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                                                      : missing_curve,
         cell_sources.get());
     if (!projection.ok()) {
-      emit_event({KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {},
-                  projection.error(), {}});
       settle_local_failure(request, exec_id, motion_state, projection.error(),
-                           ParticipantEffectKnowledge::kNoEffect, "validation_failed");
+                           ParticipantEffectKnowledge::kNoEffect, "validation_failed",
+                           std::nullopt, std::nullopt, /*raise_error=*/true);
       phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return phase_result;
     }
@@ -2814,14 +2831,14 @@ ExecutionKernel::execute_worker_validate_replan_phase(
       const ErrorDTO replan_error =
           replan_timed_out ? ErrorDTO{kErrorPlanningTimeout, "Planning timed out", {}}
                            : replan_result.error();
-      emit_event({KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, replan_error, {}});
       {
         std::lock_guard<std::mutex> lock(metrics_mutex_);
         metrics_.plans_failed++;
       }
       settle_local_failure(request, exec_id, motion_state, replan_error,
                            ParticipantEffectKnowledge::kNoEffect,
-                           "authoritative_validation_replan_failed");
+                           "authoritative_validation_replan_failed", std::nullopt, std::nullopt,
+                           /*raise_error=*/true);
       phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return phase_result;
     }
@@ -2892,14 +2909,13 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 {},
                 std::nullopt,
                 {{"reason", "validation failed"}}});
-    emit_event(
-        {KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, val_result.error(), {}});
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
       metrics_.validations_failed++;
     }
     settle_local_failure(request, exec_id, motion_state, val_result.error(),
-                         ParticipantEffectKnowledge::kNoEffect, "validation_failed");
+                         ParticipantEffectKnowledge::kNoEffect, "validation_failed",
+                         std::nullopt, std::nullopt, /*raise_error=*/true);
     const auto cache_key = trajectory_cache_key(request);
     if (request.cache_mode != CacheMode::kDisable && cache_.contains(cache_key)) {
       cache_.invalidate(cache_key);
@@ -2998,9 +3014,9 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
       return phase_result;
     }
     auto error = applied.error();
-    emit_event(make_error_raised_event(exec_id, clock_.now(), error));
     settle_local_failure(request, exec_id, motion_state, std::move(error),
-                         ParticipantEffectKnowledge::kNoEffect, "tool_context_not_applied");
+                         ParticipantEffectKnowledge::kNoEffect, "tool_context_not_applied",
+                         std::nullopt, std::nullopt, /*raise_error=*/true);
     phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
     return phase_result;
   }
@@ -3050,9 +3066,9 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
                            "Runtime collision monitor preparation failed: " +
                                monitoring.prepare_error->message,
                            std::move(details)};
-    emit_event({KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, prepare_error, {}});
     settle_local_failure(request, exec_id, motion_state, std::move(prepare_error),
-                         ParticipantEffectKnowledge::kNoEffect, "execution_critical_fault");
+                         ParticipantEffectKnowledge::kNoEffect, "execution_critical_fault",
+                         std::nullopt, std::nullopt, /*raise_error=*/true);
     phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
     return phase_result;
   }
@@ -3067,11 +3083,10 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
                               {{"reason", std::string(*invalid)}}};
       stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                 motion_state.runtime_collision_protection_generation);
-      emit_event(
-          {KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, dispatch_error, {}});
       settle_local_failure(request, exec_id, motion_state, dispatch_error,
                            ParticipantEffectKnowledge::kEffectUncertain,
-                           "prepared_dispatch_membership_invalid");
+                           "prepared_dispatch_membership_invalid", std::nullopt, std::nullopt,
+                           /*raise_error=*/true);
       phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return phase_result;
     }
@@ -3104,20 +3119,14 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
       dispatch_error.details.try_emplace("execution_generation", "0");
       stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                 motion_state.runtime_collision_protection_generation);
-      emit_event({KernelEventType::kErrorRaised,
-                  exec_id,
-                  clock_.now(),
-                  {},
-                  {},
-                  dispatch_error,
-                  dispatch_error.details});
       // A rejected dispatch has no effect unless the backend itself could not
       // establish settlement of what it may already have sent.
       settle_local_failure(request, exec_id, motion_state, dispatch_error,
                            rejected_snapshot.state == ExecutionState::kInterventionRequired
                                ? ParticipantEffectKnowledge::kEffectUncertain
                                : ParticipantEffectKnowledge::kNoEffect,
-                           "backend_dispatch_rejected", std::move(rejected_snapshot));
+                           "backend_dispatch_rejected", std::move(rejected_snapshot),
+                           std::nullopt, /*raise_error=*/true);
       phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return phase_result;
     }
@@ -3141,22 +3150,20 @@ void ExecutionKernel::execute_worker_finalize_phase(const ExecuteRequestDTO& req
     motion_state.record_terminal(status.fact.has_value() ? status.fact->error : std::nullopt);
     return;
   }
+  MANYFORGE_FINALIZE_SETTLE_TEST_POINT();
 
+  // The final snapshot and progress are published only with the settlement
+  // that wins (OD-444); a Stop that settled first keeps its own.
   core::ExecutionSnapshot final_snapshot;
   if (execution_handle.get_snapshot) {
     final_snapshot = execution_handle.get_snapshot();
-    final_snapshot.execution_id = exec_id;
-    final_snapshot.move_id = request.move_id;
-    publish_execution_snapshot(final_snapshot);
-    sm_.set_progress(final_snapshot.progress);
   } else {
-    final_snapshot.execution_id = exec_id;
-    final_snapshot.move_id = request.move_id;
     final_snapshot.state = ExecutionState::kCompleted;
     final_snapshot.progress = 1.0;
-    publish_execution_snapshot(final_snapshot);
-    sm_.set_progress(1.0);
   }
+  final_snapshot.execution_id = exec_id;
+  final_snapshot.move_id = request.move_id;
+  const double final_progress = final_snapshot.progress;
 
   if (addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == exec_id) {
     // The addressed owner's Stop ended this execution after its fence; the
@@ -3166,7 +3173,8 @@ void ExecutionKernel::execute_worker_finalize_phase(const ExecuteRequestDTO& req
                            ParticipantExecutionFact{
                                ParticipantExecutionFactKind::kPreemptedByAddressedStop,
                                ParticipantEffectKnowledge::kEffectSettled, std::nullopt},
-                           "addressed_stop_fenced_execution_ended", final_snapshot);
+                           "addressed_stop_fenced_execution_ended", std::move(final_snapshot),
+                           final_progress);
     return;
   }
 
@@ -3185,11 +3193,11 @@ void ExecutionKernel::execute_worker_finalize_phase(const ExecuteRequestDTO& req
             : ErrorDTO{kErrorInternalError,
                        "Execution failed without captured error",
                        {{"reason", "missing_error_on_failed"}}});
-    emit_event({KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, error, {}});
     settle_local_failure(request, exec_id, motion_state, std::move(error),
                          uncertain ? ParticipantEffectKnowledge::kEffectUncertain
                                    : ParticipantEffectKnowledge::kEffectSettled,
-                         "execution_backend_failed", std::move(final_snapshot));
+                         "execution_backend_failed", std::move(final_snapshot), final_progress,
+                         /*raise_error=*/true);
     return;
   }
 
@@ -3202,6 +3210,7 @@ void ExecutionKernel::execute_worker_finalize_phase(const ExecuteRequestDTO& req
     {
       std::lock_guard<std::mutex> lock(completion_publication_status_mutex_);
       completion_publication_previous_status_ = sm_.status();
+      completion_publication_previous_status_.progress = final_progress;
     }
     CompletionPublicationGuard completion_publication{completion_publication_execution_id_,
                                                       exec_id};
@@ -3668,10 +3677,10 @@ void ExecutionKernel::async_execute_worker(
             "prepared_motion_cancelled_pre_dispatch");
       } else {
         const auto error = prepared.error();
-        emit_event(make_error_raised_event(exec_id, clock_.now(), error));
         settle_local_failure(request, exec_id, motion_state, error,
                              ParticipantEffectKnowledge::kNoEffect,
-                             "prepared_motion_prepare_failed");
+                             "prepared_motion_prepare_failed", std::nullopt, std::nullopt,
+                             /*raise_error=*/true);
       }
       return;
     }
@@ -3784,10 +3793,9 @@ void ExecutionKernel::async_execute_worker(
         latest_backend_snapshot = execution_handle.get_snapshot();
         latest_backend_snapshot.execution_id = exec_id;
         latest_backend_snapshot.move_id = request.move_id;
-        if (!sm_.settled()) {
-          publish_execution_snapshot(latest_backend_snapshot);
-          sm_.set_progress(latest_backend_snapshot.progress);
-        }
+        // A working snapshot never replaces an ended execution's final one
+        // (refused once the fact is recorded, OD-444).
+        publish_execution_snapshot(latest_backend_snapshot, latest_backend_snapshot.progress);
       }
 
       const auto now_ns = clock_.now();
@@ -3920,12 +3928,11 @@ void ExecutionKernel::async_execute_worker(
                                                          "execution_timeout_stop_drain",
                                                          loop_status.state, exec_id,
                                                          request.move_id);
-        emit_event(
-            {KernelEventType::kErrorRaised, exec_id, clock_.now(), {}, {}, terminal_error, {}});
         settle_local_failure(request, exec_id, motion_state, std::move(terminal_error),
                              stop_completed ? ParticipantEffectKnowledge::kEffectSettled
                                             : ParticipantEffectKnowledge::kEffectUncertain,
-                             "execution_timeout", latest_backend_snapshot);
+                             "execution_timeout", latest_backend_snapshot, std::nullopt,
+                             /*raise_error=*/true);
         return;
       }
 
@@ -7317,7 +7324,7 @@ AcknowledgeCompletedResultDTO ExecutionKernel::acknowledge_completed(
     return AcknowledgeCompletedResultDTO{false, retired.error()};
   }
   sm_.retire();
-  ExecutionSnapshot last_completed_snapshot = snapshot_publisher_.latest();
+  ExecutionSnapshot last_completed_snapshot = sm_.latest_snapshot();
   sm_.set_execution_id(0);
   active_correlation_.clear_move_id();
 
@@ -7375,7 +7382,7 @@ Result<void> ExecutionKernel::apply_acknowledge_and_continue_locked(const std::s
   // qualified observed-state source. Do not re-read the backend here: that
   // would create a second authority and could block while lifecycle_mutex_ is
   // held. This helper owns mutation only.
-  auto snapshot = snapshot_publisher_.latest();
+  auto snapshot = sm_.latest_snapshot();
   sm_.retire();
 
   const auto prev_state = recovery_state;
@@ -7455,7 +7462,7 @@ Result<void> ExecutionKernel::apply_retry_after_scene_repair_locked(const std::s
   // retryable validation boundary or a never-dispatched prepared failure.
   // Consume that immutable publication rather than issuing a backend RPC
   // under lifecycle_mutex_.
-  const auto failed_snapshot = snapshot_publisher_.latest();
+  const auto failed_snapshot = sm_.latest_snapshot();
   if (!failed_snapshot.error.has_value()) {
     return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
                                       "Cannot retry after scene repair: missing classified "
@@ -7902,7 +7909,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       const auto prev_execution_id = capture.execution_id;
       sm_.set_execution_id(0);
       active_correlation_.clear_move_id();
-      auto snapshot = snapshot_publisher_.latest();
+      auto snapshot = sm_.latest_snapshot();
       snapshot.timestamp_ns = clock_.now();
       snapshot.execution_id = 0;
       snapshot.move_id.clear();
@@ -7968,7 +7975,10 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
 }
 
 ExecutionStatus ExecutionKernel::get_status() const {
-  auto status = sm_.status();
+  return masked_completion_status(sm_.status());
+}
+
+ExecutionStatus ExecutionKernel::masked_completion_status(ExecutionStatus status) const {
   if (status.fact.has_value() &&
       status.fact->kind == ParticipantExecutionFactKind::kComputedCompletion &&
       completion_publication_execution_id_.load(std::memory_order_acquire) == status.execution_id) {
@@ -7978,16 +7988,14 @@ ExecutionStatus ExecutionKernel::get_status() const {
     }
   }
   status.active_move_id = active_correlation_.move_id();
-  // D27: with the ended execution's fact, where it ended.
-  if (status.fact.has_value())
-    if (const auto settled = settled_final_state_.load(std::memory_order_acquire);
-        settled != nullptr && settled->first == status.execution_id)
-      status.final_state = settled->second;
   return status;
 }
 
 ExecutionSnapshot ExecutionKernel::get_execution_snapshot() const {
-  const auto kernel_status = get_status();
+  // One read of the status and the published snapshot (OD-444): an ended
+  // execution's fact and its final snapshot are seen together.
+  auto observation = sm_.observe();
+  const auto kernel_status = masked_completion_status(std::move(observation.status));
   const auto kernel_state = kernel_status.state;
   // Read the live backend while idle so continuously observed physical state
   // is available before the first plan, and while executing where serving
@@ -8020,7 +8028,9 @@ ExecutionSnapshot ExecutionKernel::get_execution_snapshot() const {
     }
   }
 
-  ExecutionSnapshot snapshot = snapshot_publisher_.latest();
+  // The masked completion (fact not yet shown) reads the backend above.
+  ExecutionSnapshot snapshot =
+      observation.snapshot.has_value() ? std::move(*observation.snapshot) : sm_.latest_snapshot();
   if (kernel_status.fact.has_value() || kernel_state == ExecutionState::kIdle) {
     snapshot.state = kernel_state;
     snapshot.execution_id = kernel_status.execution_id;

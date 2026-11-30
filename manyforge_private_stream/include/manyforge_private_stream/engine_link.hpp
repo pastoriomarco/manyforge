@@ -272,8 +272,8 @@ enum class FactRequestRule {
   /// R1 as written: the request is outstanding and accepted (F1, F2, F9,
   /// F11, F13, F14).
   kWhileOpen,
-  /// The request was sent; the fact may follow its result: F4 (§3.2,
-  /// `acknowledge_completed` is sent again on a later F4), F10 (a
+  /// The request was sent; the fact may follow its result: F4 (a hold's
+  /// or the Kernel's own settlement's assessment, OD-450), F10 (a
   /// `prepare`'s preparation is discarded after its result), F15 (R6),
   /// F16 (R5).
   kAfterSent,

@@ -594,6 +594,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       std::lock_guard state_lock(state_mutex_);
       if (pending_program_run_admission_ == intent.program_run_id) {
         pending_program_run_admission_.reset();
+        pending_program_run_admission_node_.reset();
       }
     }
     // Runs after pending work is cleared, but while Execute still owns
@@ -658,6 +659,21 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     }
     if (intent.program_run_id) {
       pending_program_run_admission_ = intent.program_run_id;
+      // OD-451: the admitting node (its captured index; the scope check
+      // above found it in the capture).
+      pending_program_run_admission_node_.reset();
+      const auto& claim = program_cycle_claim_run_;
+      if (claim.has_value() && claim->capture && claim->capture->table)
+        for (const auto& participant : intent.participants) {
+          if (!participant.execution_scope.has_value()) continue;
+          const auto& nodes = claim->capture->table->nodes;
+          const auto node = std::lower_bound(
+              nodes.begin(), nodes.end(), participant.execution_scope->node_instance_id,
+              [](const auto& row, const auto& id) { return row.instance_id < id; });
+          if (node != nodes.end() && node->instance_id == participant.execution_scope->node_instance_id)
+            pending_program_run_admission_node_ = static_cast<std::uint32_t>(node - nodes.begin());
+          break;
+        }
       pending_program_run_registered = true;
     }
   }
@@ -866,6 +882,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
   std::optional<ExecuteRequestDTO> motion_request;
   std::optional<double> requested_tcp_linear_speed_mps;
   std::optional<GripperCommandRequestDTO> command_request;
+  auto gripper_actuation = GripperActuationKind::kPositionCommanded;
+  auto gripper_output = GripperOutputMode::kCommanded;
   if (payload_kind == OperationParticipantPayloadKind::kMotion) {
     const auto& motion = std::get<MotionParticipantIntentDTO>(intent.participants.front().payload);
     requested_tcp_linear_speed_mps = motion.speed_profile.max_tcp_linear_speed_mps;
@@ -899,9 +917,9 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     motion_request->trajectory_relative_timeout = resolved.value().intrinsic_direct_control;
   } else {
     const auto& command = std::get<CapabilityCommandIntentDTO>(intent.participants.front().payload);
-    auto built = build_command_request(
-        command, binding, engine->gripper_actuation_kind(binding.command_target_id.value()),
-        engine->gripper_output_mode(binding.command_target_id.value()));
+    gripper_actuation = engine->gripper_actuation_kind(binding.command_target_id.value());
+    gripper_output = engine->gripper_output_mode(binding.command_target_id.value());
+    auto built = build_command_request(command, binding, gripper_actuation, gripper_output);
     if (!built.ok()) {
       return Result<OperationAcceptedDTO>::Err(built.error());
     }
@@ -1041,9 +1059,9 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     std::map<OperationNumber, std::unique_ptr<ActiveOperation>> staging;
     staging.emplace(operation_id,
                     std::make_unique<ActiveOperation>(ActiveOperation{
-                        intent,
-                        accepted,
-                        {ActiveOperationParticipant{resolved.value().binding,
+                        .intent = intent,
+                        .accepted = accepted,
+                        .participants = {ActiveOperationParticipant{resolved.value().binding,
                                                     resolved.value().stop_readiness,
                                                     resolved.value().retained_default_stop_limits,
                                                     resolved.value().stop_node_category,
@@ -1068,20 +1086,21 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                                                     false,
                                                     false,
                                                     false,
+                                                    false,
                                                     std::nullopt,
                                                     motion_request}},
-                        operation_state_dto,
-                        std::nullopt,
-                        false,
-                        false,
-                        std::move(initial_runtime_scale_status)}));
+                        .state = operation_state_dto,
+                        .pending_control = std::nullopt,
+                        .runtime_scale_status = std::move(initial_runtime_scale_status)}));
     staging.at(operation_id)->participants.front().engine_subscription_id =
         resolved.value().engine_subscription_id;
     staging.at(operation_id)->participants.front().io_motion_rule_policies =
         resolved.value().io_motion_rule_policies;
-    if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand)
-      staging.at(operation_id)->participants.front().gripper_actuation =
-          engine->gripper_actuation_kind(binding.command_target_id.value());
+    if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
+      auto& participant = staging.at(operation_id)->participants.front();
+      participant.gripper_actuation = gripper_actuation;
+      participant.gripper_output = gripper_output;
+    }
     stamp_operation_capture_locked(*staging.at(operation_id), operation_state_dto);
     staging.at(operation_id)->manual_handover = manual_handover;
     staging.at(operation_id)->manual = resolved.value().intrinsic_direct_control;
@@ -1370,6 +1389,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
 
 void ResourceAddressedExecutionKernel::prepare_admitted_motion(
     MotionPrepareContinuation continuation) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   const auto& operation_id = continuation.operation_id;
   auto* const engine = continuation.engine;
   Result<void> dispatch_result = Result<void>::Ok();
@@ -1499,6 +1520,8 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
 
 void ResourceAddressedExecutionKernel::finish_subordinate_admission(
     const OperationNumber& operation_id, Result<void> dispatch_result) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   {
     std::lock_guard state_lock(state_mutex_);
     if (auto* operation = find_active_operation_locked(operation_id)) {
@@ -1549,14 +1572,9 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::reset(
   return apply_control(request, OperationControlKind::kReset);
 }
 
-Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::acknowledge_completed(
-    const OperationControlRequestDTO& request) {
-  return apply_control(request, OperationControlKind::kAcknowledgeCompleted);
-}
-
 Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_control(
     const OperationControlRequestDTO& request, OperationControlKind control,
-    const bool automatic_manual_retirement) {
+    const bool automatic_manual_retirement, const bool completion_settlement) {
   struct ControlTarget final {
     OperationParticipantId participant_id;
     IResolvedParticipantExecutionEngine* engine{};
@@ -1571,7 +1589,17 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
                                                ErrorCode::kInvalidRequest);
   }
 
-  OperationCommitGuard commit(*this, request.operation_id);
+  // OD-450: the Kernel's own settlement never waits for the commit gate; a
+  // held gate retires the operation at its release.
+  std::optional<OperationCommitGuard> commit_gate;
+  if (completion_settlement)
+    commit_gate.emplace(*this, request.operation_id, std::try_to_lock);
+  else
+    commit_gate.emplace(*this, request.operation_id);
+  auto& commit = *commit_gate;
+  if (completion_settlement && !commit.claimed())
+    return reject<OperationControlAcceptedDTO>("the operation's commit gate is held",
+                                               "operation_control_busy");
   std::vector<ControlTarget> targets;
   bool reset_already_terminal = false;
   bool no_effect_preparation_retirement = false;
@@ -1704,7 +1732,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     for (std::size_t index = 0U; index < active_operation->participants.size(); ++index) {
       const auto& participant = active_operation->participants[index];
       const auto& participant_state = active_operation->state.participants[index];
-      if (control == OperationControlKind::kAcknowledgeCompleted &&
+      if (control == OperationControlKind::kAcknowledgeCompleted && !participant.completion_cleaned &&
           (participant.payload_kind == OperationParticipantPayloadKind::kMotion ||
            participant.finishes_current_gripper_transaction())) {
         targets.push_back(ControlTarget{participant_state.participant_id,
@@ -1847,10 +1875,87 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
   return Result<OperationControlAcceptedDTO>::Ok(accepted);
 }
 
+void ResourceAddressedExecutionKernel::note_completed_retirement_locked(
+    ActiveOperation& operation) noexcept {
+  // OD-450: the controller-reported completion (or a pneumatic final
+  // failure, consumed without Reset) is settled by the Kernel itself. The
+  // settlement's own gates (an effect, I/O-rule response, reconciliation or
+  // Stop still in flight) decide when; each site that clears one of them
+  // marks the operation again.
+  if (operation.pending_control.has_value() || operation.retirement_due) return;
+  if (operation.state.state != OperationStateKind::kCompleted && !operation.pneumatic_final_failure())
+    return;
+  operation.retirement_due = true;
+}
+
+void ResourceAddressedExecutionKernel::retire_completed_operations() noexcept {
+  // One pass per thread at a time: a settlement's own gate release lands
+  // here again and leaves the rest to the running pass.
+  thread_local bool retiring = false;
+  if (retiring) return;
+  retiring = true;
+  const ScopeExit done([] { retiring = false; });
+  {
+    std::uint64_t pass{};
+    {
+      std::lock_guard state_lock(state_mutex_);
+      pass = ++retirement_pass_counter_;
+    }
+    for (;;) {
+      std::optional<OperationNumber> operation_id;
+      OperationRevision revision{0U};
+      RequestKey key{};
+      bool manual = false;
+      {
+        std::lock_guard state_lock(state_mutex_);
+        for (auto& [id, operation] : active_operations_) {
+          if (!operation->retirement_due) continue;
+          // A gate held on this thread or another: its release marks the
+          // operation again and retires it.
+          if (operation->ordinary_commit_in_flight) continue;
+          // Tried once per pass. A try refused for a gate still in flight is
+          // marked again by its own commit gate's release; trying it again in
+          // this pass would spin, e.g. while this thread's caller holds the
+          // reconciliation claim that refused it. A later pass (after the
+          // gate clears) retires it.
+          if (operation->retirement_pass == pass) continue;
+          operation->retirement_pass = pass;
+          operation->retirement_due = false;
+          if (operation->pending_control.has_value() ||
+              (operation->state.state != OperationStateKind::kCompleted &&
+               !operation->pneumatic_final_failure()))
+            continue;
+          operation_id = id;
+          revision = operation->state.operation_revision;
+          key = owned_kernel_request_key(operation->manual_settlement_key, revision);
+          manual = operation->manual;
+          break;
+        }
+      }
+      if (!operation_id.has_value()) break;
+      const OperationControlRequestDTO request{
+          {key, manual ? "kernel.manual_settlement" : "kernel.completion_settlement"},
+          *operation_id,
+          revision,
+          "retire the controller-completed operation",
+          {}};
+      // A refusal leaves the operation marked (its commit gate's release
+      // marks it again) for a later pass: the site that clears its gate
+      // (effect, I/O-rule response, reconciliation or Stop in flight) runs one.
+      static_cast<void>(apply_control(request, OperationControlKind::kAcknowledgeCompleted, manual, true));
+    }
+  }
+}
+
 void ResourceAddressedExecutionKernel::settle_completed_control_locked(
     const OperationNumber& operation_id) {
-  const auto* operation = find_active_operation_locked(operation_id);
-  if (operation == nullptr || !operation->pending_control.has_value()) return;
+  auto* operation = find_active_operation_locked(operation_id);
+  if (operation == nullptr) return;
+  if (!operation->pending_control.has_value()) {
+    // OD-450: a gate that held a completed operation's settlement cleared.
+    note_completed_retirement_locked(*operation);
+    return;
+  }
   const auto& pending = *operation->pending_control;
   if (pending.effects_dispatched &&
       pending.completed_effects == pending.expected_effects && !pending.first_failure.has_value() &&
@@ -2100,7 +2205,22 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
           pending.completed_effects >= pending.expected_effects) {
         return;
       }
-      if (!result.accepted) {
+      // OD-450 (2): a cleanup refused only for now is started again on the
+      // operation's next state change, never turned into a fault.
+      const auto retryable = [&] {
+        if (result.control != OperationControlKind::kAcknowledgeCompleted || !result.error) return false;
+        const auto& details = result.error->details;
+        const auto reason = details.find("reason");
+        const auto reason_code = details.find("reason_code");
+        const auto retry = details.find("retryable");
+        return (reason != details.end() && reason->second == "pneumatic_command_not_final") ||
+               (reason_code != details.end() && retry != details.end() && retry->second == "true");
+      };
+      if (result.accepted && result.control == OperationControlKind::kAcknowledgeCompleted)
+        participant->completion_cleaned = true;
+      if (!result.accepted && retryable()) {
+        pending.retry_refused = true;
+      } else if (!result.accepted) {
         const auto failure = result.error.value_or(
             error(std::string(to_string(ErrorCode::kExecutionRejected)),
                   std::string("subordinate rejected accepted ") + control_name(result.control),
@@ -2152,6 +2272,12 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
         } else {
           (void)settle_control_operation_locked(result.operation_id, result.control);
         }
+        return;
+      } else if (!pending.first_failure.has_value() && pending.retry_refused) {
+        // OD-450 (2): the operation stays Completed and resident; its next
+        // state change marks it for the Kernel's settlement again.
+        operation->pending_control.reset();
+        note_operation_change_locked();
         return;
       } else if (!pending.first_failure.has_value()) {
         (void)settle_control_operation_locked(result.operation_id, result.control);
@@ -2613,10 +2739,10 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_node_claim(
         node_display_state_locked(*program_cycle_claim_run_, static_cast<std::uint32_t>(index)) !=
             ProgramNodeHoldStateDTO::kRunning) &&
        !program_node_non_motion_locked(evidence.program_run_id, index))) {
-    return Result<void>::Err({"invalid_state_transition",
+    // OD-448: the fence's own typed code.
+    return Result<void>::Err({std::string(error_codes::kProgramNodeStopFenceActive),
                               "node transaction is held by an accepted Program Stop",
-                              {{"reason", "program_node_stop_fence_active"},
-                               {"hold_revision", std::to_string(hold_revision_)}}});
+                              {{"hold_revision", std::to_string(hold_revision_)}}});
   }
   return Result<void>::Ok();
 }
@@ -2690,6 +2816,31 @@ bool ResourceAddressedExecutionKernel::program_node_non_motion_locked(
   return found_effect;
 }
 
+bool ResourceAddressedExecutionKernel::pneumatic_logical_record_locked(
+    const OperationParticipantIntentDTO& participant) const {
+  // The identity of `ActiveOperationParticipant::pneumatic_logical_record`
+  // read at admission: the captured target's registration for the
+  // participant's capability is a pneumatic gripper command
+  // (`non_motion_registration`) whose target has no gripper output.
+  if (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture ||
+      !program_cycle_claim_run_->capture->binding)
+    return false;
+  const auto& targets = program_cycle_claim_run_->capture->binding->target_bindings;
+  const auto target = std::find_if(targets.begin(), targets.end(),
+      [&](const auto& row) { return row.target == participant.target; });
+  if (target == targets.end()) return false;
+  const auto registration = std::find_if(registrations_.begin(), registrations_.end(),
+      [&](const auto& row) {
+        const auto& binding = row.binding.value();
+        return binding.controllable_component_id == target->target.component_id &&
+               binding.command_target_id == target->target.command_target_id &&
+               binding.capability_id == participant.required_capability_id;
+      });
+  return registration != registrations_.end() && non_motion_registration(*registration) &&
+         registration->engine->gripper_output_mode(
+             registration->binding.value().command_target_id.value()) == GripperOutputMode::kNone;
+}
+
 void ResourceAddressedExecutionKernel::fence_held_prepared_program_commands_locked(
     const std::optional<ProgramRunNumber>& run, StopHandoff& handoff) noexcept {
   if (!run || !program_cycle_claim_run_ || program_cycle_claim_run_->program_run_id != *run ||
@@ -2729,8 +2880,8 @@ void ResourceAddressedExecutionKernel::fence_held_prepared_program_commands_lock
   for (auto& [id, operation] : active_operations_) {
     if (operation->state.program_run_id != run) continue;
     for (auto& participant : operation->participants) {
-      if (!participant.non_motion_transaction() || !participant.engine ||
-          participant.preparation_id == 0U) continue;
+      if (!participant.non_motion_transaction() || participant.pneumatic_logical_record() ||
+          !participant.engine || participant.preparation_id == 0U) continue;
       const auto assignment = std::find_if(operation->accepted.participant_assignments.begin(),
           operation->accepted.participant_assignments.end(), [&](const auto& row) {
             return row.participant_id == participant.slot_owner.participant_id;
@@ -2775,8 +2926,8 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
   // resolved kind/readiness for every participant.
   const bool run_frozen = claim != nullptr && claim->hold.frozen != RunFrozenLevel::kNone;
   if (run_frozen && non_motion_only.has_value() && !*non_motion_only)
-    return reject<void>("the Program run is closed by an accepted Stop",
-                        "program_run_stop_fence_active", ErrorCode::kInvalidStateTransition);
+    return Result<void>::Err({std::string(error_codes::kProgramRunStopFenceActive),
+                              "the Program run is closed by an accepted Stop", {}});
   const bool scoped = std::any_of(intent.participants.begin(), intent.participants.end(),
                                   [](const auto& row) { return row.execution_scope.has_value(); });
   if (!scoped && claim == nullptr) {
@@ -2815,13 +2966,17 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
     }
     const auto index = static_cast<std::size_t>(node - capture.table->nodes.begin());
     scoped_node_indices.push_back(static_cast<std::uint32_t>(index));
+    // OD-434, OD-446: a pneumatic logical position record is submitted only
+    // after its node wrote the valves; it completes by itself, so the Stop
+    // fence of its held node does not refuse it.
     if (index >= claim->hold.node_hold.size() ||
-        !program_node_effectively_running_locked(*intent.program_run_id, index) ||
-        (node_display_state_locked(*claim, static_cast<std::uint32_t>(index)) !=
-             ProgramNodeHoldStateDTO::kRunning &&
-         non_motion_only.has_value() && !*non_motion_only)) {
-      return reject<void>("the authored node is held by an accepted Program Stop",
-                          "program_node_stop_fence_active", ErrorCode::kInvalidStateTransition);
+        (!pneumatic_logical_record_locked(participant) &&
+         (!program_node_effectively_running_locked(*intent.program_run_id, index) ||
+          (node_display_state_locked(*claim, static_cast<std::uint32_t>(index)) !=
+               ProgramNodeHoldStateDTO::kRunning &&
+           non_motion_only.has_value() && !*non_motion_only)))) {
+      return Result<void>::Err({std::string(error_codes::kProgramNodeStopFenceActive),
+                                "the authored node is held by an accepted Program Stop", {}});
     }
     const auto key = std::tie(participant.target, participant.required_capability_id);
     const auto effect =
@@ -2968,6 +3123,10 @@ void set_node_bit(std::vector<std::uint64_t>& bits, const std::size_t index) noe
     case ProgramSelectionReleaseBlockReasonDTO::kStopping:
       message = "A Stop in the selected scope is still stopping";
       break;
+    case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
+    case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
+    case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
+      break;  // Their own refusals (`program_release_refusal_locked`).
   }
   return ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)), std::move(message),
                   {{"reason", "program_selection_not_releasable"},
@@ -3019,23 +3178,6 @@ ProgramNodeHoldStateDTO ResourceAddressedExecutionKernel::node_display_state_loc
       return ProgramNodeHoldStateDTO::kHeld;
   }
   return ProgramNodeHoldStateDTO::kHeld;
-}
-
-bool ResourceAddressedExecutionKernel::run_stopping_locked(
-    const ProgramCycleClaimRun& run) const noexcept {
-  if (std::any_of(run.hold.stopping.begin(), run.hold.stopping.end(),
-                  [](const auto count) { return count > 0U; }))
-    return true;
-  for (const auto& [id, operation] : active_operations_) {
-    (void)id;
-    if (!operation->manual_handover ||
-        operation->manual_handover->capture.program_run_id != run.program_run_id)
-      continue;
-    if (std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.stop.phase == StopPhase::kStopping; }))
-      return true;
-  }
-  return false;
 }
 
 bool ResourceAddressedExecutionKernel::cell_stopping_locked() const noexcept {
@@ -3154,42 +3296,97 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
                  "Program selection changed after Resume was prepared",
                  "program_selection_revision_stale");
   }
-  // Existing clauses (unchanged reasons).
-  if (halt_release) {
-    if (pending_program_run_admission_ == run.program_run_id)
-      return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                   "a pre-Stop Program-run admission is still draining",
-                   "program_run_admission_in_flight");
-  } else if (const auto blocker = program_selection_release_block_reason_locked(run);
-             blocker.has_value() && *blocker != ProgramSelectionReleaseBlockReasonDTO::kStopping) {
-    return release_block_error(*blocker);
-  }
-  // C2 Nothing stopping, C3 nothing uncontained (§4.2 counters).
-  for (const auto index : scope_nodes)
-    if (index < run.hold.stopping.size() && run.hold.stopping[index] > 0U)
-      return release_block_error(ProgramSelectionReleaseBlockReasonDTO::kStopping);
-  for (const auto index : scope_nodes)
-    if (index < run.hold.failed.size() && run.hold.failed[index] > 0U)
-      return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
+  const auto blocker = program_release_blocker_locked(run, scope_nodes, halt_release);
+  if (!blocker.has_value()) return std::nullopt;
+  // Each blocker keeps its refusal (unchanged codes and reasons).
+  const auto invalid = std::string(to_string(ErrorCode::kInvalidStateTransition));
+  switch (*blocker) {
+    case ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending:
+      if (halt_release)
+        return error(invalid, "a pre-Stop Program-run admission is still draining",
+                     "program_run_admission_in_flight");
+      break;
+    case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
+      return error(invalid,
                    "a Stop in the selected scope ended uncontained; Recover or Reset first",
                    "program_selection_recovery_required");
-  const auto& nodes = run.capture->table->nodes;
-  const auto in_scope = [&](const ProgramNodeExecutionScopeDTO& scope) {
-    const auto index = captured_node_index(nodes, scope.node_instance_id);
-    return std::find(scope_nodes.begin(), scope_nodes.end(), static_cast<std::uint32_t>(index)) !=
-           scope_nodes.end();
+    case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
+      return error(invalid, "Selected operation requires exact recovery/retirement before release",
+                   "program_selection_recovery_required");
+    case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
+      return error(invalid, "a manual operation is on a robot of the released scope",
+                   "program_selection_manual_operation_active");
+    default:
+      break;
+  }
+  return release_block_error(*blocker);
+}
+
+bool ResourceAddressedExecutionKernel::program_admission_pending_in_scope_locked(
+    const ProgramCycleClaimRun& run, const std::span<const std::uint32_t> scope_nodes) const {
+  if (pending_program_run_admission_ != run.program_run_id) return false;
+  if (!pending_program_run_admission_node_.has_value() || !run.capture || !run.capture->table)
+    return true;
+  const auto admitting = *pending_program_run_admission_node_;
+  const auto in = [](const std::vector<std::uint32_t>& sorted, const std::uint32_t index) {
+    return std::binary_search(sorted.begin(), sorted.end(), index);
   };
-  // C3' No resident operation in scope (today's check, unchanged; group
-  // Resume and Run only, as today).
-  if (!halt_release) {
+  if (std::find(scope_nodes.begin(), scope_nodes.end(), admitting) != scope_nodes.end()) return true;
+  for (const auto& group : run.capture->table->named_selections) {
+    if (!in(group.node_indices, admitting)) continue;
+    if (std::any_of(scope_nodes.begin(), scope_nodes.end(),
+                    [&](const std::uint32_t index) { return in(group.node_indices, index); }))
+      return true;
+  }
+  return false;
+}
+
+std::optional<ProgramSelectionReleaseBlockReasonDTO>
+ResourceAddressedExecutionKernel::program_release_blocker_locked(
+    const ProgramCycleClaimRun& run, const std::span<const std::uint32_t> scope_nodes,
+    const bool halt_release, const bool advisory) const {
+  // OD-446: the one predicate of the release check (§4.1) and of the scope
+  // read's advisory block reason, in this order. The advisory leaves out C3':
+  // a Resume recovers or retires the resident operation before its release.
+  // Existing clauses. Execute after Halt keeps only the draining admission.
+  if (!halt_release && motion_admission_closed_locked())
+    return ProgramSelectionReleaseBlockReasonDTO::kCellMotionAdmissionClosed;
+  // OD-451: only an admission for a node of the released groups blocks.
+  if (program_admission_pending_in_scope_locked(run, scope_nodes))
+    return ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending;
+  if (!halt_release && run.hold.frozen != RunFrozenLevel::kNone)
+    return ProgramSelectionReleaseBlockReasonDTO::kProgramHaltActive;
+  // C2 Nothing stopping (§4.2 counters, and a handover participant of the
+  // run stopping), C3 nothing uncontained.
+  const auto any_counted = [&](const auto& counters) {
+    return std::any_of(scope_nodes.begin(), scope_nodes.end(), [&](const auto index) {
+      return index < counters.size() && counters[index] > 0U;
+    });
+  };
+  if (any_counted(run.hold.stopping)) return ProgramSelectionReleaseBlockReasonDTO::kStopping;
+  for (const auto& [id, operation] : active_operations_) {
+    (void)id;
+    if (operation->manual_handover &&
+        operation->manual_handover->capture.program_run_id == run.program_run_id &&
+        std::any_of(operation->participants.begin(), operation->participants.end(),
+                    [](const auto& row) { return row.stop.phase == StopPhase::kStopping; }))
+      return ProgramSelectionReleaseBlockReasonDTO::kStopping;
+  }
+  if (any_counted(run.hold.failed)) return ProgramSelectionReleaseBlockReasonDTO::kStopUncontained;
+  if (scope_nodes.empty()) return std::nullopt;
+  // C3' No resident operation in scope (group Resume and Run only).
+  const auto& nodes = run.capture->table->nodes;
+  if (!halt_release && !advisory) {
     for (const auto& [id, operation] : active_operations_) {
       (void)id;
       if (operation->state.program_run_id != run.program_run_id) continue;
-      for (const auto& participant : operation->intent.participants)
-        if (participant.execution_scope.has_value() && in_scope(*participant.execution_scope))
-          return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                       "Selected operation requires exact recovery/retirement before release",
-                       "program_selection_recovery_required");
+      for (const auto& participant : operation->intent.participants) {
+        if (!participant.execution_scope.has_value()) continue;
+        const auto index = static_cast<std::uint32_t>(
+            captured_node_index(nodes, participant.execution_scope->node_instance_id));
+        if (std::find(scope_nodes.begin(), scope_nodes.end(), index) != scope_nodes.end())
+          return ProgramSelectionReleaseBlockReasonDTO::kOperationResident;
+      }
     }
   }
   // C4 No manual operation on the robots being released (PD-7): manual
@@ -3202,9 +3399,7 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
     for (const auto& participant : operation->participants)
       for (const auto& resource : participant.resources)
         if (std::binary_search(released_resources.begin(), released_resources.end(), resource))
-          return error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                       "a manual operation is on a robot of the released scope",
-                       "program_selection_manual_operation_active");
+          return ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive;
   }
   return std::nullopt;
 }
@@ -3215,15 +3410,16 @@ ProgramExecutionScopeStateDTO ResourceAddressedExecutionKernel::program_executio
   result.claim_generation = run.claim_generation;
   result.program_run_id = run.program_run_id;
   result.hold_revision = hold_revision_;
-  result.selection_release_block_reason = program_selection_release_block_reason_locked(run);
   if (run.hold.held_by_rule) result.stopped_by_rule_id = run.hold.held_by_rule->value();
   result.frozen = run.hold.frozen;
   if (run.hold.frozen_by.nonzero()) result.frozen_by = run.hold.frozen_by;
   result.all_groups_held = run.hold.all_groups_held;
   // node_hold is allocated at capture: empty without one.
+  std::vector<std::uint32_t> releasable;
   for (std::size_t index = 0U; index < run.hold.node_hold.size(); ++index) {
     const auto state = node_display_state_locked(run, static_cast<std::uint32_t>(index));
     if (state != ProgramNodeHoldStateDTO::kRunning) {
+      releasable.push_back(static_cast<std::uint32_t>(index));
       result.held_nodes.push_back({static_cast<std::uint32_t>(index), state});
       const auto holder = index < run.hold.held_by_program_node.size()
                               ? run.hold.held_by_program_node[index]
@@ -3232,22 +3428,12 @@ ProgramExecutionScopeStateDTO ResourceAddressedExecutionKernel::program_executio
         result.program_held_nodes.push_back({static_cast<std::uint32_t>(index), holder - 1U});
     }
   }
+  // OD-446: the release check itself, over the nodes a Resume releases
+  // (every node not running), so Resume is offered exactly when the Resume
+  // (recovery, then release) of those nodes is accepted.
+  result.selection_release_block_reason =
+      program_release_blocker_locked(run, releasable, false, true);
   return result;
-}
-
-std::optional<ProgramSelectionReleaseBlockReasonDTO>
-ResourceAddressedExecutionKernel::program_selection_release_block_reason_locked(
-    const ProgramCycleClaimRun& run) const {
-  // Keep this order aligned with the release check (§4.1). The scope
-  // projection is advisory; the releases re-evaluate it under the lock.
-  if (motion_admission_closed_locked())
-    return ProgramSelectionReleaseBlockReasonDTO::kCellMotionAdmissionClosed;
-  if (pending_program_run_admission_ == run.program_run_id)
-    return ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending;
-  if (run.hold.frozen != RunFrozenLevel::kNone)
-    return ProgramSelectionReleaseBlockReasonDTO::kProgramHaltActive;
-  if (run_stopping_locked(run)) return ProgramSelectionReleaseBlockReasonDTO::kStopping;
-  return std::nullopt;
 }
 
 Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::get_program_execution_scope(

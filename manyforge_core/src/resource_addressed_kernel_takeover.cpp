@@ -465,6 +465,8 @@ Result<void> ResourceAddressedExecutionKernel::commit_motion_takeover_owner_lock
 
 Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     const OperationNumber& incumbent_id) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   OperationNumber candidate_id{0U};
   IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
   std::uint64_t source_id{};
@@ -862,6 +864,8 @@ Result<bool> ResourceAddressedExecutionKernel::fail_pending_motion_takeover(
 
 Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_for_program_reset(
     const OperationNumber& incumbent_id) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   IResolvedParticipantExecutionEngine* local_engine{};
   IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
   std::uint64_t source_id{}, candidate_id{};
@@ -1303,6 +1307,8 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
 Result<bool> ResourceAddressedExecutionKernel::commit_settled_motion_takeover(
     const OperationNumber& incumbent_id, const OperationNumber& candidate_id,
     const ParticipantStopOutcomeDTO& incumbent) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   IResolvedPreparedParticipantExecutionEngine* engine{};
   std::uint64_t preparation_id{};
   {
@@ -1553,6 +1559,8 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
     const OperationNumber& candidate_id, IResolvedParticipantExecutionEngine* engine,
     IResolvedPreparedParticipantExecutionEngine* prepared_engine,
     ResolvedPreparedMotionExecutionRequestDTO authority) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   {
     // A Stop that reached the newcomer while its Prepare was queued owns it:
     // nothing is planned, and the Stop's wait for this borrow ends here (as

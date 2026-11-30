@@ -423,6 +423,12 @@ struct StopHandoff final {
   /// Stop-lane journal records were posted under the lock: wake the journal
   /// writer after the unlock.
   bool journal_pending{};
+  /// OD-452: components whose Stop ended uncontained (F2) under the lock,
+  /// sized as `interrupt_components`; every component when the cell grew
+  /// past it. Passed to the listener after the unlock.
+  bool unconfirmed_all_components{};
+  std::vector<std::uint64_t> unconfirmed_components{};
+  bool unconfirmed{};
 };
 
 /// The component actions a Stop interrupts (PD-2), passed to the listener
@@ -441,6 +447,10 @@ class IStopListener {
  public:
   virtual ~IStopListener() = default;
   virtual void OnStopAccepted(const StopComponentInterrupts& interrupts) noexcept = 0;
+  /// OD-452: the Stops of these components ended uncontained (F2, "stop
+  /// unconfirmed"); same shape and calling rules as `OnStopAccepted`. The
+  /// host forwards each one's next state report even when unchanged.
+  virtual void OnStopUnconfirmed(const StopComponentInterrupts& /*components*/) noexcept {}
 };
 
 // ---------------------------------------------------------------------------

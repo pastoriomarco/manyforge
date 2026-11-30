@@ -271,6 +271,8 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
 Result<bool> ResourceAddressedExecutionKernel::confirm_prepared_command_no_effect(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
     const std::uint64_t preparation_id) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   OperationCommitGuard commit(*this, operation_id);
   IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
   OperationRevision revision(0U);
@@ -586,6 +588,8 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
 
 Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   struct Target final {
     IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
     IResolvedParticipantExecutionEngine* engine{};
@@ -811,6 +815,8 @@ void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellation
 Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
     std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   struct DispatchTarget final {
     OperationParticipantId participant_id;
     OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
@@ -1009,7 +1015,13 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       if (!response.ok()) {
         return response;
       }
-      if (operation->state.stop_event_id) return Result<void>::Ok();
+      // A Stop that touched the operation settles it, except a pneumatic
+      // logical record (OD-446): its Stop only stamped it (no fence, it
+      // completes by itself), so nothing else would ever dispatch or end it.
+      if (operation->state.stop_event_id &&
+          !std::all_of(operation->participants.begin(), operation->participants.end(),
+                       [](const auto& row) { return row.pneumatic_logical_record(); }))
+        return Result<void>::Ok();
       for (const auto& candidate : operation->participants) {
         if (const auto refusal = global_io_rule_command_refusal_locked(candidate.binding.value(), operation)) {
           return refuse_before_dispatch(*refusal);
@@ -1275,6 +1287,8 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         // (`operation_effect_in_flight`) may be sent again now: the
         // section's unlock raises the change signal its waiters follow.
         state_mutex_.owe_change_signal();
+        // OD-450: a completion held back by this dispatch is retired now.
+        note_completed_retirement_locked(*operation);
         if (participant->deferred_stop_settlement.has_value()) {
           deferred_settlement = std::move(participant->deferred_stop_settlement);
           participant->deferred_stop_settlement.reset();
@@ -1437,6 +1451,8 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
 
 Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_command(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   std::optional<std::uint64_t> cancelled_preparation;
   IResolvedPreparedParticipantExecutionEngine* cancelled_engine{};
   std::shared_ptr<std::mutex> cancelled_resident;
@@ -1622,6 +1638,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
     bool* durable_applied, std::optional<std::uint64_t> exact_gripper_preparation,
     std::optional<std::uint64_t> exact_gripper_generation,
     std::optional<CommandTargetId> exact_gripper_target) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   if (durable_applied) *durable_applied = false;
   std::optional<ParticipantFinalStateDTO> final_state;
   {
@@ -2012,6 +2030,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   }
   active_operation->state = std::move(observed_state);
   if (durable_applied) *durable_applied = true;
+  // OD-450: the controller reported the completion: the Kernel settles it.
+  note_completed_retirement_locked(*active_operation);
   state_lock.unlock();
   if (journaled_gripper_owner_loss) {
     // Only the applied owner-loss fact authorizes retiring this command.
@@ -2358,6 +2378,8 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
 }
 
 Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   std::vector<OperationNumber> takeover_owners;
   // OD-149: speed steps the speed-scale thread left pending (busy commit
   // guard) or failures it left to record. Empty: no further work.

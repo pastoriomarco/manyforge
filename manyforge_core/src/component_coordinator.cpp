@@ -183,7 +183,7 @@ std::vector<std::jthread> ComponentCoordinator::SetComponents(
         const bool reserved = prior != entries_.end() && prior->composite_reserved;
         next.push_back(Entry{std::move(component.component_id), std::move(component.adapter),
                              std::move(component.owner_id), std::move(component.role),
-                             component.owner, std::nullopt, std::nullopt, false, {}, reserved});
+                             component.owner, std::nullopt, std::nullopt, false, false, {}, reserved});
       }
     }
     for (auto& entry : entries_) removed.push_back(std::move(entry.worker));
@@ -859,6 +859,8 @@ void ComponentCoordinator::Refresh() {
     std::optional<ActionResult> last_action;
     std::shared_ptr<IComponentAdapter> adapter;
     std::vector<Capability> last_published_capabilities;
+    /// OD-452: set before this Refresh reads the adapter.
+    bool forward{};
   };
   std::vector<Snapshot> snapshots;
   {
@@ -870,7 +872,8 @@ void ComponentCoordinator::Refresh() {
       snapshots.push_back({entry.component_id, entry.owner_id, entry.role, entry.action,
                            entry.last_action, entry.adapter,
                            previous == published_.end() ? std::vector<Capability>{}
-                                                        : previous->capabilities});
+                                                        : previous->capabilities,
+                           entry.forward_next});
     }
   }
   const auto now = clock_.now();
@@ -917,8 +920,20 @@ void ComponentCoordinator::Refresh() {
           [&](const auto& row) { return row.component_id == state.component_id; });
       stamp_since_utc(state, previous == published_.end() ? nullptr : &*previous, now, utc_now);
     }
-    if (same_states(states, published_)) return;
+    // OD-452: a component marked to forward is published even unchanged;
+    // only the marks read before this Refresh's adapter reads are cleared
+    // (a later mark waits for a read after it).
+    const bool forward = std::any_of(snapshots.begin(), snapshots.end(),
+                                     [](const Snapshot& snapshot) { return snapshot.forward; });
+    if (!forward && same_states(states, published_)) return;
     published_ = states;
+    for (std::size_t index = 0; forward && index < snapshots.size(); ++index) {
+      if (!snapshots[index].forward) continue;
+      const auto entry = std::find_if(entries_.begin(), entries_.end(), [&](const auto& row) {
+        return row.component_id == states[index].component_id;
+      });
+      if (entry != entries_.end()) entry->forward_next = false;
+    }
   }
   publish_(states);
 }

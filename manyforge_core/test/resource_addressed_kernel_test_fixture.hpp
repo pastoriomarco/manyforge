@@ -2360,11 +2360,15 @@ class FakeOperationJournal final : public IOperationJournal {
     return Record("operation_accepted", state);
   }
 
-  Result<std::uint64_t> RecordControlAccepted(const OperationControlRequestDTO&,
-                                              const OperationControlAcceptedDTO&,
+  Result<std::uint64_t> RecordControlAccepted(const OperationControlRequestDTO& request,
+                                              const OperationControlAcceptedDTO& accepted,
                                               const OperationStateDTO& state) {
     if (control_acceptance_hook) {
       control_acceptance_hook();
+    }
+    {
+      std::lock_guard lock(mutex);
+      control_rows.emplace_back(request, accepted);
     }
     return Record("control_accepted", state);
   }
@@ -2518,6 +2522,8 @@ class FakeOperationJournal final : public IOperationJournal {
   std::atomic<int> stop_acceptance_calls{};
   std::atomic<int> stop_terminal_calls{};
   std::vector<OperationStateDTO> states;
+  /// Each written control acceptance: its request (source label) and acceptance.
+  std::vector<std::pair<OperationControlRequestDTO, OperationControlAcceptedDTO>> control_rows;
   /// The written kinds of each batch, in writer order.
   std::vector<std::vector<std::string>> batches;
   std::uint64_t dropped_records{};
