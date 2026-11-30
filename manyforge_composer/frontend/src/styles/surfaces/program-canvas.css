@@ -82,6 +82,13 @@
   border-style: dashed;
 }
 
+/* Stopping: a Stop is ending its work; held once stopped (held colour,
+   dashed while it settles). */
+.bt-node.status-stopping {
+  border-color: var(--mf-status-held);
+  border-style: dashed;
+}
+
 /* Held: ticking, but its motion waits for Run. Magenta border (same width
    as every status) plus a pause badge, so it does not rely on colour alone. */
 .bt-node.status-held {
@@ -255,8 +262,13 @@
   --item-status: var(--mf-status-running);
 }
 
+.bt-node-collapsed-item.status-stopping,
 .bt-node-collapsed-item.status-held {
   --item-status: var(--mf-status-held);
+}
+
+.bt-node-collapsed-item.status-stopping {
+  border-style: dashed;
 }
 
 .bt-node-collapsed-item.status-success {
@@ -1238,6 +1250,11 @@
 
 .program-canvas-help-swatch.status-held {
   border-color: var(--mf-status-held);
+}
+
+.program-canvas-help-swatch.status-stopping {
+  border-color: var(--mf-status-held);
+  border-style: dashed;
 }
 
 .program-canvas-help-swatch > .bt-node-held-badge {

@@ -468,7 +468,6 @@ def test_native_command_uses_projected_execution_owner_fence_and_surfaces_reject
     "kind,case",
     [
         ("operation_reset", "current"),
-        ("operation_acknowledge_completed", "current"),
         ("operation_reset", "other_operation"),
         ("operation_reset", "old_revision"),
         ("operation_reset", "retired"),
@@ -529,7 +528,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
             )
             return {"ok": True, "accepted": {}}
 
-        execution_reset = execution_acknowledge_completed = execute_control
+        execution_reset = execute_control
 
     ingress, _ = _ingress(_Clock())
     try:

@@ -112,7 +112,7 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         }
     )
     run = {
-        "schema_version": "manyforge.program_run_status.v7",
+        "schema_version": "manyforge.program_run_status.v8",
         "owner_id": "runner",
         "run_revision": 1,
         "capture": capture,
@@ -1351,8 +1351,9 @@ def test_volatile_receiver_counters_do_not_create_a_cold_state_change() -> None:
 class _Upstream:
     """A pushed Program status subscription: frames of (cycle, class)."""
 
-    def __init__(self) -> None:
+    def __init__(self, schema_version: str = "manyforge.program_control_state.v6") -> None:
         self.sequence = 0
+        self.schema_version = schema_version
         self.frames: queue.Queue[tuple[dict[str, Any], Any] | None] = queue.Queue()
 
     def next(self, timeout_s: float) -> dict[str, Any] | None:
@@ -1367,7 +1368,7 @@ class _Upstream:
         cycle, classification = item
         self.sequence += 1
         return {
-            "schema_version": "manyforge.program_control_state.v5",
+            "schema_version": self.schema_version,
             "server_sequence": str(self.sequence),
             **({"event_class": classification} if classification is not None else {}),
             "program_cycle": cycle,
@@ -1542,6 +1543,51 @@ def test_program_source_recovers_same_current_cycle_after_malformed_identity(
             await source.unsubscribe(first)
             await source.unsubscribe(second)
             assert source._runner_task is None  # noqa: SLF001
+            ingress.close()
+
+    asyncio.run(exercise())
+
+
+def test_program_source_refuses_a_control_state_v5_frame(monkeypatch, caplog) -> None:
+    """Control state v6 (run status v8, OD-447): a v5 frame is refused, not read."""
+
+    async def exercise() -> None:
+        ingress = _ingress([])
+        attempts: asyncio.Queue[int] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        upstreams: list[_Upstream] = []
+
+        def subscribe() -> _Upstream:
+            first = not upstreams
+            upstreams.append(
+                _Upstream("manyforge.program_control_state.v5") if first else _Upstream()
+            )
+            loop.call_soon_threadsafe(attempts.put_nowait, len(upstreams))
+            return upstreams[-1]
+
+        monkeypatch.setattr(control_state_module, "_SOURCE_RETRY_INITIAL_SECONDS", 0)
+        source = HeadlessControlStateSource(
+            SimpleNamespace(
+                program_cycle_status=_cycle,
+                component_overview_facts=lambda *, program_cycle, cancelled=None: _facts_for_cycle(
+                    program_cycle
+                ),
+            ),
+            ingress,
+            program_status=subscribe,
+        )
+        subscriber = await source.subscribe()
+        try:
+            assert await asyncio.wait_for(attempts.get(), 1) == 1
+            upstreams[-1].frames.put((_cycle(), "critical"))
+            assert await asyncio.wait_for(attempts.get(), 1) == 2  # refused: resubscribed
+            assert "Program control source failure: type=" in caplog.text
+            assert source.take(subscriber) is None
+            upstreams[-1].frames.put((_cycle(), "critical"))
+            await asyncio.wait_for(subscriber.wake.wait(), 1)
+            assert source.semantic_context().status == "current"
+        finally:
+            await source.unsubscribe(subscriber)
             ingress.close()
 
     asyncio.run(exercise())

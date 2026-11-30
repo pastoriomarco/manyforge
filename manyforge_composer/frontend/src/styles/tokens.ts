@@ -3,6 +3,8 @@
 // CSS_SHARED_TOKENS; tokens.test.ts keeps the two files equal.
 
 /**
+ * ``stopping``: a Stop is ending its work (motion, gripper); it shows
+ * ``held`` once stopped (the robot's Stopping, in the held colour).
  * ``held``: ticking, but its owner work waits for the operator's Run.
  * ``interrupted``: a cancellable node stopped by a Program Stop, Reset or
  * cancel while it ran; not a failure. A Halt freezes it and interrupts nothing.
@@ -10,6 +12,7 @@
 export type ProgramExecutionStatus =
   | 'idle'
   | 'running'
+  | 'stopping'
   | 'held'
   | 'success'
   | 'failure'
@@ -19,6 +22,7 @@ export type ProgramExecutionStatus =
 export const STATUS_COLORS: Record<ProgramExecutionStatus, string> = {
   idle: '#677b87',
   running: '#e2b94e',
+  stopping: '#d45fc8',
   held: '#d45fc8',
   success: '#65c59b',
   failure: '#d86f66',

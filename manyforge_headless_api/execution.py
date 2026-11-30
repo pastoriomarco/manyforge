@@ -315,13 +315,6 @@ class ExecutionPort(Protocol):
         trusted_principal_id: str | None,
     ) -> dict[str, Any]: ...
 
-    def acknowledge_completed(
-        self,
-        request: OperationControlRequest,
-        *,
-        trusted_principal_id: str | None,
-    ) -> dict[str, Any]: ...
-
     def stop(
         self,
         request: StopIntentRequest,
@@ -1100,18 +1093,6 @@ class ExecutionCommandClient:
     ) -> dict[str, Any]:
         return self._host(
             "reset", {"request": request.model_dump(mode="json")}, trusted_principal_id
-        )
-
-    def acknowledge_completed(
-        self,
-        request: OperationControlRequest,
-        *,
-        trusted_principal_id: str | None,
-    ) -> dict[str, Any]:
-        return self._host(
-            "acknowledge_completed",
-            {"request": request.model_dump(mode="json")},
-            trusted_principal_id,
         )
 
     def stop(

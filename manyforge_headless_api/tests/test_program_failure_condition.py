@@ -106,7 +106,7 @@ def _cycle(
     )
     failed = run_state != "running"
     run = {
-        "schema_version": "manyforge.program_run_status.v7",
+        "schema_version": "manyforge.program_run_status.v8",
         "owner_id": "runner",
         "run_revision": run_revision,
         "capture": capture,

@@ -1305,11 +1305,6 @@ class HeadlessHttpClient:
     ) -> dict[str, Any]:
         return self._operation_control(operation_id, "reset", body)
 
-    def acknowledge_completed_operation(
-        self, operation_id: int, body: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        return self._operation_control(operation_id, "acknowledge-completed", body)
-
     def stop_operations(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/execution/stops", body=body)
 

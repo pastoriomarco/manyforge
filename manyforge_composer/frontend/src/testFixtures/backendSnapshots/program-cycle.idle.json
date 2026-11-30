@@ -20,15 +20,6 @@
     },
     {
       "allowed": true,
-      "command_kind": "operation_acknowledge_completed",
-      "disabled_reason": null,
-      "semantic_target": {
-        "cycle_generation": 1,
-        "program_run_id": null
-      }
-    },
-    {
-      "allowed": true,
       "command_kind": "operation_reset",
       "disabled_reason": null,
       "semantic_target": {

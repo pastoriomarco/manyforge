@@ -84,7 +84,7 @@ function CollapsedItems({
     const row = (
       <div
         className="bt-node-collapsed-row"
-        title={`${item.label} · ${item.status === 'held' ? 'waiting for Run' : item.status}`}
+        title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}`}
         onClick={(event) => {
           event.stopPropagation();
           onSelect?.(item.id);
@@ -178,7 +178,7 @@ export function BtNode({
       tabIndex={0}
       aria-pressed={node.selected}
       aria-label={`${node.label} Program node`}
-      title={`${node.label}${node.status === 'held' ? '\nWaiting for Run: its work starts when Run is pressed.' : ''}\n${availabilityDetail}`}
+      title={`${node.label}${node.status === 'held' ? '\nStopped by a Stop: press Resume in the Motion panel to continue.' : node.status === 'stopping' ? '\nStopping: a Stop is ending its work.' : ''}\n${availabilityDetail}`}
       onClick={() => onSelect?.(node.id)}
       onFocus={() => onFocus?.(node.id)}
       onKeyDown={(event) => {

@@ -75,7 +75,6 @@ CONTROL_COMMAND_NAMES: Final = {
     "operation_start": "operation_start",
     "operation_stop": "stop",
     "operation_reset": "operation_reset",
-    "operation_acknowledge_completed": "operation_acknowledge",
     "stop_all": "stop_all",
     "halt": "halt",
     "execution_recovery": "recovery_action",

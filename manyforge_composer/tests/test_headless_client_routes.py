@@ -184,7 +184,7 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
     digest_b = "sha256:" + "b" * 64
     digest_c = "sha256:" + "c" * 64
     return {
-        "schema_version": "manyforge.program_run_status.v7",
+        "schema_version": "manyforge.program_run_status.v8",
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
         "look_ahead": [],
@@ -1291,12 +1291,8 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
         },
     }
     with _composer(client) as composer:
-        for endpoint in ("reset", "acknowledge-completed"):
-            response = composer.post(
-                f"/api/execution/operations/1/{endpoint}",
-                json=control,
-            )
-            assert response.status_code == 200, response.text
+        response = composer.post("/api/execution/operations/1/reset", json=control)
+        assert response.status_code == 200, response.text
         assert composer.post("/api/execution/stops", json=stop).status_code == 200
         assert (
             composer.post("/api/execution/stop-all", json=stop_all).status_code == 200
@@ -1400,7 +1396,6 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
     ]
     assert [item["path"].rsplit("/", 1)[-1] for item in forwarded] == [
         "reset",
-        "acknowledge-completed",
         "stops",
         "stop-all",
         "halt",
@@ -1409,14 +1404,14 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
         "runtime-scale-control",
     ]
     assert forwarded[0]["body"] == control
-    assert forwarded[2]["body"] == stop
-    assert forwarded[3]["body"] == stop_all
-    assert forwarded[4]["body"] == halt
-    assert forwarded[5]["body"] == scale_control
+    assert forwarded[1]["body"] == stop
+    assert forwarded[2]["body"] == stop_all
+    assert forwarded[3]["body"] == halt
+    assert forwarded[4]["body"] == scale_control
+    assert forwarded[5]["method"] == "GET"
     assert forwarded[6]["method"] == "GET"
-    assert forwarded[7]["method"] == "GET"
     assert json.loads(
-        dict(parse_qsl(forwarded[7]["query"]))["group_targets"]
+        dict(parse_qsl(forwarded[6]["query"]))["group_targets"]
     ) == [
         {"component_id": "robot-a", "command_target_id": "arm"},
         {"component_id": "robot-b", "command_target_id": "arm"},

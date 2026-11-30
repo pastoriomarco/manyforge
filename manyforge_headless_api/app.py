@@ -119,7 +119,6 @@ from .models import (
     PersistentKeyValueSetRequest,
     PersistentKeyValuesClearRequest,
     RuntimeBlackboardWriteRequest,
-    OperationControlRequest,
     OperationResetRequest,
     OperationIntentRequest,
     PickSequencePlanningRequest,
@@ -2061,22 +2060,6 @@ def create_app(
         return execution_response(
             await rest_execution_command(
                 command_kind="operation_reset",
-                payload=command_payload(body),
-                request_context=body.request_context,
-                transport_request=request,
-            )
-        )
-
-    @app.post("/api/execution/operations/{operation_id}/acknowledge-completed")
-    async def execution_acknowledge_completed(
-        operation_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
-        body: OperationControlRequest,
-        request: Request,
-    ) -> JSONResponse:
-        require_matching_operation(operation_id, body.operation_id)
-        return execution_response(
-            await rest_execution_command(
-                command_kind="operation_acknowledge_completed",
                 payload=command_payload(body),
                 request_context=body.request_context,
                 transport_request=request,

@@ -228,8 +228,10 @@ function stateLabel(state: string, motionStopSettled = false): string {
     motionStopSettled
     && (state === 'running' || state === 'intervention_required')
   ) return 'Stopped';
-  if (state === 'stopped' || state === 'halted') return 'Stopped';
-  if (state === 'halting') return 'Stopping';
+  if (state === 'halted') return 'Halted';
+  if (state === 'halting') return 'Halting';
+  // A run that is over says so; its kind says how it ended.
+  if (state === 'stopped' || state === 'succeeded' || state === 'failed') return `Ended · ${state}`;
   return state.replaceAll('_', ' ');
 }
 
@@ -273,8 +275,8 @@ const MOTION_STATE_LABEL: Readonly<Record<string, string>> = {
 function nodeActivitySummary(statuses: Record<string, string>): string {
   const values = Object.values(statuses);
   const running = values.filter((status) => status === 'running').length;
-  const waiting = values.filter((status) => status === 'held').length;
-  return `${running} node${running === 1 ? '' : 's'} running · ${waiting} waiting`;
+  const stopped = values.filter((status) => status === 'held').length;
+  return `${running} node${running === 1 ? '' : 's'} running · ${stopped} stopped`;
 }
 
 const AUTOMATIC_RETRY_CAUSE_LABELS: Readonly<Record<string, string>> = {
@@ -2613,7 +2615,7 @@ export function ProgramTransportControls({
                   >{allColumn
                     ? (state.pending === 'stop-all' || group.state === 'stopping' ? 'Stopping' : 'Stop')
                     : stopPending || group.state === 'stopping' ? 'Stopping'
-                      : group.state === 'held' || group.state === 'ready' ? 'Stopped' : 'Stop'}</button>
+                      : 'Stop'}</button>
                 )}
                 <label className="transport-group-scale" title={scaleAvailable
                   ? `Scale current and subsequent moves for ${group.groupId}.`

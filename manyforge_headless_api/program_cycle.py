@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .control_protocol import AllowedExecutionCommandDTO
 
-PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v5"
+PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v6"
 # The reply of every runner command route answered at acceptance (OD-214).
 PROGRAM_COMMAND_REPLY_SCHEMA = "manyforge.program_command_reply.v1"
 # Ended command rows the runner keeps (OD-214): one command at a time, so a

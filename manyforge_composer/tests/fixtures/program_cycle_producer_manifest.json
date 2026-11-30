@@ -1,16 +1,16 @@
 {
   "fixtures": {
-    "program-cycle.held-failures.json": "sha256:2663e5c2e51172e1a4d844ccefb4d71ecf0e4906d5ed414151f3a09cc07d29b2",
-    "program-cycle.idle.json": "sha256:67a0a6d50d31666cfe3728f342112cec451873dc3b3b5cf5b2d75e72c3e54982"
+    "program-cycle.held-failures.json": "sha256:816df5d3a4ed047e27de036dba41c52e661d196682d4e55072e6b817d23a880d",
+    "program-cycle.idle.json": "sha256:ce171717debdff34e1e0b793966e909a857b76c9f13b0fd0d83d71b175224b80"
   },
   "producer": "program_engine_generate_program_cycle_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:60b515056b5666134694e42bf9dab5ddb685b6dab4c36dedda5fd2e3fac61166",
+    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:8c010d2f3978a41db439a1af8a978c27c53d193b7416f0019b77e8e642907f7e",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:19eeff1943c3397c6882b54f45b20d78ff043a58dadcdeacfc9c153584307624",
-    "manyforge_program_engine/src/run.cpp": "sha256:c842302cc4912a75cdf02c05f8005e40d577afc7493a1affa7e7d3fa4b77328e",
-    "manyforge_program_engine/src/run_owner.cpp": "sha256:dc86945a0861bb35badf766bd8d35ebc9ee359d6fdb20eb94bf883980aea55a6",
-    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:f9354a5ed94b432e16f4138f1e2f3f2d91c02689106a16236845a002a572c4f5",
+    "manyforge_program_engine/src/run.cpp": "sha256:e91ceba63beb592a2061cabea0eb4787fe88006f40d0ef17a4cd16d9ef5f70bc",
+    "manyforge_program_engine/src/run_owner.cpp": "sha256:0f26e10a0e917d341b35413b357920b2048efc1a8d0ae227758e9e056bcdd27b",
+    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:c1b416ca5193389609940fd2581c1b0d78fa0b875008482f1fa71d1bdaa5371d",
     "manyforge_program_engine/test/engine_test_support.hpp": "sha256:2a2a076ff751a3eb54a2efcb5152e1993e052b62cc1e38d9fcbf47e06c1140bb",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json": "sha256:1d33daf572845a2a03c704b735b2ead1caeae4e19e5197ee004889414e927687",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json": "sha256:f58ceb9caef7e440df6a6562f4e04cfc64db8991735f7afe8f90ed5d80a39ba4",

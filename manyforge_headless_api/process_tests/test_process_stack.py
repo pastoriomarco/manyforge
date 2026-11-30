@@ -1757,6 +1757,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                 break
             assert time.monotonic() < deadline, projection
             time.sleep(0.005)
+        # A completed operation is retired by the Kernel itself (OD-450).
         expected_control = "reset" if operation["state"] == "stopped" else "acknowledge_completed"
         assert projection["last_control"]["control"] == expected_control
         assert projection["last_control"]["operation_id"] == operation_id
@@ -1991,7 +1992,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                     assert settled["last_control"]["control"] == "acknowledge_completed"
 
                 # A real Stopped Position command has now completed normal Reset and
-                # retirement. A naturally Completed command has its ordinary ACK.
+                # retirement. A naturally Completed command is retired by the Kernel.
                 after_stop = client.diagnostics()["status"]
                 target = position_target(after_stop)
                 continued_goal = opposite_position(after_stop, target)

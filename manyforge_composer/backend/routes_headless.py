@@ -39,7 +39,6 @@ from manyforge_headless_api.models import (
     AcknowledgeAllAlarmsRequest,
     IoSignalReadRequest,
     MockIoInputRequest,
-    OperationControlRequest,
     OperationResetRequest,
     OperationIntentRequest,
     PickSequencePlanningRequest,
@@ -1043,20 +1042,6 @@ def create_headless_router(
             lambda: client.request(
                 "POST",
                 f"/api/execution/operations/{operation_id}/reset",
-                body=_forwarded(body),
-            )
-        )
-
-    @router.post("/api/execution/operations/{operation_id}/acknowledge-completed")
-    async def execution_acknowledge_completed(
-        operation_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
-        body: OperationControlRequest,
-    ) -> dict[str, Any]:
-        require_matching_operation(operation_id, body.operation_id)
-        return await control_call(
-            lambda: client.request(
-                "POST",
-                f"/api/execution/operations/{operation_id}/acknowledge-completed",
                 body=_forwarded(body),
             )
         )

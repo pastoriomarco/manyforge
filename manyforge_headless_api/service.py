@@ -15,6 +15,7 @@ from typing import Any, Callable, Final, Mapping, Sequence
 import rfc8785
 from starlette.responses import JSONResponse
 
+from manyforge_behavior.json_scalars import nonnegative_int64
 from manyforge_behavior.node_environment import build_node_environment
 from manyforge_behavior.model_source_capture import SceneMeshPathError, read_scene_mesh
 from manyforge_behavior.project_paths import ProjectPathRule
@@ -145,7 +146,7 @@ VOLATILE_MOTION_TRACE_MARGIN_BYTES = 1024
 VOLATILE_MOTION_TRACE_MAX_BYTES = 5 * 1024 * 1024
 # Below this remaining budget no useful trace fits; skip the native read.
 VOLATILE_MOTION_TRACE_MIN_ALLOWANCE_BYTES = 4096
-PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v7"
+PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v8"
 PROGRAM_RUN_CAPTURE_VERSION = "manyforge.program_run_capture.v3"
 SOURCE_MODEL_CONTEXT_VERSION = "manyforge.source_model_context.v1"
 ASSISTANT_MODE_CONTEXT_VERSION = "manyforge.assistant_mode_context.v1"
@@ -351,7 +352,11 @@ def _valid_run_halt(value: object) -> bool:
 
 
 def _utc_ns(value: object) -> bool:
-    return type(value) is int and value >= 0
+    try:
+        nonnegative_int64(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _valid_wait_value(value: object) -> bool:
@@ -949,15 +954,6 @@ class HeadlessService:
         attribution: TrustedAttribution,
     ) -> dict[str, Any]:
         return self._execution().reset(
-            request, trusted_principal_id=attribution.principal_id
-        )
-
-    def execution_acknowledge_completed(
-        self,
-        request: OperationControlRequest,
-        attribution: TrustedAttribution,
-    ) -> dict[str, Any]:
-        return self._execution().acknowledge_completed(
             request, trusted_principal_id=attribution.principal_id
         )
 
@@ -2358,7 +2354,7 @@ class HeadlessService:
                 not _bounded_text(instance_id, maximum_bytes=512)
                 or not isinstance(status, str)
                 or status
-                not in {"idle", "running", "held", "success", "failure", "interrupted"}
+                not in {"idle", "running", "stopping", "held", "success", "failure", "interrupted"}
                 for instance_id, status in node_statuses.items()
             )
             or (

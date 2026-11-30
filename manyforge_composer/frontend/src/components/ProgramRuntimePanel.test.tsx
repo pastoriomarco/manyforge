@@ -307,7 +307,7 @@ function controller(
         },
       },
       run: {
-        schemaVersion: 'manyforge.program_run_status.v7',
+        schemaVersion: 'manyforge.program_run_status.v8',
         ownerId: 'program-runner.cell-a',
         runRevision: 4,
         state,
@@ -741,12 +741,12 @@ describe('Program runtime projection', () => {
         controller={controller('stopped', 'terminal_awaiting_reset')}
       />,
     );
-    expect(executionStopped).toContain('<strong>Stopped</strong>');
+    expect(executionStopped).toContain('<strong>Ended · stopped</strong>');
 
     const halted = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={controller('halted')} />,
     );
-    expect(halted).toContain('<strong>Stopped</strong>');
+    expect(halted).toContain('<strong>Halted</strong>');
     // The cause of the current Halt shows while the run is halted.
     expect(halted).toMatch(/aria-label="Halt cause"[^>]*><span>Halted by the operator\.<\/span>/);
     const diskFull = controller('halted');
@@ -2655,7 +2655,7 @@ describe('Per-hold Retry and Continue', () => {
     expect(markup).toContain('aria-label="Continue right: fail held node right.move"');
     // Groups no hold owns keep their ordinary Stop.
     expect(markup.match(/>Continue<\/button>/g)).toHaveLength(2);
-    expect(markup).toMatch(/class="danger-button transport-group-stop"[^>]*>Stopped<\/button>/);
+    expect(markup).toMatch(/class="danger-button transport-group-stop"[^>]*disabled=""[^>]*>Stop<\/button>/);
 
     // Continue the backend does not offer, or disables, keeps Stop or shows why.
     const noContinue = twoHolds();

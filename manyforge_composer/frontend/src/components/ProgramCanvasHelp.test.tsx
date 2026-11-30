@@ -10,8 +10,9 @@ describe('ProgramCanvasHelp', () => {
     );
     expect(markup).toContain('<details class="program-canvas-help-howto">');
     expect(markup).not.toContain('<details class="program-canvas-help-howto" open');
-    expect(markup).toContain('Waiting for Run');
+    expect(markup).toContain('Stopped by a Stop');
     expect(markup).toContain('program-canvas-help-swatch status-held');
+    expect(markup).toContain('program-canvas-help-swatch status-stopping');
     expect(markup).toContain('bt-node-held-badge');
     expect(markup).toContain('Collapse all');
   });

@@ -74,7 +74,9 @@ class Part(enum.IntEnum):
     START_RACE_FORCED_END = 1
     # Follow-ups on an operation, keyed on the key that started it.
     OPERATION_STOP = 8
-    OPERATION_ACKNOWLEDGE_COMPLETED = 9
+    # 9 is retired (it keyed the removed consumer acknowledgement of a
+    # completed operation; the Kernel retires completed operations itself,
+    # OD-450). Never reused.
     OPERATION_RESET = 10
     HELD_PREPARATION_RESET = 11
 

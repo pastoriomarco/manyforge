@@ -496,7 +496,7 @@ def test_status_subscription_delivers_frames_and_typed_loss(socket_root: Path) -
         assert frame == {
             "event_class": "critical",
             "program_cycle": {"a": "x", "b": 1.5},
-            "schema_version": "manyforge.program_control_state.v5",
+            "schema_version": "manyforge.program_control_state.v6",
             "server_sequence": "1",
         }
         assert subscription.next(0.0) is None

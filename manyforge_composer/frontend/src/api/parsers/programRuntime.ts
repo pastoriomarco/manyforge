@@ -582,8 +582,8 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     path,
   );
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_run_status.v7') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v7');
+  if (schemaVersion !== 'manyforge.program_run_status.v8') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v8');
   }
   const state = stringAt(record.state, `${path}.state`) as ProgramRunStateName;
   if (!PROGRAM_RUN_STATES.has(state)) {
@@ -661,7 +661,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     if (
       instanceId.length === 0
       || instanceId.length > 512
-      || !['idle', 'running', 'held', 'success', 'failure', 'interrupted'].includes(status)
+      || !['idle', 'running', 'stopping', 'held', 'success', 'failure', 'interrupted'].includes(status)
     ) {
       return fail(
         `${path}.node_statuses.${instanceId}`,

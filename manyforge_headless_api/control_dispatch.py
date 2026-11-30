@@ -35,7 +35,6 @@ from .models import (
     CycleRecoveryActionRequest,
     FullStopIntentRequest,
     ManualResultStageRequest,
-    OperationControlRequest,
     OperationResetRequest,
     OperationIntentRequest,
     ProgramCycleResetRequest,
@@ -63,18 +62,12 @@ _NESTED_CONTEXT_KINDS = frozenset(
         "operation_start",
         "operation_stop",
         "operation_reset",
-        "operation_acknowledge_completed",
         "stop_all",
         "halt",
         "runtime_scale",
     }
 )
-_MANUAL_OPERATION_CONTROLS = frozenset(
-    {
-        "operation_reset",
-        "operation_acknowledge_completed",
-    }
-)
+_MANUAL_OPERATION_CONTROLS = frozenset({"operation_reset"})
 
 
 class HeadlessExecutionControlDispatch:
@@ -423,21 +416,13 @@ class HeadlessExecutionControlDispatch:
                     {**payload, "request_context": context}
                 )
                 result = self._service.execution_submit(model, attribution)
-            elif kind in {
-                "operation_reset",
-                "operation_acknowledge_completed",
-            }:
-                model = (
-                    OperationResetRequest
-                    if kind == "operation_reset"
-                    else OperationControlRequest
-                ).model_validate({**payload, "request_context": context})
-                if kind == "operation_reset":
-                    result = self._service.execution_reset(model, attribution)
-                else:
-                    result = self._service.execution_acknowledge_completed(
-                        model, attribution
-                    )
+            elif kind == "operation_reset":
+                result = self._service.execution_reset(
+                    OperationResetRequest.model_validate(
+                        {**payload, "request_context": context}
+                    ),
+                    attribution,
+                )
             elif kind == "operation_stop":
                 result = self._service.execution_stop(
                     StopIntentRequest.model_validate(

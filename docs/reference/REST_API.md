@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-11-25 12:04:59 UTC
+  Last regenerated: 2026-11-30 13:47:10 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -92,7 +92,6 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/motion-previews` | headless-runtime-client | Execution Preview Motion |
 | `POST` | `/api/execution/operations` | headless-runtime-client | Execution Submit |
 | `GET` | `/api/execution/operations/{operation_id}` | headless-runtime-client | Execution Read |
-| `POST` | `/api/execution/operations/{operation_id}/acknowledge-completed` | headless-runtime-client | Execution Acknowledge Completed |
 | `POST` | `/api/execution/operations/{operation_id}/reset` | headless-runtime-client | Execution Reset |
 | `POST` | `/api/execution/pick-place/plans/pick` | headless-runtime-client | Execution Plan Pick |
 | `POST` | `/api/execution/pick-place/plans/place` | headless-runtime-client | Execution Plan Place |
@@ -260,7 +259,6 @@ The Draft column of the next table says which Draft `draftId` and `expectedDraft
 | `POST` | `/api/execution/manual-handover` | — | `application_start_id`, `request_context` |
 | `POST` | `/api/execution/motion-previews` | — | `application_start_id`, `request_context` |
 | `POST` | `/api/execution/operations` | — | `application_start_id`, `request_context` |
-| `POST` | `/api/execution/operations/{operation_id}/acknowledge-completed` | — | `application_start_id`, `request_context` |
 | `POST` | `/api/execution/operations/{operation_id}/reset` | — | `application_start_id`, `request_context` |
 | `POST` | `/api/execution/runtime-scale-control` | — | `application_start_id`, `request_context` |
 | `POST` | `/api/execution/stop-all` | — | `request_context` |

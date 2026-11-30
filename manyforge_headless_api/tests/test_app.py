@@ -1226,11 +1226,6 @@ class FakeExecution:
     ) -> dict[str, Any]:
         return self._control("reset", request, trusted_principal_id)
 
-    def acknowledge_completed(
-        self, request: object, *, trusted_principal_id: str | None
-    ) -> dict[str, Any]:
-        return self._control("acknowledge_completed", request, trusted_principal_id)
-
     def stop(
         self, request: object, *, trusted_principal_id: str | None
     ) -> dict[str, Any]:
@@ -1326,7 +1321,7 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         graph_revision=digest_a,
     )
     return {
-        "schema_version": "manyforge.program_run_status.v7",
+        "schema_version": "manyforge.program_run_status.v8",
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -1356,8 +1351,11 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         "halt": None,
         "node_status_revision": 1,
         "node_statuses": {"root": "running"},
-        "node_running_since_utc_ns": {"root": 1_795_000_000_000_000_000},
-        "node_wait_values": {},
+        # OD-443: UTC ns above 2^53 go out as exact text.
+        "node_running_since_utc_ns": {"root": "1795000000000000000"},
+        "node_wait_values": {
+            "root": {"kind": "key", "key": "count", "value": 1, "observed_at_utc_ns": "1795000000000000500"}
+        },
         "look_ahead": [],
         "motion_marks": {},
         "active_operation_count": 1,
@@ -1433,7 +1431,6 @@ class FakeProgramRunner:
             "operation_start",
             "operation_stop",
             "operation_reset",
-            "operation_acknowledge_completed",
             "stop_all",
             "halt",
             "execution_recovery",
@@ -3064,9 +3061,22 @@ def test_program_run_status_carries_its_halt_unchanged() -> None:
         assert invalid.value.code == "program_runner_response_invalid"
 
 
-def test_program_run_status_v7_carries_look_ahead_and_motion_marks() -> None:
-    """Run status v7: ``look_ahead`` and ``motion_marks`` are required and
-    pass unchanged; a v6 status (or a malformed member) is refused."""
+def test_program_run_status_node_statuses_include_stopping() -> None:
+    """OD-447: a node a Stop is ending is ``stopping``; an unknown status is refused."""
+
+    snapshot = {**_program_run_snapshot(), "node_statuses": {"root": "stopping"}}
+    expected = copy.deepcopy(snapshot)
+    assert HeadlessService._validate_program_run_snapshot(snapshot) == expected
+    with pytest.raises(HeadlessApiError) as invalid:
+        HeadlessService._validate_program_run_snapshot(
+            {**_program_run_snapshot(), "node_statuses": {"root": "halting"}}
+        )
+    assert invalid.value.code == "program_runner_response_invalid"
+
+
+def test_program_run_status_v8_carries_look_ahead_and_motion_marks() -> None:
+    """Run status v8: ``look_ahead`` and ``motion_marks`` are required and
+    pass unchanged; a v7 or v6 status (or a malformed member) is refused."""
 
     snapshot = {
         **_program_run_snapshot(),
@@ -3098,6 +3108,7 @@ def test_program_run_status_v7_carries_look_ahead_and_motion_marks() -> None:
     assert HeadlessService._validate_program_run_snapshot(snapshot) == expected
     without_marks = {key: value for key, value in snapshot.items() if key != "motion_marks"}
     for invalid in (
+        {**snapshot, "schema_version": "manyforge.program_run_status.v7"},
         {**snapshot, "schema_version": "manyforge.program_run_status.v6"},
         without_marks,
         {**snapshot, "look_ahead": {}},
@@ -4996,7 +5007,6 @@ def test_openapi_contains_no_condition_mutation_route() -> None:
     }
     assert {
         "/api/execution/operations/{operation_id}/reset",
-        "/api/execution/operations/{operation_id}/acknowledge-completed",
         "/api/execution/runtime-scale-control",
         "/api/execution/motion-previews",
         "/api/execution/capability-command-previews",
@@ -5011,6 +5021,11 @@ def test_openapi_contains_no_condition_mutation_route() -> None:
     }.issubset(paths)
     assert all("pick-place/sequences" not in path for path in paths)
     assert "/api/kernel/stop" not in paths
+    # OD-450: the Kernel retires completed operations itself.
+    assert (
+        "/api/execution/operations/{operation_id}/acknowledge-completed"
+        not in paths
+    )
     # Stop state model: the Full Stop routes are gone, no aliases.
     assert "/api/execution/full-stop" not in paths
     assert "/api/program/runs/{program_run_id}/full-stop" not in paths
@@ -5569,12 +5584,8 @@ def test_operation_controls_and_scale_control_are_thin_fenced_routes() -> None:
     }
 
     with TestClient(app) as client:
-        for endpoint in ("reset", "acknowledge-completed"):
-            response = client.post(
-                f"/api/execution/operations/1/{endpoint}",
-                json=control,
-            )
-            assert response.status_code == 200, response.text
+        response = client.post("/api/execution/operations/1/reset", json=control)
+        assert response.status_code == 200, response.text
         assert client.post("/api/execution/stops", json=stop).status_code == 200
         assert (
             client.post(
@@ -5662,7 +5673,6 @@ def test_operation_controls_and_scale_control_are_thin_fenced_routes() -> None:
 
     assert [kind for kind, _request in execution.requests] == [
         "reset",
-        "acknowledge_completed",
         "stop",
         "set_runtime_scale_control",
         "get_runtime_scale_control",
@@ -5677,7 +5687,6 @@ def test_operation_controls_and_scale_control_are_thin_fenced_routes() -> None:
     }
     assert execution.principals == [
         ("reset", None),
-        ("acknowledge_completed", None),
         ("stop", None),
         ("set_runtime_scale_control", None),
     ]

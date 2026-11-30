@@ -74,7 +74,6 @@ ExecutionCommandKind = Literal[
     "operation_start",
     "operation_stop",
     "operation_reset",
-    "operation_acknowledge_completed",
     "stop_all",
     "halt",
     "execution_recovery",

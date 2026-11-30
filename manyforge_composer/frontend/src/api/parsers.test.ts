@@ -798,7 +798,7 @@ describe('Program product projections', () => {
 
   function runStatus(state = 'running'): Record<string, unknown> {
     return {
-      schema_version: 'manyforge.program_run_status.v7',
+      schema_version: 'manyforge.program_run_status.v8',
       node_running_since_utc_ns: {},
       node_wait_values: {},
       look_ahead: [],
@@ -1302,7 +1302,7 @@ describe('Program product projections', () => {
         grip: { kind: 'gripper', component_id: 'gripper', state: 'open' },
       },
     });
-    expect(v7.schemaVersion).toBe('manyforge.program_run_status.v7');
+    expect(v7.schemaVersion).toBe('manyforge.program_run_status.v8');
     expect(v7.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
     expect(v7.nodeWaitValues).toEqual({
       wait: { kind: 'key', key: 'cell.count', value: 3, observedAtUtcNs: '1795514400000000500' },
@@ -1310,7 +1310,10 @@ describe('Program product projections', () => {
     });
     expect(() => parseProgramRunStatus({ ...runStatus(), node_wait_values: { wait: { kind: 'blackboard' } } }))
       .toThrow(/node_wait_values/);
-    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v8' }))
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v9' }))
+      .toThrow(/schema_version/);
+    // OD-447: v8 adds the node status `stopping`; a v7 status is refused.
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v7' }))
       .toThrow(/schema_version/);
   });
 
@@ -1690,6 +1693,10 @@ describe('Program product projections', () => {
     const held = runStatus();
     held.node_statuses = { root: 'running', move: 'held' };
     expect(parseProgramRunStatus(held).nodeStatuses.move).toBe('held');
+    // OD-447: a node a Stop is ending.
+    const stopping = runStatus();
+    stopping.node_statuses = { root: 'running', move: 'stopping' };
+    expect(parseProgramRunStatus(stopping).nodeStatuses.move).toBe('stopping');
     const unknown = runStatus();
     unknown.node_statuses = { root: 'paused' };
     expect(() => parseProgramRunStatus(unknown)).toThrow(/supported presentation status/);

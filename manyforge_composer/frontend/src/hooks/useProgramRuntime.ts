@@ -106,7 +106,7 @@ export function programCurrentStatusSummary(
   const activeNodes = run === null
     ? []
     : Object.entries(run.nodeStatuses)
-      .filter(([, status]) => status === 'running' || status === 'held' || status === 'failure')
+      .filter(([, status]) => status === 'running' || status === 'stopping' || status === 'held' || status === 'failure')
       .slice(0, 6)
       .map(([node, status]) => `${node}=${status}`);
   const recovery = controls?.recoveryOffer ?? null;

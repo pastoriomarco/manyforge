@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-11-26 17:11:41 UTC
+  Last regenerated: 2026-11-30 13:47:14 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -2064,7 +2064,6 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
               "operation_start",
               "operation_stop",
               "operation_reset",
-              "operation_acknowledge_completed",
               "stop_all",
               "halt",
               "execution_recovery",

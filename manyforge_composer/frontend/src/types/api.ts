@@ -869,8 +869,8 @@ export interface ProgramMotionMark {
 }
 
 export interface ProgramRunStatus {
-  /** v7 adds the look-ahead and the motion marks. */
-  schemaVersion: 'manyforge.program_run_status.v7';
+  /** v7 added the look-ahead and the motion marks; v8 the node status `stopping`. */
+  schemaVersion: 'manyforge.program_run_status.v8';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;
@@ -879,7 +879,7 @@ export interface ProgramRunStatus {
   nodeStatusRevision: number;
   nodeStatuses: Record<
     string,
-    'idle' | 'running' | 'held' | 'success' | 'failure' | 'interrupted'
+    'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted'
   >;
   activeOperationCount: number | null;
   operationFailures: ProgramRunOperationFailure[];
