@@ -26,7 +26,6 @@ namespace codes = core::error_codes;
       "submit",
       "stop",
       "reset",
-      "acknowledge_completed",
       "plan_pick",
       "plan_place",
       "publish_program_bbkeys",

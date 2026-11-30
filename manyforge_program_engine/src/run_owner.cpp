@@ -396,9 +396,11 @@ std::optional<std::string> RunOwner::NodesSettling(const std::vector<std::string
   for (const auto &node : nodes) {
     if (!scope_.held_nodes.contains(node))
       continue;
-    if (scope_.stopping_nodes.contains(node))
-      return std::string("selected_motion_is_stopping");
     const NodeRecord *record = Node(node);
+    // OD-447: the Kernel's Stop still running, or the engine's node still
+    // stopping (its stopped operation not reported yet).
+    if (scope_.stopping_nodes.contains(node) || (record != nullptr && StopEnding(node, *record)))
+      return std::string("selected_motion_is_stopping");
     if (record != nullptr) {
       const auto snapshot = FactsOf(node, *record).snapshot;
       if (snapshot.has_value() && snapshot->state == OperationState::kInterrupted &&
@@ -664,9 +666,10 @@ void RunOwner::ApplyResumeHalt(const RunCommand &command) {
            "Execute requires the exact preserved halted run");
     return;
   }
-  Audit("halt_resumed",
-        {{"program_run_id", Count(setup_.program_run_id)},
-         {"reason", reason != nullptr && reason->is_string() ? *reason : CanonicalValue()}});
+  // The run event names its run itself: a fact `program_run_id` would
+  // repeat that member and History would drop the record
+  // (`activity_record_invalid`).
+  Audit("halt_resumed", {{"reason", reason != nullptr && reason->is_string() ? *reason : CanonicalValue()}});
   Pending pending;
   pending.kind = Pending::For::kReleaseHalt;
   pending.row = command.row;
@@ -783,6 +786,40 @@ void RunOwner::HandoverProof(const std::uint64_t row, const Object *answer, std:
   }
 }
 
+RunOwner::FailureClose RunOwner::FailureCloseRequest(const RecoveryOffer &offer, const NodeRecord &record,
+                                                     const std::string &request_key) const {
+  FailureClose out;
+  const CanonicalValue *id = Member(offer.wire, "operation_id");
+  if (id == nullptr || !id->is_number())
+    return out;
+  out.names_operation = true;
+  const CanonicalValue *operation = record.assessment_fact.has_value() ? Member(*record.assessment_fact, "operation")
+                                                                       : nullptr;
+  const auto revision = operation != nullptr && operation->is_object()
+                            ? CountMember(operation->as_object(), "operation_revision")
+                            : std::nullopt;
+  const CanonicalValue *eligible = offer.assessment ? Member(*offer.assessment, "eligible_close") : nullptr;
+  if (!revision || !record.element || eligible == nullptr || !eligible->is_bool() || !eligible->as_bool())
+    return out;
+  const auto expected = [&offer](const std::string_view name) {
+    const CanonicalValue *value = Member(*offer.assessment, name);
+    return value != nullptr ? *value : CanonicalValue();
+  };
+  out.request = OutgoingRequest{
+      *record.element, "apply_operation_recovery",
+      {{"operation_id", *id},
+       {"expected_operation_revision", Count(*revision)},
+       {"request", CanonicalValue(Object{{"request_key", Str(request_key)},
+                                         {"action", Str("close_operation")},
+                                         {"principal_id", Str("program_runner")},
+                                         {"expected_assessment_revision", expected("assessment_revision")},
+                                         {"expected_control_command_epoch", expected("control_command_epoch")},
+                                         {"expected_execution_id", expected("execution_id")},
+                                         {"reason", Str("Program node finished with a failure")}})}},
+      false};
+  return out;
+}
+
 void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
   // runtime.py `apply_recovery_action`: the offer id names an operator
   // question or one held node's offer; its revision and the action (or the
@@ -851,37 +888,15 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
       close.offer_id = offer_id;
       close.hold_revision = scope_.hold_revision;
       close.continue_releases = FailureReleaseRequests(node, record.attempt, FailureHoldRelease(node));
-      const CanonicalValue *id = Member(offer->wire, "operation_id");
-      if (id != nullptr && id->is_number()) {
-        const auto &fact = *record.assessment_fact;
-        const CanonicalValue *operation = Member(fact, "operation");
-        const auto revision = operation != nullptr && operation->is_object()
-                                  ? CountMember(operation->as_object(), "operation_revision") : std::nullopt;
-        const CanonicalValue *eligible = offer->assessment ? Member(*offer->assessment, "eligible_close") : nullptr;
-        if (!revision || !record.element || eligible == nullptr || !eligible->is_bool() || !eligible->as_bool()) {
-          Refuse(command.row, codes::kCycleRecoveryActionRejected,
-                 "the held operation has no current eligible closure");
-          return;
-        }
-        const auto expected = [&offer](const std::string_view name) {
-          const CanonicalValue *value = Member(*offer->assessment, name);
-          return value != nullptr ? *value : CanonicalValue();
-        };
-        close.request = OutgoingRequest{
-            *record.element, "apply_operation_recovery",
-            {{"operation_id", *id},
-             {"expected_operation_revision", Count(*revision)},
-             {"request", CanonicalValue(Object{
-                             {"request_key", Str(TextMember(command.members, "request_key"))},
-                             {"action", Str("close_operation")},
-                             {"principal_id", Str("program_runner")},
-                             {"expected_assessment_revision", expected("assessment_revision")},
-                             {"expected_control_command_epoch", expected("control_command_epoch")},
-                             {"expected_execution_id", expected("execution_id")},
-                             {"reason", Str("Program node finished with a failure")}})}},
-            false};
+      FailureClose closing = FailureCloseRequest(*offer, record, TextMember(command.members, "request_key"));
+      if (closing.names_operation && !closing.request.has_value()) {
+        Refuse(command.row, codes::kCycleRecoveryActionRejected, "the held operation has no current eligible closure");
+        return;
+      }
+      if (closing.request.has_value()) {
+        close.request = std::move(*closing.request);
         progress_.OnStep(command.row, "recovering");
-        const Object element = *record.element;
+        const Object element = close.request.element;
         Send(std::move(close), element);
       } else {
         AdvanceContinue(std::move(close));
@@ -1227,6 +1242,11 @@ void RunOwner::ApplyManualResult(const RunCommand &command) {
         parked = ParkedOutcome::kFailed;
     }
   }
+  // OD-445 (4): a failed manual result is the latest failure, as Continue's:
+  // if it ends the tree, it is the run's reason.
+  if (const NodeRecord *held = Node(node); parked == ParkedOutcome::kFailed && held != nullptr &&
+                                           held->failure_hold.has_value())
+    last_failure_ = std::pair<std::string, NodeFailure>{node, *held->failure_hold};
   ReleaseFailureHold(node, parked);
   Object audit_details{
       {"node_instance_id", Str(node)}, {"node_attempt_id", Count(*attempt)}, {"outcome", Str(outcome)}};
@@ -1263,20 +1283,25 @@ void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome o
   ResolveFailureHold(node, outcome);
 }
 
-void RunOwner::ResolveFailureHold(const std::string &node, const ParkedOutcome outcome) {
-  NodeRecord &record = *Node(node);
+bool RunOwner::ClearFailureHold(const std::string &node, NodeRecord &record) {
   record.failure_hold.reset();
   record.offer_id = 0U;
+  const bool had_row = operation_failures_.erase(node) > 0U;
+  failure_paused_ = std::any_of(nodes_.begin(), nodes_.end(),
+                                [](const auto &entry) { return entry.second.failure_hold.has_value(); });
+  return had_row;
+}
+
+void RunOwner::ResolveFailureHold(const std::string &node, const ParkedOutcome outcome) {
+  NodeRecord &record = *Node(node);
   // runtime.py `_released_failure_hold` (242-248) and `_complete_control`
   // (5247-5269): an accepted effect that resolved an operation-failure row
   // held before it advances the cycle's execution-control revision once.
-  if (operation_failures_.erase(node) > 0U)
+  if (ClearFailureHold(node, record))
     state_sink_.OnFailureHoldReleased(setup_.program_run_id);
   // The parked branch propagates its result without finishing the leaf again.
   if (run_ != nullptr && run_->SetParkedOutcome(node, outcome) && outcome == ParkedOutcome::kFailed)
     record.status = "failed";
-  failure_paused_ = std::any_of(nodes_.begin(), nodes_.end(),
-                                [](const auto &entry) { return entry.second.failure_hold.has_value(); });
   // R4, OD-414 (2) O18: releasing one hold ends the dormant pause; the tree
   // ticks again while every other failure hold keeps its own node held
   // (program_run_owner.py `resolve_intervention`).
@@ -1389,8 +1414,11 @@ std::vector<OutgoingRequest> RunOwner::FailureReleaseRequests(
 }
 
 void RunOwner::AdvanceContinue(Pending pending) {
+  // OD-445 (2): a hold its branch's ending resolved has no command row; its
+  // hold already ended (OnHeldResultEnded), only its releases follow.
+  const bool ended = !pending.row.has_value();
   const NodeRecord *record = Node(pending.node);
-  if (record == nullptr || record->attempt != pending.attempt || !record->failure_hold) {
+  if (!ended && (record == nullptr || record->attempt != pending.attempt || !record->failure_hold)) {
     Refuse(*pending.row, codes::kCycleRecoveryOfferStale, "the failure hold ended meanwhile");
     return;
   }
@@ -1398,10 +1426,16 @@ void RunOwner::AdvanceContinue(Pending pending) {
     pending.kind = Pending::For::kContinueRelease;
     pending.request = std::move(pending.continue_releases.front());
     pending.continue_releases.erase(pending.continue_releases.begin());
-    progress_.OnStep(*pending.row, "releasing");
+    if (!ended)
+      progress_.OnStep(*pending.row, "releasing");
     Send(std::move(pending), RunElement());
     return;
   }
+  if (ended)
+    return;
+  // OD-442: the continued failure is the latest one: if it ends the tree,
+  // it is the run's reason.
+  last_failure_ = std::pair<std::string, NodeFailure>{pending.node, *record->failure_hold};
   ResolveFailureHold(pending.node, ParkedOutcome::kFailed);
   Audit("cycle_recovery_action_applied",
         {{"offer_id", Str(pending.offer_id)}, {"action_id", Str("continue_with_failure")},
@@ -1626,18 +1660,23 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
         closed = accepted != nullptr && accepted->is_bool() && accepted->as_bool();
       }
       if (!closed) {
-        progress_.OnEnded(*pending.row, refusal.has_value()
-                                            ? std::move(refusal)
-                                            : std::optional<TypedError>(Error(
-                                                  codes::kCycleRecoveryActionRejected,
-                                                  "the held operation is not eligible to close")));
+        TypedError cause = refusal.has_value() ? std::move(*refusal)
+                                               : Error(codes::kCycleRecoveryActionRejected,
+                                                       "the held operation is not eligible to close");
+        if (pending.row.has_value())
+          progress_.OnEnded(*pending.row, std::move(cause));
+        else  // OD-445 (2): the resolution without a command is never silent
+          Audit("held_failure_resolution_refused",
+                {{"node_instance_id", Str(pending.node)}, {"code", Str(cause.code)}});
         return;
       }
       if (NodeRecord *record = Node(pending.node); record != nullptr && record->attempt == pending.attempt)
         NoteRecoveryRetirement(record->assessment_fact, pending.request);
       if (scope_.hold_revision != pending.hold_revision) {
-        Refuse(*pending.row, codes::kProgramMotionResumeIncomplete, "Program motion was stopped again during Continue",
-               {{"cleanup_accepted", CanonicalValue(true)}});
+        // A newer Stop meanwhile: nothing is released (its own Resume does).
+        if (pending.row.has_value())
+          Refuse(*pending.row, codes::kProgramMotionResumeIncomplete,
+                 "Program motion was stopped again during Continue", {{"cleanup_accepted", CanonicalValue(true)}});
         Changed();
         return;
       }
@@ -1646,14 +1685,16 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
     }
     case Pending::For::kContinueRelease:
       if (refusal.has_value()) {
-        progress_.OnEnded(*pending.row, std::move(refusal));
+        if (pending.row.has_value())
+          progress_.OnEnded(*pending.row, std::move(refusal));
+        else  // OD-445 (2): the resolution without a command is never silent
+          Audit("held_failure_resolution_refused",
+                {{"node_instance_id", Str(pending.node)}, {"code", Str(refusal->code)}});
         return;
       }
       AdvanceContinue(std::move(pending));
       return;
     case Pending::For::kAfterResult:
-      // Its one answer: the host holds an `acknowledge_completed` the Kernel
-      // refuses while a subordinate effect is in flight until it is final.
       if (pending.keeps_route.has_value())
         ReleaseRouteIfDone(pending.node, *pending.keeps_route);
       return;
@@ -1749,7 +1790,11 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
                             std::move(refusal));
       return;
     case Pending::For::kStopGroups:
-      return;  // the Stop's facts follow on F3 (D17)
+      // The Stop's facts follow on F3 (D17). Its answer itself ends a
+      // failure pause's `containment_pending` (the offer's moving actions),
+      // which may be the last change: the run status is published again.
+      Changed();
+      return;
     case Pending::For::kRelease:
     case Pending::For::kStart:
     case Pending::For::kReleaseHalt:
@@ -1951,6 +1996,7 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
         scope_.held_nodes.contains(*node) && !record.recorded_without_event && !RunEnding()) {
       record.recorded_without_event = true;
       Record(*node, record, HeldBeforeAdmission(scope_.hold_revision, error.message));
+      WakeWaiting();  // OD-447: the node is no longer stopping
     }
     return;
   }
@@ -1963,12 +2009,20 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
       if (scope_.held_nodes.contains(*node) && !record.recorded_without_event && !RunEnding()) {
         record.recorded_without_event = true;
         Record(*node, record, HeldBeforeAdmission(scope_.hold_revision));
+        WakeWaiting();  // OD-447: the node is no longer stopping
       }
       return;
     }
     record.phase = RequestPhase::kAnswered;
   }
+  // A pneumatic command's result ends its `stopping` (no Kernel facts
+  // follow it); a halted tree takes a result only at Execute, so it is shown
+  // now (SucceededWhileHalted).
+  const bool shown = record.command == "gripper_command" || (run_ != nullptr && run_->halted());
   RecordStops();
+  WakeWaiting();  // OD-447: a stop recorded from the result ends `stopping`
+  if (shown)
+    Changed();
 }
 
 void RunOwner::OnRunScope(const Object &value) {
@@ -2292,6 +2346,11 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   if (record == nullptr || record->attempt != attempt.node_attempt_id)
     return;
   const OwnedLeaf &leaf = setup_.leaves.at(attempt.node_instance_id);
+  // Contract §5.2 row 3: a pneumatic command (no Kernel operation, so no
+  // recorded hold) that a hold of its node ended is held like a recorded
+  // hold: `held`, its attempt `stopped` when it runs again (OD-448).
+  const bool pneumatic_held = !ended_by_parent && end == LeafEnd::kInterrupted &&
+                              PneumaticHeld(attempt.node_instance_id, *record);
   record->active = false;
   // The latest node failure: a failed tree's terminal failure (the run's
   // reason, program_runtime.py `terminal_failure`). An interruption that is
@@ -2332,14 +2391,16 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
       RecordAttempt(attempt, end, &cause, *record);
     else
       record->held_attempt = NodeRecord::HeldAttempt{attempt, std::move(cause)};
-  } else if (!ended_by_parent && record->hold.has_value() &&
+  } else if (!ended_by_parent && (record->hold.has_value() || pneumatic_held) &&
              (end == LeafEnd::kInterrupted || end == LeafEnd::kStoppedByEarlierFailure)) {
     record->held_attempt = NodeRecord::HeldAttempt{attempt, std::nullopt};
-  } else if (ended_by_parent && end == LeafEnd::kInterrupted) {
+  } else if (ended_by_parent && (end == LeafEnd::kInterrupted || end == LeafEnd::kEnded)) {
     // Ended by the tree (a Program Stop, a Reset, its parent): the runner's
     // `terminate` records the one reason for every such interruption
-    // (nodes/interruption.py `_record_interruption`, NODE_INTERRUPTED_REASON).
-    RecordAttempt(attempt, end, &ProgramNodeInterrupted(), *record);
+    // (nodes/interruption.py `_record_interruption`, NODE_INTERRUPTED_REASON),
+    // for every node kind: one ended in place (a timer, a dwell, a value
+    // wait, a question; nothing sent or nothing to cancel) too (OD-448).
+    RecordAttempt(attempt, LeafEnd::kInterrupted, &ProgramNodeInterrupted(), *record);
   } else {
     RecordAttempt(attempt, end, failure, *record);
   }
@@ -2384,7 +2445,9 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
       break;
     case LeafEnd::kInterrupted:
     case LeafEnd::kStoppedByEarlierFailure:
-      record->status = record->hold.has_value() ? "held" : (record->fail_recorded ? "failed" : "stopped");
+      record->status = record->hold.has_value() || pneumatic_held ? "held"
+                       : record->fail_recorded                    ? "failed"
+                                                                  : "stopped";
       break;
     case LeafEnd::kEnded:
       record->status = "stopped";
@@ -2406,6 +2469,7 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   if (record->request.has_value() && !record->hold.has_value() && !record->failure_hold.has_value() &&
       !awaiting_assessment)
     ReleaseRouteIfDone(attempt.node_instance_id, *record->request);
+  WakeWaiting();  // OD-447: an ended node is no longer stopping
   Changed();
 }
 
@@ -2575,6 +2639,50 @@ void RunOwner::StopGroups(const std::vector<std::string> &groups, const std::str
   Send(std::move(pending), RunElement());
 }
 
+void RunOwner::OnHeldResultEnded(const NodeSpec &node) {
+  // OD-442, OD-445: the branch's parent decided without this failure (a
+  // Parallel another failure ended): the node stays failed, its hold, offer
+  // and operation-failure row end. A run that ends (a Program Stop, Reset;
+  // OD-445 (3)) settles the rest itself. Otherwise the hold is resolved as
+  // Continue with `failed` resolves it (2): its failed operation is closed,
+  // then only its own groups are released; the tree has already moved on.
+  const std::string &id = node.node_instance_id;
+  NodeRecord *record = Node(id);
+  if (record == nullptr || !record->failure_hold.has_value())
+    return;
+  const bool resolve = !RunEnding();
+  Pending close;
+  bool closes = false;
+  if (resolve) {
+    close.kind = Pending::For::kContinueClose;
+    close.node = id;
+    close.attempt = record->attempt;
+    close.hold_revision = scope_.hold_revision;
+    close.continue_releases = FailureReleaseRequests(id, record->attempt, FailureHoldRelease(id));
+    if (const auto offer = OfferOf(id, *record))
+      if (auto closing = FailureCloseRequest(
+              *offer, *record, OwnKey(setup_.program_run_id, record->attempt, KeyPhase::kProgramClose, 9U));
+          closing.request.has_value()) {
+        close.request = std::move(*closing.request);
+        closes = true;
+      }
+  }
+  const bool had_row = ClearFailureHold(id, *record);
+  record->status = "failed";
+  if (resolve && had_row)
+    state_sink_.OnFailureHoldReleased(setup_.program_run_id);
+  UpdateInterventionState();
+  Changed();
+  if (!resolve)
+    return;
+  if (!closes) {
+    AdvanceContinue(std::move(close));
+    return;
+  }
+  const Object element = close.request.element;
+  Send(std::move(close), element);
+}
+
 void RunOwner::OnTreeFinished(const TreeEnd end) {
   tree_end_ = end;
   // program_run_owner.py `reconcile_stop`: a Program Stop's run stays
@@ -2607,7 +2715,7 @@ void RunOwner::FinishRun() {
       RecordAttempt(record.held_attempt->attempt, LeafEnd::kNotStarted, &*record.held_attempt->not_started, record);
       record.held_attempt.reset();
     }
-    if (!record.hold.has_value() || record.status != "held")
+    if ((!record.hold.has_value() && !record.held_attempt.has_value()) || record.status != "held")
       continue;
     record.status = "stopped";  // run status v6: interrupted
     if (record.held_attempt.has_value()) {
@@ -2826,7 +2934,7 @@ void RunOwner::Observed(const NodeAttempt &attempt, Object observation) {
     if (CanonicalValue(previous) == CanonicalValue(observation))
       return;
   }
-  observation.emplace_back("observed_at_utc_ns", IntegerValue(setup_.utc()));
+  observation.emplace_back("observed_at_utc_ns", content_identity::nonnegative_int64_value(setup_.utc()));
   wait_seen_[attempt.node_instance_id] = {attempt.node_attempt_id, std::move(observation)};
   Changed();
 }
@@ -3279,10 +3387,61 @@ void RunOwner::NoteRetry(const std::uint64_t row, const std::string &node) {
   }
 }
 
+bool RunOwner::StopEnding(const std::string &node, const NodeRecord &record) const {
+  // OD-447 (contract §5.1, §5.2): a Stop covering the robot or servo gripper
+  // ends the operation a node opened (`submit`) at the element; the node is
+  // held from the Stop's acceptance (F3) until its stopped operation is
+  // recorded (a hold, or a failure) or its result ends it. A pneumatic
+  // command (`gripper_command`, §5.2 row 3) is ended by the element on the
+  // same hold; it is stopping until its result arrives. A Ready node is held
+  // for Run, not stopped.
+  if (!record.active || record.status != "running" || !record.request.has_value() || record.cancelled ||
+      record.hold.has_value() || record.fail_recorded)
+    return false;
+  if (record.command != "submit" && (record.command != "gripper_command" || record.result_value.has_value()))
+    return false;
+  // An operation that ended by itself (completed, or failed: its result or
+  // F4 says so) has no Stop to report: the node is no longer stopping (a
+  // servo gripper that completed as a Halt landed; its tree takes the result
+  // at Execute).
+  if (const auto snapshot = FactsOf(node, record).snapshot;
+      snapshot.has_value() &&
+      (snapshot->state == OperationState::kSucceeded || snapshot->state == OperationState::kFailed))
+    return false;
+  return StopHeld(node);
+}
+
+bool RunOwner::StopHeld(const std::string &node) const {
+  const auto leaf = setup_.leaves.find(node);
+  return leaf != setup_.leaves.end() && leaf->second.stop_policy == StopPolicy::kHold &&
+         scope_.held_nodes.contains(node) && !scope_.ready_nodes.contains(node);
+}
+
+bool RunOwner::PneumaticHeld(const std::string &node, const NodeRecord &record) const {
+  // Contract §5.2 row 3, OD-447, OD-448: a pneumatic command a hold ended
+  // (its result `interrupted`, the tree not yet past it: a halted tree
+  // takes it at Execute) is held; the tree enters it again after Resume.
+  return record.active && record.status == "running" && record.command == "gripper_command" && !record.cancelled &&
+         record.result_value.has_value() && TextMember(*record.result_value, "outcome") == "interrupted" &&
+         StopHeld(node);
+}
+
+bool RunOwner::SucceededWhileHalted(const NodeRecord &record) const {
+  // OD-439: a Halt freezes what the Program does next, not its bookkeeping:
+  // a node whose own request reported success while the tree is halted (an
+  // operation that completed by itself, a pneumatic command whose valves
+  // were written) shows its real result; the tree takes it at Execute.
+  return run_ != nullptr && run_->halted() && record.active && record.status == "running" && !record.cancelled &&
+         record.result_value.has_value() && TextMember(*record.result_value, "outcome") == "succeeded";
+}
+
 std::map<std::string, std::string, std::less<>> RunOwner::NodeStatuses() const {
   std::map<std::string, std::string, std::less<>> statuses;
   for (const auto &[node, record] : nodes_)
-    statuses.emplace(node, record.status);
+    statuses.emplace(node, StopEnding(node, record)      ? std::string("stopping")
+                           : PneumaticHeld(node, record) ? std::string("held")
+                           : SucceededWhileHalted(record) ? std::string("succeeded")
+                                                          : record.status);
   return statuses;
 }
 
@@ -3303,7 +3462,8 @@ RunOwner::GroupState RunOwner::GroupStateOf(const std::vector<std::string> &node
     ++held;
     ordinary += scope_.ready_nodes.contains(node) ? 0U : 1U;
     faulted = faulted || scope_.faulted_nodes.contains(node);
-    stopping = stopping || scope_.stopping_nodes.contains(node);
+    const NodeRecord *record = Node(node);
+    stopping = stopping || scope_.stopping_nodes.contains(node) || (record != nullptr && StopEnding(node, *record));
   }
   if (faulted)
     return {"faulted", std::string("selected_stop_fault_requires_recovery")};
@@ -3342,10 +3502,10 @@ std::vector<Object> RunOwner::OpenQuestions() const {
 namespace {
 
 /// Run status v6's node status set (manyforge_headless_api/service.py
-/// `_validate_program_run_snapshot`: idle, running, held, success, failure,
-/// interrupted) for the engine's names. `waiting` is a node asking the
-/// operator (running) or one parked before admission (R21: held while its
-/// groups are).
+/// `_validate_program_run_snapshot`: idle, running, stopping, held, success,
+/// failure, interrupted) for the engine's names. `waiting` is a node asking
+/// the operator (running) or one parked before admission (R21: held while
+/// its groups are). `stopping`: a Stop is ending its operation (OD-447).
 [[nodiscard]] std::string_view V6NodeStatus(const std::string_view status, const bool held) {
   if (status == "succeeded")
     return "success";
@@ -3355,7 +3515,7 @@ namespace {
     return "interrupted";
   if (status == "waiting")
     return held ? "held" : "running";
-  return status;  // idle, running, held
+  return status;  // idle, running, stopping, held
 }
 
 [[nodiscard]] std::map<std::string, std::string, std::less<>> V6NodeStatuses(
@@ -3454,7 +3614,7 @@ Object RunOwner::StatusObject() const {
   Object waits;
   if (!RunStateTerminal(state_)) {
     for (const auto &[node, stamp] : running_since_)
-      since.emplace_back(node, IntegerValue(stamp));
+      since.emplace_back(node, content_identity::nonnegative_int64_value(stamp));
     // runtime.py `_wait_value`: a running wait's last read, text cut to 256
     // bytes, a value not a JSON scalar as compact JSON text; at most 32.
     const auto cut = [](std::string text) {
@@ -3582,7 +3742,7 @@ Object RunOwner::StatusObject() const {
         {"details", rule.empty() ? CanonicalValue(Object{{"stopped_by", Str("operator")}})
                                  : CanonicalValue(Object{{"stopped_by", Str("rule")}, {"rule_id", Str(rule)}})}});
   }
-  return {{"schema_version", Str("manyforge.program_run_status.v7")},
+  return {{"schema_version", Str("manyforge.program_run_status.v8")},
           {"owner_id", Str(kEngineOwnerId)},
           {"run_revision", Count(revision_)},
           {"state", Str(RunStateName(state_))},

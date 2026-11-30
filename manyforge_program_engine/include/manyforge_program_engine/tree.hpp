@@ -176,6 +176,11 @@ class RunObserver {
     static_cast<void>(ended_by_parent);
     static_cast<void>(failure);
   }
+  /// OD-442: the tree ended the branch parked behind `node`'s held result
+  /// (a failure hold): the result is not taken; the hold ends with it.
+  virtual void OnHeldResultEnded(const NodeSpec &node) {
+    static_cast<void>(node);
+  }
   /// A composite failed with its own reason (its parameter).
   virtual void OnCompositeFailed(const NodeSpec &node,
                                  const NodeFailure &failure) {

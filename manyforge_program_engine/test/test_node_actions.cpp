@@ -62,9 +62,9 @@ TEST(MotionNode, TheSubmitLeavesAtEntryWithTheAuthoredTimeoutsAndTheNodeRunsUnti
   const LeafStep done = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}}));
   EXPECT_TRUE(done.succeeded());
   EXPECT_EQ(OutcomeOf(*rig.store), "completed");
-  // Closing the operation is bookkeeping after the result (contract §3.2).
-  ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+  // OD-450: the Kernel retires the completed operation itself.
+  EXPECT_TRUE(rig.after.requests.empty());
+  EXPECT_EQ(context.sent.size(), 1U);
 }
 
 // KEEP-AS-REFERENCE the_node_outcome_key_receives_completed_or_failed_once;
@@ -681,90 +681,26 @@ TEST(ServoGripper, TheCommandIsOneSubmitOfTheCapabilityCommand) {
   EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
 }
 
-// v2_owner.py `_settle` (1210-1230): the servo's completed operation is
-// acknowledged at its exact revision under the command's key with the
-// acknowledgement part (request_keys.py Part 9) before the node succeeds;
-// a refused acknowledgement fails it (`owner_acknowledgement_failed`).
-/// A servo command whose submit completed: its acknowledgement was sent.
-struct CompletedServo {
-  explicit CompletedServo(Rig &rig) {
+// OD-450 (1): a servo command succeeds on its result; the Kernel retires
+// the completed operation itself, so nothing is sent after it, with or
+// without the operation's revision in the result.
+TEST(ServoGripper, TheNodeSucceedsOnTheCommandsResultWithNothingSentAfter) {
+  for (const bool with_revision : {true, false}) {
+    Rig rig;
     rig.binding.gripper.command_schema_id = "gripper.v1";
     rig.binding.gripper.command_schema_revision = "1";
     rig.binding.gripper.named_positions = {{"open", Linear(0.08)}, {"closed", Linear(0.0)}};
     rig.binding.gripper.max_position = 0.08;
-    action = rig.Make("gripper.command_position", {{"target", Target("gripper", "jaw")}, {"position", Named("open")}});
-    context = std::make_unique<FakeContext>(rig.Context());
-    EXPECT_TRUE(action->Enter(*context).running());
-    EXPECT_TRUE(action->Resume(*context, ResultOf(context->LastRef(),
-                                                  {{"outcome", Text("succeeded")},
-                                                   {"operation", Obj({{"operation_id", IntegerValue(4)},
-                                                                      {"operation_revision", IntegerValue(7)}})}}))
-                    .running());
+    auto action = rig.Make("gripper.command_position", {{"target", Target("gripper", "jaw")}, {"position", Named("open")}});
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    CanonicalValue::Object result{{"outcome", Text("succeeded")}};
+    if (with_revision)
+      result.emplace_back("operation", Obj({{"operation_id", IntegerValue(4)}, {"operation_revision", IntegerValue(7)}}));
+    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), std::move(result))).succeeded());
+    EXPECT_EQ(context.sent.size(), 1U);
+    EXPECT_TRUE(rig.after.requests.empty());
   }
-  std::unique_ptr<LeafAction> action;
-  std::unique_ptr<FakeContext> context;
-};
-
-TEST(ServoGripper, TheCompletedOperationIsAcknowledgedBeforeTheNodeSucceeds) {
-  Rig rig;
-  CompletedServo servo(rig);
-  FakeContext &context = *servo.context;
-  ASSERT_EQ(context.sent.size(), 2U);
-  const std::string key =
-      Member(Member(M(context.sent[0].second, "operation").as_object(), "request_context").as_object(), "request_key")
-          .as_string();
-  EXPECT_EQ(context.Last().command, "acknowledge_completed");
-  EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
-  const auto &request = M(context.Last(), "request").as_object();
-  EXPECT_EQ(Member(request, "operation_id"), IntegerValue(4));
-  EXPECT_EQ(Member(request, "expected_operation_revision"), IntegerValue(7));
-  EXPECT_EQ(Member(Member(request, "request_context").as_object(), "request_key"),
-            Text(WithKeyPart(key, 9U).value_or("")));
-  EXPECT_TRUE(rig.after.requests.empty());  // the node's own request
-  EXPECT_TRUE(servo.action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
-}
-
-TEST(ServoGripper, ARefusedAcknowledgementFailsTheNode) {
-  Rig rig;
-  CompletedServo servo(rig);
-  FakeContext &context = *servo.context;
-  const LeafStep failed = servo.action->Resume(context, RefusalOf(context.LastRef(), "operation_revision_conflict"));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "owner_acknowledgement_failed");
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("operation_revision_conflict"));
-}
-
-// The host holds an acknowledgement the Kernel refuses while a subordinate
-// effect is in flight and answers it once, final: the node sends it once,
-// waits for that one answer only (the submit's later assessment sends
-// nothing) and ends with it.
-TEST(ServoGripper, TheAcknowledgementIsSentOnceAndItsOneAnswerEndsTheNode) {
-  Rig rig;
-  CompletedServo servo(rig);
-  FakeContext &context = *servo.context;
-  const RequestRef submit = context.sent[0].first;
-  const RequestRef acknowledgement = context.LastRef();
-  const LeafStep waiting =
-      servo.action->Resume(context, FactOf(submit, std::string(el::kFactOperationAssessment)));
-  ASSERT_TRUE(waiting.running());
-  EXPECT_EQ(context.sent.size(), 2U);  // nothing sent again
-  ASSERT_TRUE(waiting.wait()->requests() == std::vector<RequestRef>{acknowledgement});
-  EXPECT_TRUE(servo.action->Resume(context, ResultOf(acknowledgement, {})).succeeded());
-}
-
-TEST(ServoGripper, AnAcknowledgementWithoutTheExactRevisionFailsTheNode) {
-  Rig rig;
-  rig.binding.gripper.command_schema_id = "gripper.v1";
-  rig.binding.gripper.command_schema_revision = "1";
-  rig.binding.gripper.named_positions = {{"open", Linear(0.08)}, {"closed", Linear(0.0)}};
-  rig.binding.gripper.max_position = 0.08;
-  auto action = rig.Make("gripper.command_position", {{"target", Target("gripper", "jaw")}, {"position", Named("open")}});
-  auto context = rig.Context();
-  ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}}));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "owner_acknowledgement_failed");
-  EXPECT_EQ(context.sent.size(), 1U);
 }
 
 // KEEP-AS-REFERENCE wait_is_bounded_read_only_and_completes_without_reissuing_a_command

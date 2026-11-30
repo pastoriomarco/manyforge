@@ -214,7 +214,8 @@ TEST(RunSenderReference, ForcedEndBeforeTheWriteIsEnteredSendsNothing) {
 // --- Set TCP (one immediate step). ---
 
 // KEEP-AS-REFERENCE test_run_sender.py::set_tcp_is_running_until_its_answer_one_tick_later:
-// RUNNING until its answer, one start, then its acknowledgement and success.
+// RUNNING until its answer, one start, then success (OD-450: nothing is
+// left to acknowledge).
 TEST(RunSenderReference, SetTcpIsRunningUntilItsAnswer) {
   Rig rig;
   auto action = rig.Make("motion.set_tcp", RefSetTcpParameters());
@@ -225,9 +226,7 @@ TEST(RunSenderReference, SetTcpIsRunningUntilItsAnswer) {
   EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
   EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Succeeded())).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
-  // The step's acknowledgement (bookkeeping after the result, contract §3.2).
-  ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(rig.after.requests.empty());
 }
 
 // KEEP-AS-REFERENCE test_run_sender.py::set_tcp_refusal_keeps_its_kernel_code.
@@ -274,7 +273,7 @@ TEST(RunSenderReference, SetTcpHaltBeforeEntrySendsAfterExecute) {
 
 // CHANGED-BY D9/E4 test_run_sender.py::set_tcp_held_before_sent_is_not_sent_held_after_sent_completes:
 // held before entry it is not entered; held after its start was sent, the
-// step completes with its real result (and its acknowledgement) while held.
+// step completes with its real result while held.
 TEST(RunSenderReference, SetTcpHeldBeforeEntryIsNotSentHeldAfterSentCompletes) {
   RequestTree tree;
   tree.holds.held = {"t"};
@@ -290,13 +289,12 @@ TEST(RunSenderReference, SetTcpHeldBeforeEntryIsNotSentHeldAfterSentCompletes) {
   EXPECT_EQ(tree.FinishedOf("t")->end, LeafEnd::kSucceeded);
   EXPECT_FALSE(tree.run->tree_end().has_value());  // the held branch does not advance
   EXPECT_EQ(tree.Commands().size(), 1U);
-  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
-  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(tree.rig.after.requests.empty());
 }
 
 // CHANGED-BY D9/E4 test_run_sender.py::set_tcp_forced_end_before_sent_is_interrupted_after_sent_real_result:
 // ended before entry: nothing sent, not started; ended after its start was
-// sent: the real result (success) once answered, with its acknowledgement.
+// sent: the real result (success) once answered.
 TEST(RunSenderReference, SetTcpForcedEndBeforeEntryIsNotStartedAfterSentRealResult) {
   {
     RequestTree tree;
@@ -320,8 +318,7 @@ TEST(RunSenderReference, SetTcpForcedEndBeforeEntryIsNotStartedAfterSentRealResu
     EXPECT_EQ(tree.FinishedOf("t")->end, LeafEnd::kSucceeded);
     EXPECT_TRUE(tree.FinishedOf("t")->ended_by_parent);
     EXPECT_TRUE(tree.run->tree_end().has_value());
-    ASSERT_EQ(tree.rig.after.requests.size(), 1U);
-    EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+    EXPECT_TRUE(tree.rig.after.requests.empty());
   }
 }
 
@@ -467,7 +464,7 @@ TEST(RunSenderReference, ANewAttemptWaitsForTheStoppedAttemptsSentStart) {
 
 // KEEP-AS-REFERENCE test_run_sender.py::halt_after_a_motion_start_was_sent_observes_the_accepted_operation:
 // the accepted operation's result during the Halt is the node's after
-// Execute, and it is acknowledged once.
+// Execute; the Kernel retires the completed operation itself (OD-450).
 TEST(RunSenderReference, HaltAfterAMotionStartWasSentObservesTheAcceptedOperation) {
   RequestTree tree;
   tree.Open(tree.Node("m", "motion.move_to_pose", RefMoveParameters()));
@@ -480,8 +477,7 @@ TEST(RunSenderReference, HaltAfterAMotionStartWasSentObservesTheAcceptedOperatio
   tree.engine.Settle();
   ASSERT_NE(tree.FinishedOf("m"), nullptr);
   EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kSucceeded);
-  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
-  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(tree.rig.after.requests.empty());
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
 }
 
@@ -497,7 +493,7 @@ TEST(RunSenderReference, ParallelMotionStartsNeverWaitForEachOther) {
   tree.Answer(tree.IdOf("submit", "arm2"), Succeeded());
   tree.Answer(tree.IdOf("submit", "arm1"), Succeeded());
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
-  EXPECT_EQ(tree.rig.after.requests.size(), 2U);
+  EXPECT_TRUE(tree.rig.after.requests.empty());  // OD-450: nothing to acknowledge
 }
 
 // CHANGED-BY D9/E4 test_run_sender.py::a_branch_stopped_before_its_motion_start_was_sent_sends_nothing:
@@ -533,8 +529,9 @@ TEST(RunSenderReference, HaltBeforeAMotionIsEnteredSendsItsStartAfterExecute) {
 
 // KEEP-AS-REFERENCE test_run_sender.py::a_stop_while_a_completed_motions_acknowledgement_is_sent_ends_it_with_success
 // (and a_branch_stopped_while_an_acknowledgement_is_sent_ends_on_the_runs_tick):
-// a completed motion is success with its outcome key, its acknowledgement
-// sent; a Stop after it changes nothing and cancels nothing.
+// a completed motion is success with its outcome key (the Kernel retires
+// its operation itself, OD-450); a Stop after it changes nothing and cancels
+// nothing.
 TEST(RunSenderReference, AStopAfterACompletedMotionEndsItWithSuccess) {
   RequestTree tree({RefOutcomeKey("m")});
   const NodeSpec move = tree.Node("m", "motion.move_to_pose", RefMoveParameters());
@@ -547,8 +544,7 @@ TEST(RunSenderReference, AStopAfterACompletedMotionEndsItWithSuccess) {
   ASSERT_NE(tree.FinishedOf("m"), nullptr);
   EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(OutcomeOf(*tree.rig.store, "m"), "completed");
-  ASSERT_EQ(tree.rig.after.requests.size(), 1U);
-  EXPECT_EQ(tree.rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(tree.rig.after.requests.empty());
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit"}));
 }
 

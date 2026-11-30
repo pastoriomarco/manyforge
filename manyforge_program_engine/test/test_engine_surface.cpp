@@ -146,7 +146,7 @@ CanonicalValue Scoped(const double run, CanonicalValue body) {
   return CanonicalValue(Object{{"program_run_id", Num(run)}, {"body", std::move(body)}});
 }
 
-/// One publication: a flat control state v5 frame (the members the
+/// One publication: a flat control state v6 frame (the members the
 /// surface reads) with its Kernel cycle facts.
 std::shared_ptr<const CycleFrame> Frame(const std::string &state,
                                         const std::optional<double> run,

@@ -33,8 +33,8 @@
 //   reload_initial_scene, reset_robot_position, reset_stored_values, all off
 //   by default. A failed phase leaves terminal_awaiting_reset with the typed
 //   cause.
-// - Status (R17, contract §6): the control state v5 frame with the run
-//   status v7, published at once on a change, then at most every 50 ms
+// - Status (R17, contract §6): the control state v6 frame with the run
+//   status v8, published at once on a change, then at most every 50 ms
 //   (NM-7, StatusRate) through StatusSink, a memory hand-off to P2's writer.
 // - The cycle journal (OD-419, R16): its own writer, memory first.
 
@@ -96,7 +96,7 @@ class ValuesSink {
   virtual void PublishValues(CanonicalValue::Object values) = 0;
 };
 
-/// One status publication: the `program_cycle` frame (control state v5,
+/// One status publication: the `program_cycle` frame (control state v6,
 /// exactly `ProgramCycleFrameDTO`'s members) and the Kernel cycle facts of
 /// the same instant (KernelCycleStatus: the six members P3 projects, among
 /// them `accepted_reset`, which the frame may not carry). Built together on
@@ -253,9 +253,9 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] CycleState state() const noexcept { return state_; }
   [[nodiscard]] std::uint64_t cycle_generation() const noexcept { return generation_; }
   [[nodiscard]] RunOwner *run_owner() noexcept { return owner_.get(); }
-  /// The publication as it would be made now: the control state v5 frame,
+  /// The publication as it would be made now: the control state v6 frame,
   /// exactly program_cycle.py `ProgramCycleFrameDTO`'s members (the
-  /// cycle's, then the run's revisions, `run` (run status v7),
+  /// cycle's, then the run's revisions, `run` (run status v8),
   /// `runtime_controls`, `recovery_offer` and `run_end`), flat, as P2's
   /// `program_cycle` value; with KernelCycleStatus of the same instant.
   [[nodiscard]] CycleFrame Frame() const;

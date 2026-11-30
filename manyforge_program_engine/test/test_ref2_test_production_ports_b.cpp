@@ -416,8 +416,8 @@ TEST(SetTcpNode, SetTcpSendsItsEntrySelectorAsTheSubmittedTcp) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_set_tcp_result_is_applied_before_success
-// Partial: the completed Set TCP ends the node with success and its operation
-// is acknowledged after the result. The store write of the confirmed TCP is
+// Partial: the completed Set TCP ends the node with success; nothing is
+// acknowledged (OD-450). The store write of the confirmed TCP is
 // the pushed active-TCP fact (F7, OD-406), not the node's, so it is not run.
 TEST(SetTcpNode, SetTcpResultIsAppliedBeforeSuccess) {
   Bench bench;
@@ -429,8 +429,7 @@ TEST(SetTcpNode, SetTcpResultIsAppliedBeforeSuccess) {
                         {{"outcome", Text("succeeded")},
                          {"operation", Obj({{"operation_id", Int(101)}, {"operation_revision", Int(2)}})}}));
   EXPECT_TRUE(done.succeeded());
-  ASSERT_FALSE(bench.rig.after.requests.empty());
-  EXPECT_EQ(bench.rig.after.requests.back().command, "acknowledge_completed");
+  EXPECT_TRUE(bench.rig.after.requests.empty());
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_admitted_set_tcp_failure_applies_confirmed_value_before_failure
@@ -588,10 +587,10 @@ TEST(SceneCommitNode, AnUncertainProjectionRefusalIsAnUnknownOutcome) {
 
 // --- Motion and control results (production_ports.py result cases). ---
 
-// KEEP-AS-REFERENCE test_production_ports.py::test_completed_operation_is_acknowledged_with_exact_revision
-// The completed motion is acknowledged once, at its completed revision, after
-// its result (contract §3.2); the node reads nothing further.
-TEST(MotionResult, CompletedOperationIsAcknowledgedWithExactRevision) {
+// CHANGED-BY OD-450 test_production_ports.py::test_completed_operation_is_acknowledged_with_exact_revision
+// The completed motion succeeds on its result; the Kernel retires the
+// operation itself, so the node sends nothing further and reads nothing.
+TEST(MotionResult, CompletedOperationSucceedsWithNothingSentAfter) {
   Bench bench({OutcomeKeyOf()});
   auto action = bench.rig.Make("motion.move_to_pose",
                                {{"target", Target("robot.1", "arm.command")},
@@ -618,11 +617,8 @@ TEST(MotionResult, CompletedOperationIsAcknowledgedWithExactRevision) {
       context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")},
                                             {"operation", Obj({{"operation_id", Int(4)}, {"operation_revision", Int(7)}})}}));
   EXPECT_TRUE(done.succeeded());
-  ASSERT_EQ(bench.rig.after.requests.size(), 1U);
-  EXPECT_EQ(bench.rig.after.requests[0].command, "acknowledge_completed");
-  EXPECT_EQ(Member(Member(bench.rig.after.requests[0].members, "request").as_object(), "expected_operation_revision"),
-            Int(7));
-  EXPECT_EQ(Member(Member(bench.rig.after.requests[0].members, "request").as_object(), "operation_id"), Int(4));
+  EXPECT_TRUE(bench.rig.after.requests.empty());
+  EXPECT_EQ(context.sent.size(), 1U);
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_a_newcomer_refused_by_priority_names_the_winner

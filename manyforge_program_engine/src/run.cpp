@@ -951,7 +951,13 @@ struct Run::Impl {
       case At::kPropagate:
       case At::kParked:
       case At::kPacing:
-        // Nothing runs: a node not entered is not started (E4).
+        // Nothing runs: a node not entered is not started (E4). A leaf whose
+        // result is held (a failure hold) is ended with its branch: the
+        // observer drops its hold (OD-442).
+        if (branches[b].at != At::kPacing &&
+            nodes[branches[b].node].spec->kind == NodeKind::kLeaf &&
+            HoldsResult(branches[b].node) && setup.observer != nullptr)
+          setup.observer->OnHeldResultEnded(*nodes[branches[b].node].spec);
         BranchFinished(b, false);
         return;
       case At::kWaiting:

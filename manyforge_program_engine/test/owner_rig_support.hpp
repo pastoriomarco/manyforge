@@ -103,6 +103,9 @@ struct OwnerRigOptions {
   /// `tool_move` is an `operator.request_choice` holding the `arm` group
   /// (its answer is written to the key `choice`).
   bool tool_asks{false};
+  /// `tool_move` is a pneumatic `gripper.command_position` (Close, its one
+  /// `gripper_command` request, contract §5.2 row 3) holding the `tools` group.
+  bool tool_pneumatic{false};
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
@@ -114,6 +117,11 @@ struct OwnerRigOptions {
   /// (`pair`) of the two motions.
   bool free_move{false};
   bool nested{false};
+  /// With `nested`: the root is a Fallback over the composite and
+  /// `free_move` (OD-445: the next motion after a failed Parallel).
+  bool nested_fallback{false};
+  /// `free_move`'s motion groups (default none: only `all` selects it).
+  std::vector<std::string> free_groups;
   RecoveryPolicy free_policy{RecoveryPolicy::kFail};
   /// The motions' `intervention_stop_scope` (nullopt: arm none, tool
   /// both, free none).
@@ -152,6 +160,11 @@ struct OwnerRig {
       tool.owner_api = "orchestration.operator";
       tool.motion = false;
     }
+    if (options.tool_pneumatic) {  // the gripper command is the captured node, no motion
+      tool.node_id = "gripper.command_position";
+      tool.owner_api = "kernel.command_target";
+      tool.motion = false;
+    }
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
     setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
     setup.store = rig.store.get();
@@ -170,7 +183,9 @@ struct OwnerRig {
       nodes.push_back("free_move");
       setup.node_ids = nodes;
       OwnedLeaf loose = arm;
-      loose.groups = {};
+      loose.groups = options.free_groups;
+      for (const auto &group : options.free_groups)
+        setup.groups[group].push_back("free_move");
       loose.hold_scope = "free_move";
       loose.interrupt_motion = false;
       loose.recovery_policy = options.free_policy;
@@ -210,6 +225,14 @@ struct OwnerRig {
                                      Obj({{"option_id", Text("stop")}, {"label", Text("Stop")}, {"result", Text("failure")}})})},
                     {"output_key", Text("choice")},
                     {"hold_motion", Arr({Text("arm")})}},
+                   "tool_move");
+    } else if (options.tool_pneumatic) {
+      rig.binding.gripper.pneumatic = true;
+      rig.binding.gripper.named_positions = {{"open", Linear(0.0)}, {"closed", Linear(1.0)}};
+      rig.binding.gripper.max_position = 1.0;
+      rig.Register("gripper.command_position",
+                   {{"target", Target("gripper", "jaw")}, {"position", Named("closed")},
+                    {"command_duration_s", Num(1.0)}},
                    "tool_move");
     } else {
       rig.Register("motion.move_to_pose", [&options] {
@@ -262,6 +285,8 @@ struct OwnerRig {
     std::vector<NodeSpec> motions{MotionLeaf("arm_move"), MotionLeaf("tool_move")};
     if (options.tool_asks)  // the tree's node is the registered question
       motions[1].node_id = "operator.request_choice";
+    if (options.tool_pneumatic)
+      motions[1].node_id = "gripper.command_position";
     if (options.free_move && !options.nested)
       motions.push_back(MotionLeaf("free_move"));
     const std::string id = options.free_move && options.nested ? "pair" : "root";
@@ -280,6 +305,8 @@ struct OwnerRig {
         composite = Repeat(id, 2, MotionLeaf("arm_move"));
         break;
     }
+    if (options.free_move && options.nested && options.nested_fallback)
+      return Fallback("root", {std::move(composite), MotionLeaf("free_move")});
     if (options.free_move && options.nested)
       return Sequence("root", {std::move(composite), MotionLeaf("free_move")});
     return composite;

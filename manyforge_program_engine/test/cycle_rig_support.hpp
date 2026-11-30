@@ -67,7 +67,7 @@ class Frames final : public StatusSink {
   std::vector<Object> kernels;
 };
 
-/// The flat control state v5 frame the owner would publish now.
+/// The flat control state v6 frame the owner would publish now.
 [[nodiscard, maybe_unused]] Object FrameOf(const CycleOwner &owner) { return owner.Frame().program_cycle.as_object(); }
 
 class MemoryJournal final : public JournalFile {

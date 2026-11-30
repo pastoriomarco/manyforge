@@ -352,7 +352,7 @@ TEST(CycleOwner, AFailedScenePreparationBlocksTheNextRun) {
   ASSERT_EQ(rig.replies.refused.size(), 1U);
   EXPECT_EQ(rig.replies.refused.back().second.code, "program_scene_preparation_failed");
   const Object frame = FrameOf(rig.owner);
-  const Object &cycle = frame;  // the frame is flat (control state v5)
+  const Object &cycle = frame;  // the frame is flat (control state v6)
   EXPECT_EQ(Member(Member(cycle, "failure").as_object(), "code"), Text("program_scene_preparation_failed"));
   rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start2");
   ASSERT_FALSE(rig.replies.refused.empty());
@@ -396,7 +396,7 @@ TEST(StatusRateBound, TheCycleOwnerCoalescesChangesInsideTheWindow) {
   EXPECT_TRUE(rig.engine.loop.NextDeadline().has_value());
   rig.engine.AdvanceAndSettle(50 * kMs);
   EXPECT_EQ(rig.frames.frames.size(), after_start + 1U);  // the coalesced rest
-  // The engine's cycle frame (Headless stamps `program_control_state.v5`).
+  // The engine's cycle frame (Headless stamps `program_control_state.v6`).
   EXPECT_TRUE(Member(rig.frames.frames.back(), "cycle_generation").is_number());
 }
 
@@ -607,8 +607,9 @@ TEST(CycleHistory, ARunsStartItsAttemptsAndItsEndGoToHistory) {
   ASSERT_EQ(records.attempts.size(), 1U);
   EXPECT_EQ(Field(records.attempts[0], "node_instance_id"), Text("a"));
   EXPECT_EQ(Field(records.attempts[0], "node_id"), Text("test.wait"));
-  EXPECT_EQ(Field(records.attempts[0], "outcome"), Text("stopped"));
-  EXPECT_TRUE(Field(records.attempts[0], "error").is_null());
+  // OD-448: an attempt the run's end ended is interrupted, with its error.
+  EXPECT_EQ(Field(records.attempts[0], "outcome"), Text("interrupted"));
+  EXPECT_EQ(Field(Field(records.attempts[0], "error"), "code"), Text("program_node_interrupted"));
   ASSERT_EQ(records.events.size(), 2U);
   EXPECT_EQ(Field(records.events[1], "event"), Text("program_run_finished"));
   EXPECT_EQ(Field(records.events[1], "outcome"), Text("stopped"));
@@ -648,7 +649,7 @@ TEST(CycleHistory, EveryResetsOutcomeIsAP4Record) {
 TEST(CycleHistory, TheCycleFrameCarriesTheClaimAndTheTerminalEvidence) {
   CycleRig rig;
   rig.Start();
-  const Object running = FrameOf(rig.owner);  // flat (control state v5)
+  const Object running = FrameOf(rig.owner);  // flat (control state v6)
   EXPECT_EQ(Member(running, "program_run_id"), IntegerValue(1));
   EXPECT_EQ(Member(running, "cycle_claim_generation"), IntegerValue(5));
   EXPECT_TRUE(Member(running, "terminal_or_settlement_reference").is_null());
@@ -707,7 +708,7 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
   for (const auto &command : Member(idle, "allowed_commands").as_array())
     kinds.push_back(Member(command.as_object(), "command_kind").as_string());
   EXPECT_EQ(kinds, (std::vector<std::string>{
-                       "execution_recovery", "halt", "operation_acknowledge_completed", "operation_reset",
+                       "execution_recovery", "halt", "operation_reset",
                        "operation_start", "operation_stop", "program_discard_halt", "program_manual_handover",
                        "program_manual_result_stage", "program_motion_resume", "program_motion_start",
                        "program_motion_stop", "program_reset", "program_resume_halt", "program_run",
@@ -737,7 +738,7 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
                                    "node_statuses", "node_wait_values", "operation_failures", "origin", "owner_id",
                                    "reason_code", "run_revision", "run_end", "schema_version", "state",
                                    "tree_status"}));
-  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v7"));
+  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v8"));
   EXPECT_EQ(Member(run, "look_ahead"), CanonicalValue(CanonicalValue::Array{}));
   EXPECT_EQ(Member(run, "motion_marks"), CanonicalValue(Object{}));
   EXPECT_EQ(Member(running, "run_revision"), Member(run, "run_revision"));

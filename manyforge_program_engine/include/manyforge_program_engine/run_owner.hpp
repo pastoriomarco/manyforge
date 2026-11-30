@@ -45,8 +45,7 @@
 //   `_failure_hold_release`).
 // - R21: a motion not started with `simulation_not_playing` is an operator
 //   Stop of its groups (`stop_program_selection`), not a failure.
-// - The interfaces S2.3 asked for: AfterResultSink (sent at once, one answer:
-//   the host holds an acknowledgement while its effect is in flight),
+// - The interfaces S2.3 asked for: AfterResultSink (sent at once, one answer),
 //   OperatorQuestions, NodeEvidenceSource,
 //   HeldTimeSource; every F7 and carried-object-lost fact is written into
 //   the store in arrival order (OD-422 (2)).
@@ -382,7 +381,8 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::map<std::string, GroupState, std::less<>> Groups() const;
   [[nodiscard]] std::vector<CanonicalValue::Object> OpenQuestions() const;
   [[nodiscard]] const std::optional<TypedError> &reason() const noexcept { return reason_; }
-  /// The run status v7 object (contract §6): run status v6's members
+  /// The run status v8 object (contract §6; v8 adds the node status
+  /// `stopping`, OD-447): run status v6's members
   /// (manyforge_headless_api/service.py `_validate_program_run_snapshot`)
   /// plus `look_ahead` (the walk's cursor, S2.7 part B) and `motion_marks`
   /// (empty: nothing is prepared before phase 4).
@@ -407,6 +407,11 @@ class RunOwner final : public RunObserver,
                      const CanonicalValue::Object &element) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
                       const NodeFailure *failure) override;
+  /// OD-442, OD-445: a failure hold whose branch the tree ended (its parent
+  /// decided without it): its offer and its operation-failure row end; unless
+  /// the run is ending, the hold is resolved as Continue resolves it (its
+  /// failed operation closed, then only its own groups released).
+  void OnHeldResultEnded(const NodeSpec &node) override;
   void OnTreeFinished(TreeEnd end) override;
 
   // --- HoldGate. ---
@@ -622,7 +627,35 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] bool BookkeepingPending(RequestRef request) const;
   void ReleaseFailureHold(const std::string &node, ParkedOutcome outcome);
   void ResolveFailureHold(const std::string &node, ParkedOutcome outcome);
+  /// The engine's side of a failure hold's end: its hold, offer and
+  /// operation-failure row; true when the row was there.
+  bool ClearFailureHold(const std::string &node, NodeRecord &record);
+  /// Continue's close of a failure hold's operation (production_ports.py
+  /// `_close_task`) under `request_key`. `names_operation`: the offer names
+  /// the held operation; `request` is empty when it names one with no
+  /// current eligible closure.
+  struct FailureClose {
+    bool names_operation{false};
+    std::optional<OutgoingRequest> request;
+  };
+  [[nodiscard]] FailureClose FailureCloseRequest(const RecoveryOffer &offer, const NodeRecord &record,
+                                                 const std::string &request_key) const;
+  /// Continue's next step: the close's releases in order, then the hold's
+  /// resolution. With no command row (OD-445, OnHeldResultEnded) the hold
+  /// already ended: only the releases follow.
   void AdvanceContinue(Pending pending);
+  /// OD-447: a Stop is ending the node's Kernel operation: its node is held
+  /// by the accepted Stop while the operation it opened runs and its stopped
+  /// operation is not reported yet (RecordStops then records it `held`).
+  [[nodiscard]] bool StopEnding(const std::string &node, const NodeRecord &record) const;
+  /// The node is held by an accepted Stop (its policy `hold`), not Ready.
+  [[nodiscard]] bool StopHeld(const std::string &node) const;
+  /// A pneumatic command a hold ended (`interrupted`) whose result the tree
+  /// has not taken yet: shown and recorded held (contract §5.2 row 3).
+  [[nodiscard]] bool PneumaticHeld(const std::string &node, const NodeRecord &record) const;
+  /// OD-439: the node's own request reported success while the tree is
+  /// halted (the tree takes it at Execute): shown succeeded.
+  [[nodiscard]] bool SucceededWhileHalted(const NodeRecord &record) const;
   /// program_run_owner.py `_failure_hold_release` (2808-2847): the groups
   /// released for the hold of `node`; nullopt is the selection `all`.
   [[nodiscard]] std::optional<std::vector<std::string>> FailureHoldRelease(const std::string &node) const;

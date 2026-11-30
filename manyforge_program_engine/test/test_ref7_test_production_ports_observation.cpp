@@ -145,8 +145,8 @@ TEST(ProductionObservationReference, StoppedOperationReportsBothResidencyValues)
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_running_motion_observes_the_pushed_table_without_reads
 // Before any operation facts, then through repeated running facts, the
-// motion stays in flight. The terminal frame carries the exact revision
-// for its one acknowledgement, with no query along the way.
+// motion stays in flight. The terminal frame ends it, with no query along
+// the way and nothing sent after it (the Kernel retires it, OD-450).
 TEST(ProductionObservationReference, MotionWaitsForItsPushedResultWithoutReads) {
   Rig rig({Outcome("n1")});
   auto action = rig.Make("motion.move_to_pose", Move());
@@ -168,10 +168,7 @@ TEST(ProductionObservationReference, MotionWaitsForItsPushedResultWithoutReads) 
   EXPECT_TRUE(action->Resume(context, ResultOf(motion, {{"outcome", Text("succeeded")},
                                                        {"operation", completed}})).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
-  ASSERT_EQ(rig.after.requests.size(), 1U);
-  const auto &acknowledge = rig.after.requests.front();
-  EXPECT_EQ(acknowledge.command, "acknowledge_completed");
-  EXPECT_EQ(Member(Member(acknowledge.members, "request").as_object(), "expected_operation_revision"), Int(2));
+  EXPECT_TRUE(rig.after.requests.empty());
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_a_pushed_terminal_operation_is_not_stopped_by_a_halt

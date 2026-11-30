@@ -98,6 +98,11 @@ struct MotionPayloadParts {
 /// contract §5.1: the node's or the run's Stop fence; a simulator that is
 /// not playing, OD-411 R21).
 [[nodiscard]] bool HeldBeforeAdmission(std::string_view code) noexcept;
+/// Such a refusal as the cause of the not-started node: its typed code, with
+/// the Stop's `hold_revision` as a number (the Kernel's error details are
+/// text); a Manager's `projection_status` (no effect) is no part of it
+/// (OD-440, OD-448).
+[[nodiscard]] NodeFailure HeldRefusal(const el::LinkError &error);
 
 class ActionBase : public LeafAction {
  public:

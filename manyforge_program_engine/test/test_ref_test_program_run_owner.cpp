@@ -212,7 +212,14 @@ TEST(RunOwnerReference, GroupsStoppedByAFailureHoldShowHeld) {
   rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
   ASSERT_EQ(rig.Sent("stop_program_selection").size(), 1U);
   rig.Scope(kBoth, {}, 2U);
-  const auto states = GroupStates(rig);
+  // OD-447: the sibling motion's Stop ends its operation; it is stopping
+  // until its stopped operation is reported.
+  auto states = GroupStates(rig);
+  EXPECT_EQ(states.at("all"), "stopping");
+  EXPECT_EQ(states.at("arm"), "stopping");
+  EXPECT_EQ(states.at("tools"), "held");
+  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop");
+  states = GroupStates(rig);
   EXPECT_EQ(states.at("all"), "held");
   EXPECT_EQ(states.at("arm"), "held");
   EXPECT_EQ(states.at("tools"), "held");
@@ -577,7 +584,9 @@ TEST(RunOwnerReference, ASelectedResumeRefreshesSiblingsAndReleasesOnlyWhenEvery
     ASSERT_EQ(rig.owner->recorded().size(), 1U) << continue_policy;
     const std::uint64_t first = rig.owner->revision();
     const double first_nodes = Member(rig.owner->StatusObject(), "node_status_revision").as_number();
-    EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "running") << continue_policy;
+    // OD-447: stopping while its Stop ends it; a `continue` node runs on.
+    EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), continue_policy ? "running" : "stopping")
+        << continue_policy;
     rig.Assessment(rig.Submit("tool_move"), "stopped", "ordinary_operator_stop");
     rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
     rig.Scope(kBoth, {}, 2U);

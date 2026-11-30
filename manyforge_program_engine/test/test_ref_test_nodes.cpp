@@ -189,7 +189,8 @@ TEST(NodesReference, OperatorStopPolicyHoldsWithoutTickingAndResumesExactRun) {
   rig.Scope({"arm_move"}, {}, 1U);
   EXPECT_TRUE(rig.owner->Held(MotionLeaf("arm_move")));
   EXPECT_EQ(rig.Submits("arm_move"), 1U);
-  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "running");
+  // OD-447: stopping while no stopped operation is reported.
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopping");
   rig.Scope({}, {}, 2U);
   EXPECT_FALSE(rig.owner->Held(MotionLeaf("arm_move")));
   EXPECT_EQ(rig.Submits("arm_move"), 1U);  // the exact run goes on
@@ -330,7 +331,8 @@ TEST(NodesReference, OperatorStopHoldsOnlyTheAuthoredBranchWhileParallelContinue
   EXPECT_FALSE(rig.owner->Held(MotionLeaf("tool_move")));
   rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "succeeded");
-  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "running");
+  // OD-447: the held motion is stopping until its stopped operation is reported.
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopping");
   EXPECT_EQ(rig.Submits("arm_move"), 1U);
   EXPECT_FALSE(rig.run->tree_end().has_value());
 }

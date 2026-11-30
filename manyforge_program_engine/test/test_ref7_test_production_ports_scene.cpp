@@ -499,7 +499,8 @@ TEST(ProductionScenePreparationReference, ProofAcceptsANewRevisionAndRejectsDiff
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release
-// Use the actual Manager's no-effect refusal code and reason for a Stop fence.
+// The Manager's no-effect refusal for a Stop fence carries the fence's typed
+// code (OD-448), the Kernel's hold revision as text in its details.
 TEST(ProductionSceneNodeReference, StopFenceRefusalKeepsSceneAttemptUnstarted) {
   Rig rig;
   auto action = rig.Make("scene.remove_object", {{"scene_resource_id", SceneText("graspable")}}, "remove");
@@ -509,14 +510,17 @@ TEST(ProductionSceneNodeReference, StopFenceRefusalKeepsSceneAttemptUnstarted) {
   ASSERT_TRUE(action->Enter(context).running());
   el::Result refusal;
   refusal.request_id = context.LastRef().request_id;
-  refusal.outcome = el::LinkError{"invalid_state_transition",
+  refusal.outcome = el::LinkError{"program_node_stop_fence_active",
                                   "held by Stop",
-                                  {{"reason", SceneText("program_node_stop_fence_active")},
-                                   {"hold_revision", SceneText("1")},
+                                  {{"hold_revision", SceneText("1")},
                                    {"projection_status", SceneText("not_attempted")}},
                                   "manager"};
   const auto result = action->Resume(context, LinkFrame{LinkId::kManager, refusal});
   ASSERT_TRUE(result.not_started());
+  // OD-440: the cause is the Stop that held it, typed, with its hold revision.
+  ASSERT_TRUE(result.failure().has_value());
+  EXPECT_EQ(result.failure()->code, "program_node_stop_fence_active");
+  EXPECT_EQ(result.failure()->details, (Object{{"hold_revision", IntegerValue(1)}}));
   ASSERT_EQ(context.sent.size(), 1U);
   const auto *first_transaction = SceneMember(context.Last().members, "transaction");
   const Object &first = first_transaction != nullptr ? first_transaction->as_object() : context.Last().members;

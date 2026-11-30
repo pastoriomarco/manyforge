@@ -717,5 +717,55 @@ TEST(RuntimeReference, ALateContainmentStopAnswerIsNotARelease) {
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);  // the claim release is still out
 }
 
+// Stop matrix 2026-11-29 (stop_all@failure_hold): a Reset that reloads the
+// scene, of a run whose end (F3) arrives before the containment Stop's
+// answer. That late answer is not the scene restore's: the Reset waits for
+// its reload (nothing released before it), then ends Idle with the reloaded
+// scene. Before, the late answer moved the Reset past its restore and the
+// abandoned restore kept committing in later cycles.
+TEST(RuntimeReference, ALateContainmentStopAnswerDoesNotSkipTheSceneReload) {
+  CycleRig rig;
+  rig.Start();
+  Reset(rig, 2U, {{"reload_initial_scene", CanonicalValue(true)}});
+  ASSERT_NE(rig.Last("stop_program_run"), nullptr);
+  rig.ProgramEnd();
+  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");  // the scene restore began
+  rig.AnswerHost("stop_program_run", {});  // late: after the run's end
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  EXPECT_EQ(rig.Last("close_run"), nullptr);  // not past the scene restore
+  rig.AnswerSceneReload();
+  ASSERT_NE(rig.Last("close_run"), nullptr);
+  rig.AnswerReleases();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(FailureCode(rig), "");
+}
+
+// The same late containment Stop answer, refused (the run had already
+// ended): the run's end contained it, so it fails neither the scene restore
+// nor the Reset.
+TEST(RuntimeReference, ALateRefusedContainmentStopAnswerDoesNotFailTheReset) {
+  CycleRig rig;
+  rig.Start();
+  Reset(rig, 2U, {{"reload_initial_scene", CanonicalValue(true)}});
+  const el::Request *stop = rig.Last("stop_program_run");
+  ASSERT_NE(stop, nullptr);
+  const auto stop_request = stop->request_id;
+  rig.ProgramEnd();
+  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");  // the scene restore began
+  el::Result refused;
+  refused.seq = ++rig.engine.seq;
+  refused.request_id = stop_request;
+  refused.outcome = el::LinkError{"program_run_not_active", "refused", {}, "kernel"};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);  // late: after the run's end
+  rig.engine.Settle();
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  EXPECT_EQ(FailureCode(rig), "");
+  rig.AnswerSceneReload();
+  ASSERT_NE(rig.Last("close_run"), nullptr);
+  rig.AnswerReleases();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(FailureCode(rig), "");
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

@@ -1190,9 +1190,9 @@ TEST(RefPneumaticDwell, PneumaticProgramDwellZeroAndFinalDeliveryFailure) {
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_position_command_keeps_owner_success_without_program_dwell
-// The owner's success needs no Program dwell; the completed operation is
-// acknowledged once (`len(task.acknowledgements) == 1`) before the node
-// succeeds (v2_owner.py `_settle`).
+// The owner's success needs no Program dwell. CHANGED-BY OD-450: the node
+// succeeds on the command's result; the Kernel retires the completed
+// operation itself (no acknowledgement is sent).
 TEST(RefPneumaticDwell, PositionCommandKeepsOwnerSuccessWithoutProgramDwell) {
   Rig rig;
   rig.binding.gripper.command_schema_id = "gripper.v1";
@@ -1205,14 +1205,12 @@ TEST(RefPneumaticDwell, PositionCommandKeepsOwnerSuccessWithoutProgramDwell) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "submit");
   EXPECT_FALSE(HasMember(context.Last().members, "remaining_dwell_s"));
-  const LeafStep acknowledging = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")},
-                                            {"operation", Obj({{"operation_id", Int(4)}, {"operation_revision", Int(7)}})}}));
-  ASSERT_TRUE(acknowledging.running());
-  ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "acknowledge_completed");
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
-  EXPECT_EQ(context.sent.size(), 2U);
+  EXPECT_TRUE(action->Resume(
+                  context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")},
+                                                        {"operation", Obj({{"operation_id", Int(4)}, {"operation_revision", Int(7)}})}}))
+                  .succeeded());
+  EXPECT_EQ(context.sent.size(), 1U);
+  EXPECT_TRUE(rig.after.requests.empty());
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_program_stop_invalidates_dwell_and_retry_has_fresh_attempt

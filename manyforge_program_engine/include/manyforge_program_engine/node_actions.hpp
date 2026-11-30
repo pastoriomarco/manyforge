@@ -177,11 +177,9 @@ class CapturedBinding {
 };
 
 /// S2.4: bookkeeping after a node's result is recorded (contract §3.2:
-/// `acknowledge_completed`, `release_io_watch`, `release_planning_job`, a
-/// watch's `cancel` after its match): not part of the node's action. The
-/// owner sends it at once and follows its one answer (the host holds an
-/// acknowledgement the Kernel refuses while a subordinate effect is in
-/// flight and answers once it is final).
+/// `release_io_watch`, `release_planning_job`, a close, a watch's `cancel`
+/// after its match): not part of the node's action. The owner sends it at
+/// once and follows its one answer.
 class AfterResultSink {
  public:
   virtual ~AfterResultSink() = default;

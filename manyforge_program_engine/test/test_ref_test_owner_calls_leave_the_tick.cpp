@@ -462,17 +462,16 @@ TEST(OwnerCallsReference, ProgramControlNodesLeaveTheTick) {
 // --- Motion results and automatic retry. ---
 
 // CHANGED-BY D17 test_owner_calls_leave_the_tick.py::test_a_motion_reads_its_result_and_acknowledges_it_off_the_tick:
-// the result is pushed (no read); the completed operation is acknowledged
-// once, after the result.
-TEST(OwnerCallsReference, AMotionsPushedResultEndsItAndItIsAcknowledgedOnce) {
+// the result is pushed (no read); CHANGED-BY OD-450: the Kernel retires the
+// completed operation itself, so nothing is sent after the result.
+TEST(OwnerCallsReference, AMotionsPushedResultEndsItWithNothingSentAfter) {
   Rig rig({OutcomeKey("n1")});
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);  // the submit only: no read
-  ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(rig.after.requests[0].command, "acknowledge_completed");
+  EXPECT_TRUE(rig.after.requests.empty());
 }
 
 // CHANGED-BY D17 test_owner_calls_leave_the_tick.py::test_a_failed_motion_reads_its_assessment_and_closes_off_the_tick:

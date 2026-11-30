@@ -4,7 +4,9 @@
 #include "manyforge_program_engine/stop_outcome.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -154,6 +156,21 @@ std::variant<CanonicalValue, std::string> WirePose(const CanonicalValue &pose) {
 bool HeldBeforeAdmission(const std::string_view code) noexcept {
   return code == codes::kProgramNodeStopFenceActive || code == codes::kProgramRunStopFenceActive ||
          code == codes::kSimulationNotPlaying;
+}
+
+NodeFailure HeldRefusal(const el::LinkError &error) {
+  NodeFailure failure = RefusalOf(error);
+  std::erase_if(failure.details, [](const auto &member) { return member.first == "projection_status"; });
+  for (auto &[name, value] : failure.details) {
+    if (name != "hold_revision" || !value.is_string())
+      continue;
+    const std::string &text = value.as_string();
+    std::uint64_t revision = 0U;
+    if (!text.empty() &&
+        std::from_chars(text.data(), text.data() + text.size(), revision).ptr == text.data() + text.size())
+      value = Count(revision);
+  }
+  return failure;
 }
 
 // --- ActionBase ---

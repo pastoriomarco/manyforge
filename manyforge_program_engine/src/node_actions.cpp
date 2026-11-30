@@ -1402,14 +1402,9 @@ class SceneAction final : public ActionBase {
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
-      if (node_id() != "scene.get_object_pose") {
-        const std::string status = TextOf(Find(error.details, "projection_status"));
-        if ((status == "not_attempted" || status == "rejected_rollback_proven") &&
-            HeldBeforeAdmission(TextOf(Find(error.details, "reason"))))
-          return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
+      if (node_id() != "scene.get_object_pose")
         return Fail(CommitRefusal(error));
-      }
       NodeFailure failure = RefusalOf(error);
       if (pose_via_frames_ && failure.code.empty())
         failure.code = std::string(codes::kFrameTransformFailed);
@@ -1839,7 +1834,7 @@ class MotionAction final : public ActionBase {
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
       if (error.code == codes::kRefusedByPriority) {
         // v2_owner.py `_on_priority_refusal`: refused at Execute (no effect
         // started), it ends like a preempted node: `preempted_result`
@@ -1933,10 +1928,9 @@ class MotionAction final : public ActionBase {
     }
     if (IsInterruptMotion(node_id()))
       return InterruptResult(context, value, outcome);
-    if (outcome == "succeeded") {
-      Acknowledge(context, value);
+    // OD-450: the Kernel retires the completed operation itself.
+    if (outcome == "succeeded")
       return Outcome(context, LeafStep::Succeeded(), "completed");
-    }
     // Failed (v2_owner.py `_settle`, `_fail_to_tree`, `_advance_close`): the
     // Kernel's close permission on the current assessment decides first. An
     // eligible failure is retried only once its close was accepted (R6); a
@@ -2010,13 +2004,9 @@ class MotionAction final : public ActionBase {
         }
       }
     }
-    if (ending() && IsInterruptMotion(node_id())) {
-      if (Assessment() == nullptr)
-        Acknowledge(context, value);
-      else if (CloseEligible())
-        AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
-                    "apply_operation_recovery", CloseMembers(value));
-    }
+    if (ending() && IsInterruptMotion(node_id()) && Assessment() != nullptr && CloseEligible())
+      AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
+                  "apply_operation_recovery", CloseMembers(value));
     return LeafStep::Interrupted(
         InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment)));
   }
@@ -2168,21 +2158,6 @@ class MotionAction final : public ActionBase {
       id = Find(*accepted(), "operation_id");
     const CanonicalValue *revision = read != nullptr ? Find(*read, "operation_revision") : nullptr;
     return {id != nullptr ? *id : CanonicalValue(), revision != nullptr ? *revision : CanonicalValue()};
-  }
-
-  /// Bookkeeping after a succeeded result (production_ports.py
-  /// `_acknowledge_task`): today's `acknowledge_completed` of the operation
-  /// at its completed revision, under the start's key with its
-  /// acknowledgement part (request_keys.py Part 9).
-  void Acknowledge(LeafContext &context, const Object &value) {
-    auto [id, revision] = OperationOf(value);
-    const std::string key = NodeKey(KeyPhase::kProgramNode, static_cast<std::uint8_t>(retries_used_));
-    AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_), "acknowledge_completed",
-                {{"request", Obj({{"request_context", Obj({{"request_key", Str(WithKeyPart(key, 9U).value_or(key))},
-                                                           {"source_label", Str("manyforge_behavior")}})},
-                                  {"operation_id", std::move(id)},
-                                  {"expected_operation_revision", std::move(revision)},
-                                  {"reason", Str("Program node consumed completed evidence")}})}});
   }
 
   /// The pushed assessment of this request's operation (F4).
@@ -2742,9 +2717,8 @@ class MotionAction final : public ActionBase {
             InterruptedReason(&value, "the motion was stopped", RequestFact(el::kFactOperationAssessment)));
       }
       if (judgment.kind == InterruptJudgment::Kind::kFailed) {
-        if (outcome == "succeeded")
-          Acknowledge(context, value);
-        else if (CloseEligible())
+        // A completed operation is retired by the Kernel itself (OD-450).
+        if (outcome != "succeeded" && CloseEligible())
           AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
                       "apply_operation_recovery", CloseMembers(value));
         return Outcome(context, Fail(Failure(judgment.code, judgment.message)), "failed");
@@ -2763,9 +2737,8 @@ class MotionAction final : public ActionBase {
         return SendAndWait(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
                            "apply_operation_recovery", std::move(close));
       }
-      if (outcome == "succeeded")
-        Acknowledge(context, value);
-      else if (CloseEligible())
+      // A completed operation is retired by the Kernel itself (OD-450).
+      if (outcome != "succeeded" && CloseEligible())
         AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_),
                     "apply_operation_recovery", CloseMembers(value));
       return FinishInterruptMapped(context, value, judgment.trip, true);
@@ -2788,9 +2761,8 @@ class MotionAction final : public ActionBase {
                            "apply_operation_recovery", std::move(close));
       }
     }
-    if (outcome == "succeeded")
-      Acknowledge(context, value);
-    else if (CloseEligible())
+    // A completed operation is retired by the Kernel itself (OD-450).
+    if (outcome != "succeeded" && CloseEligible())
       AfterResult(context, LinkId::kExecutionHost, TargetElement("robot", *target_), "apply_operation_recovery",
                   CloseMembers(value));
     return FinishInterruptResult(context, value, outcome, true);
@@ -2944,39 +2916,20 @@ class SetTcpAction final : public ActionBase {
     return SendAndWait(context, LinkId::kExecutionHost, element_, "submit",
                        {{"operation", Obj(std::move(intent))}});
   }
-  LeafStep OnResult(LeafContext &context, const el::Result &result) override {
+  LeafStep OnResult(LeafContext &, const el::Result &result) override {
     // The active TCP afterwards reaches the store as the pushed fact F7
     // (an input, OD-406), never as this node's write.
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
       return Fail(RefusalOf(error));
     }
     const Object &value = *ValueOf(result);
     const std::string outcome = TextOf(Find(value, "outcome"));
-    if (outcome.empty() || outcome == "succeeded") {
-      // The completed operation is acknowledged, as every completed motion
-      // operation (production_ports.py `_acknowledge_task`; bookkeeping
-      // after the result, contract §3.2).
-      const CanonicalValue *operation = Find(value, "operation");
-      const CanonicalValue *id =
-          operation != nullptr && operation->is_object() ? operation->find_object_member("operation_id") : nullptr;
-      if (id == nullptr && accepted().has_value())
-        id = Find(*accepted(), "operation_id");
-      const CanonicalValue *revision =
-          operation != nullptr && operation->is_object() ? operation->find_object_member("operation_revision")
-                                                         : nullptr;
-      const std::string key = NodeKey(KeyPhase::kProgramNode);
-      AfterResult(context, LinkId::kExecutionHost, element_, "acknowledge_completed",
-                  {{"request", Obj({{"request_context", Obj({{"request_key", Str(WithKeyPart(key, 9U).value_or(key))},
-                                                             {"source_label", Str("manyforge_behavior")}})},
-                                    {"operation_id", id != nullptr ? *id : CanonicalValue()},
-                                    {"expected_operation_revision",
-                                     revision != nullptr ? *revision : CanonicalValue()},
-                                    {"reason", Str("Program node consumed completed evidence")}})}});
+    // OD-450: Set TCP leaves nothing resident to retire.
+    if (outcome.empty() || outcome == "succeeded")
       return LeafStep::Succeeded();
-    }
     return Fail(TerminalFailure(value, codes::kOperationFailed));
   }
 
@@ -3006,10 +2959,8 @@ class GripperCommandAction final : public ActionBase {
     if (auto *failure = std::get_if<NodeFailure>(&descriptor))
       return Fail(std::move(*failure));
     const auto &gripper = std::get<GripperBinding>(descriptor);
-    if (gripper.pneumatic) {
-      pneumatic_ = true;
+    if (gripper.pneumatic)
       return Pneumatic(context, bound, gripper);
-    }
     const CanonicalValue *timeout = Param("completion_timeout_s");
     const CanonicalValue *duration = Param("command_duration_s");
     auto payload = ServoPayload(gripper, Param("position"), Param("max_effort"),
@@ -3028,12 +2979,10 @@ class GripperCommandAction final : public ActionBase {
   }
 
   LeafStep OnResult(LeafContext &context, const el::Result &result) override {
-    if (step_ == Step::kAcknowledging)
-      return OnAcknowledged(context, result);
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
       return Fail(RefusalOf(error));
     }
     const Object &value = *ValueOf(result);
@@ -3053,74 +3002,14 @@ class GripperCommandAction final : public ActionBase {
                                                     RequestFact(el::kFactOperationAssessment)));
     }
     carry_.dwell_elapsed.reset();  // The command ended: no dwell is owed.
-    if (outcome == "succeeded" || outcome == "completed") {
-      // A pneumatic command's element acknowledged its logical operation.
-      if (pneumatic_)
-        return LeafStep::Succeeded();
-      return Acknowledge(context, value);
-    }
+    // OD-450 (1): servo and pneumatic commands succeed on the command's
+    // result; the Kernel retires the completed operation itself.
+    if (outcome == "succeeded" || outcome == "completed")
+      return LeafStep::Succeeded();
     return Fail(TerminalFailure(value, codes::kOperationFailed));
   }
 
-  /// An acknowledgement sent completes by itself.
-  EndResult OnEnd(LeafContext &context) override {
-    if (step_ != Step::kAcknowledging)
-      return ActionBase::OnEnd(context);
-    return EndResult::Ending(Wait::ForRequest(*request()));
-  }
-
-  /// v2_owner.py `_settle`: a lost acknowledgement fails as a refused one.
-  [[nodiscard]] std::string_view LostRequestCode() const noexcept override {
-    return step_ == Step::kAcknowledging ? codes::kOwnerAcknowledgementFailed : codes::kOwnerRequestFailed;
-  }
-
  private:
-  enum class Step : std::uint8_t { kCommanding, kAcknowledging };
-
-  /// The servo's completed operation, acknowledged before the node succeeds
-  /// (v2_owner.py `_settle`, production_ports.py `_acknowledge_task`; the
-  /// pneumatic element's AcknowledgeLogical): under the command's key with
-  /// the acknowledgement part (request_keys.py Part 9), at the exact
-  /// completed revision. Without that identity the acknowledgement is
-  /// refused (`native operation revision is invalid`).
-  LeafStep Acknowledge(LeafContext &context, const Object &value) {
-    const CanonicalValue *operation = Find(value, "operation");
-    const Object *read = operation != nullptr && operation->is_object() ? &operation->as_object() : nullptr;
-    const CanonicalValue *id = read != nullptr ? Find(*read, "operation_id") : nullptr;
-    if (id == nullptr && accepted().has_value())
-      id = Find(*accepted(), "operation_id");
-    const CanonicalValue *revision = read != nullptr ? Find(*read, "operation_revision") : nullptr;
-    const auto number = NumberOf(revision);
-    const std::string key = NodeKey(KeyPhase::kProgramNode);
-    if (id == nullptr || !NumberOf(id).has_value() || !number.has_value() || *number < 1.0)
-      return Fail(Failure(codes::kOwnerAcknowledgementFailed,
-                          "the gripper operation has no exact identity to acknowledge"));
-    step_ = Step::kAcknowledging;
-    LeafStep sent = SendAndWait(context, LinkId::kExecutionHost, element_, "acknowledge_completed",
-                                {{"request", Obj({{"request_context", Obj({{"request_key", Str(WithKeyPart(key, 9U).value_or(key))},
-                                                                           {"source_label", Str("manyforge_behavior")}})},
-                                                  {"operation_id", *id},
-                                                  {"expected_operation_revision", *revision},
-                                                  {"reason", Str("Program node consumed completed evidence")}})}});
-    if (!sent.running()) {
-      // The link refused the send: the acknowledgement failed (v2_owner.py
-      // `_settle`), the link's code its reason.
-      const NodeFailure &refused = *sent.failure();
-      return Fail(Failure(codes::kOwnerAcknowledgementFailed, refused.message, {{"reason", Str(refused.code)}}));
-    }
-    return sent;
-  }
-
-  /// The acknowledgement's one answer (the host holds one the Kernel
-  /// refuses while a subordinate effect is in flight and answers once it is
-  /// final): accepted, the node succeeds; refused, it fails
-  /// (`owner_acknowledgement_failed`).
-  LeafStep OnAcknowledged(LeafContext &, const el::Result &result) {
-    if (result.ok())
-      return LeafStep::Succeeded();
-    const auto &error = std::get<el::LinkError>(result.outcome);
-    return Fail(Failure(codes::kOwnerAcknowledgementFailed, error.message, {{"reason", Str(error.code)}}));
-  }
 
   /// production_ports.py `pneumatic_plan`: the logical position is the open
   /// or closed alias nearest the request, of the gripper's coordinate kind
@@ -3216,9 +3105,7 @@ class GripperCommandAction final : public ActionBase {
   std::optional<Nanoseconds> dwell_;
   bool dwell_count_{false};
   std::optional<Nanoseconds> accepted_at_;
-  bool pneumatic_{false};
   Object element_;
-  Step step_{Step::kCommanding};
 };
 
 // ---------------------------------------------------------------------------
@@ -3567,7 +3454,7 @@ class PlanningAction final : public ActionBase {
     if (!result.ok()) {
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
       return Fail(RefusalOf(error));
     }
     const CanonicalValue *job = Find(*ValueOf(result), "planning_job");
@@ -4078,7 +3965,7 @@ class SimulationAction final : public ActionBase {
       // started, as every other Start (E4 row 1).
       const auto &error = std::get<el::LinkError>(result.outcome);
       if (HeldBeforeAdmission(error.code))
-        return LeafStep::NotStarted(RefusalOf(error));
+        return LeafStep::NotStarted(HeldRefusal(error));
       return Fail(RefusalOf(error));
     }
     const Object &value = *ValueOf(result);

@@ -655,6 +655,17 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
 
+# S2.8 measurements (OD-441): the engine's own share of edge to reaction,
+# timed in process. A measurement, not a test: built with the tests, never
+# registered with ctest (a time figure must not fail a build by itself,
+# OD-240); scripts/latency/run-latency-suite.sh runs it.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  add_executable(program_engine_perf_reaction test/perf_reaction.cpp)
+  target_include_directories(program_engine_perf_reaction PRIVATE test)
+  target_link_libraries(program_engine_perf_reaction PRIVATE
+    manyforge_program_engine_core GTest::gtest)
+endif()
+
 # E12: the Stop outcome table on the run-owner rig (Stop kind x node state x
 # moment), its facts the real-producer samples.
 if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)

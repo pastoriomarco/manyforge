@@ -130,14 +130,35 @@ TEST(ExecuteRequest, AnExplicitRejectionKeepsItsCode) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step = action->Resume(
-      context, RefusedWith(context.LastRef(), "invalid_state_transition", "program_run_stop_fence_active"));
+      context, RefusedWith(context.LastRef(), "invalid_state_transition", "program_execution_capture_stale"));
   ASSERT_TRUE(step.failed());
   // The rejection reaches the node as the runner records it: kernel_client.py
   // 652 raises it with its code and details, production_ports.py 2663-2675
   // re-raises it, v2_owner.py 1729-1730 records `owner_request_failed` with
   // the rejection's details unchanged (299-306, failure_details.py 144).
   EXPECT_EQ(step.failure()->code, "owner_request_failed");
-  EXPECT_EQ(step.failure()->details, (Object{{"reason", Text("program_run_stop_fence_active")}}));
+  EXPECT_EQ(step.failure()->details, (Object{{"reason", Text("program_execution_capture_stale")}}));
+}
+
+// OD-448: a Stop fence's refusal of the operation carries the fence's typed
+// code, the Kernel's hold revision as text in its details: the node is not
+// started, its cause the fence with the hold revision as a number; never
+// `owner_request_failed`.
+TEST(ExecuteRequest, AStopFenceRefusalLeavesTheNodeNotStarted) {
+  for (const std::string code : {"program_run_stop_fence_active", "program_node_stop_fence_active"}) {
+    Rig rig({OutcomeKeyOf()});
+    auto action = rig.Make("motion.move_to_pose", MoveTo());
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    el::Result refusal;
+    refusal.request_id = context.LastRef().request_id;
+    refusal.outcome = el::LinkError{code, "held by an accepted Program Stop", {{"hold_revision", Text("4")}}, "kernel"};
+    const LeafStep step = action->Resume(context, LinkFrame{context.LastRef().link, refusal});
+    ASSERT_TRUE(step.not_started()) << code;
+    ASSERT_TRUE(step.failure().has_value()) << code;
+    EXPECT_EQ(step.failure()->code, code);
+    EXPECT_EQ(step.failure()->details, (Object{{"hold_revision", IntegerValue(4)}})) << code;
+  }
 }
 
 // KEEP-AS-REFERENCE test_kernel_client.py::test_gateway_failures_propagate_unchanged

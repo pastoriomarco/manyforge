@@ -90,8 +90,8 @@ using Object = CanonicalValue::Object;
   return {{"outcome", Text("succeeded")}, {"ended_by", Text("end_reached")}};
 }
 
-/// The operation's closes after its result: a completed one acknowledged, a
-/// failed one closed.
+/// The operation's closes after its result: a failed one closed; a
+/// completed one the Kernel retires itself (OD-450).
 [[nodiscard]] std::size_t Acknowledged(const Rig &rig) {
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
                                                 [](const OutgoingRequest &r) {
@@ -189,14 +189,14 @@ struct Move {
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_maps_no_signal_per_node_default
 // Natural completion: move_until_signal's default on_no_signal is success
-// (acknowledged, no_signal_trip); probe_search's default is failure
-// (acknowledged first, then the mapped failure). The audit record of the
+// (no_signal_trip); probe_search's default is failure (the mapped failure).
+// The completed operation is retired by the Kernel itself (OD-450). The audit record of the
 // reference is not ported (the engine has no node audit sink).
 TEST(MotionAutomaticRetryH13, InterruptAdapterMapsNoSignalPerNodeDefault) {
   Move move(InterruptParameters(), "motion.move_until_signal");
   ASSERT_TRUE(move.entered.running());
   EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), NoTrip())).succeeded());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);
+  EXPECT_EQ(Acknowledged(move.rig), 0U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "no_signal_trip");
 
   Move probe(InterruptParameters(), "motion.probe_search");
@@ -205,7 +205,7 @@ TEST(MotionAutomaticRetryH13, InterruptAdapterMapsNoSignalPerNodeDefault) {
   ASSERT_TRUE(failed.failed());
   ASSERT_TRUE(failed.failure().has_value());
   EXPECT_EQ(failed.failure()->code, "motion_no_signal_trip_mapped_failure");
-  EXPECT_EQ(Acknowledged(probe.rig), 1U);
+  EXPECT_EQ(Acknowledged(probe.rig), 0U);
   EXPECT_EQ(OutcomeOf(*probe.rig.store), "no_signal_trip");
 }
 

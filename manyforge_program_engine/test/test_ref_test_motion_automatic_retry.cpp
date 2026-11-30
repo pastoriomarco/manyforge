@@ -5,8 +5,8 @@
 // policy), to S2.4's run owner. Each keeps its reference's expected result;
 // the mechanism words drop: the runner's owner reads and rereads (D17: the
 // assessment is pushed with the request, before its result), the close
-// (now `acknowledge_completed`, the owner's bookkeeping after the result,
-// contract §3.2) and the cancel (which closes a cancelled request at its
+// (the owner's bookkeeping after the result, contract §3.2; a completed
+// operation the Kernel retires itself, OD-450) and the cancel (which closes a cancelled request at its
 // element). A fake link answers by hand; Program time is set by the test;
 // no sleep.
 
@@ -110,8 +110,9 @@ using EngineRun = ::manyforge::program_engine::Run;
   return LinkFrame{ref.link, result};
 }
 
-/// The operation's closes after its result: a completed one acknowledged, a
-/// failed one closed (`close_operation`, production_ports.py `_close_task`).
+/// The operation's closes after its result: a failed one closed
+/// (`close_operation`, production_ports.py `_close_task`); a completed one
+/// the Kernel retires itself (OD-450), so none is sent for it.
 [[nodiscard]] std::size_t Acknowledged(const Rig &rig) {
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
                                                 [](const OutgoingRequest &r) {
@@ -896,7 +897,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterUsesTheMapperForAContainedTr
   Move move(InterruptParameters(), "motion.move_until_signal");
   ASSERT_TRUE(move.entered.running());
   EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip())).succeeded());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);  // the stopped operation is closed
+  EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
 }
 
@@ -908,7 +909,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterClosesAContainedTripOnTheCap
                                                       Assessment(false, "retry_ready", true, "Stopped")))
                   .running());
   EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip())).succeeded());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);
+  EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
 }
 
@@ -939,7 +940,7 @@ TEST(MotionAutomaticRetryReference, F6aOnSignalFailureDefaultPolicyClosesThenFai
     const LeafStep failed = move.action->Resume(move.context, ResultOf(ref, Trip()));
     ASSERT_TRUE(failed.failed());
     EXPECT_NE(failed.failure()->code, "motion_interrupt_operation_retained");
-    EXPECT_EQ(Acknowledged(move.rig), 1U);
+    EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
     EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
   }
 }
@@ -965,7 +966,7 @@ TEST(MotionAutomaticRetryReference, F6aOnSignalSuccessSucceedsAfterTheStop) {
                       .running());
     }
     EXPECT_TRUE(move.action->Resume(move.context, ResultOf(ref, Trip())).succeeded());
-    EXPECT_EQ(Acknowledged(move.rig), 1U);
+    EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
     EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
   }
 }
@@ -983,7 +984,7 @@ TEST(MotionAutomaticRetryReference, AnUnconfirmedStopWaitsForTheComponentThenGet
   EXPECT_TRUE(move.rig.questions.open.empty());
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   EXPECT_TRUE(move.action->Resume(move.context, ResultOf(ref, Trip())).succeeded());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);
+  EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
 }

@@ -1457,6 +1457,15 @@ void CycleOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame)
     return;
   if (unawaited_.erase(request) != 0U)
     return;  // a rule reset: nothing waits for it
+  if (phase_ != Phase::kStopping && reset_stop_.has_value() && request == *reset_stop_) {
+    // The containment Stop's answer, accepted or refused, arrived after the
+    // run's end moved the Reset on (the scene restore, the position reset or
+    // the releases may be waiting): the run's end already contained it, and
+    // it is not their answer.
+    reset_stop_.reset();
+    reset_containment_settled_ = true;
+    return;
+  }
   if (!result->ok()) {
     const auto &error = std::get<el::LinkError>(result->outcome);
     TypedError cause = Error(error.code, error.message, error.details);
@@ -1528,13 +1537,6 @@ void CycleOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame)
       ResetNext();
       return;
     case Phase::kReleasing:
-      if (reset_stop_.has_value() && request == *reset_stop_) {
-        // The containment Stop's answer, arrived after the run's end moved the
-        // Reset on: it settles the containment, it is not a release.
-        reset_stop_.reset();
-        reset_containment_settled_ = true;
-        return;
-      }
       if (releases_left_ > 0U)
         --releases_left_;
       if (host_close_run_.has_value() && request == *host_close_run_) {
@@ -2153,7 +2155,6 @@ CycleFrame CycleOwner::Frame() const {
   const std::vector<Permission> permissions{
       {"execution_recovery", running, std::nullopt},
       {"halt", true, std::nullopt},
-      {"operation_acknowledge_completed", st != CycleState::kStarting, std::nullopt},
       {"operation_reset", st != CycleState::kStarting, std::nullopt},
       {"operation_start", st == CycleState::kIdleAfterReset || running, std::nullopt},
       {"operation_stop", st != CycleState::kResetting, std::nullopt},

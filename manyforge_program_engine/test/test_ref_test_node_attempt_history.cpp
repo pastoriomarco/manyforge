@@ -5,6 +5,7 @@
 #include "owner_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
 
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -382,6 +383,172 @@ TEST(NodeAttemptHistoryReference, AStartAHaltHeldIsNotStartedWhenExecuteEntersIt
   ASSERT_EQ(arm.size(), 1U);
   ExpectNotStarted(arm[0], "program_node_stop_fence_active", 30.0, rig.engine.clock.Now());
   EXPECT_EQ(Field(Field(Field(arm[0], "error"), "details"), "hold_revision"), CanonicalValue(2.0));
+}
+
+// OD-448: a run with one leaf `n` of the given kind (in group `g`), the run
+// owner and History, the leaf's real node action.
+struct KindRig {
+  KindRig(const std::string &kind, CanonicalValue::Object parameters, std::vector<KeyDeclaration> keys)
+      : rig(std::move(keys)), requests(engine.loop) {
+    RunOwnerSetup setup;
+    setup.program_run_id = 7U;
+    setup.node_ids = {"n"};
+    OwnedLeaf leaf;
+    leaf.node_id = kind;
+    leaf.groups = {"g"};
+    leaf.hold_scope = "n";
+    setup.leaves = {{"n", leaf}};
+    setup.groups = {{"g", {"n"}}};
+    setup.store = rig.store.get();
+    setup.clock = &engine.clock;
+    history = std::make_unique<HistoryRecorder>(
+        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log);
+    setup.history = history.get();
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    rig.services.held = owner.get();
+    rig.services.after_result = owner.get();
+    rig.services.questions = owner.get();
+    rig.services.waits = owner.get();
+    rig.services.evidence = owner.get();
+    rig.Register(kind, std::move(parameters), "n");
+    NodeSpec root;
+    root.node_instance_id = "n";
+    root.node_id = kind;
+    root.kind = NodeKind::kLeaf;
+    RunSetup run_setup;
+    run_setup.program_run_id = 7U;
+    run_setup.root = std::move(root);
+    run_setup.leaves = rig.factory.get();
+    run_setup.observer = owner.get();
+    run_setup.holds = owner.get();
+    auto opened = engine.loop.OpenRun(std::move(run_setup));
+    EXPECT_TRUE(std::holds_alternative<EngineRun *>(opened));
+    owner->Attach(*std::get<EngineRun *>(opened));
+    engine.Settle();
+  }
+  ~KindRig() { engine.loop.CloseRun(owner->id()); }
+  KindRig(const KindRig &) = delete;
+  KindRig &operator=(const KindRig &) = delete;
+
+  /// F3: the run's Stop (`program_end`: a Program Stop or a Reset's).
+  void ProgramEnd() {
+    engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+                    {{"scope", Obj({{"hold_revision", IntegerValue(2)},
+                                    {"held_node_indices", Arr({})},
+                                    {"stopping_node_indices", Arr({})},
+                                    {"faulted_node_indices", Arr({})},
+                                    {"ready_node_indices", Arr({})},
+                                    {"program_held_nodes", Arr({})}})},
+                     {"program_run_hold", Obj({{"frozen", Text("program_end")}})}});
+    engine.Settle();
+  }
+  [[nodiscard]] const el::Request *Last(const std::string &command) const {
+    const el::Request *found = nullptr;
+    for (const auto &request : engine.host.sent)
+      if (request.command == command)
+        found = &request;
+    return found;
+  }
+  void Result(const std::uint64_t request, Object value) {
+    el::Result result;
+    result.seq = ++engine.seq;
+    result.request_id = request;
+    result.outcome = std::move(value);
+    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    engine.Settle();
+  }
+
+  Rig rig;
+  Engine engine;
+  LoopOwnerRequests requests;
+  Progress progress;
+  StateSink sink;
+  HistorySink records;
+  std::unique_ptr<HistoryRecorder> history;
+  std::unique_ptr<RunOwner> owner;
+};
+
+// OD-448: the History outcome of an attempt a Program Stop (or a Reset, the
+// same run end) ends, by node kind: `interrupted` with its error
+// `program_node_interrupted` for every kind it ends, the engine-local ones
+// (timer and dwell, value wait, gripper wait, operator question) too; a
+// request that completes by itself (an I/O write, likewise a read or a
+// scene commit) records its real result (atomic actions). A motion's row is
+// RunStopClosesEachRunningAttemptWithItsStopResult; a hold's `stopped` rows
+// are the held-attempt tests above.
+TEST(NodeAttemptHistory, AnAttemptAProgramStopEndsIsInterruptedWithItsErrorForEveryKind) {
+  const CanonicalValue signal = Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}});
+  struct Row {
+    std::string kind;
+    CanonicalValue::Object parameters;
+    std::vector<KeyDeclaration> keys;
+    /// What the element answers after the Stop (nothing for an engine-local kind).
+    std::function<void(KindRig &)> answer;
+    std::string outcome;
+    std::string error;
+  };
+  const std::vector<Row> rows{
+      {"timer", {{"duration_s", Num(60.0)}}, {}, nullptr, "interrupted", "program_node_interrupted"},
+      {"logic.wait_for_value",
+       {{"key", Text("count")}, {"operator", Text("==")}, {"value", IntegerValue(1)}},
+       {Key("count", "int64", KeyAccess::kReadWrite, IntegerValue(0))},
+       nullptr,
+       "interrupted",
+       "program_node_interrupted"},
+      {"gripper.wait_for_status",
+       {{"target", Target("gripper", "jaw")},
+        {"expected_state", Text("reached")},
+        {"timeout_s", Num(5.0)},
+        {"timeout_while_held", Text("pause")}},
+       {},
+       nullptr,
+       "interrupted",
+       "program_node_interrupted"},
+      {"operator.request_choice",
+       {{"message", Text("Part present?")},
+        {"severity", Text("info")},
+        {"options", Arr({Obj({{"option_id", Text("again")}, {"label", Text("Again")}, {"result", Text("success")}})})},
+        {"output_key", Text("choice")}},
+       {Key("choice", "string")},
+       nullptr,
+       "interrupted",
+       "program_node_interrupted"},
+      {"io.wait_for_input",
+       {{"signal", signal}, {"expected_value", CanonicalValue(true)}},
+       {},
+       [](KindRig &rig) {
+         ASSERT_NE(rig.Last("release_io_watch"), nullptr);
+         rig.Result(rig.Last("release_io_watch")->request_id, {});
+         rig.Result(rig.Last("register_io_watch")->request_id, {{"state", Text("released")}});
+       },
+       "interrupted",
+       "program_node_interrupted"},
+      {"io.set_output",
+       {{"signal", signal}, {"value", CanonicalValue(true)}},
+       {},
+       [](KindRig &rig) {
+         ASSERT_NE(rig.Last("set_io_output"), nullptr);
+         rig.Result(rig.Last("set_io_output")->request_id, {{"result", Obj({{"outcome", Text("succeeded")}})}});
+       },
+       "succeeded",
+       ""},
+  };
+  for (const Row &row : rows) {
+    SCOPED_TRACE(row.kind);
+    KindRig rig(row.kind, row.parameters, row.keys);
+    ASSERT_EQ(Field(Field(CanonicalValue(rig.owner->StatusObject()), "node_statuses"), "n"), Text("running"));
+    rig.ProgramEnd();
+    if (row.answer)
+      row.answer(rig);
+    ASSERT_EQ(rig.owner->state(), RunState::kStopped);
+    ASSERT_EQ(rig.records.attempts.size(), 1U);
+    const CanonicalValue &attempt = rig.records.attempts[0];
+    EXPECT_EQ(Field(attempt, "outcome"), Text(row.outcome));
+    if (row.error.empty())
+      EXPECT_TRUE(Field(attempt, "error").is_null());
+    else
+      EXPECT_EQ(Field(Field(attempt, "error"), "code"), Text(row.error));
+  }
 }
 
 }  // namespace
