@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <limits>
 #include <memory>
@@ -170,12 +171,13 @@ void ExpectHistorianError(Callback &&callback,
   }
 }
 
-// Capture the next SQLite connection on this test thread, so a test can set
-// a small page limit without adding a production-only configuration hook.
+// Capture the first SQLite connection the store opens on this test thread
+// (its writer; the read-only query connection opens after it, OD-454), so a
+// test can set a small page limit without a production-only hook.
 thread_local sqlite3 *captured_test_database = nullptr;
 
 int CaptureTestDatabase(sqlite3 *database, char **, const sqlite3_api_routines *) {
-  captured_test_database = database;
+  if (captured_test_database == nullptr) captured_test_database = database;
   return SQLITE_OK;
 }
 
@@ -2385,6 +2387,67 @@ TEST(EventHistorian, PageAndSummaryRowsNameTheirStart) {
   ASSERT_EQ(page_rows.size(), 1U);
   EXPECT_EQ(Field(page_rows.front(), "application_start_id").as_string(), kStart);
   EXPECT_EQ(store.Read(1U)->application_start_id, kStart);
+}
+
+// OD-454: History reads never wait for the writer's disk work. The writer is
+// held inside its append transaction (the store's own writer clock, called
+// in every append before the commit, blocks on a gate); queries on another
+// thread answer at once from the last committed snapshot, without the
+// write in progress. Before the read connection, every query waited on the
+// writer's lock until the write ended.
+TEST(EventHistorian, AQueryNeverWaitsForAWriteInProgress) {
+  TemporaryDirectory directory;
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool hold = false;
+  bool entered = false;
+  bool release = false;
+  std::thread::id writer;
+  const HistorianWriterClock clock = [&] {
+    std::unique_lock lock(mutex);
+    if (hold && std::this_thread::get_id() == writer) {
+      entered = true;
+      changed.notify_all();
+      changed.wait(lock, [&] { return release; });
+    }
+    return std::int64_t{1000};
+  };
+  SqliteEventHistoryStore store(directory.path(), kStart, 8U, {}, clock);
+  ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+  const auto open_gate = [&] {
+    {
+      const std::lock_guard lock(mutex);
+      release = true;
+    }
+    changed.notify_all();
+  };
+  auto writing = std::async(std::launch::async, [&] {
+    {
+      const std::lock_guard lock(mutex);
+      writer = std::this_thread::get_id();
+      hold = true;
+    }
+    return store.Append(Event(2));
+  });
+  {
+    std::unique_lock lock(mutex);
+    const bool inside = changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered; });
+    lock.unlock();
+    if (!inside) open_gate();
+    ASSERT_TRUE(inside);
+  }
+  // The writer is now inside its transaction, holding its lock.
+  auto reading = std::async(std::launch::async, [&] {
+    return std::make_pair(store.Query(HistorianQuery{}), store.Read(1U).has_value());
+  });
+  const bool answered = reading.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  open_gate();
+  EXPECT_TRUE(answered) << "a query waited for the write in progress";
+  const auto [page, read] = reading.get();
+  EXPECT_EQ(page.events.size(), 1U);  // the last committed snapshot only
+  EXPECT_TRUE(read);
+  EXPECT_EQ(writing.get(), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_EQ(store.Query(HistorianQuery{}).events.size(), 2U);
 }
 
 } // namespace

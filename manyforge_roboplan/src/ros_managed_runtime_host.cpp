@@ -6509,6 +6509,10 @@ struct ComponentActionStopListener final : core::IStopListener {
   void OnStopAccepted(const core::StopComponentInterrupts &interrupts) noexcept override {
     if (const auto owner = runtime.lock()) owner->InterruptActions(interrupts);
   }
+  /// OD-452: forward the components' next state reports even when unchanged.
+  void OnStopUnconfirmed(const core::StopComponentInterrupts &components) noexcept override {
+    if (const auto owner = runtime.lock()) owner->ForwardNextStates(components);
+  }
 };
 
 struct ComponentStreamBridgeSlot final {

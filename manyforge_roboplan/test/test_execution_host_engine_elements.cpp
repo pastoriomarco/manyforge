@@ -221,17 +221,7 @@ class FakeHost final : public EngineHost {
   std::vector<std::uint64_t> released_rule_watches;
   std::vector<std::uint64_t> released_run_rule_watches;
 
-  /// While true, `acknowledge_completed` is refused as the Kernel refuses
-  /// it before the admitted dispatch returned (`operation_effect_in_flight`).
-  void SetAcknowledgeInFlight(bool in_flight) {
-    const std::lock_guard lock(mutex_);
-    acknowledge_in_flight_ = in_flight;
-  }
-  /// Waits (bounded) until `count` acknowledgements were sent.
-  bool AcknowledgedAtLeast(std::size_t count) {
-    std::unique_lock lock(mutex_);
-    return acknowledged_.wait_for(lock, kBound, [&] { return AcknowledgeCallsLocked() >= count; });
-  }
+  /// OD-450: none is ever sent; kept to show it.
   std::vector<Object> AcknowledgeRequests() {
     const std::lock_guard lock(mutex_);
     std::vector<Object> requests;
@@ -246,13 +236,6 @@ class FakeHost final : public EngineHost {
     {
       const std::lock_guard lock(mutex_);
       calls_.push_back(Call{std::string(command), lane, members});
-      if (command == "acknowledge_completed") {
-        acknowledged_.notify_all();
-        if (acknowledge_in_flight_)
-          return HostRefusal("invalid_state_transition",
-                             "operation settlement cannot overtake an in-flight subordinate effect",
-                             {{"reason", CanonicalValue("operation_effect_in_flight")}});
-      }
     }
     if (command == "submit" && submit_gate != nullptr) submit_gate->Wait();
     const auto scripted = answers.find(std::string(command));
@@ -431,16 +414,9 @@ class FakeHost final : public EngineHost {
   }
 
  private:
-  std::size_t AcknowledgeCallsLocked() const {
-    return static_cast<std::size_t>(std::count_if(calls_.begin(), calls_.end(), [](const Call &call) {
-      return call.command == "acknowledge_completed";
-    }));
-  }
   std::mutex mutex_;
-  std::condition_variable acknowledged_;
   std::condition_variable dwell_changed_;
   bool dwelling_{};
-  bool acknowledge_in_flight_{};
   std::vector<Call> calls_;
   std::vector<std::string> valves_;
 };
@@ -602,6 +578,8 @@ TEST(EngineElementsCatalog, EveryRoutedCommandHasOneRowWithItsE4Class) {
       {{er::ElementKind::kRobot, "apply_operation_recovery"}, E4::kCompletes},
       {{er::ElementKind::kRobot, "arm"}, E4::kOpens},
       {{er::ElementKind::kGripper, "submit"}, E4::kOpens},
+      {{er::ElementKind::kGripper, "reset"}, E4::kCompletes},
+      {{er::ElementKind::kGripper, "apply_operation_recovery"}, E4::kCompletes},
       {{er::ElementKind::kGripper, "gripper_command"}, E4::kOpens},
       {{er::ElementKind::kGripper, "watch_gripper_status"}, E4::kOpens},
       {{er::ElementKind::kGripper, "query_target"}, E4::kCompletes},
@@ -813,6 +791,31 @@ TEST_F(Bench, AResetAcceptanceWithoutAnExactControlIsRefused) {
   EXPECT_EQ(Refused(73U), "execution_command_invalid");
 }
 
+TEST_F(Bench, ServoGripperResetAndRecoveryAreServedAsTheRobots) {
+  // Contract §5.2 row 1: a servo gripper is a robot without Prepare and Arm.
+  // A Resume recovers its stopped operation (`replan_from_stopped_state`) and
+  // a Reset resets it at the gripper element, as at the robot's (the stop
+  // matrix's stop_all@servo_gripper: refused `execution_command_invalid`).
+  EXPECT_EQ(er::RouteOf(er::ElementKind::kGripper, "reset"), er::RouteOf(er::ElementKind::kRobot, "reset"));
+  EXPECT_EQ(er::RouteOf(er::ElementKind::kGripper, "apply_operation_recovery"),
+            er::RouteOf(er::ElementKind::kRobot, "apply_operation_recovery"));
+  host.answers["apply_operation_recovery"] =
+      Object{{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}};
+  router.Route(Req(74U, Gripper(), "apply_operation_recovery", {{"operation_id", CanonicalValue(7.0)}}));
+  EXPECT_TRUE(Find(Expect(74U, Frame::kResult).value, "result"));
+  EXPECT_EQ(host.Calls().back().command, "apply_operation_recovery");
+  host.answers["reset"] = Object{
+      {"accepted", CanonicalValue(Object{{"operation_id", CanonicalValue(7.0)},
+                                         {"operation_revision_after_acceptance", CanonicalValue(4.0)},
+                                         {"request_key", CanonicalValue("88000000000000070000000000000032")}})},
+      {"ok", CanonicalValue(true)}};
+  router.Route(Req(75U, Gripper(), "reset", {{"request", CanonicalValue(Object{})}}));
+  EXPECT_EQ(Expect(75U, Frame::kAccepted).kind, Frame::kAccepted);
+  host.controls_ended[7U] = Object{{"outcome", CanonicalValue("succeeded")}, {"resident", CanonicalValue(false)}};
+  EXPECT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(Text(Expect(75U, Frame::kResult).value, "outcome"), "succeeded");
+}
+
 TEST_F(Bench, RobotRapidSuccessions) {
   // Start A, Stop, Cancel A: A cancelled before dispatch; the cancel closes
   // it `interrupted`.
@@ -945,10 +948,8 @@ TEST_F(Bench, ServoGraspConfirmationIsPartOfItsOneRequest) {
   EXPECT_EQ(Text(Expect(96U, Frame::kResult).value, "outcome"), "failed");
 }
 
-/// The logical command's request key (class 1, part 0) and its
-/// acknowledgement's (part 9, request_keys.py OPERATION_ACKNOWLEDGE_COMPLETED).
+/// The logical command's request key (class 1, part 0).
 constexpr const char *kLogicalKey = "4000000000000004000000000000000a";
-constexpr const char *kLogicalAcknowledgeKey = "4900000000000004000000000000000a";
 
 Object GripperCommand(const char *position, double dwell) {
   return Object{{"logical_operation",
@@ -1152,27 +1153,20 @@ CanonicalValue Participant(const char *state) {
   return CanonicalValue(Object{{"state", CanonicalValue(state)}});
 }
 
-TEST_F(Bench, PneumaticCompletedLogicalPositionIsAcknowledgedAtItsExactRevision) {
-  // production_ports.py `_acknowledge_task`: the completed logical
-  // operation is acknowledged once, at its revision, with the command's key
-  // and part 9.
+// OD-450: the Kernel retires the completed logical operation itself; the
+// command succeeds on its result and the host sends no acknowledgement.
+TEST_F(Bench, PneumaticCompletedLogicalPositionSucceedsWithoutAnAcknowledgement) {
   host.plan = TwoValvesOneInput(false);
   router.Route(Req(160U, Gripper(), "gripper_command", GripperCommand("open", 0.0)));
   Expect(160U, Frame::kAccepted);
   EXPECT_EQ(Text(Expect(160U, Frame::kResult).value, "outcome"), "succeeded");
-  const auto acknowledged = host.AcknowledgeRequests();
-  ASSERT_EQ(acknowledged.size(), 1U);
-  EXPECT_EQ(Find(acknowledged[0], "operation_id")->as_number(), 100.0);
-  EXPECT_EQ(Find(acknowledged[0], "expected_operation_revision")->as_number(), 2.0);
-  EXPECT_EQ(Text(Find(acknowledged[0], "request_context")->as_object(), "request_key"), kLogicalAcknowledgeKey);
+  EXPECT_TRUE(host.AcknowledgeRequests().empty());
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pneumatic_settlement_marker_does_not_settle_other_failures
-// D22: the gripper element owns the logical operation. A failure is
-// acknowledged only when the Kernel marked every failed participant final
-// for its pneumatic transaction (`pneumatic_transaction_final` "true");
-// every other failure keeps its typed result and nothing is sent for it (it
-// stays retained for Reset).
+// D22, OD-450: every failure of the logical operation keeps its typed
+// result; the host sends nothing for it (the Kernel consumes a final
+// pneumatic failure itself; any other stays retained for Reset).
 TEST_F(Bench, PneumaticSettlementMarkerDoesNotSettleOtherFailures) {
   host.plan = TwoValvesOneInput(false);
   const std::vector<std::pair<std::string, Object>> cases{
@@ -1197,7 +1191,7 @@ TEST_F(Bench, PneumaticSettlementMarkerDoesNotSettleOtherFailures) {
     EXPECT_TRUE(host.AcknowledgeRequests().empty());
     ++id;
   }
-  // The marked final failure is acknowledged at its exact revision.
+  // The marked final failure: its typed result, nothing sent.
   host.logical_end = FailedLogical({FinalPneumaticFailure(), Participant("completed")});
   router.Route(Req(id, Gripper(), "gripper_command", GripperCommand("open", 0.0)));
   Expect(id, Frame::kAccepted);
@@ -1206,96 +1200,19 @@ TEST_F(Bench, PneumaticSettlementMarkerDoesNotSettleOtherFailures) {
   const auto &error = Find(result.value, "error")->as_object();
   EXPECT_EQ(Text(error, "code"), "command_failed");
   EXPECT_EQ(Text(Find(error, "details")->as_object(), "reason"), "delivery_reply_lost");
-  const auto acknowledged = host.AcknowledgeRequests();
-  ASSERT_EQ(acknowledged.size(), 1U);
-  EXPECT_EQ(Find(acknowledged[0], "expected_operation_revision")->as_number(), 7.0);
+  EXPECT_TRUE(host.AcknowledgeRequests().empty());
 }
 
-// KEEP-AS-REFERENCE test_production_ports.py::test_final_pneumatic_failure_waits_for_owner_acknowledgement_without_resending
-// While the Kernel refuses the acknowledgement because the admitted
-// dispatch has not returned (`operation_effect_in_flight`), the element
-// holds it with its result unsent and sends the same acknowledgement again
-// on the change signal; the command is never sent again.
-TEST_F(Bench, FinalPneumaticFailureWaitsForOwnerAcknowledgementWithoutResending) {
-  host.plan = TwoValvesOneInput(false);
-  host.logical_end = FailedLogical({FinalPneumaticFailure()});
-  host.SetAcknowledgeInFlight(true);
-  router.Route(Req(190U, Gripper(), "gripper_command", GripperCommand("open", 0.0)));
-  Expect(190U, Frame::kAccepted);
-  ASSERT_TRUE(host.AcknowledgedAtLeast(1U));
-  EXPECT_TRUE(link.Silent(190U));
-  host.SetAcknowledgeInFlight(false);
-  signal_.Notify();         // the dispatch returned
-  elements_.ResendHeld();   // the ends thread's pass after the change
-  const auto result = Expect(190U, Frame::kResult);
-  EXPECT_EQ(Text(result.value, "outcome"), "failed");
-  EXPECT_EQ(Text(Find(result.value, "error")->as_object(), "code"), "command_failed");
-  // The logical position was recorded once; each acknowledgement is the
-  // same request at revision 7.
-  const auto valves = host.Valves();
-  EXPECT_EQ(std::count(valves.begin(), valves.end(), std::string("logical")), 1);
-  const auto acknowledged = host.AcknowledgeRequests();
-  ASSERT_GE(acknowledged.size(), 2U);
-  for (const auto &request : acknowledged) {
-    EXPECT_EQ(Find(request, "expected_operation_revision")->as_number(), 7.0);
-    EXPECT_EQ(Text(Find(request, "request_context")->as_object(), "request_key"), kLogicalAcknowledgeKey);
-  }
-}
-
-/// An engine `acknowledge_completed` of a completed operation at revision 7.
-Object AcknowledgeMembers() {
-  return Object{{"request", CanonicalValue(Object{
-                                {"operation_id", CanonicalValue(100.0)},
-                                {"expected_operation_revision", CanonicalValue(7.0)},
-                                {"reason", CanonicalValue("Program node consumed completed evidence")}})}};
-}
-
-// The robot's and the servo gripper's `acknowledge_completed` (§3.2):
-// refused `operation_effect_in_flight`, the host holds it with nothing sent
-// to the engine, sends the same request again on the Kernel's change signal
-// (the ends thread) and answers the engine once, with the final answer.
-TEST_F(Bench, AnAcknowledgementRefusedInFlightIsHeldAndAnsweredOnceFinal) {
-  elements_.Start();
+// OD-450: the engine link has no `acknowledge_completed`: the host serves
+// no such request for a robot or a gripper.
+TEST_F(Bench, NoAcknowledgementRequestIsServed) {
   std::uint64_t id = 400U;
   for (const auto &element : {Robot(), Gripper()}) {
-    SCOPED_TRACE(Text(element, "kind"));
-    const auto before = host.AcknowledgeRequests().size();
-    host.SetAcknowledgeInFlight(true);
-    router.Route(Req(id, element, "acknowledge_completed", AcknowledgeMembers()));
-    ASSERT_TRUE(host.AcknowledgedAtLeast(before + 1U));
-    EXPECT_TRUE(link.Silent(id));  // the in-flight refusal never reaches the engine
-    host.SetAcknowledgeInFlight(false);
-    signal_.Notify();  // the dispatch returned
-    Expect(id, Frame::kResult);
-    const auto acknowledged = host.AcknowledgeRequests();
-    ASSERT_GE(acknowledged.size(), before + 2U);
-    for (auto it = acknowledged.begin() + static_cast<std::ptrdiff_t>(before); it != acknowledged.end(); ++it)
-      EXPECT_EQ(*it, Find(AcknowledgeMembers(), "request")->as_object());
-    // Final: never sent again, never answered again.
-    const auto sent = acknowledged.size();
-    signal_.Notify();
-    elements_.ResendHeld();
-    EXPECT_EQ(host.AcknowledgeRequests().size(), sent);
-    EXPECT_TRUE(link.Silent(id));
+    router.Route(Req(id, element, "acknowledge_completed"));
+    EXPECT_EQ(Refused(id), "execution_command_invalid");
     ++id;
   }
-  elements_.Stop();  // before the router ends
-}
-
-// A held acknowledgement ends with its run: `close_run` answers it with the
-// Kernel's last refusal, and it is not sent again.
-TEST_F(Bench, AHeldAcknowledgementEndsWithItsRun) {
-  host.SetAcknowledgeInFlight(true);
-  router.Route(Req(410U, Robot(), "acknowledge_completed", AcknowledgeMembers()));
-  ASSERT_TRUE(host.AcknowledgedAtLeast(1U));
-  EXPECT_TRUE(link.Silent(410U));
-  router.Route(Req(411U, Kind("run"), "close_run", {}, std::nullopt));
-  Expect(411U, Frame::kAccepted);
-  EXPECT_EQ(Refused(410U), "invalid_state_transition");
-  Expect(411U, Frame::kResult);
-  signal_.Notify();
-  elements_.ResendHeld();
-  EXPECT_EQ(host.AcknowledgeRequests().size(), 1U);
+  EXPECT_TRUE(host.AcknowledgeRequests().empty());
 }
 
 TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {

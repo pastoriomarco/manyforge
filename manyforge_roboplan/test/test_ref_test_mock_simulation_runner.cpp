@@ -618,7 +618,9 @@ TEST_F(MockBench, AWatchsScriptEndsOnceAtItsRelease) {
 // a watch registered again after a Halt keeps its attempt's running script
 // (the Halt paused it): no END at the release that says so, the next
 // registration of the same attempt starts nothing and ends it at its own
-// release.
+// release. The releases are the run owner's requests (AfterResult,
+// EventLoop::SendOwnerRequest): as on the wire, they name the run but no
+// node; the script is kept by the released watch's own attempt.
 TEST_F(MockBench, AScriptIsKeptAcrossAWatchRegisteredAgainAfterAHalt) {
   host.answers["start_mock_io_node_simulation"] = Accepted();
   Object watch{{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})},
@@ -627,7 +629,8 @@ TEST_F(MockBench, AScriptIsKeptAcrossAWatchRegisteredAgainAfterAHalt) {
   Expect(2U, Frame::kAccepted);
   router.Route(Req(3U, Io(), "release_io_watch",
                    {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})},
-                    {"keep_mock_simulation", CanonicalValue(true)}}));
+                    {"keep_mock_simulation", CanonicalValue(true)}},
+                   std::nullopt));
   Expect(2U, Frame::kResult);
   Expect(3U, Frame::kResult);
   auto commands = Commands(host);
@@ -636,7 +639,8 @@ TEST_F(MockBench, AScriptIsKeptAcrossAWatchRegisteredAgainAfterAHalt) {
                    {{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})}}));
   Expect(4U, Frame::kAccepted);
   router.Route(Req(5U, Io(), "release_io_watch",
-                   {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})}}));
+                   {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})}},
+                   std::nullopt));
   Expect(4U, Frame::kResult);
   Expect(5U, Frame::kResult);
   commands = Commands(host);

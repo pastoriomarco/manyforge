@@ -340,7 +340,7 @@ std::string Expected(const std::string &event_class, const std::string &cycle,
   return "{\"api_version\":\"manyforge.program_status_stream.v2\",\"frame\":"
          "{\"event_class\":\"" +
          event_class + "\",\"program_cycle\":" + cycle +
-         ",\"schema_version\":\"manyforge.program_control_state.v5\","
+         ",\"schema_version\":\"manyforge.program_control_state.v6\","
          "\"server_sequence\":\"" +
          std::to_string(sequence) + "\"},\"type\":\"frame\"}";
 }

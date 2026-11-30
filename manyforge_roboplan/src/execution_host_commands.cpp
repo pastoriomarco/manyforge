@@ -2198,8 +2198,6 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
   CommandKind kind;
   if (command == "reset") {
     kind = CommandKind::kReset;
-  } else if (command == "acknowledge_completed") {
-    kind = CommandKind::kAcknowledgeCompleted;
   } else {
     Fail("execution command kind is unsupported");
   }

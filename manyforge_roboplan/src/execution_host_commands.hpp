@@ -185,7 +185,6 @@ enum class CommandKind {
   kGetOperationRecovery,
   kApplyOperationRecovery,
   kReset,
-  kAcknowledgeCompleted,
   kStop,
   kStopProgramRun,
   kStopProgramSelection,

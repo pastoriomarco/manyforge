@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -53,6 +54,9 @@ struct FakeKernel {
   std::optional<Object> reset_position;
   /// Called inside the cut's first read (a hand-off racing the cut).
   std::function<void()> during_cut;
+  /// Called inside the cut's rule read, after its F3 read (a Kernel change
+  /// and a hand-off racing the rest of the cut).
+  std::function<void()> after_scope;
 };
 
 class FactsTest : public ::testing::Test {
@@ -86,6 +90,7 @@ class FactsTest : public ::testing::Test {
                   return rows;
                 },
                 [this] {
+                  if (kernel_.after_scope) std::exchange(kernel_.after_scope, nullptr)();
                   return std::vector<std::pair<std::string, Object>>(kernel_.rules.begin(),
                                                                      kernel_.rules.end());
                 },
@@ -354,6 +359,32 @@ TEST_F(FactsTest, HandOffsRacingTheCutKeepTheCommitStopOrder) {
   const auto names = Names(Drain());
   EXPECT_LT(Index(names, "fact:commit"), Index(names, "fact:stop_record"));
   EXPECT_LT(Index(names, "fact:stop_record"), Index(names, "result:30"));
+}
+
+// R1, R3 (live Orin stop matrix r4 stop_all@pneumatic_gripper): the cut has
+// read F3, then a Stop all holds the node and the pneumatic element, seeing
+// that hold, ends its command `interrupted` and hands the result over while
+// the cut is still being read. The result waits for the next cut: the F3
+// showing the hold precedes it (before, it was sent after the stale cut and
+// the engine took the interruption as the node's failure).
+TEST_F(FactsTest, AResultDecidedAfterAChangeTheCutMissedFollowsTheNextCut) {
+  static_cast<void>(Drain());
+  kernel_.after_scope = [&] {
+    kernel_.scope = Object{{"hold_revision", N(2)}};
+    publisher_.Result(50U, Object{{"outcome", S("interrupted")}});
+  };
+  const auto frames = Drain();
+  std::size_t scope_at = frames.size();
+  std::size_t result_at = frames.size();
+  for (std::size_t i = 0U; i < frames.size(); ++i) {
+    const auto &frame = frames[i];
+    if (frame.type == "fact" && frame.fact == "run_scope" && frame.value == Object{{"hold_revision", N(2)}})
+      scope_at = std::min(scope_at, i);
+    if (frame.type == "result" && frame.request_id == 50U) result_at = i;
+  }
+  ASSERT_LT(result_at, frames.size());
+  ASSERT_LT(scope_at, frames.size());
+  EXPECT_LT(scope_at, result_at);
 }
 
 // R5: an effect's failed result, then F16, then the stopped motion's

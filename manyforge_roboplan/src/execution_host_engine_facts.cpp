@@ -3,6 +3,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <iterator>
 #include <type_traits>
 
 namespace manyforge::roboplan_backend::host_detail::engine_facts {
@@ -166,9 +167,20 @@ bool EngineFactPublisher::RunOnce() {
   }
   // 4. The cut's changed subjects.
   SendCut(cut);
-  // 5. The rest, in hand-off order.
+  // 5. The rest handed over before the cut, in hand-off order.
   for (; rest != before.end(); ++rest) Process(*rest);
-  for (; during_rest != during.end(); ++during_rest) Process(*during_rest);
+  // A result handed over while the cut was read may have been decided after
+  // a Kernel change the cut read before it (a Stop's hold after F3 was read):
+  // it waits for the next cut, which shows that change (R1, R3), ahead of
+  // everything handed over since.
+  if (during_rest != during.end()) {
+    {
+      std::lock_guard lock(mutex_);
+      queue_.insert(queue_.begin(), std::make_move_iterator(during_rest),
+                    std::make_move_iterator(during.end()));
+    }
+    again_ = true;
+  }
   return again_;
 }
 

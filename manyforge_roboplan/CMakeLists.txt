@@ -1299,6 +1299,21 @@ if(BUILD_TESTING)
     target_link_libraries(test_host_component_runtime PRIVATE
       manyforge_roboplan_execution_host_support GTest::gtest_main)
 
+    # OD-452: after an unconfirmed Stop the host forwards the robot's next
+    # state report; a real Kernel from the core test fixture (which supplies
+    # the allocator hooks of this executable).
+    add_executable(test_host_stop_unconfirmed_forward
+      test/test_host_stop_unconfirmed_forward.cpp)
+    target_include_directories(test_host_stop_unconfirmed_forward PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+    target_include_directories(test_host_stop_unconfirmed_forward SYSTEM PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
+    target_compile_definitions(test_host_stop_unconfirmed_forward PRIVATE
+      MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+    target_link_libraries(test_host_stop_unconfirmed_forward PRIVATE
+      manyforge_roboplan_execution_host_support manyforge_core SQLite::SQLite3 GTest::gtest_main)
+
     add_executable(test_retained_cell_runtime
       test/test_retained_cell_runtime.cpp)
     target_include_directories(test_retained_cell_runtime PRIVATE
@@ -2169,6 +2184,10 @@ if(BUILD_TESTING)
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     gtest_discover_tests(test_execution_host_engine_elements
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_host_stop_unconfirmed_forward
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

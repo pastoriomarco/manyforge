@@ -242,6 +242,24 @@ void HostComponentRuntime::InterruptActions(const core::StopComponentInterrupts 
   });
 }
 
+void HostComponentRuntime::ForwardNextStates(const core::StopComponentInterrupts &components) {
+  if (components.all || components.table == nullptr) {
+    coordinator_.ForwardNextStateOf([](const std::string_view) { return true; });
+    return;
+  }
+  // Bit i names (*table)[i], as for InterruptActions.
+  const auto &table = *components.table;
+  coordinator_.ForwardNextStateOf([&](const std::string_view component_id) {
+    const auto row = std::lower_bound(
+        table.begin(), table.end(), component_id,
+        [](const auto &candidate, const std::string_view id) { return candidate.value() < id; });
+    if (row == table.end() || row->value() != component_id) return false;
+    const auto index = static_cast<std::size_t>(row - table.begin());
+    return index / 64U < components.bits.size() &&
+           ((components.bits[index / 64U] >> (index % 64U)) & 1U) != 0U;
+  });
+}
+
 void HostComponentRuntime::Refresh() {
   if (hooks_.refresh_shared_transport) hooks_.refresh_shared_transport();
   coordinator_.Refresh();

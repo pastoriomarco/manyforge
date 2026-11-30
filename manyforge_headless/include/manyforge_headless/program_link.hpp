@@ -33,7 +33,7 @@
 // program-status.sock: a kept subscription,
 //   {"api_version": "manyforge.program_status_stream.v2", "type": "frame",
 //    "frame": {"event_class", "program_cycle", "schema_version":
-//    "manyforge.program_control_state.v5", "server_sequence"}}
+//    "manyforge.program_control_state.v6", "server_sequence"}}
 //   or {"api_version", "type": "error", "error": {code, details, message}},
 //   after which the subscription ends. The first frame (the newest published
 //   cycle) is sent at once; then newest wins; `server_sequence` counts this
@@ -88,7 +88,7 @@ inline constexpr std::string_view kProgramStatusStreamApiVersion =
     "manyforge.program_status_stream.v2";
 /// The engine's Program cycle frame (engine-receiver contract §6, D28).
 inline constexpr std::string_view kProgramControlStateSchema =
-    "manyforge.program_control_state.v5";
+    "manyforge.program_control_state.v6";
 
 /// The runner's request bound (its former HTTP body bound).
 inline constexpr std::size_t kMaximumProgramCommandRequestBytes = 1024U * 1024U;

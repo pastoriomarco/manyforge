@@ -45,13 +45,16 @@ constexpr std::array kCatalog{
     CatalogRow{K::kRobot, "reset", kCompletes, kToday, "reset", kPlanning},
     CatalogRow{K::kRobot, "apply_operation_recovery", kCompletes, kToday,
                "apply_operation_recovery", kPlanning},
-    CatalogRow{K::kRobot, "acknowledge_completed", kCompletes, kToday, "acknowledge_completed",
-               kComposition},
     // OD-422 (2): the engine evaluates these waits on the pushed F7 facts.
     CatalogRow{K::kRobot, "watch_value", kOpens, kNotYet,
                "evaluated by the engine on the active TCP and grasp-lost facts (OD-422)", kStable},
-    // Gripper (§5.2).
+    // Gripper (§5.2). Servo: as a robot without Prepare and Arm, so its
+    // stopped operation's Reset and recovery (Resume's replan, a failure's
+    // close) are served as the robot's.
     CatalogRow{K::kGripper, "submit", kOpens, kToday, "submit", kPlanning},
+    CatalogRow{K::kGripper, "reset", kCompletes, kToday, "reset", kPlanning},
+    CatalogRow{K::kGripper, "apply_operation_recovery", kCompletes, kToday,
+               "apply_operation_recovery", kPlanning},
     CatalogRow{K::kGripper, "gripper_command", kOpens, kElement, "", kStable},
     CatalogRow{K::kGripper, "stop", kCompletes, kToday, "stop", kStable},
     CatalogRow{K::kGripper, "cancel", kCompletes, kElement, "", kStable},
@@ -61,8 +64,6 @@ constexpr std::array kCatalog{
                "evaluated by the engine on the gripper status fact (OD-422)", kStable},
     CatalogRow{K::kGripper, "follow", kOpens, kNotYet, "S5.2", kStable},
     CatalogRow{K::kGripper, "unfollow", kCompletes, kNotYet, "S5.2", kStable},
-    CatalogRow{K::kGripper, "acknowledge_completed", kCompletes, kToday, "acknowledge_completed",
-               kComposition},
     // I/O device (§5.3).
     CatalogRow{K::kIo, "set_io_output", kCompletes, kToday, "set_io_output", kStable},
     CatalogRow{K::kIo, "set_io_outputs", kCompletes, kToday, "set_io_outputs", kStable},
@@ -279,44 +280,6 @@ std::variant<CanonicalValue::Object, LinkError> TodayTargetControl(EngineHost &h
                                 {"request", CanonicalValue(std::move(request))}};
 }
 
-/// production_ports.py `_settled_pneumatic_failure`: the Kernel marks the
-/// final failure of a pneumatic transaction from its captured typed
-/// actuation (`pneumatic_transaction_final` "true" on each failed
-/// participant); a node name, the transport or an unmarked error cannot
-/// establish it. Only such a failure is acknowledged like a completion.
-bool SettledPneumaticFailure(const CanonicalValue *operation) {
-  if (operation == nullptr || !operation->is_object() ||
-      TextMember(operation->as_object(), "state") != "failed")
-    return false;
-  const auto *participants = Member(operation->as_object(), "participants");
-  if (participants == nullptr || !participants->is_array() || participants->as_array().empty())
-    return false;
-  bool failed = false;
-  for (const auto &participant : participants->as_array()) {
-    if (!participant.is_object()) return false;
-    const auto state = TextMember(participant.as_object(), "state");
-    if (state == "completed") continue;
-    if (state != "failed") return false;
-    const auto *error = Member(participant.as_object(), "terminal_error");
-    const auto *details =
-        error != nullptr && error->is_object() ? error->find_object_member("details") : nullptr;
-    const auto *marker = details != nullptr && details->is_object()
-                             ? details->find_object_member("pneumatic_transaction_final")
-                             : nullptr;
-    if (marker == nullptr || !marker->is_string() || marker->as_string() != "true") return false;
-    failed = true;
-  }
-  return failed;
-}
-
-/// The Kernel's answer that a settlement must wait for an in-flight
-/// subordinate effect (kernel_client.py `acknowledge_completed`).
-bool EffectInFlight(const LinkError &error) {
-  if (error.code == core::error_codes::kOperationEffectInFlight) return true;
-  const auto reason = TextMember(error.details, "reason");
-  return reason.has_value() && *reason == core::error_codes::kOperationEffectInFlight;
-}
-
 /// A submit's acceptance (contract §3.1): today's `accepted` members and
 /// `active_tcp`, without `operations_change`.
 CanonicalValue::Object SubmitAccepted(const CanonicalValue::Object &value) {
@@ -462,13 +425,6 @@ void EngineElements::Stop() noexcept {
   thread_.request_stop();
   signal_.Notify();  // ends WaitAfter
   thread_.join();
-  // Held acknowledgements end with the ends thread, unanswered (the host
-  // and its link end; a pneumatic line's wait ends on its line's stop).
-  decltype(held_) dropped;
-  {
-    std::lock_guard lock(mutex_);
-    dropped.swap(held_);
-  }
 }
 
 void EngineElements::Run(const std::stop_token stop) {
@@ -478,7 +434,6 @@ void EngineElements::Run(const std::stop_token stop) {
     // next wait at once.
     seen = signal_.Generation();
     static_cast<void>(Pump());
-    ResendHeld();
     seen = signal_.WaitAfter(seen, stop);
   }
 }
@@ -534,61 +489,6 @@ bool EngineElements::Pump() {
     static_cast<void>(opened->reply->Result(std::move(*end)));
   }
   return ended;
-}
-
-void EngineElements::Acknowledge(const std::uint64_t key,
-                                 const std::optional<std::uint64_t> program_run_id,
-                                 CanonicalValue::Object members, const Lane lane,
-                                 const std::stop_token stop, std::function<void(Answer)> done) {
-  SendHeld(key, HeldAcknowledgement{program_run_id, std::move(members), std::move(done), {}}, lane,
-           stop);
-}
-
-void EngineElements::SendHeld(const std::uint64_t key, HeldAcknowledgement held, Lane lane,
-                              std::stop_token stop) {
-  while (true) {
-    // Read before the send: a dispatch that returns from here on raises a
-    // newer generation, so a refusal it overtook is sent again.
-    const auto seen = signal_.Generation();
-    auto answer = host_.Run("acknowledge_completed", held.members, lane, stop);
-    auto *error = std::get_if<LinkError>(&answer);
-    if (error == nullptr || !EffectInFlight(*error)) {
-      held.done(std::move(answer));
-      return;
-    }
-    held.refusal = std::move(*error);
-    {
-      std::lock_guard lock(mutex_);
-      held_.insert_or_assign(key, std::move(held));
-    }
-    // No change since the send: the next one wakes the ends thread, which
-    // sends it again. A change meanwhile may have been passed already: sent
-    // again here, unless the ends thread or `close_run` took it.
-    if (signal_.Generation() == seen) return;
-    auto again = TakeHeld(key);
-    if (!again) return;
-    held = std::move(*again);
-    lane = Lane::kComposition;
-    stop = {};
-  }
-}
-
-std::optional<EngineElements::HeldAcknowledgement> EngineElements::TakeHeld(const std::uint64_t key) {
-  std::lock_guard lock(mutex_);
-  auto node = held_.extract(key);
-  if (node.empty()) return std::nullopt;
-  return std::move(node.mapped());
-}
-
-void EngineElements::ResendHeld() {
-  std::vector<std::uint64_t> keys;
-  {
-    std::lock_guard lock(mutex_);
-    keys.reserve(held_.size());
-    for (const auto &[key, held] : held_) keys.push_back(key);
-  }
-  for (const auto key : keys)
-    if (auto held = TakeHeld(key)) SendHeld(key, std::move(*held), Lane::kComposition, {});
 }
 
 void EngineElements::FinishOnPool(Opened opened, CanonicalValue::Object end) {
@@ -805,12 +705,6 @@ void EngineElements::Serve(const CatalogRow &row, RoutedRequest request, Reply r
       ControlRequest(row, std::move(request), std::move(reply));
     } else if (command == "publish_program_bbkeys") {
       PublishValues(row, std::move(request), std::move(reply));
-    } else if (command == "acknowledge_completed") {
-      // Robot and gripper (§3.2): one answer, the final one.
-      auto kept = std::make_shared<Reply>(std::move(reply));
-      Acknowledge(request.request.request_id, request.request.program_run_id,
-                  std::move(request.request.members), row.lane, stop,
-                  [kept](Answer answer) { Finish(*kept, std::move(answer)); });
     } else {
       ServeToday(row, std::move(request), std::move(reply), stop);
     }
@@ -1114,17 +1008,8 @@ void EngineElements::CloseRun(RoutedRequest request, Reply reply, const std::sto
     return;
   }
   std::vector<Opened> scoped;
-  std::vector<HeldAcknowledgement> held;
   {
     std::lock_guard lock(mutex_);
-    for (auto it = held_.begin(); it != held_.end();) {
-      if (it->second.program_run_id == run) {
-        held.push_back(std::move(it->second));
-        it = held_.erase(it);
-      } else {
-        ++it;
-      }
-    }
     for (auto it = opened_.begin(); it != opened_.end();) {
       const bool watch = it->second.kind == OpenedKind::kIoWatch ||
                          it->second.kind == OpenedKind::kRuleWatch;
@@ -1139,8 +1024,6 @@ void EngineElements::CloseRun(RoutedRequest request, Reply reply, const std::sto
   // Its Kernel operations have retired. Release its watches (their results
   // first, R7), rule watches and facts before sending the close result.
   for (auto &opened : scoped) EndWatch(std::move(opened), "close_run");
-  // Its held acknowledgements end with the Kernel's last refusal.
-  for (auto &acknowledgement : held) acknowledgement.done(std::move(acknowledgement.refusal));
   host_.ReleaseRunRuleWatches(run);
   EndRunMocks(run);
   facts_.close_run(run);
@@ -1169,6 +1052,9 @@ void EngineElements::RegisterIoWatch(RoutedRequest request, Reply reply) {
   opened.kind = OpenedKind::kIoWatch;
   opened.program_run_id = request.request.program_run_id;
   opened.registration = *registration;
+  // The watch's attempt: a release that keeps its script (OD-423) is the
+  // owner's request, which names no node.
+  opened.node = request.request.node;
   auto reader = host_.IoWatchReader(*registration);
   static_cast<void>(reply.Accepted({{"registration", *registration}}));
   facts_.bind_watch(request_id, std::move(reader));
@@ -1197,12 +1083,12 @@ void EngineElements::ReleaseIoWatch(RoutedRequest request, Reply reply) {
       opened_.erase(found);
     }
   }
-  if (watch && keep && watch->reply && request.request.program_run_id && request.request.node) {
+  if (watch && keep && watch->reply && watch->program_run_id && watch->node) {
     std::lock_guard lock(mutex_);
     auto node = mock_ends_.extract(watch->reply->request_id());
     if (!node.empty())
-      mock_kept_[{*request.request.program_run_id, request.request.node->node_instance_id,
-                  request.request.node->node_attempt_id}] = std::move(node.mapped());
+      mock_kept_[{*watch->program_run_id, watch->node->node_instance_id, watch->node->node_attempt_id}] =
+          std::move(node.mapped());
   }
   // The watch's own result first (a met watch's match), then the release's.
   if (watch) EndWatch(std::move(*watch), "release_io_watch");
@@ -1607,24 +1493,9 @@ void EngineElements::GripperCommand(RoutedRequest request, Reply reply,
   {
     const auto &value = std::get<CanonicalValue::Object>(recorded);
     const auto outcome = TextMember(value, "outcome");
-    // 4. Its settlement (production_ports.py `_acknowledge_task`): only a
-    //    completed operation, or a failure the Kernel marked final for its
-    //    pneumatic transaction, is acknowledged, at its exact revision; any
-    //    other failure is left retained for Reset, with nothing sent.
-    const bool settled = outcome == "failed" && SettledPneumaticFailure(Member(value, "operation"));
-    if (outcome == "succeeded" || settled) {
-      auto refused = AcknowledgeLogical(request_id, run, logical->as_object(), value, line_stop);
-      if (refused && outcome == "succeeded") {
-        // v2_owner.py: a completed task whose acknowledgement is refused
-        // fails the node (`owner_acknowledgement_failed`).
-        CanonicalValue::Object details{{"reason", CanonicalValue(refused->code)}};
-        end("failed", HostRefusal(std::string(core::error_codes::kOwnerAcknowledgementFailed),
-                                  refused->message, std::move(details)));
-        return;
-      }
-      // A refused acknowledgement of a final failure stays with the Kernel
-      // for Reset, as any refused acknowledgement (v2_owner.py `_settle`).
-    }
+    // 4. OD-450: the Kernel settles the logical operation itself (a completed
+    //    one, or a failure it marked final for its pneumatic transaction);
+    //    the node's result is the command's.
     if (outcome != "succeeded") {
       // The logical operation's own typed cause (production_ports.py
       // `_terminal_error`), when it names one.
@@ -1661,72 +1532,6 @@ void EngineElements::GripperCommand(RoutedRequest request, Reply reply,
     record.emplace_back("grasp_confirmed", CanonicalValue(nullptr));
   }
   end("succeeded");
-}
-
-std::optional<LinkError> EngineElements::AcknowledgeLogical(const std::uint64_t request_id,
-                                                            const std::uint64_t program_run_id,
-                                                            const CanonicalValue::Object &logical,
-                                                            const CanonicalValue::Object &recorded,
-                                                            const std::stop_token line_stop) {
-  // The logical command's request key with part 9 (request_keys.py
-  // OPERATION_ACKNOWLEDGE_COMPLETED), its operation and exact revision.
-  const auto *operation = Member(logical, "operation");
-  const auto *context = operation != nullptr && operation->is_object()
-                            ? operation->find_object_member("request_context")
-                            : nullptr;
-  const auto *key = context != nullptr && context->is_object() ? context->find_object_member("request_key")
-                                                               : nullptr;
-  const auto parsed = key != nullptr && key->is_string() ? core::ParseRequestKey(key->as_string())
-                                                         : std::nullopt;
-  const auto *ended = Member(recorded, "operation");
-  const auto operation_id = ended != nullptr ? CounterMember(*ended, "operation_id") : std::nullopt;
-  const auto revision = ended != nullptr ? CounterMember(*ended, "operation_revision") : std::nullopt;
-  if (!parsed || !operation_id || !revision || *revision < 1U)
-    return Invalid("the logical operation has no exact identity to acknowledge");
-  constexpr std::uint8_t kAcknowledgeCompletedPart = 9U;
-  const auto number = [](const std::uint64_t value) { return CanonicalValue(static_cast<double>(value)); };
-  const CanonicalValue::Object members{
-      {"attribution", InternalAttribution()},
-      {"request",
-       CanonicalValue(CanonicalValue::Object{
-           {"request_context",
-            CanonicalValue(CanonicalValue::Object{
-                {"request_key", CanonicalValue(core::RequestKeyText(parsed->WithPart(kAcknowledgeCompletedPart)))},
-                {"source_label", CanonicalValue("manyforge_behavior")}})},
-           {"operation_id", number(*operation_id)},
-           {"expected_operation_revision", number(*revision)},
-           {"reason", CanonicalValue("Program node consumed completed evidence")}})}};
-  // Held while the Kernel waits for an in-flight subordinate effect
-  // (production_ports.py OwnerTaskSettlementPendingError: the command itself
-  // is never sent again); the line waits for its final answer. Only the
-  // router's teardown ends the wait.
-  struct Settled {
-    std::mutex mutex;
-    std::condition_variable_any ready;
-    std::optional<Answer> answer;
-  };
-  auto settled = std::make_shared<Settled>();
-  Acknowledge(request_id, program_run_id, members, Lane::kPlanning, line_stop,
-              [settled](Answer answer) {
-                {
-                  std::lock_guard lock(settled->mutex);
-                  settled->answer = std::move(answer);
-                }
-                settled->ready.notify_all();
-              });
-  Answer answer;
-  {
-    std::unique_lock lock(settled->mutex);
-    if (!settled->ready.wait(lock, line_stop, [&] { return settled->answer.has_value(); })) {
-      lock.unlock();
-      static_cast<void>(TakeHeld(request_id));
-      return HostRefusal(std::string(core::error_codes::kOperationEffectInFlight),
-                         "the host ended while the acknowledgement waited for an in-flight effect");
-    }
-    answer = std::move(*settled->answer);
-  }
-  if (auto *error = std::get_if<LinkError>(&answer)) return std::move(*error);
-  return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------

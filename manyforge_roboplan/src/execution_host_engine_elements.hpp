@@ -22,16 +22,11 @@
 // runs on its own thread (`mf_engine_ends`), woken by the Kernel's change
 // signal (no period, E6), and reads memory only through the host port.
 //
-// An `acknowledge_completed` (robot, gripper, the pneumatic element's
-// logical operation) the Kernel refuses `operation_effect_in_flight` (the
-// operation's dispatch has not returned) is held here (`held_`) and sent
-// again, the same request, on the Kernel's change signal (raised when a
-// dispatch returns) until its answer is final; the engine gets that one
-// answer and never the in-flight refusal. The ends thread sends it again
-// after its pass (`ResendHeld`), at once (`Lane::kComposition`: try_lock).
+// OD-450: no request acknowledges a completion; the Kernel retires every
+// completed operation itself (the pneumatic logical record included).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
-// - One mutex guards `opened_` and `held_` only: map work, never a host call, a reply,
+// - One mutex guards `opened_` only: map work, never a host call, a reply,
 //   a router call or a second lock (a `Reply` is taken out and answered
 //   after the unlock).
 // - At-once handlers run on the link thread: memory or stable-Kernel work,
@@ -310,9 +305,6 @@ class EngineElements final {
   /// and planning job that ended, and cancels every pneumatic command whose
   /// node a Stop holds. True when one ended.
   bool Pump();
-  /// Sends every held acknowledgement again on the calling thread (the ends
-  /// thread after each change; tests).
-  void ResendHeld();
 
   /// The handlers (public for tests driving them without a router).
   void AtOnce(RoutedRequest request, Reply reply);
@@ -342,7 +334,8 @@ class EngineElements final {
     /// A line request's cancel.
     std::stop_source cancel;
     /// A pneumatic command's node: a Stop that holds it ends the command as
-    /// its cancel does (`Pump`, contract §5.2 row 3).
+    /// its cancel does (`Pump`, contract §5.2 row 3). An I/O watch's node:
+    /// its script is kept by that attempt (ReleaseIoWatch).
     std::optional<engine_link::NodeAddress> node;
     /// O16: a servo gripper's grasp check, read after a successful Close on
     /// the gripper's pool line, and that element.
@@ -371,34 +364,6 @@ class EngineElements final {
   void WatchValue(RoutedRequest request, Reply reply);
   void PublishValues(const CatalogRow &row, RoutedRequest request, Reply reply);
   void GripperCommand(RoutedRequest request, Reply reply, std::stop_token line_stop);
-  /// The pneumatic command's logical operation, ended: its
-  /// `acknowledge_completed` at its exact revision through `Acknowledge`
-  /// (never the command again), waited for on the line. nullopt once
-  /// acknowledged; else the Kernel's refusal.
-  [[nodiscard]] std::optional<LinkError> AcknowledgeLogical(std::uint64_t request_id,
-                                                            std::uint64_t program_run_id,
-                                                            const CanonicalValue::Object &logical,
-                                                            const CanonicalValue::Object &recorded,
-                                                            std::stop_token line_stop);
-
-  /// An `acknowledge_completed` the Kernel refused `operation_effect_in_flight`.
-  struct HeldAcknowledgement {
-    std::optional<std::uint64_t> program_run_id;
-    CanonicalValue::Object members;
-    /// Called once with the final answer.
-    std::function<void(Answer)> done;
-    /// The Kernel's last in-flight refusal (the answer at `close_run`).
-    LinkError refusal;
-  };
-  /// Sends `acknowledge_completed` with `members` on `lane`; `done` gets
-  /// its final answer, at once or once a held one is final. `key` is the
-  /// engine request it answers (unique on the link).
-  void Acknowledge(std::uint64_t key, std::optional<std::uint64_t> program_run_id,
-                   CanonicalValue::Object members, Lane lane, std::stop_token stop,
-                   std::function<void(Answer)> done);
-  /// Sends `held` until its answer is final (`done`) or it is held again.
-  void SendHeld(std::uint64_t key, HeldAcknowledgement held, Lane lane, std::stop_token stop);
-  [[nodiscard]] std::optional<HeldAcknowledgement> TakeHeld(std::uint64_t key);
   void Simulate(RoutedRequest request, Reply reply, std::stop_token line_stop);
 
   /// Keeps `opened` under `request_id` (memory only under the lock).
@@ -431,15 +396,13 @@ class EngineElements final {
   core::ExecutionEventChangeSignal &signal_;
   engine_routing::EngineRequestRouter *router_{};
 
-  std::mutex mutex_;  // guards opened_, held_ and mock_ends_ only
+  std::mutex mutex_;  // guards opened_ and mock_ends_ only
   std::map<std::uint64_t, Opened> opened_;
-  /// Held acknowledgements by their key, until final, `close_run` or Stop().
-  std::map<std::uint64_t, HeldAcknowledgement> held_;
   /// The END of each started input script, by its node request, with its run.
   std::map<std::uint64_t, std::pair<std::optional<std::uint64_t>, CanonicalValue::Object>> mock_ends_;
   /// A script kept across a watch registered again after a Halt (the
-  /// release names `keep_mock_simulation`), by (run, node, attempt), until
-  /// that attempt's next registration adopts it.
+  /// release names `keep_mock_simulation`), by the released watch's (run,
+  /// node, attempt), until that attempt's next registration adopts it.
   std::map<std::tuple<std::uint64_t, std::string, std::uint64_t>,
            std::pair<std::optional<std::uint64_t>, CanonicalValue::Object>>
       mock_kept_;

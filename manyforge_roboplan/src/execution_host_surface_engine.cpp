@@ -524,6 +524,28 @@ std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::CloseRunGate()
   return std::nullopt;
 }
 
+namespace {
+
+// OD-450: the operations the Kernel retires itself: a completion, or a
+// pneumatic final failure (each participant Completed or Failed with the
+// Kernel's `pneumatic_transaction_final` fact).
+[[nodiscard]] bool KernelRetires(const core::OperationStateDTO &operation) {
+  if (operation.state == core::OperationStateKind::kCompleted) return true;
+  if (operation.state != core::OperationStateKind::kFailed || operation.participants.empty())
+    return false;
+  bool failed = false;
+  for (const auto &row : operation.participants) {
+    if (row.state == core::OperationStateKind::kCompleted) continue;
+    if (row.state != core::OperationStateKind::kFailed || !row.terminal_error) return false;
+    const auto final_fact = row.terminal_error->details.find("pneumatic_transaction_final");
+    if (final_fact == row.terminal_error->details.end() || final_fact->second != "true") return false;
+    failed = true;
+  }
+  return failed;
+}
+
+}  // namespace
+
 std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::RetireRunOperations(
     const std::uint64_t program_run_id, const std::stop_token stop) noexcept {
   try {
@@ -553,6 +575,13 @@ std::optional<LinkError> ExecutionCommandSurface::EngineHostPort::RetireRunOpera
         if (!Terminal(current.operation.state))
           return engine_elements::HostRefusal(
               "invalid_state_transition", "cannot reset a Program run with active native operations", identity);
+        if (KernelRetires(current.operation)) {
+          // OD-450: the Kernel retires a completed operation (and consumes a
+          // pneumatic final failure) itself; one still resident here waits
+          // for a gate in flight. It is not Reset: wait for its retirement.
+          WaitForChange(seen, stop);
+          continue;
+        }
         if (!submit_key)
           return engine_elements::HostRefusal(
               "internal_error", "resident Program operation has no submit key", identity);

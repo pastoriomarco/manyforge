@@ -1579,10 +1579,9 @@ TEST(CanonicalEmptySceneOwner,
       "add",
       core::NodeAttemptNumber(1U),
       "scene.transaction"};
-  const ErrorDTO held{"invalid_state_transition",
+  const ErrorDTO held{"program_node_stop_fence_active",
                       "not started; held by Stop",
-                      {{"reason", "program_node_stop_fence_active"},
-                       {"selection_revision", "7"}}};
+                      {{"hold_revision", "7"}}};
   cell_admission.RejectNextClaim(held);
   const auto rejected = owner.Commit(request);
   ASSERT_FALSE(rejected.success);
@@ -7339,9 +7338,9 @@ TEST(CanonicalEmptySceneOwner, IntentPrecedesTheAdmissionClaim) {
         lost_reply ? ErrorDTO{"kernel_owner_unavailable",
                               "acquisition reply lost",
                               {}}
-                   : ErrorDTO{"invalid_state_transition",
+                   : ErrorDTO{"program_node_stop_fence_active",
                               "not started; held by Stop",
-                              {{"reason", "program_node_stop_fence_active"}}};
+                              {{"hold_revision", "7"}}};
     if (lost_reply) {
       cell_admission.LoseNextReply(TestCellAdmissionPort::LostReply::kAcquire);
     } else {

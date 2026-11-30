@@ -55,7 +55,6 @@ const std::vector<HostCommandSpec> kHostCommands{
     {"plan_pick", L::kCommand, A::kCaller, true},
     {"plan_place", L::kCommand, A::kCaller, true},
     {"reset", L::kCommand, A::kCaller, true},
-    {"acknowledge_completed", L::kCommand, A::kCaller, true},
     {"set_io_output", L::kCommand, A::kNone, true},
     {"set_mock_io_input", L::kCommand, A::kFixedInternal, true},
     {"release_halt", L::kCommand, A::kInternalOnly, true},

@@ -4305,10 +4305,6 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kReset:
         return composition.active_addressed_kernel()->reset(
             *command.control);
-      case CommandKind::kAcknowledgeCompleted:
-        return composition.active_addressed_kernel()
-            ->acknowledge_completed(
-            *command.control);
       case CommandKind::kStatus:
       case CommandKind::kIdentity:
       case CommandKind::kResetRobotPositionCapability:

@@ -95,8 +95,7 @@ std::optional<Route> RouteOf(const ElementKind kind, const std::string_view comm
     case ElementKind::kRobot:
       // Contract §2: admission, cancel, Stop, arm and disarm at once;
       // planning on the pool.
-      if (any_of({"stop", "cancel", "arm", "disarm", "discard_preparation",
-                  "acknowledge_completed", "watch_value"}))
+      if (any_of({"stop", "cancel", "arm", "disarm", "discard_preparation", "watch_value"}))
         return at_once;
       if (any_of({"submit", "reset", "apply_operation_recovery"}))
         return start;
@@ -106,9 +105,9 @@ std::optional<Route> RouteOf(const ElementKind kind, const std::string_view comm
       // Servo: as a robot without Prepare and Arm. Pneumatic: one request on
       // the gripper's line; its valves enter the device lines (S1.7).
       if (any_of({"stop", "cancel", "query_target", "watch_gripper_status", "follow",
-                  "unfollow", "acknowledge_completed"}))
+                  "unfollow"}))
         return at_once;
-      if (command == "submit") return start;
+      if (any_of({"submit", "reset", "apply_operation_recovery"})) return start;
       if (command == "gripper_command") return line;
       return std::nullopt;
     case ElementKind::kIo:

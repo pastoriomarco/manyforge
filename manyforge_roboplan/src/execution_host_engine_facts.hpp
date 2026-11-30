@@ -24,10 +24,13 @@
 //      the cut shows;
 //   4. the cut's changed subjects, in the fixed order F8, F5 (by event id),
 //      F3, F4 (by request id), F6, F7, F9, F1, value_source_ready;
-//   5. the remaining hand-offs, in order. A result first sends the changed
-//      facts of its own request read again now (R1: every fact naming a
-//      request precedes its result; R7: a release crossing a match), then
-//      the frame; its request's watch and job are not pushed after it.
+//   5. the remaining hand-offs queued before the cut, in order. A result
+//      first sends the changed facts of its own request read again now (R1:
+//      every fact naming a request precedes its result; R7: a release
+//      crossing a match), then the frame; its request's watch and job are
+//      not pushed after it. Those queued while the cut was read, from their
+//      first result on, wait for the next iteration's cut (a result decided
+//      after a change the cut read before it follows the cut showing it).
 // A frame decided before a Kernel change is handed over before that change
 // is visible, so it goes before the cut that shows the change; a result
 // decided after it follows that cut. Hence on one robot a commit fact (F12)
