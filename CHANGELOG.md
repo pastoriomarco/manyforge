@@ -130,10 +130,10 @@ Program v4 to v5, is done only by Upgrade and load.
   `manyforge.activity_event.v2` (`program_reset_finished` requires
   `reset_stored_values`; this unreleased v2 also carries the new
   `scene_change_finished` facts, with `manager_start_id` and `sequence`).
-  The Program run status is `manyforge.program_run_status.v7` (`node_running_since_utc_ns`,
-  `node_wait_values`, and the look-ahead cursor data `look_ahead` and
+  The Program run status is `manyforge.program_run_status.v8` (`node_running_since_utc_ns`,
+  `node_wait_values`, the node status `stopping`, and the look-ahead cursor data `look_ahead` and
   `motion_marks`, empty until the look-ahead runs), inside the Program
-  control state `manyforge.program_control_state.v5`, which no longer has the
+  control state `manyforge.program_control_state.v6`, which no longer has the
   cycle state `recovery_required`; `GET /api/control/state` is
   `manyforge.execution_control_projection.v3`, without its `recovery_required`
   flag. The Program engine's status stream is
@@ -864,6 +864,12 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Removed
 
+- **The completion acknowledgement is removed (OD-450).** The route
+  `POST /api/execution/operations/{id}/acknowledge-completed`, the control
+  kind `operation_acknowledge_completed` and the execution host's
+  `acknowledge_completed` command (and the engine link request of that name)
+  are gone: the Kernel retires every completed operation itself. Request
+  key part 9 stays reserved.
 - **The build-time node example is removed (`example.check_frame_height`,
   OD-402).** Its package `manyforge_example_nodes`, the extension selection
   and qualification code only it used, and its error code
@@ -982,6 +988,113 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   fault.** When the motion's cancel was already confirmed, the Stop sent it a
   second time and then waited for a confirmation that never came; it now
   uses the confirmation it already has.
+- **A failed Parallel names the failure that ended it.** With two held
+  failures in one Parallel, Continue on one of them fails the Parallel; the
+  run's reason and its History record now name that node, not the other one,
+  and the other node's held failure and its offer end with the Parallel.
+- **Running-since and wait read times are exact.** The run status's
+  nanosecond times when a node started running and when a wait last read its
+  value were rounded to about 256 ns; they are now sent exactly, like the
+  other UTC times.
+- **A held failure a Parallel ends is resolved like Continue.** When a
+  Parallel fails while another of its nodes holds a failure, that node's
+  failed operation is now closed and only its own motion groups are
+  released, as Continue does; the next motion on those groups runs. Before,
+  its offer ended but its groups stayed stopped. A failed manual result now
+  names its node as the run's reason, like Continue.
+- **Composer names a stopped robot one way.** A node or group a Stop has
+  stopped shows "Stopped" everywhere (before: "Waiting for Run" on the
+  canvas, "Stopped" in the Motion panel), and its hint says to press
+  Resume. A halted run shows "Halted" (before: "Stopped"), and a run that is
+  over shows "Ended · stopped", "Ended · succeeded" or "Ended · failed". A
+  group's Stop button keeps the label Stop (disabled) once the group is
+  stopped. "Waiting for Run" now means only a group not started yet.
+- **A node shows Stopping until its Stop is recorded.** A node whose motion
+  or gripper command a Stop is ending shows the new node status `stopping`
+  (Composer: a dashed border in the held colour, "Stopping") from the
+  Stop's acceptance until its stopped operation is reported, then held;
+  its group shows Stopping and offers no Resume
+  (`selected_motion_is_stopping`) meanwhile. Before, the node showed
+  running and Resume was offered before the Stop was recorded.
+- **A timer, wait or question a Program Stop or Reset ends is
+  interrupted.** History records such an attempt `interrupted` with
+  `program_node_interrupted`, like a motion or an I/O wait; before, it was
+  `stopped` with no error. An attempt a Stop, Stop all or Halt held, and
+  that runs again on Resume, stays `stopped`.
+- **A Stop fence's refusal is typed.** A start or scene edit refused by a
+  Stop fence arrives with the fence's own code
+  (`program_node_stop_fence_active`, `program_run_stop_fence_active`) and
+  the Stop's `hold_revision`; the node is not started, for a motion too
+  (before, a motion failed `owner_request_failed`).
+- **Resume and Reset work on a stopped servo gripper.** After a Stop all or
+  Halt that stopped a servo gripper's command (for example the Robotiq
+  2F-85), Resume was refused `execution_command_invalid` (the gripper
+  element served no recovery or Reset of its operation); the gripper's
+  operation is now recovered and reset as a robot's.
+- **A pneumatic gripper a Stop holds is held.** A pneumatic gripper command
+  that a Stop, Stop all or Halt ends shows Stopping, then held (before:
+  interrupted, or still running while halted); History records that
+  attempt `stopped` when it runs again on Resume (before: `interrupted`).
+  Once its valves are written, the gripper's position record is admitted
+  under a Stop, Stop all or Halt and completes, and the node succeeds while
+  held; before, a Stop just before the record failed the node
+  `program_node_stop_fence_active` and the run failed. A Stop or
+  Halt landing while the gripper's position record was being prepared no
+  longer leaves that record waiting forever (the node stayed running and a
+  Reset never ended the run); the record completes, as decided for a
+  command whose valves were written.
+- **A node that completes as a Halt lands shows its result.** A servo or
+  pneumatic gripper command (or a motion) that completed by itself while
+  the run was halting showed Stopping, or Running, until Execute, and the
+  Halt never settled; it now shows its real result at once.
+- **A Stop of a motion whose planning just failed no longer latches the
+  cell.** When a Stop landed while the Kernel's reconcile pass was still
+  finishing the motion's failed planning (nothing was sent), the Stop took
+  the motion as possibly moving, could not confirm it at rest and latched
+  the robot "Stop unconfirmed"; every later Start was refused
+  `cell_latched`. Such a motion now has nothing for the Stop to contain.
+- **A gripper command a Stop all or Halt ends no longer fails the run.** The
+  execution host could send a command's `interrupted` result ahead of the
+  fact that its node was held, when the Stop landed while it was reading its
+  facts; the Program then took the interruption as the node's failure and the
+  run failed. The result now always follows the fact that shows the Stop.
+- **Continue is offered after a Stop all or Halt during a failure hold.**
+  On the Mock lane, a Stop all or Halt while a node held its failure left
+  Continue and Retry disabled (`failure_pause_containment_unconfirmed`)
+  although the containment had been confirmed; the offer now updates.
+- **Execute after a Halt keeps its History record.** Each Execute after a
+  Halt lost its run event (`History lost 1 records
+  (activity_record_invalid)`): the event named its run twice. The
+  `halt_resumed` event of the runtime controls no longer repeats
+  `program_run_id`.
+- **The next motion on a robot is no longer refused busy.** The Kernel
+  now retires every completed operation itself, as it already did for manual
+  moves and the pneumatic gripper's position record: once the controller has
+  reported the completion and nothing is in flight, it frees the robot, with
+  no request from the Program and no added wait. A following motion on the
+  same robot can no longer meet the previous operation still resident and
+  fail `participant_engine_busy`. History keeps the operation's acknowledged
+  event, now with a Kernel source. A servo or pneumatic gripper node succeeds
+  on its command's result; a later cleanup failure leaves that operation
+  intervention-required, as for motions. A cleanup refused only for now
+  (for example while the controller still publishes its result) is retried
+  on the operation's next change (OD-450).
+- **An admission for another group no longer blocks Resume.** Resume of a
+  set of groups is refused `program_run_admission_pending` only while a
+  node of those groups is being admitted; before, any admission in the run
+  blocked it. The Resume offer follows the same rule (OD-451).
+- **History answers while it is writing.** History reads (the event list,
+  summaries, export, details, failure captures and value lists) use their
+  own read-only connection to the History file and no longer wait for the
+  writer: a query answers from the last committed records even while a
+  write or a checkpoint is held up by a slow disk. Before, every read waited
+  for the writer's disk work, up to the API's timeout (OD-454).
+- **An idle robot clears "stop unconfirmed" on its own.** After a Stop that
+  was not confirmed at rest, the execution host passes the robot's next
+  state report to the Kernel even when nothing changed, so a robot that was
+  already idle clears the mark, and the latch, with its controller's own
+  idle report. Before, the latch stayed until the robot's state changed
+  (OD-452).
 
 ## 0.3.1 – 2026-11-19
 
