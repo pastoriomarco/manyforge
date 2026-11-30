@@ -483,7 +483,7 @@ _INDIRECT_CODES = {
 # quotes the code itself outside the vocabularies.
 # Closed sets that runtime-built codes vary over, each copied from its source
 # (tests/test_error_catalog.py checks the enum-backed ones still match).
-_PROGRAM_CYCLE_STATES = (  # control state v5 (control_protocol.py ProgramCycleState)
+_PROGRAM_CYCLE_STATES = (  # control state v6 (control_protocol.py ProgramCycleState)
     "idle_after_reset", "starting", "running", "resetting",
     "terminal_awaiting_reset")
 _PROGRAM_RUN_STATES = (  # run_owner.cpp RunStateName
