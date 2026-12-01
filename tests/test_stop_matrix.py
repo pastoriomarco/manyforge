@@ -32,6 +32,8 @@ sys.modules[_spec.name] = sm
 _spec.loader.exec_module(sm)
 
 START = "0123456789abcdef"
+# OD-455: the Scenario's instant nodes, by the catalog rule.
+INSTANT = sm.instant_nodes()
 
 
 # ---------------------------------------------------------------- the table
@@ -269,6 +271,14 @@ class FakeRun:
         return out
 
     def record(self, node: str, outcome: str, error: dict[str, Any] | None = None) -> None:
+        # OD-455: an instant node's success or failed check is counted
+        # (`program_node_counts`, here one window per attempt), not a row.
+        if node in INSTANT and outcome in ("succeeded", "failed"):
+            self.cell.event("program_node_counts", self.rn, None, {
+                "program_run_id": self.rn, "reason": "period", "part": 1, "parts": 1, "nodes": [
+                    {"node_instance_id": node, "succeeded": int(outcome == "succeeded"),
+                     "failed": int(outcome == "failed")}]})
+            return
         self.cell.event("program_node_attempt_finished", self.rn, None, {
             "outcome": outcome, "error": error, "attempt": {
                 "node_instance_id": node, "node_attempt_id": self.attempt_of[node], "program_run_id": self.rn}})
@@ -653,3 +663,95 @@ def test_operation_states_read_only_the_observed_runs_operations(fake: Any, monk
     assert wb.operation_states(2, ["ur5e_joint_motion_2"]) == {}
     fake.new_operation(2, "ur5e_joint_motion_2")
     assert wb.operation_states(2, ["ur5e_joint_motion_2"]) == {"ur5e_joint_motion_2": "executing"}
+
+
+# ---------------------------------------------------------------- OD-455
+# A successful attempt of an instant node (catalog `orchestration.clock`, or
+# `orchestration.blackboard` without an awaited result), and its failed
+# check, is counted in the run's `program_node_counts` rows, not given a
+# `program_node_attempt_finished` row; its other outcomes keep their rows.
+
+def _counts(**nodes: tuple[int, int]) -> dict[str, dict[str, int]]:
+    return {node: {"succeeded": ok, "failed": bad} for node, (ok, bad) in nodes.items()}
+
+
+def test_the_instant_nodes_follow_the_catalog_rule_over_the_shipped_catalog() -> None:
+    instant = sm.instant_nodes()
+    # The Timers and the value writes of the Scenario's Program; never a motion,
+    # a gripper command, an I/O node or a wait.
+    assert {"settle_timer", "ur5e_dwell", "hold_skipped"} <= instant
+    kinds = sm.program_kinds(sm.PROGRAM_PATH)
+    assert {kinds[node] for node in instant} <= {"timer", "logic.set_value", "logic.check_condition",
+                                                 "logic.check_value"}
+    for node in ("wait_part", "check_part", "clamp_off", "move_to_rest", "ur5e_joint_motion", "close_gripper"):
+        assert node not in instant, node
+
+
+def test_the_rule_is_the_engines() -> None:
+    assert sm.counted_in_history("orchestration.clock", True)
+    assert sm.counted_in_history("orchestration.blackboard", False)
+    assert not sm.counted_in_history("orchestration.blackboard", True)  # a wait for a value
+    assert not sm.counted_in_history("kernel.operation", False)
+    execution = sm.catalog_execution(sm.CATALOG_PATH)
+    assert sorted(kind for kind, facts in execution.items() if sm.counted_in_history(*facts)) == [
+        "logic.check_condition", "logic.check_value", "logic.set_value", "timer"]
+
+
+def test_counts_add_up_over_windows_and_parts() -> None:
+    records = [
+        {"part": 1, "parts": 2, "nodes": [{"node_instance_id": "a", "succeeded": 3, "failed": 0}]},
+        {"part": 2, "parts": 2, "nodes": [{"node_instance_id": "b", "succeeded": 1, "failed": 1}]},
+        {"part": 1, "parts": 1, "nodes": [{"node_instance_id": "a", "succeeded": 2, "failed": 1}]},
+    ]
+    assert sm.counts_by_node(records) == _counts(a=(5, 1), b=(1, 1))
+
+
+def test_an_instant_nodes_success_is_checked_against_the_runs_counts() -> None:
+    # The Orin run (stopmatrix-orin-r8): `history:settle_timer expected
+    # [['succeeded']] observed []` once the Timer was counted, not a row.
+    cell = _cell("stop_all@timer")
+    instant = sm.instant_nodes()
+    [passed] = sm.history_checks(cell, {}, _counts(settle_timer=(1, 0)), instant)
+    assert passed.outcome == "pass", passed
+    assert passed.expected == [{"rows": [], "counted": {"succeeded": 1, "failed": 0}}]
+    assert "OD-455" in passed.source and "`program_node_counts`" in passed.source
+    [missing] = sm.history_checks(cell, {}, {}, instant)
+    assert missing.outcome == "fail"
+    # A per-attempt row of a success is not what OD-455 records.
+    [as_row] = sm.history_checks(cell, {"settle_timer": ("succeeded",)}, {}, instant)
+    assert as_row.outcome == "fail"
+    for name in ("halt@ur5e_timer", "stop_all@failure_hold"):
+        cell = _cell(name)
+        node = "ur5e_dwell" if "ur5e" in name else "hold_skipped"
+        checks = {c.name: c for c in sm.history_checks(
+            cell, {"unreachable_hold": ("failed",)}, _counts(**{node: (1, 0)}), instant)}
+        assert all(c.outcome == "pass" for c in checks.values()), checks
+
+
+def test_an_instant_nodes_other_outcomes_keep_their_rows() -> None:
+    cell = _cell("reset@timer")  # the Reset interrupts the running Timer
+    instant = sm.instant_nodes()
+    [check] = sm.history_checks(cell, {"settle_timer": ("interrupted",)}, {}, instant)
+    assert check.outcome == "pass", check
+    assert check.expected == [{"rows": ["interrupted"], "counted": {"succeeded": 0, "failed": 0}}]
+    [missing] = sm.history_checks(cell, {}, {}, instant)
+    assert missing.outcome == "fail"
+
+
+def test_a_failed_check_of_an_instant_node_is_counted_under_failed() -> None:
+    expect = sm.Expect(history={"check_ready": sm._seqs(("failed",))})
+    cell = sm.Cell("stop_all", "check", None, expect, ())
+    instant = frozenset({"check_ready"})
+    [counted] = sm.history_checks(cell, {}, _counts(check_ready=(0, 1)), instant)
+    assert counted.outcome == "pass", counted
+    [as_row] = sm.history_checks(cell, {"check_ready": ("failed",)}, {}, instant)
+    assert as_row.outcome == "fail"
+
+
+def test_other_nodes_keep_their_per_attempt_rows() -> None:
+    cell = _cell("stop_all@joint_move")
+    [check] = sm.history_checks(cell, {"move_to_rest": ("stopped", "succeeded")},
+                                    _counts(move_to_rest=(9, 0)), sm.instant_nodes())
+    assert check.outcome == "pass"
+    assert check.expected == [("stopped", "succeeded"), ("succeeded",)]
+    assert "OD-455" not in check.source
