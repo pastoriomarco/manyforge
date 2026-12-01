@@ -2802,7 +2802,6 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "program_cycle_state_terminal_awaiting_reset": 409,
     "program_cycle_status_identity_invalid": 400,
     "program_cycle_status_shape_invalid": 400,
-    "program_diagnostic_invalid": 400,
     "program_end_effector_tcp_unavailable": 409,
     "program_engine_internal_error": 500,
     "program_engine_request_invalid": 500,

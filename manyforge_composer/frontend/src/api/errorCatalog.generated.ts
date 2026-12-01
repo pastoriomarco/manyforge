@@ -2794,7 +2794,6 @@ export const ERROR_CATALOG: Readonly<Record<string, readonly [string, string]>> 
   program_cycle_state_terminal_awaiting_reset: ["Program run ended, Reset needed", "This command is not available because the Program run has ended and waits for Reset. Reset the Program first."],
   program_cycle_status_identity_invalid: ["Program cycle status identity invalid", "An internal check failed: the Program cycle status has an invalid cycle generation or state. Collect the logs and report it."],
   program_cycle_status_shape_invalid: ["Program cycle status malformed", "An internal check failed: the fields of the Program cycle status do not fit its state. Collect the logs and report it."],
-  program_diagnostic_invalid: ["Program diagnostic invalid", "An internal check failed: a Program diagnostic record is invalid or too large. Collect the logs and report it."],
   program_end_effector_tcp_unavailable: ["No end-effector TCP", "A robot in the cell has no end-effector TCP: the tool on its flange has no TCP, so Programs cannot run. Mark one of the tool's frames as a TCP in its component type, then Execute again."],
   program_engine_internal_error: ["Program engine failed", "The Program engine hit an internal error and cannot run or Reset Programs until ManyForge restarts; Stop still works. Stop ManyForge, start it again, and report the logs."],
   program_engine_request_invalid: ["Program engine refused request", "An internal check failed: the Program engine refused a request as malformed. Collect the logs and report it."],

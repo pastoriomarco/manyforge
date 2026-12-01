@@ -4774,86 +4774,6 @@ def test_skills_routes_use_exact_selected_environment_and_never_execute():
         assert manager.scene_requests == []
 
 
-def test_program_diagnostic_route_is_bounded_attributed_evidence_only():
-    client, core, _manager = _client()
-    records = []
-
-    def record(value):
-        records.append(value)
-        return {
-            "schema_version": "manyforge.program_diagnostic_record.v1",
-            "recorded": True,
-        }
-
-    core.record_program_diagnostic = record
-    payload = {
-        "schema_version": "manyforge.program_diagnostic.v5",
-        "program_run_id": 1,
-        "application_start_id": _APPLICATION_START_ID,
-        "program_revision": "sha256:" + "a" * 64,
-        "program_binding_id": "sha256:" + "b" * 64,
-        "retained_bundle_id": "sha256:" + "c" * 64,
-        "graph_revision": "sha256:" + "d" * 64,
-        "state": "failed",
-        "reason_code": "value_mismatch",
-        "message": "Check failed",
-        "occurred_at_ns": "9007199254740993",
-        "occurred_at_wall": "2026-09-08T10:00:00Z",
-        "blackboard": {"ready": False},
-        "omitted_blackboard_count": 0,
-        "delivery_loss_count": 2,
-        "details": {"input_problem": "type_mismatch", "path": "/ready"},
-        "origin": {
-            "kind": "program_node",
-            "node_instance_id": "check.ready",
-            "owner_api": None,
-        },
-    }
-    with client:
-        # ``A`` is checked at the edge and kept inside the record.
-        start = {"application_start_id": _APPLICATION_START_ID}
-        valid = client.post("/api/program/diagnostics", json={**payload, **start})
-        assert valid.status_code == 200, valid.text
-        assert records == [payload]
-        qualified = {**payload, "details": {"reference_type": "signal", "reference": {
-            "component_id": "robot", "signal_name": "é" * 256,
-        }}}
-        accepted = client.post(
-            "/api/program/diagnostics", json={**qualified, **start}
-        )
-        assert accepted.status_code == 200, accepted.text
-        assert records[-1] == qualified
-        for invalid in (
-            {**payload, "schema_version": "manyforge.program_diagnostic.v4"},
-            {
-                **{k: v for k, v in payload.items() if k != "application_start_id"},
-                "schema_version": "manyforge.program_diagnostic.v4",
-                "owner_epoch": "runner.1",
-            },
-            {key: value for key, value in payload.items() if key != "origin"},
-            {**payload, "origin": None},
-            {**payload, "state": "succeeded"},
-            {**payload, "details": {"unregistered": "x"}},
-            {**payload, "details": {"reference_type": "signal", "reference": {
-                "component_id": "robot", "signal_name": "é" * 256 + "x",
-            }}},
-            {**payload, "details": {}},
-            {**payload, "origin": {**payload["origin"], "owner_api": "scene.frames"}},
-            {**payload, "accepted": True},
-            {**payload, "occurred_at_ns": str(2**63)},
-            {**payload, "occurred_at_ns": "01"},
-            {**payload, "blackboard": {str(i): i for i in range(33)}},
-            {**payload, "blackboard": {"large": "x" * 3000}},
-            {**payload, "blackboard": {"wide": [0] * 513}},
-            {**payload, "blackboard": {"huge": "x" * 65536}},
-        ):
-            response = client.post(
-                "/api/program/diagnostics", json={**invalid, **start}
-            )
-            assert response.status_code in (413, 422), response.text
-        assert records == [payload, qualified]
-
-
 def test_capture_page_is_a_bounded_validated_read() -> None:
     client, core, _manager = _client()
     calls: list[dict[str, Any]] = []
@@ -7085,31 +7005,6 @@ def _model_attempt_body() -> dict[str, Any]:
     }
 
 
-def _diagnostic_body() -> dict[str, Any]:
-    return {
-        "schema_version": "manyforge.program_diagnostic.v5",
-        "program_run_id": 1,
-        "program_revision": "sha256:" + "a" * 64,
-        "program_binding_id": "sha256:" + "b" * 64,
-        "retained_bundle_id": "sha256:" + "c" * 64,
-        "graph_revision": "sha256:" + "d" * 64,
-        "state": "failed",
-        "reason_code": "value_mismatch",
-        "message": "Check failed",
-        "occurred_at_ns": "1",
-        "occurred_at_wall": "2026-09-08T10:00:00Z",
-        "blackboard": {},
-        "omitted_blackboard_count": 0,
-        "delivery_loss_count": 0,
-        "details": None,
-        "origin": {
-            "kind": "program_node",
-            "node_instance_id": "check.ready",
-            "owner_api": None,
-        },
-    }
-
-
 def _activation_preparation_body() -> dict[str, Any]:
     return {
         "request_key": "a7" * 16,
@@ -7135,7 +7030,6 @@ def _activation_preparation_body() -> dict[str, Any]:
     ("path", "body"),
     [
         ("/api/program/model-attempts", _model_attempt_body),
-        ("/api/program/diagnostics", _diagnostic_body),
         ("/api/activation-preparations", _activation_preparation_body),
     ],
 )
@@ -7150,16 +7044,6 @@ def test_runner_and_preparation_routes_check_the_application_start(
     path: str, body, start: str | None, code: str, status: int
 ) -> None:
     core = FakeCore()
-    recorded: list[Any] = []
-
-    def record(value: Any) -> dict[str, Any]:
-        recorded.append(value)
-        return {
-            "schema_version": "manyforge.program_diagnostic_record.v1",
-            "recorded": True,
-        }
-
-    core.record_program_diagnostic = record  # type: ignore[attr-defined]
     preparer = FakeActivationPreparer()
     service = _service(core, FakeManager(), activation_preparer=preparer)
     client = TestClient(create_app(service=service))
@@ -7179,7 +7063,7 @@ def test_runner_and_preparation_routes_check_the_application_start(
         # Answered at acceptance (OD-214): the preparation ends after.
         _preparation_ended(service, accepted.json()["command"]["request_key"])
     # Only the request naming this start reached its owner.
-    assert len(core.model_attempts) + len(recorded) + len(preparer.calls) == 1
+    assert len(core.model_attempts) + len(preparer.calls) == 1
 
 
 def test_execution_stop_reply_carries_the_start_and_its_display() -> None:

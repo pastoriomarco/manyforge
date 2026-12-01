@@ -47,12 +47,12 @@ inline constexpr std::string_view kHistorianDetailSchemaVersion =
     "manyforge.historian_detail.v3";
 inline constexpr std::string_view kHistorianCapturePageSchemaVersion =
     "manyforge.historian_capture_page.v1";
-/// Program diagnostic versions this History file holds. Only their
-/// producer-level identity fields are correlation attribution; blackboard
-/// values are data. History opens only its own format version, so no earlier
-/// diagnostic is ever read from it.
-inline constexpr std::array<std::string_view, 1>
-    kProgramDiagnosticSchemaVersions{"manyforge.program_diagnostic.v5"};
+/// Program record versions whose producer-level (top-level) identity fields
+/// alone are correlation attribution: the identities inside a flight
+/// recorder's attempts and a count record's nodes stay in its payload
+/// (detail, export) without filling the correlation index (OD-455).
+inline constexpr std::array<std::string_view, 2> kProgramRecordTopLevelIdentitySchemaVersions{
+    "manyforge.program_node_counts.v1", "manyforge.program_flight_recorder.v1"};
 inline constexpr std::size_t kDefaultHistorianQueueCapacity = 1024U;
 /// Minimum interval between the starts of two writer commits. Events that
 /// arrive meanwhile wait in memory and share the next transaction.

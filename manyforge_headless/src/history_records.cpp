@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -77,226 +79,290 @@ bool RequiredBool(const CanonicalValue &root, const std::string_view name) {
   return *value;
 }
 
-const std::set<std::string> kFailureDetailKeys{
-    "component_id",     "input_problem",  "path",
-    "reason",           "reference",      "reference_id",   "reference_type",
-    "required_action",  "retryable",      "rule_id",
-    "source_kind",      "source_reference"};
+} // namespace
 
-// Closed failure `details`/`origin` of a run record. Values pass through
+namespace {
 
-void ValidateFailureDetailsAndOrigin(const CanonicalValue &details,
-                                     const CanonicalValue &origin,
-                                     const std::string &code) {
-  if (!details.is_null()) {
-    Require(details.is_object() && !details.as_object().empty() &&
-                details.as_object().size() <= 16U &&
-                content_identity::canonical_json(details).size() <= 2048U,
-            code, "Failure details are empty or exceed their bounds");
-    for (const auto &[key, value] : details.as_object()) {
-      Require(kFailureDetailKeys.contains(key), code,
-              "Failure detail key is not registered");
-      if (key == "reference") {
-        const auto *kind_value = details.find_object_member("reference_type");
-        const auto *kind = kind_value == nullptr ? nullptr : std::get_if<std::string>(&kind_value->storage());
-        const std::string_view member = kind == nullptr ? std::string_view{} :
-            *kind == "target" ? "command_target_id" :
-            *kind == "signal" ? "signal_name" :
-            *kind == "frame" ? "frame_id" :
-            *kind == "collision_body" ? "collision_body_id" : "";
-        Require(!member.empty() && value.is_object() && value.as_object().size() == 2U,
-                code, "Failure reference shape is invalid");
-        const auto *component_value = value.find_object_member("component_id");
-        const auto *identity_value = value.find_object_member(member);
-        const auto *component = component_value == nullptr ? nullptr : std::get_if<std::string>(&component_value->storage());
-        const auto *identity = identity_value == nullptr ? nullptr : std::get_if<std::string>(&identity_value->storage());
-        const auto portable = [](const std::string &text, bool first_lower) {
-          if (text.empty() || text.size() > 128U) return false;
-          const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
-          const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
-          const auto digit = [](char c) { return c >= '0' && c <= '9'; };
-          if (!(lower(text.front()) || (!first_lower && (upper(text.front()) || digit(text.front()))))) return false;
-          return std::all_of(text.begin() + 1, text.end(), [&](char c) {
-            return lower(c) || digit(c) || (!first_lower && upper(c)) || c == '_' || c == '.' || c == '-';
-          });
-        };
-        Require(component != nullptr && identity != nullptr && portable(*component, true) &&
-                    (member == "signal_name"
-                         ? !identity->empty() && identity->size() <= 512U && identity->find('\0') == std::string::npos
-                         : portable(*identity, false)),
-                code, "Failure reference identity is invalid");
-        continue;
-      }
-      const auto *text = std::get_if<std::string>(&value.storage());
-      Require(!value.is_object() && !value.is_array() &&
-                  (text == nullptr || text->size() <= 256U),
-              code, "Failure detail value is not a bounded scalar");
-    }
+// --- OD-455: the counts of instant nodes and the flight recorder (P4) ------
+
+/// A P4 record History cannot read is lost and counted with this code.
+constexpr const char *kRecordInvalid = "program_records_frame_invalid";
+/// The engine's bounds (history_records.hpp of manyforge_program_engine).
+constexpr std::size_t kMaximumProgramRecordBytes = 255U * 1024U;
+constexpr std::size_t kNodeCountsPerRecord = 512U;
+constexpr std::size_t kFlightRecorderAttempts = 200U;
+constexpr std::size_t kFlightRecorderMessageBytes = 256U;
+
+void Exact(const CanonicalValue &value, const std::initializer_list<std::string_view> names,
+           const std::string &what) {
+  Require(value.is_object() && value.as_object().size() == names.size(), kRecordInvalid,
+          what + " fields are invalid");
+  for (const auto name : names)
+    Require(value.find_object_member(name) != nullptr, kRecordInvalid,
+            what + " has no " + std::string(name));
+}
+
+const CanonicalValue &At(const CanonicalValue &object, const std::string_view name) {
+  return *object.find_object_member(name);  // after Exact
+}
+
+std::int64_t Whole(const CanonicalValue &value, const bool text, const std::string &what) {
+  Require(text ? value.is_string() : value.is_number(), kRecordInvalid, what + " is invalid");
+  try {
+    return content_identity::parse_nonnegative_int64(value);
+  } catch (const std::exception &) {
+    CoreFail(kRecordInvalid, what + " is not a nonnegative integer");
   }
-  if (origin.is_null()) {
-    Require(details.is_null(), code,
-            "Failure details require a failure origin");
-    return;
+}
+
+std::int64_t WallNs(const CanonicalValue &value, const std::string &what) {
+  const auto *text = std::get_if<std::string>(&value.storage());
+  const auto utc = text != nullptr ? HistorianRecordedUtcNs(*text) : std::nullopt;
+  Require(utc.has_value(), kRecordInvalid, what + " is not an RFC 3339 time");
+  return *utc;
+}
+
+const std::string &Name(const CanonicalValue &value, const std::string &what) {
+  const auto *text = std::get_if<std::string>(&value.storage());
+  Require(text != nullptr && !text->empty() && text->size() <= 256U &&
+              content_identity::is_utf8_nfc(*text),
+          kRecordInvalid, what + " is empty, oversized or not NFC");
+  return *text;
+}
+
+/// `1234567` as `1,234,567`.
+std::string Grouped(const std::uint64_t value) {
+  std::string digits = std::to_string(value);
+  for (std::size_t at = digits.size(); at > 3U; at -= 3U) digits.insert(at - 3U, ",");
+  return digits;
+}
+
+/// The time of day of an RFC 3339 wall time, to the millisecond.
+std::string TimeOfDay(const std::string &wall) {
+  const auto t = wall.find('T');
+  if (t == std::string::npos || wall.size() < t + 9U) return wall;
+  std::string text = wall.substr(t + 1U, 8U);
+  std::string fraction = "000";
+  if (wall.size() > t + 9U && wall[t + 9U] == '.')
+    for (std::size_t i = 0U; i < 3U && t + 10U + i < wall.size() && wall[t + 10U + i] >= '0' &&
+                             wall[t + 10U + i] <= '9';
+         ++i)
+      fraction[i] = wall[t + 10U + i];
+  return text + "." + fraction;
+}
+
+struct CountsSummary {
+  std::int64_t from_ns{};
+  std::int64_t to_ns{};
+  std::string from_wall;
+  std::string to_wall;
+  std::uint64_t succeeded{};
+  std::uint64_t failed{};
+  std::size_t nodes{};
+  std::size_t kinds{};
+};
+
+/// A count window's `window`, `nodes` (absent in a flight recorder's
+/// summary) and `totals`, checked strictly.
+CountsSummary CheckCounts(const CanonicalValue &body, const std::size_t maximum_nodes,
+                          const bool totals_are_these_nodes) {
+  CountsSummary summary;
+  const auto &window = At(body, "window");
+  Exact(window, {"from_ns", "to_ns", "from_wall", "to_wall"}, "the counts' window");
+  summary.from_ns = Whole(At(window, "from_ns"), true, "the window's from_ns");
+  summary.to_ns = Whole(At(window, "to_ns"), true, "the window's to_ns");
+  Require(summary.from_ns <= summary.to_ns, kRecordInvalid, "the counts' window ends before it begins");
+  WallNs(At(window, "from_wall"), "the window's from_wall");
+  WallNs(At(window, "to_wall"), "the window's to_wall");
+  summary.from_wall = At(window, "from_wall").as_string();
+  summary.to_wall = At(window, "to_wall").as_string();
+  const auto &totals = At(body, "totals");
+  Exact(totals, {"succeeded", "failed"}, "the counts' totals");
+  summary.succeeded = static_cast<std::uint64_t>(Whole(At(totals, "succeeded"), false, "the total succeeded"));
+  summary.failed = static_cast<std::uint64_t>(Whole(At(totals, "failed"), false, "the total failed"));
+  if (body.find_object_member("nodes") == nullptr) return summary;
+  const auto &nodes = At(body, "nodes");
+  Require(nodes.is_array() && nodes.as_array().size() <= maximum_nodes, kRecordInvalid,
+          "the counted nodes are not a bounded list");
+  std::set<std::string> kinds;
+  std::uint64_t succeeded = 0U;
+  std::uint64_t failed = 0U;
+  std::optional<std::string> previous;
+  for (const auto &node : nodes.as_array()) {
+    Exact(node, {"node_instance_id", "node_id", "succeeded", "failed", "first_finished_ns",
+                 "last_finished_ns", "first_finished_wall", "last_finished_wall"},
+          "a counted node");
+    std::string id = Name(At(node, "node_instance_id"), "a counted node's instance id");
+    Require(!previous.has_value() || *previous < id, kRecordInvalid,
+            "the counted nodes are not sorted and unique");
+    previous = std::move(id);
+    kinds.insert(Name(At(node, "node_id"), "a counted node's kind"));
+    const auto ok = static_cast<std::uint64_t>(Whole(At(node, "succeeded"), false, "a node's succeeded count"));
+    const auto bad = static_cast<std::uint64_t>(Whole(At(node, "failed"), false, "a node's failed count"));
+    Require(ok + bad >= 1U, kRecordInvalid, "a counted node did not run");
+    const auto first = Whole(At(node, "first_finished_ns"), true, "a node's first_finished_ns");
+    const auto last = Whole(At(node, "last_finished_ns"), true, "a node's last_finished_ns");
+    Require(summary.from_ns <= first && first <= last && last <= summary.to_ns, kRecordInvalid,
+            "a counted node's times are outside its window");
+    WallNs(At(node, "first_finished_wall"), "a node's first_finished_wall");
+    WallNs(At(node, "last_finished_wall"), "a node's last_finished_wall");
+    succeeded += ok;
+    failed += bad;
   }
-  Require(origin.is_object() && origin.as_object().size() == 3U, code,
-          "Failure origin fields are invalid");
-  const auto *kind_member = origin.find_object_member("kind");
-  const auto *kind = kind_member == nullptr
-                         ? nullptr
-                         : std::get_if<std::string>(&kind_member->storage());
-  const auto identity =
-      [&](const std::string_view name) -> const std::string * {
-    const auto *member = origin.find_object_member(name);
-    Require(member != nullptr, code, "Failure origin fields are invalid");
-    if (member->is_null()) {
-      return nullptr;
-    }
-    const auto *text = std::get_if<std::string>(&member->storage());
-    Require(text != nullptr && !text->empty() && text->size() <= 256U, code,
-            "Failure origin identity is invalid");
-    return text;
-  };
-  const auto *node = identity("node_instance_id");
-  const auto *owner_api = identity("owner_api");
-  Require(kind != nullptr &&
-              ((*kind == "program_node" && node != nullptr &&
-                owner_api == nullptr) ||
-               (*kind == "owner" && node != nullptr) ||
-               (*kind == "program_runner" && owner_api == nullptr)),
-          code, "Failure origin kind is invalid");
+  // The totals are the window's; a part of a split window lists some of
+  // its nodes only.
+  Require(totals_are_these_nodes ? summary.succeeded == succeeded && summary.failed == failed
+                                 : summary.succeeded >= succeeded && summary.failed >= failed,
+          kRecordInvalid, "the counts' totals disagree with their nodes");
+  summary.nodes = nodes.as_array().size();
+  summary.kinds = kinds.size();
+  return summary;
+}
+
+std::string TotalsText(const CountsSummary &counts) {
+  std::string text = Grouped(counts.succeeded) + " succeeded";
+  if (counts.failed != 0U) text += ", " + Grouped(counts.failed) + " failed";
+  return text;
+}
+
+std::string CountsText(const CountsSummary &counts) {
+  return TotalsText(counts) + " (" + std::to_string(counts.kinds) + (counts.kinds == 1U ? " kind)" : " kinds)");
+}
+
+std::string TriggerWords(const std::string &kind) {
+  return kind == "run_failed"      ? "run failure"
+         : kind == "failure_pause" ? "failure pause"
+         : kind == "stop"          ? "Stop"
+         : kind == "halt"          ? "Halt"
+                                   : "cell latch";
+}
+
+CanonicalValue Payload(const CanonicalValue &record, const std::string &start, std::string message) {
+  auto payload = record.as_object();
+  payload.emplace_back("clock_owner", CanonicalValue("program_runner:" + start));
+  payload.emplace_back("message", CanonicalValue(std::move(message)));
+  return CanonicalValue(std::move(payload));
+}
+
+std::string StartOf(const CanonicalValue &record) {
+  const auto *start = std::get_if<std::string>(&At(record, "application_start_id").storage());
+  Require(start != nullptr && core::ParseApplicationStartId(*start).has_value(), kRecordInvalid,
+          "the record's application start is invalid");
+  return *start;
 }
 
 } // namespace
 
-HistorianEvent ProgramDiagnosticEvent(CanonicalValue record) {
-  const std::string code = "program_diagnostic_invalid";
-  const std::set<std::string> fields{"schema_version",
-                                     "program_run_id",
-                                     "application_start_id",
-                                     "program_revision",
-                                     "program_binding_id",
-                                     "retained_bundle_id",
-                                     "graph_revision",
-                                     "state",
-                                     "reason_code",
-                                     "message",
-                                     "occurred_at_ns",
-                                     "occurred_at_wall",
-                                     "blackboard",
-                                     "omitted_blackboard_count",
-                                     "delivery_loss_count",
-                                     "details",
-                                     "origin"};
-  Require(record.is_object() && record.as_object().size() == fields.size(),
-          code, "Program diagnostic fields are invalid");
-  for (const auto &[name, value] : record.as_object()) {
-    Require(fields.contains(name), code, "Program diagnostic field is unknown");
-  }
-  const auto text = [&](const std::string_view name, std::size_t limit = 512U) {
-    const auto value = RequiredString(record, name);
-    Require(value.size() <= limit && content_identity::is_utf8_nfc(value), code,
-            "Program diagnostic text is invalid");
-    return value;
-  };
-  Require(text("schema_version") == "manyforge.program_diagnostic.v5", code,
-          "Program diagnostic version is unsupported");
-  const auto &run_number = RequiredMember(record, "program_run_id");
-  Require(run_number.is_number() &&
-              content_identity::parse_nonnegative_int64(run_number) >= 1,
-          code, "Program diagnostic run number is invalid");
-  // ``A`` of the start that recorded it; checked once at the HTTP route.
-  const auto start = text("application_start_id", 16U);
-  Require(core::ParseApplicationStartId(start).has_value(), code,
-          "Program diagnostic start identity is invalid");
-  for (const auto name : {"program_revision", "program_binding_id",
-                          "retained_bundle_id", "graph_revision"}) {
-    Require(content_identity::is_sha256_digest(text(name)), code,
-            "Program diagnostic artifact identity is invalid");
-  }
-  const auto state = text("state");
-  Require(state == "succeeded" || state == "failed" || state == "held" ||
-              state == "intervention_required",
-          code, "Program diagnostic transition is unsupported");
-  const auto reason = OptionalStringMember(record, "reason_code");
-  Require(!reason || (reason->size() <= 512U &&
-                      content_identity::is_utf8_nfc(*reason)),
-          code, "Program diagnostic reason is invalid");
-  text("message", 4096U);
-  const auto &origin = RequiredMember(record, "origin");
-  ValidateFailureDetailsAndOrigin(RequiredMember(record, "details"), origin,
-                                  code);
-  Require(state != "succeeded" || origin.is_null(), code,
-          "Program diagnostic success cannot carry a failure origin");
-  const auto wall = text("occurred_at_wall", 64U);
-  Require(HistorianRecordedUtcNs(wall).has_value(), code,
-          "Program diagnostic UTC is invalid");
-  const auto monotonic = content_identity::parse_nonnegative_int64(
-      RequiredMember(record, "occurred_at_ns"));
-  const auto bounded_value = [&](const auto &visit, const CanonicalValue &value,
-                                 std::size_t depth, std::size_t &items,
-                                 std::int64_t &bytes) -> void {
-    bytes -= 2; // Conservative separators/brackets, as at the producer.
-    Require(++items <= 512U && depth <= 16U && bytes >= 0, code,
-            "Program diagnostic value exceeds traversal or byte bounds");
-    if (value.is_object()) {
-      for (const auto &[key, child] : value.as_object()) {
-        visit(visit, CanonicalValue(key), depth + 1U, items, bytes);
-        visit(visit, child, depth + 1U, items, bytes);
-      }
-    } else if (value.is_array()) {
-      for (const auto &child : value.as_array()) {
-        visit(visit, child, depth + 1U, items, bytes);
-      }
-    } else {
-      const auto *scalar = std::get_if<std::string>(&value.storage());
-      Require(scalar == nullptr || (scalar->size() <= 2048U &&
-                                    content_identity::is_utf8_nfc(*scalar)),
-              code, "Program diagnostic string is invalid");
-      bytes -= static_cast<std::int64_t>(
-          content_identity::canonical_json(value).size());
-      Require(bytes >= 0, code, "Program diagnostic value exceeds byte bound");
-    }
-  };
-  {
-    const auto &values = RequiredMember(record, "blackboard");
-    Require(values.is_object() && values.as_object().size() <= 32U, code,
-            "Program diagnostic values exceed their entry bound");
-    std::int64_t budget = 16 * 1024;
-    for (const auto &[key, value] : values.as_object()) {
-      std::size_t items = 0U;
-      std::int64_t bytes = 16 * 1024 - 2;
-      bounded_value(bounded_value, CanonicalValue(key), 0U, items, bytes);
-      bounded_value(bounded_value, value, 0U, items, bytes);
-      budget -= static_cast<std::int64_t>(
-          content_identity::canonical_json(
-              CanonicalValue(CanonicalValue::Object{{key, value}}))
-              .size());
-      Require(budget >= 0, code,
-              "Program diagnostic section exceeds byte bound");
-    }
-  }
-  for (const auto name : {"omitted_blackboard_count", "delivery_loss_count"}) {
-    const auto value =
-        content_identity::parse_nonnegative_int64(RequiredMember(record, name));
-    Require(value <= (std::string_view(name) == "delivery_loss_count"
-                          ? static_cast<std::int64_t>(kMaximumSafeInteger)
-                          : 100000),
-            code, "Program diagnostic counter is invalid");
-  }
-  Require(content_identity::canonical_json(record).size() <= 64U * 1024U, code,
-          "Program diagnostic exceeds its byte bound");
-  auto payload = record.as_object();
-  payload.emplace_back("clock_owner",
-                       CanonicalValue("program_runner:" + start));
-  // Attribution is not authentication, command acceptance, or physical proof.
-  payload.emplace_back("evidence_kind",
-                       CanonicalValue("attributed_program_values"));
-  return MakeHistorianEvent(
-      "manyforge.program_runner", "program_" + state,
-      state == "succeeded" || state == "held" ? "INFO" : "ERROR", monotonic,
-      wall, CanonicalValue(std::move(payload)));
+HistorianEvent ProgramNodeCountsEvent(const CanonicalValue &record) {
+  Exact(record, {"schema_version", "application_start_id", "program_run_id", "reason", "part",
+                 "parts", "window", "nodes", "totals"},
+        "Program node counts");
+  Require(At(record, "schema_version") == CanonicalValue(std::string(kProgramNodeCountsSchemaVersion)),
+          kRecordInvalid, "Program node counts version is unsupported");
+  const auto start = StartOf(record);
+  const auto run = Whole(At(record, "program_run_id"), false, "the counts' run number");
+  Require(run >= 1, kRecordInvalid, "the counts' run number is invalid");
+  const auto *reason = std::get_if<std::string>(&At(record, "reason").storage());
+  Require(reason != nullptr && (*reason == "period" || *reason == "run_end" || *reason == "flight_recorder"),
+          kRecordInvalid, "the counts' reason is unknown");
+  const auto part = Whole(At(record, "part"), false, "the counts' part");
+  const auto parts = Whole(At(record, "parts"), false, "the counts' parts");
+  Require(part >= 1 && part <= parts, kRecordInvalid, "the counts' part is out of range");
+  const auto counts = CheckCounts(record, kNodeCountsPerRecord, parts == 1);
+  Require(counts.nodes >= 1U, kRecordInvalid, "a count record lists no node");
+  Require(content_identity::canonical_json(record).size() <= kMaximumProgramRecordBytes,
+          kRecordInvalid, "Program node counts exceed their byte bound");
+  // Times of day as recorded; the GUI shows each row's time locally.
+  std::string message = "Program run " + std::to_string(run) + " \xC2\xB7 instant nodes \xC2\xB7 " +
+                        CountsText(counts) + " \xC2\xB7 " + TimeOfDay(counts.from_wall) + " to " +
+                        TimeOfDay(counts.to_wall);
+  if (*reason == "run_end") message += " \xC2\xB7 run end";
+  if (*reason == "flight_recorder") message += " \xC2\xB7 at flight-recorder save";
+  if (parts > 1)
+    message += " \xC2\xB7 part " + std::to_string(part) + " of " + std::to_string(parts);
+  return MakeHistorianEvent("manyforge.program_runner", "program_node_counts", "INFO", counts.to_ns,
+                            counts.to_wall, Payload(record, start, std::move(message)));
 }
 
+HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
+  Exact(record, {"schema_version", "application_start_id", "program_run_id", "trigger", "attempts",
+                 "overwritten", "counts"},
+        "Program flight recorder");
+  Require(At(record, "schema_version") == CanonicalValue(std::string(kProgramFlightRecorderSchemaVersion)),
+          kRecordInvalid, "Program flight recorder version is unsupported");
+  const auto start = StartOf(record);
+  const auto run = Whole(At(record, "program_run_id"), false, "the flight recorder's run number");
+  Require(run >= 1, kRecordInvalid, "the flight recorder's run number is invalid");
+  const auto &trigger = At(record, "trigger");
+  Exact(trigger, {"kind", "at_ns", "at_wall", "node_instance_id", "node_attempt_id", "stop_event_id", "code"},
+        "the flight recorder's trigger");
+  const auto *kind = std::get_if<std::string>(&At(trigger, "kind").storage());
+  Require(kind != nullptr && (*kind == "run_failed" || *kind == "failure_pause" || *kind == "stop" ||
+                              *kind == "halt" || *kind == "cell_latched"),
+          kRecordInvalid, "the flight recorder's trigger is unknown");
+  const auto at_ns = Whole(At(trigger, "at_ns"), true, "the trigger's at_ns");
+  WallNs(At(trigger, "at_wall"), "the trigger's at_wall");
+  const auto &at_wall = At(trigger, "at_wall").as_string();
+  const auto optional_name = [&](const std::string_view name) -> std::optional<std::string> {
+    const auto &value = At(trigger, name);
+    if (value.is_null()) return std::nullopt;
+    return Name(value, "the trigger's " + std::string(name));
+  };
+  const auto optional_number = [&](const std::string_view name) -> std::optional<std::int64_t> {
+    const auto &value = At(trigger, name);
+    if (value.is_null()) return std::nullopt;
+    const auto number = Whole(value, false, "the trigger's " + std::string(name));
+    Require(number >= 1, kRecordInvalid, "the trigger's " + std::string(name) + " is invalid");
+    return number;
+  };
+  const auto node = optional_name("node_instance_id");
+  const auto code = optional_name("code");
+  const auto node_attempt = optional_number("node_attempt_id");
+  const auto stop_event = optional_number("stop_event_id");
+  const auto &attempts = At(record, "attempts");
+  Require(attempts.is_array() && attempts.as_array().size() <= kFlightRecorderAttempts, kRecordInvalid,
+          "the flight recorder holds more than 200 attempts");
+  for (const auto &attempt : attempts.as_array()) {
+    Exact(attempt, {"program_run_id", "node_instance_id", "node_id", "node_attempt_id",
+                    "started_at_wall", "finished_at_ns", "finished_at_wall", "duration_ms", "outcome",
+                    "error", "scene_operation", "scene_resource_id", "caused_by", "ended_by", "triggers"},
+          "a flight-recorder attempt");
+    Require(Whole(At(attempt, "program_run_id"), false, "an attempt's run number") == run,
+            kRecordInvalid, "a flight-recorder attempt belongs to another run");
+    if (const auto &error = At(attempt, "error"); error.is_object())
+      if (const auto *message = error.find_object_member("message");
+          message != nullptr && message->is_string())
+        Require(message->as_string().size() <= kFlightRecorderMessageBytes, kRecordInvalid,
+                "a flight-recorder attempt's message exceeds 256 bytes");
+    try {
+      // The attempt as a batch entry is checked as History checks one.
+      static_cast<void>(ActivityRecordEvent(NodeAttemptActivityRecord(attempt), start, at_ns, at_wall));
+    } catch (const std::exception &error) {
+      CoreFail(kRecordInvalid, std::string("a flight-recorder attempt: ") + error.what());
+    }
+  }
+  const auto overwritten = Whole(At(record, "overwritten"), false, "the flight recorder's overwritten count");
+  const auto &counts_body = At(record, "counts");
+  // The window, its totals and the count records (`parts`) that list its
+  // nodes at the same instant.
+  Exact(counts_body, {"window", "totals", "parts"}, "the flight recorder's counts");
+  const auto counts = CheckCounts(counts_body, 0U, true);
+  const auto parts = Whole(At(counts_body, "parts"), false, "the flight recorder's count parts");
+  Require(content_identity::canonical_json(record).size() <= kMaximumProgramRecordBytes,
+          kRecordInvalid, "the Program flight recorder exceeds its byte bound");
+  std::string message = "Program run " + std::to_string(run) + " \xC2\xB7 flight recorder at " +
+                        TriggerWords(*kind) + " \xC2\xB7 " +
+                        std::to_string(attempts.as_array().size()) + " attempts";
+  if (overwritten > 0) message += " (" + Grouped(static_cast<std::uint64_t>(overwritten)) + " earlier)";
+  if (stop_event) message += " \xC2\xB7 Stop " + std::to_string(*stop_event);
+  if (node) message += " \xC2\xB7 node " + *node + (node_attempt ? " attempt " + std::to_string(*node_attempt) : "");
+  if (code) message += " \xC2\xB7 " + *code;
+  if (parts > 0) message += " \xC2\xB7 instant nodes " + TotalsText(counts);
+  // A Stop is no error: WARN, and a failure capture opens on it
+  // (sqlite_event_history_store.cpp IsFailureTrigger).
+  return MakeHistorianEvent("manyforge.program_runner", "program_flight_recorder", "WARN", at_ns, at_wall,
+                            Payload(record, start, std::move(message)));
+}
 HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                    const std::string &application_start_id,
                                    const std::int64_t now_ns,
@@ -1309,13 +1375,18 @@ std::vector<HistorianEvent> ProgramRecordEvents(
     attempt(ProgramResetActivityRecord(record));
     return events;
   }
+  if (schema != kProgramNodeCountsSchemaVersion && schema != kProgramFlightRecorderSchemaVersion) {
+    failed(kRecordInvalid, "unknown P4 record format " + schema);
+    return events;
+  }
   try {
-    // A forensic capture (`manyforge.program_diagnostic.v5`).
-    events.push_back(ProgramDiagnosticEvent(record));
+    // OD-455: the counts of instant nodes, a flight recorder.
+    events.push_back(schema == kProgramNodeCountsSchemaVersion ? ProgramNodeCountsEvent(record)
+                                                               : ProgramFlightRecorderEvent(record));
   } catch (const core::TypedError &error) {
     failed(error.code(), error.what());
   } catch (const std::exception &error) {
-    failed("program_diagnostic_invalid", error.what());
+    failed(kRecordInvalid, error.what());
   }
   return events;
 }

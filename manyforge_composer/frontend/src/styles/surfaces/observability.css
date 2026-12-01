@@ -909,6 +909,35 @@
   background: var(--mf-bg-danger-16);
 }
 
+/* OD-455: a count row's nodes and a flight recorder (History detail, failure captures). */
+.history-flight-recorder {
+  display: grid;
+  gap: 0.3rem;
+  max-height: 20rem;
+  overflow: auto;
+}
+
+.history-records-table {
+  width: 100%;
+  margin-top: 0.4rem;
+  border-collapse: collapse;
+  font-size: var(--mf-font-size-068);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-records-table th,
+.history-records-table td {
+  padding: 0.15rem 0.4rem;
+  border-bottom: 1px solid var(--mf-border-neutral-19);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.history-records-table th {
+  color: var(--mf-text-neutral-57);
+  font-weight: 500;
+}
+
 /* Program run details ("i" in the Program transport). */
 .runtime-detail-group {
   display: grid;

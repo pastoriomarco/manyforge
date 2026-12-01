@@ -133,29 +133,6 @@ def test_same_revision_source_order_survives_late_feedback_and_later_terminal_ac
     assert bundle["latency"]["acceptance_to_terminal"]["p99"] == "11"
 
 
-# The History file holds only the current diagnostic version (v5).
-def test_program_values_export_keeps_partial_capture_and_delivery_gaps_explicit():
-    event = record(1)
-    event["event"]["payload"] = {
-        "schema_version": "manyforge.program_diagnostic.v5",
-        "program_run_id": "run.1",
-        "blackboard": {"ready": False, "program_run_id": "foreign.run"},
-        "omitted_blackboard_count": 8,
-        "delivery_loss_count": 3,
-    }
-    bundle = forensic_bundle(
-        {"events": [event], "truncated": False, "next_before_sequence": None},
-        program_run_id="run.1",
-        exported_at_ns=101,
-    )
-    sample = bundle["blackboard"]["samples"][0]
-    assert sample["values"] == {"ready": False, "program_run_id": "foreign.run"}
-    assert sample["causal_references"]["program_run_id"] == ["run.1"]
-    assert bundle["normalized_trace"]["records"][0]["program_run_id"] == "run.1"
-    assert "runtime_overrides" not in sample
-    assert (sample["omitted_value_count"], sample["delivery_loss_count"]) == (8, 3)
-
-
 @pytest.mark.parametrize("late_order", [None, str(2**53 + 1)])
 def test_private_capture_order_prevents_delayed_storage_rebound(late_order):
     current = record(1, state="stopped", time_ns=100)

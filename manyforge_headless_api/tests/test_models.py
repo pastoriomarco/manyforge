@@ -28,7 +28,6 @@ from manyforge_headless_api.models import (
     OperationIntentRequest,
     OperationParticipantRequest,
     OperationRecoveryActionRequest,
-    ProgramDiagnosticRequest,
     ProgramSelectionStopRequest,
     PickSequencePlanningRequest,
     PlaceSequencePlanningRequest,
@@ -86,32 +85,6 @@ def test_program_stop_group_list_is_bounded_and_explicit(groups):
             ProgramSelectionStopRequest.model_validate(body)
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan"), 2**53, object()])
-def test_program_diagnostic_values_reject_nonportable_json(value):
-    with pytest.raises(ValidationError):
-        ProgramDiagnosticRequest.model_validate(
-            {
-                "schema_version": "manyforge.program_diagnostic.v5",
-                "program_run_id": 1,
-                "application_start_id": "3f9a0000000000a1",
-                "program_revision": "sha256:" + "a" * 64,
-                "program_binding_id": "sha256:" + "b" * 64,
-                "retained_bundle_id": "sha256:" + "c" * 64,
-                "graph_revision": "sha256:" + "d" * 64,
-                "state": "succeeded",
-                "reason_code": None,
-                "message": "Completed",
-                "occurred_at_ns": "9007199254740993",
-                "occurred_at_wall": "2026-09-08T10:00:00Z",
-                "blackboard": {"value": value},
-                "omitted_blackboard_count": 0,
-                "delivery_loss_count": 0,
-                "details": None,
-                "origin": None,
-            }
-        )
-
-
 _CONTRACT_FAILURE_DETAIL_KEYS = frozenset(
     {
         "reason",
@@ -133,11 +106,14 @@ _CONTRACT_FAILURE_DETAIL_KEYS = frozenset(
 def test_native_failure_detail_keys_match_the_runtime_constant() -> None:
     assert len(set(FAILURE_DETAIL_KEYS)) == len(FAILURE_DETAIL_KEYS)
     assert frozenset(FAILURE_DETAIL_KEYS) == _CONTRACT_FAILURE_DETAIL_KEYS
+    # The C++ copy: the engine's run status bounds its failure details with
+    # it (Headless's copy went with the Program diagnostic, OD-455).
     source = (
         Path(__file__).resolve().parents[2]
-        / "manyforge_headless/src/history_records.cpp"
+        / "manyforge_program_engine/src/run_owner.cpp"
     ).read_text(encoding="utf-8")
-    block = source.split("kFailureDetailKeys{", maxsplit=1)[1].split("};", maxsplit=1)[0]
+    block = source.split("BoundedFailureDetails(const Object &details) {", maxsplit=1)[1]
+    block = block.split("kKeys{", maxsplit=1)[1].split("};", maxsplit=1)[0]
     assert frozenset(re.findall(r'"([a-z_]+)"', block)) == frozenset(FAILURE_DETAIL_KEYS)
     # The Composer parser rejects any other key, which closes the control
     # socket, so its copy must not drift either.
@@ -2622,40 +2598,6 @@ def test_history_filters_accept_the_display_and_copy_forms():
 
 # Bulk change 1, third pass: documents the runner and behaviour layer produce
 # and the owner-epoch fields deleted with their compares (contract 1.16.4).
-
-
-def _diagnostic(**changes: object) -> dict[str, object]:
-    return {
-        "schema_version": "manyforge.program_diagnostic.v5",
-        "program_run_id": 1,
-        "application_start_id": _A,
-        "program_revision": "sha256:" + "a" * 64,
-        "program_binding_id": "sha256:" + "b" * 64,
-        "retained_bundle_id": "sha256:" + "c" * 64,
-        "graph_revision": "sha256:" + "d" * 64,
-        "state": "succeeded",
-        "reason_code": None,
-        "message": "Completed",
-        "occurred_at_ns": "1",
-        "occurred_at_wall": "2026-09-08T10:00:00Z",
-        "blackboard": {},
-        "omitted_blackboard_count": 0,
-        "delivery_loss_count": 0,
-        "details": None,
-        "origin": None,
-        **changes,
-    }
-
-
-def test_program_diagnostic_v5_keeps_its_start_identity_in_the_record() -> None:
-    parsed = ProgramDiagnosticRequest.model_validate(_diagnostic())
-    assert parsed.model_dump(mode="json")["application_start_id"] == _A
-    for invalid in (
-        _diagnostic(schema_version="manyforge.program_diagnostic.v4"),
-        _diagnostic(owner_epoch="runner.1"),
-    ):
-        with pytest.raises(ValidationError):
-            ProgramDiagnosticRequest.model_validate(invalid)
 
 
 def test_cycle_status_and_its_frame_name_no_runner_owner_epoch() -> None:

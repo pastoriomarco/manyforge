@@ -981,65 +981,6 @@ class ProgramModelAuditPolicy(StrictRequest):
     store_full_responses: bool
 
 
-class ProgramDiagnosticRequest(StrictRequest):
-    """Asynchronous attributed evidence; never a command or recovered state.
-
-    The record carries its start's ``application_start_id`` inside: Headless
-    checks it once at the route (1.6) and History keeps it with the record.
-    """
-
-    schema_version: Literal["manyforge.program_diagnostic.v5"]
-    program_run_id: ProgramRunNumber
-    # Kept in the record (unlike ``StartIdentityRequest``); the route refuses
-    # a missing or other value before the record is stored (1.6).
-    application_start_id: str | None = None
-    program_revision: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    program_binding_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    retained_bundle_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    graph_revision: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    state: Literal["succeeded", "failed", "held", "intervention_required"]
-    reason_code: str | None
-    message: Annotated[str, Field(max_length=4096)]
-    occurred_at_ns: Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
-    occurred_at_wall: Annotated[str, Field(max_length=64)]
-    blackboard: Annotated[dict[str, Any], Field(max_length=32)]
-    omitted_blackboard_count: Annotated[int, Field(ge=0, le=100_000)]
-    delivery_loss_count: Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
-    details: dict[str, Any] | None
-    origin: dict[str, Any] | None
-
-    @field_validator("reason_code")
-    @classmethod
-    def bounded_identity(cls, value, info):
-        return (
-            None
-            if value is None
-            else _bounded_nfc(value, label=info.field_name, maximum_bytes=512)
-        )
-
-    @field_validator("occurred_at_ns")
-    @classmethod
-    def exact_clock(cls, value):
-        nonnegative_int64(value)
-        return value
-
-    @model_validator(mode="after")
-    def bounded_portable_record(self):
-        from manyforge_behavior.canonical_artifact import canonical_json_bytes
-        from manyforge_behavior.program_diagnostics import diagnostic_values
-
-        validate_failure_details_and_origin(self.details, self.origin)
-        if self.state == "succeeded" and self.origin is not None:
-            raise ValueError("Program diagnostic success cannot carry a failure origin")
-        if len(canonical_json_bytes(self.model_dump(mode="python"))) > 64 * 1024:
-            raise ValueError("Program diagnostic exceeds its byte bound")
-        if diagnostic_values(
-            self.blackboard.items(), total_count=len(self.blackboard)
-        )["omitted_count"]:
-            raise ValueError("Program diagnostic values exceed capture bounds")
-        return self
-
-
 class ProgramModelAttemptRequest(StrictRequest):
     """Closed durable audit record emitted by the isolated Program runner.
 

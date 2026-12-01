@@ -33,11 +33,20 @@ digests); ``--engine-producer`` without ``--write`` checks them against the
 producer (the engine's ``ProgramCycleSnapshotFixturesFresh`` test). Without a
 build, the default check verifies the manifest: the files are unedited and
 the producer sources unchanged since they were generated.
+
+The ``history-event`` files (OD-455) are History events of the Program's
+instant-node counts and flight recorder: the Headless test executable
+``generate_program_history_fixtures`` builds the records with the engine's
+History recorder and makes them into History events with Headless's real
+P4 reader. ``--history-producer <build>/generate_program_history_fixtures``
+writes or checks them the same way (Headless's
+``ProgramHistorySnapshotFixturesFresh`` test).
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
@@ -137,31 +146,71 @@ def component_overview_ready() -> dict[str, Any]:
 FIXTURES: dict[str, Callable[[], Any]] = {
     "component-overview.ready.json": component_overview_ready,
 }
-# --- Program cycle: the C++ Program engine's frames (OD-433) -----------------
+# --- C++ producers: the Program engine's frames (OD-433) and History rows ----
 
-ENGINE_FIXTURES = (
-    "program-cycle.held-failures.json",
-    "program-cycle.idle.json",
+
+@dataclass(frozen=True)
+class ProducerGroup:
+    """Fixture files one C++ generator writes, with their manifest."""
+
+    label: str
+    fixtures: tuple[str, ...]
+    manifest: Path
+    producer: str
+    # The command-line option naming the built producer.
+    option: str
+    # What the files depend on: the generator, its rig and the encoders.
+    sources: tuple[str, ...]
+
+    @property
+    def regenerate(self) -> str:
+        return (f"rebuild {self.producer} and run "
+                f"`backend_snapshot_fixtures.py --write {self.option} <executable>`")
+
+
+ENGINE = ProducerGroup(
+    label="program_cycle",
+    fixtures=(
+        "program-cycle.held-failures.json",
+        "program-cycle.idle.json",
+    ),
+    manifest=Path(__file__).resolve().parent / "fixtures/program_cycle_producer_manifest.json",
+    producer="program_engine_generate_program_cycle_fixtures",
+    option="--engine-producer",
+    # The generator and its rig, the encoders of the frame (cycle owner, run
+    # owner, run, P2 publication) and the host's L1 samples it feeds in.
+    sources=(
+        "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp",
+        "manyforge_program_engine/test/cycle_rig_support.hpp",
+        "manyforge_program_engine/test/engine_test_support.hpp",
+        "manyforge_program_engine/src/cycle_owner.cpp",
+        "manyforge_program_engine/src/run_owner.cpp",
+        "manyforge_program_engine/src/run.cpp",
+        "manyforge_program_engine/src/engine_surface.cpp",
+        "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json",
+        "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json",
+    ),
 )
-ENGINE_MANIFEST = Path(__file__).resolve().parent / "fixtures/program_cycle_producer_manifest.json"
-# What the frames depend on: the generator and its rig, the encoders of the
-# frame (cycle owner, run owner, run, P2 publication) and the host's L1
-# samples the generator feeds in.
-ENGINE_SOURCES = (
-    "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp",
-    "manyforge_program_engine/test/cycle_rig_support.hpp",
-    "manyforge_program_engine/test/engine_test_support.hpp",
-    "manyforge_program_engine/src/cycle_owner.cpp",
-    "manyforge_program_engine/src/run_owner.cpp",
-    "manyforge_program_engine/src/run.cpp",
-    "manyforge_program_engine/src/engine_surface.cpp",
-    "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json",
-    "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json",
+HISTORY = ProducerGroup(
+    label="history-event",
+    fixtures=(
+        "history-event.program-flight-recorder.json",
+        "history-event.program-node-counts.json",
+    ),
+    manifest=Path(__file__).resolve().parent / "fixtures/program_history_producer_manifest.json",
+    producer="generate_program_history_fixtures",
+    option="--history-producer",
+    # The generator, the engine's History recorder (OD-455) and Headless's
+    # P4 reader and History event encoder.
+    sources=(
+        "manyforge_headless/test/generate_program_history_fixtures.cpp",
+        "manyforge_program_engine/src/history_records.cpp",
+        "manyforge_headless/src/history_records.cpp",
+        "manyforge_headless/src/event_historian.cpp",
+    ),
 )
-_REGENERATE_ENGINE = (
-    "rebuild program_engine_generate_program_cycle_fixtures and run "
-    "`backend_snapshot_fixtures.py --write --engine-producer <executable>`"
-)
+ENGINE_FIXTURES = ENGINE.fixtures
+HISTORY_FIXTURES = HISTORY.fixtures
 
 
 def _digest(data: bytes) -> str:
@@ -176,51 +225,75 @@ def _render_value(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def engine_fixture_texts(producer: Path) -> dict[str, str]:
-    """The ``program_cycle`` files the engine generator writes now."""
+def producer_fixture_texts(group: ProducerGroup, producer: Path) -> dict[str, str]:
+    """The files the group's generator writes now (one `<name>\\t<json>` line each)."""
 
     output = subprocess.run(
         [str(producer)], check=True, capture_output=True, text=True,
     ).stdout
     texts: dict[str, str] = {}
     for line in output.splitlines():
-        name, frame = line.split("\t", 1)
+        name, value = line.split("\t", 1)
         if name in texts:
-            raise SystemExit(f"duplicate engine fixture: {name}")
-        texts[name] = _render_value(json.loads(frame))
-    if sorted(texts) != sorted(ENGINE_FIXTURES):
-        raise SystemExit(f"the engine generator wrote {sorted(texts)}, not {sorted(ENGINE_FIXTURES)}")
+            raise SystemExit(f"duplicate {group.label} fixture: {name}")
+        texts[name] = _render_value(json.loads(value))
+    if sorted(texts) != sorted(group.fixtures):
+        raise SystemExit(f"{group.producer} wrote {sorted(texts)}, not {sorted(group.fixtures)}")
     return texts
 
 
-def engine_manifest(texts: dict[str, str]) -> dict[str, Any]:
+def producer_manifest(group: ProducerGroup, texts: dict[str, str]) -> dict[str, Any]:
     return {
         "schema_version": "manyforge.real_producer_fixture_manifest.v1",
-        "producer": "program_engine_generate_program_cycle_fixtures",
-        "sources": {name: _digest((_ROOT / name).read_bytes()) for name in ENGINE_SOURCES},
+        "producer": group.producer,
+        "sources": {name: _digest((_ROOT / name).read_bytes()) for name in group.sources},
         "fixtures": {name: _digest(text.encode()) for name, text in sorted(texts.items())},
     }
 
 
-def engine_manifest_problems() -> list[str]:
+def producer_manifest_problems(group: ProducerGroup) -> list[str]:
     """Without the producer built: the committed files are the ones it wrote,
     and its sources are the ones it was built from."""
 
-    manifest = json.loads(ENGINE_MANIFEST.read_bytes())
+    manifest = json.loads(group.manifest.read_bytes())
     problems = []
-    sources = {name: _digest((_ROOT / name).read_bytes()) for name in ENGINE_SOURCES}
+    sources = {name: _digest((_ROOT / name).read_bytes()) for name in group.sources}
     if manifest["sources"] != sources:
         changed = sorted(name for name in set(sources) | set(manifest["sources"])
                          if sources.get(name) != manifest["sources"].get(name))
-        problems.append(f"program_cycle producer sources changed ({', '.join(changed)}): "
-                        + _REGENERATE_ENGINE)
-    if sorted(manifest["fixtures"]) != sorted(ENGINE_FIXTURES):
-        problems.append("the program_cycle manifest names other files")
+        problems.append(f"{group.label} producer sources changed ({', '.join(changed)}): "
+                        + group.regenerate)
+    if sorted(manifest["fixtures"]) != sorted(group.fixtures):
+        problems.append(f"the {group.label} manifest names other files")
     for name, digest in manifest["fixtures"].items():
         path = FIXTURE_DIR / name
         if not path.exists() or _digest(path.read_bytes()) != digest:
-            problems.append(f"{name} differs from its producer manifest: " + _REGENERATE_ENGINE)
+            problems.append(f"{name} differs from its producer manifest: " + group.regenerate)
     return problems
+
+
+def _sync_group(group: ProducerGroup, producer: Path | None, write: bool) -> list[str]:
+    """Writes or checks one group's files; without its producer, its manifest."""
+
+    if producer is None:
+        if write:
+            return []
+        problems = producer_manifest_problems(group)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return [group.label] if problems else []
+    texts = producer_fixture_texts(group, producer)
+    if write:
+        for name, text in texts.items():
+            (FIXTURE_DIR / name).write_text(text, encoding="utf-8")
+        group.manifest.write_text(_render_value(producer_manifest(group, texts)), encoding="utf-8")
+        return []
+    stale = [name for name, text in texts.items()
+             if not (FIXTURE_DIR / name).exists()
+             or (FIXTURE_DIR / name).read_text(encoding="utf-8") != text]
+    if json.loads(group.manifest.read_bytes()) != producer_manifest(group, texts):
+        stale.append(group.manifest.name)
+    return stale
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,13 +301,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write", action="store_true", help="rewrite the fixtures")
     parser.add_argument("--engine-producer", type=Path,
                         help="the built program_engine_generate_program_cycle_fixtures")
+    parser.add_argument("--history-producer", type=Path,
+                        help="the built generate_program_history_fixtures (Headless)")
     parser.add_argument("--program-cycle-only", action="store_true",
-                        help="only the engine's program_cycle files (no Python producers)")
+                        help="only the engine's program_cycle files (no other producers)")
+    parser.add_argument("--program-history-only", action="store_true",
+                        help="only the History event files (no other producers)")
     arguments = parser.parse_args(argv)
     if arguments.write and arguments.program_cycle_only and arguments.engine_producer is None:
         parser.error("--program-cycle-only --write needs --engine-producer")
+    if arguments.write and arguments.program_history_only and arguments.history_producer is None:
+        parser.error("--program-history-only --write needs --history-producer")
+    only = arguments.program_cycle_only or arguments.program_history_only
     stale = []
-    if not arguments.program_cycle_only:
+    if not only:
         for name, builder in FIXTURES.items():
             path = FIXTURE_DIR / name
             text = render(builder)
@@ -243,22 +323,10 @@ def main(argv: list[str] | None = None) -> int:
                 path.write_text(text, encoding="utf-8")
             elif not path.exists() or path.read_text(encoding="utf-8") != text:
                 stale.append(name)
-    if arguments.engine_producer is not None:
-        texts = engine_fixture_texts(arguments.engine_producer)
-        if arguments.write:
-            for name, text in texts.items():
-                (FIXTURE_DIR / name).write_text(text, encoding="utf-8")
-            ENGINE_MANIFEST.write_text(_render_value(engine_manifest(texts)), encoding="utf-8")
-        else:
-            stale.extend(name for name, text in texts.items()
-                         if not (FIXTURE_DIR / name).exists()
-                         or (FIXTURE_DIR / name).read_text(encoding="utf-8") != text)
-            if json.loads(ENGINE_MANIFEST.read_bytes()) != engine_manifest(texts):
-                stale.append(ENGINE_MANIFEST.name)
-    elif not arguments.write:
-        for problem in engine_manifest_problems():
-            print(problem, file=sys.stderr)
-            stale.append("program_cycle")
+    if not only or arguments.program_cycle_only:
+        stale.extend(_sync_group(ENGINE, arguments.engine_producer, arguments.write))
+    if not only or arguments.program_history_only:
+        stale.extend(_sync_group(HISTORY, arguments.history_producer, arguments.write))
     for name in stale:
         print(f"stale: {name}", file=sys.stderr)
     return 1 if stale else 0

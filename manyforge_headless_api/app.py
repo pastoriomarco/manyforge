@@ -101,7 +101,6 @@ from .models import (
     AuthoringMutationContext,
     AuthoringMutationSettlementRequest,
     ProgramModelAttemptRequest,
-    ProgramDiagnosticRequest,
     SkillExpansionRequest,
     ProgramRunStartRequest,
     ProgramSelectionStopRequest,
@@ -919,7 +918,6 @@ def create_app(
                 MAX_ACTIVATION_PREPARATION_REQUEST_BYTES
             ),
             "/api/program/model-attempts": MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
-            "/api/program/diagnostics": 64 * 1024,
         },
         recognized_stop_paths=_EXECUTION_STOP_ROUTES,
     )
@@ -1235,11 +1233,6 @@ def create_app(
     ) -> dict[str, Any]:
         start_identity(request.application_start_id)
         return service.program_model_attempt(request)
-
-    @app.post("/api/program/diagnostics")
-    def program_diagnostic(request: ProgramDiagnosticRequest) -> dict[str, Any]:
-        start_identity(request.application_start_id)
-        return service.core.record_program_diagnostic(request.model_dump(mode="json"))
 
     @app.post("/api/program/node-attempts")
     def program_node_attempts(request: ProgramNodeAttemptBatchRequest) -> dict[str, Any]:

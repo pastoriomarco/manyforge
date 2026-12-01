@@ -9,10 +9,13 @@ from __future__ import annotations
 import pytest
 
 from manyforge_composer.tests.backend_snapshot_fixtures import (
+    ENGINE,
     ENGINE_FIXTURES,
     FIXTURE_DIR,
     FIXTURES,
-    engine_manifest_problems,
+    HISTORY,
+    HISTORY_FIXTURES,
+    producer_manifest_problems,
     render,
     _stabilize,
 )
@@ -20,13 +23,15 @@ from manyforge_composer.tests.backend_snapshot_fixtures import (
 
 def test_fixture_directory_holds_exactly_the_generated_files() -> None:
     assert sorted(path.name for path in FIXTURE_DIR.glob("*.json")) == sorted(
-        (*FIXTURES, *ENGINE_FIXTURES))
+        (*FIXTURES, *ENGINE_FIXTURES, *HISTORY_FIXTURES))
 
 
-def test_program_cycle_fixtures_match_the_engine_producer_manifest() -> None:
-    # The engine's ProgramCycleSnapshotFixturesFresh test compares them with
-    # the built producer itself; here: unedited, and its sources unchanged.
-    assert engine_manifest_problems() == []
+@pytest.mark.parametrize("group", [ENGINE, HISTORY], ids=lambda group: group.label)
+def test_cpp_producer_fixtures_match_their_producer_manifest(group) -> None:
+    # The engine's ProgramCycleSnapshotFixturesFresh and Headless's
+    # ProgramHistorySnapshotFixturesFresh tests compare them with the built
+    # producers themselves; here: unedited, and their sources unchanged.
+    assert producer_manifest_problems(group) == []
 
 
 @pytest.mark.parametrize("name", sorted(FIXTURES))

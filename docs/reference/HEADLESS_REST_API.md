@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-11-30 13:47:11 UTC
+  Last regenerated: 2026-11-30 20:07:34 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -101,7 +101,6 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/program/committed-activation` |  | Program Committed Activation |
 | `POST` | `/api/program/component-frame-lookup` |  | Lookup Component Frame |
 | `POST` | `/api/program/cycle/reset` |  | Program Cycle Reset |
-| `POST` | `/api/program/diagnostics` |  | Program Diagnostic |
 | `GET` | `/api/program/diagnostics/health` |  | Program Diagnostic Health |
 | `POST` | `/api/program/model-attempts` |  | Program Model Attempt |
 | `POST` | `/api/program/node-attempts` |  | Program Node Attempts |

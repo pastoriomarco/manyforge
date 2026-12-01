@@ -315,8 +315,6 @@ public:
   ObserveWorkbenchPreviousSessionReport(manyforge::content_identity::CanonicalValue report);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   CommitProgramModelAttempt(manyforge::content_identity::CanonicalValue record);
-  [[nodiscard]] manyforge::content_identity::CanonicalValue
-  RecordProgramDiagnostic(manyforge::content_identity::CanonicalValue record);
   /// One finished component action, Apply or Program Reset terminal, Program
   /// node attempt (stamped at its end on the Runner's clocks) or scene change
   /// outside a Program node

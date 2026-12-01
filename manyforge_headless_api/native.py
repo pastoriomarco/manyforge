@@ -292,8 +292,6 @@ class HeadlessCorePort(Protocol):
     def history_detail(self, sequence: int) -> dict[str, Any]: ...
     def record_client_incident(self, **kwargs: Any) -> dict[str, Any]: ...
 
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
-
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def historian_health(self) -> dict[str, Any]: ...
@@ -939,18 +937,6 @@ class NativeHeadlessCore:
         return self._require_object(
             self._invoke("record_client_incident", **kwargs),
             method="record_client_incident",
-        )
-
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        encoded = rfc8785.dumps(dict(record))
-        if len(encoded) > 64 * 1024:
-            raise HeadlessApiError(
-                "program_diagnostic_invalid",
-                "Program diagnostic exceeds its byte bound",
-            )
-        return self._require_object(
-            self._invoke("record_program_diagnostic", encoded.decode("utf-8")),
-            method="record_program_diagnostic",
         )
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]:

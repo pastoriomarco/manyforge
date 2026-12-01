@@ -386,6 +386,21 @@ if(BUILD_TESTING)
     gtest_discover_tests(${_history_test}
       PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   endforeach()
+  # OD-455: the Program's count and flight-recorder records come from the
+  # engine's real History recorder (C13), linked into these tests.
+  target_link_libraries(test_history_records PRIVATE manyforge_program_engine_core)
+  # OD-455: the Composer's `history-event` fixtures, written by the engine's
+  # History recorder and Headless's P4 reader (backend_snapshot_fixtures.py).
+  add_executable(generate_program_history_fixtures test/generate_program_history_fixtures.cpp)
+  target_link_libraries(generate_program_history_fixtures PRIVATE
+    manyforge_event_historian manyforge_program_engine_core)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME ProgramHistorySnapshotFixturesFresh
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_composer/tests/backend_snapshot_fixtures.py"
+            --program-history-only
+            --history-producer "$<TARGET_FILE:generate_program_history_fixtures>")
+  set_tests_properties(ProgramHistorySnapshotFixturesFresh PROPERTIES TIMEOUT 30)
 
   # The Manager's run relay to the engine (S1.10, M1 and M2), over sockets.
   add_executable(test_manager_run_relay test/test_manager_run_relay.cpp)
@@ -471,7 +486,8 @@ if(BUILD_TESTING)
   add_executable(historian_performance_probe test/historian_performance_probe.cpp)
   target_link_libraries(historian_performance_probe PRIVATE manyforge_event_historian)
   target_link_libraries(test_event_historian PRIVATE
-    manyforge_event_historian GTest::gtest_main)
+    # OD-455: flight recorders from the engine's real History recorder.
+    manyforge_event_historian manyforge_program_engine_core GTest::gtest_main)
   gtest_discover_tests(test_event_historian
     PROPERTIES
       RUN_SERIAL TRUE

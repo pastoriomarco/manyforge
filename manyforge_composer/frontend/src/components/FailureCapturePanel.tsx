@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { api } from '../api/client';
+import { parseProgramFlightRecorder } from '../api/parsers/historian';
 import { localText, utcText } from '../state/componentPresentation';
 import { errorMessage } from '../state/structuralResource';
 import type {
   HistorianCapture,
   HistorianCaptureUncertainty,
   HistorianStoredEvent,
+  ProgramFlightRecorder,
 } from '../types/headless';
+import { FlightRecorderView } from './ProgramHistoryRecords';
 
 const UNCERTAINTY_TEXT: Record<HistorianCaptureUncertainty, string> = {
   context_pruned_before_capture: 'older context had already been pruned when it opened',
@@ -62,8 +65,11 @@ export function FailureCapturePanel({ open }: { open: boolean }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [eventPage, setEventPage] = useState<CaptureEventPage | null>(null);
   const [eventsLoading, setEventsLoading] = useState(false);
+  // OD-455: a flight-recorder capture's trigger, read with its events.
+  const [recorder, setRecorder] = useState<{ captureId: string; value: ProgramFlightRecorder } | null>(null);
   const listRequest = useRef<AbortController | null>(null);
   const eventRequest = useRef<AbortController | null>(null);
+  const recorderRequest = useRef<AbortController | null>(null);
 
   const load = () => {
     listRequest.current?.abort();
@@ -112,16 +118,37 @@ export function FailureCapturePanel({ open }: { open: boolean }) {
     });
   };
 
+  /** The trigger of a flight-recorder capture: its trigger, attempts and counts. */
+  const loadRecorder = (capture: HistorianCapture) => {
+    recorderRequest.current?.abort();
+    setRecorder(null);
+    if (capture.trigger?.eventType !== 'program_flight_recorder') return;
+    const request = new AbortController();
+    recorderRequest.current = request;
+    api.history.detail(capture.triggerSequence, request.signal).then((detail) => {
+      if (request.signal.aborted) return;
+      setRecorder({
+        captureId: capture.captureId,
+        value: parseProgramFlightRecorder(detail.event.payload, 'history.payload'),
+      });
+    }).catch((reason: unknown) => {
+      if (request.signal.aborted) return;
+      setError(errorMessage(reason, 'The flight recorder could not be read.'));
+    });
+  };
+
   useEffect(() => {
     if (!open) {
       listRequest.current?.abort();
       eventRequest.current?.abort();
+      recorderRequest.current?.abort();
       return undefined;
     }
     load();
     return () => {
       listRequest.current?.abort();
       eventRequest.current?.abort();
+      recorderRequest.current?.abort();
     };
     // Loading is an explicit read when the view opens, never a poll.
   }, [open]);
@@ -179,12 +206,16 @@ export function FailureCapturePanel({ open }: { open: boolean }) {
               onClick={() => {
                 setSelected(capture.captureId);
                 loadEvents(capture.captureId, null);
+                loadRecorder(capture);
               }}
             >Show events</button>
             <a href={api.history.captureExportUrl(Number(capture.captureId))} download={`manyforge-capture-${capture.captureId}.json`}>
               Export capture
             </a>
           </div>
+          {selected === capture.captureId && recorder?.captureId === capture.captureId && (
+            <FlightRecorderView recorder={recorder.value} />
+          )}
           {selected === capture.captureId && (
             <ol className="failure-capture-events" aria-label={`Capture ${capture.captureId} events`}>
               {eventsLoading && events.length === 0 && <li className="muted">Loading events…</li>}

@@ -32,6 +32,13 @@ inline constexpr std::string_view kNodeAttemptBatchSchemaVersion =
     "manyforge.program_node_attempt_batch.v4";
 inline constexpr std::string_view kProgramResetOutcomeSchemaVersion =
     "manyforge.program_reset_outcome.v1";
+/// OD-455: the counts of a run's instant nodes in one window, and the run's
+/// flight recorder (its last 200 attempts at a failure, Stop, Halt or
+/// alarm).
+inline constexpr std::string_view kProgramNodeCountsSchemaVersion =
+    "manyforge.program_node_counts.v1";
+inline constexpr std::string_view kProgramFlightRecorderSchemaVersion =
+    "manyforge.program_flight_recorder.v1";
 /// The producer name of the engine's lost records (as the runner's).
 inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
@@ -43,9 +50,15 @@ ActivityRecordEvent(content_identity::CanonicalValue record,
                     const std::string &application_start_id, std::int64_t now_ns,
                     const std::string &now_wall);
 
-/// One Program forensic capture (`manyforge.program_diagnostic.v5`).
+/// `manyforge.program_node_counts.v1` as its History event
+/// (`program_node_counts`, INFO, at the window's end), checked strictly.
 [[nodiscard]] HistorianEvent
-ProgramDiagnosticEvent(content_identity::CanonicalValue record);
+ProgramNodeCountsEvent(const content_identity::CanonicalValue &record);
+/// `manyforge.program_flight_recorder.v1` as its History event
+/// (`program_flight_recorder`, WARN, at its trigger; it opens a failure
+/// capture), checked strictly.
+[[nodiscard]] HistorianEvent
+ProgramFlightRecorderEvent(const content_identity::CanonicalValue &record);
 
 /// One Program model attempt and its identity.
 struct ProgramModelAttempt final {
@@ -72,8 +85,8 @@ RecordsLostActivityRecord(const content_identity::CanonicalValue &loss);
 [[nodiscard]] content_identity::CanonicalValue
 ProgramResetActivityRecord(const content_identity::CanonicalValue &body);
 
-/// One record of P4 (a node-attempt batch, a forensic capture or a Program
-/// Reset outcome) as its History events, in order. An entry that cannot be
+/// One record of P4 (a node-attempt batch, a Program Reset outcome, node
+/// counts or a flight recorder) as its History events, in order. An entry that cannot be
 /// made into an event is handed to `failed` (code, message), counted by the
 /// caller as a lost record; the others still are made.
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(

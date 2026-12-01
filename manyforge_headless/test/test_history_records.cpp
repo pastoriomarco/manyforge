@@ -5,6 +5,8 @@
 
 #include "manyforge_headless/history_records.hpp"
 
+#include <manyforge_program_engine/history_records.hpp>
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -169,6 +171,101 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   EXPECT_EQ(events[0].event_type, "program_node_attempt_finished");
   EXPECT_EQ(events[1].event_type, "historian_records_lost");
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
+}
+
+// OD-455 test 9: the engine's count and flight-recorder records (its real
+// History recorder, a manual clock) are one History event each, with their
+// type, severity, clock owner and row text; the deleted
+// `program_diagnostic.v5` is refused as an unknown P4 record.
+namespace engine = manyforge::program_engine;
+
+class EngineClock final : public engine::MonotonicClock {
+ public:
+  [[nodiscard]] engine::Nanoseconds Now() const noexcept override { return now; }
+  engine::Nanoseconds now{100'000'000'000};
+};
+class EngineRecords final : public engine::RecordSubmitter {
+ public:
+  void SubmitAttempt(CanonicalValue) noexcept override {}
+  void SubmitRunEvent(CanonicalValue) noexcept override {}
+  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
+  std::vector<CanonicalValue> records;
+};
+class EngineLog final : public engine::LogSink {
+ public:
+  void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
+};
+
+std::vector<HistorianEvent> EventsOf(const CanonicalValue &record, std::vector<std::string> &failures) {
+  return ProgramRecordEvents(record, "3f9a0000000000a1", 1, "2026-11-30T00:00:00.000000000Z",
+                             [&](const std::string &code, const std::string &) { failures.push_back(code); });
+}
+
+TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
+  EngineClock clock;
+  EngineRecords sink;
+  EngineLog log;
+  // 2026-11-18T11:06:40Z at the clock's zero.
+  engine::HistoryRecorder history(sink, clock, [&clock] { return 1'795'000'000'000'000'000 + clock.now; }, log,
+                                  "3f9a0000000000a1");
+  history.OpenRun(7U, {{"check_1", "logic.check_condition"}, {"set_1", "logic.set_value"}});
+  std::uint64_t attempt = 0U;
+  const auto run = [&](const std::string &node, const std::string &kind, const std::string &outcome,
+                       const bool counted) {
+    const engine::NodeAttempt identity{7U, node, ++attempt};
+    history.AttemptStarted(identity);
+    clock.now += 100'000'000;
+    engine::AttemptRecordFacts facts;
+    facts.attempt = identity;
+    facts.node_id = kind;
+    facts.outcome = outcome;
+    if (outcome == "failed")
+      facts.error = engine::TypedError{"program_node_failed", "condition is not true", {}, {}};
+    history.AttemptFinished(std::move(facts), counted);
+  };
+  for (int i = 0; i < 1230; ++i) run("set_1", "logic.set_value", "succeeded", true);
+  run("check_1", "logic.check_condition", "failed", true);
+  history.FlushCounts(7U, "run_end");
+  run("move_1", "motion.move_to_pose", "succeeded", false);
+  history.SaveFlightRecorder(7U, engine::FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 12U, std::nullopt});
+  ASSERT_EQ(sink.records.size(), 2U);  // the counts, the flight recorder (no counts since)
+  ASSERT_EQ(history.refused(), 0U);
+
+  std::vector<std::string> failures;
+  const auto counts = EventsOf(sink.records[0], failures);
+  ASSERT_EQ(counts.size(), 1U);
+  EXPECT_EQ(counts[0].component, "manyforge.program_runner");
+  EXPECT_EQ(counts[0].event_type, "program_node_counts");
+  EXPECT_EQ(counts[0].severity, "INFO");
+  EXPECT_EQ(counts[0].occurred_at_wall,
+            sink.records[0].find_object_member("window")->find_object_member("to_wall")->as_string());
+  EXPECT_EQ(Message(counts[0].payload),
+            "Program run 7 \xC2\xB7 instant nodes \xC2\xB7 1,230 succeeded, 1 failed (2 kinds) \xC2\xB7 "
+            "11:08:20.000 to 11:10:23.100 \xC2\xB7 run end");
+  EXPECT_EQ(counts[0].payload.find_object_member("clock_owner")->as_string(), "program_runner:3f9a0000000000a1");
+
+  const auto saved = EventsOf(sink.records[1], failures);
+  ASSERT_EQ(saved.size(), 1U);
+  EXPECT_EQ(saved[0].event_type, "program_flight_recorder");
+  EXPECT_EQ(saved[0].severity, "WARN");
+  EXPECT_EQ(Message(saved[0].payload),
+            "Program run 7 \xC2\xB7 flight recorder at Halt \xC2\xB7 200 attempts (1,032 earlier) \xC2\xB7 Stop 12");
+  EXPECT_TRUE(failures.empty());
+
+  // Strict: an unknown member, a count of the wrong type, and the removed
+  // forensic capture are refused and counted, never stored.
+  auto extra = sink.records[0].as_object();
+  extra.emplace_back("note", Text("x"));
+  EXPECT_TRUE(EventsOf(CanonicalValue(extra), failures).empty());
+  auto typed = sink.records[1].as_object();
+  for (auto &[name, value] : typed)
+    if (name == "overwritten") value = Text("1032");
+  EXPECT_TRUE(EventsOf(CanonicalValue(typed), failures).empty());
+  EXPECT_TRUE(EventsOf(CanonicalValue(Object{{"schema_version", Text("manyforge.program_diagnostic.v5")},
+                                             {"program_run_id", CanonicalValue(1.0)}}),
+                       failures)
+                  .empty());
+  EXPECT_EQ(failures, (std::vector<std::string>(3U, "program_records_frame_invalid")));
 }
 
 }  // namespace

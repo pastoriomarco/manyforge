@@ -7,6 +7,9 @@ import type {
   HistorianRetention,
   HistorianCapture,
   HistorianCapturePage,
+  ProgramFlightRecorder,
+  ProgramFlightRecorderTriggerKind,
+  ProgramNodeCounts,
 } from '../../types/headless';
 import {
   arrayAt,
@@ -22,7 +25,8 @@ import {
 } from './shared';
 import { isApplicationStartId } from '../applicationIdentity';
 
-function parseHistorianEvent(value: unknown, path: string): HistorianEvent {
+/** One History event (`historian_event.v3`) as a detail carries it. */
+export function parseHistorianEvent(value: unknown, path: string): HistorianEvent {
   const record = objectAt(value, path);
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
   if (schemaVersion !== 'manyforge.historian_event.v3') {
@@ -392,5 +396,93 @@ export function parseHistorianDetail(value: unknown): HistorianDetail {
       ),
       latency: historianDetailSectionAt(sections.latency, 'historyDetail.sections.latency'),
     },
+  };
+}
+
+/** An RFC 3339 wall time (`2026-11-24T10:01:02.100000+00:00`) as UTC nanoseconds text. */
+function wallUtcNsAt(value: unknown, path: string): string {
+  const text = stringAt(value, path);
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(text);
+  const ms = match === null ? Number.NaN : Date.parse(`${match[1]}${match[3]}`);
+  if (match === null || !Number.isFinite(ms)) return fail(path, 'an RFC 3339 time');
+  return String(BigInt(ms) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0')));
+}
+
+/** The `window`, `nodes` and `totals` of OD-455's counts (a count row's payload or a flight recorder's `counts`). */
+export function parseProgramNodeCounts(value: unknown, path: string): ProgramNodeCounts {
+  const record = objectAt(value, path);
+  const window = objectAt(record.window, `${path}.window`);
+  const totals = objectAt(record.totals, `${path}.totals`);
+  return {
+    fromUtcNs: wallUtcNsAt(window.from_wall, `${path}.window.from_wall`),
+    toUtcNs: wallUtcNsAt(window.to_wall, `${path}.window.to_wall`),
+    nodes: arrayAt(record.nodes, `${path}.nodes`).map((item, index) => {
+      const nodePath = `${path}.nodes[${index}]`;
+      const node = objectAt(item, nodePath);
+      return {
+        nodeInstanceId: stringAt(node.node_instance_id, `${nodePath}.node_instance_id`),
+        nodeId: stringAt(node.node_id, `${nodePath}.node_id`),
+        succeeded: integerAt(node.succeeded, `${nodePath}.succeeded`),
+        failed: integerAt(node.failed, `${nodePath}.failed`),
+        firstFinishedUtcNs: wallUtcNsAt(node.first_finished_wall, `${nodePath}.first_finished_wall`),
+        lastFinishedUtcNs: wallUtcNsAt(node.last_finished_wall, `${nodePath}.last_finished_wall`),
+      };
+    }),
+    succeeded: integerAt(totals.succeeded, `${path}.totals.succeeded`),
+    failed: integerAt(totals.failed, `${path}.totals.failed`),
+  };
+}
+
+const FLIGHT_RECORDER_TRIGGERS: readonly ProgramFlightRecorderTriggerKind[] = [
+  'run_failed', 'failure_pause', 'stop', 'halt', 'cell_latched',
+];
+
+/** A `program_flight_recorder` event's payload (OD-455). */
+export function parseProgramFlightRecorder(value: unknown, path: string): ProgramFlightRecorder {
+  const record = objectAt(value, path);
+  if (record.schema_version !== 'manyforge.program_flight_recorder.v1') {
+    return fail(`${path}.schema_version`, 'manyforge.program_flight_recorder.v1');
+  }
+  const trigger = objectAt(record.trigger, `${path}.trigger`);
+  const nullableInteger = (item: unknown, itemPath: string) => (
+    item === null ? null : positiveIntegerAt(item, itemPath));
+  return {
+    programRunId: positiveIntegerAt(record.program_run_id, `${path}.program_run_id`),
+    trigger: {
+      kind: oneOf(trigger.kind, FLIGHT_RECORDER_TRIGGERS, `${path}.trigger.kind`),
+      atUtcNs: wallUtcNsAt(trigger.at_wall, `${path}.trigger.at_wall`),
+      nodeInstanceId: nullableStringAt(trigger.node_instance_id, `${path}.trigger.node_instance_id`),
+      nodeAttemptId: nullableInteger(trigger.node_attempt_id, `${path}.trigger.node_attempt_id`),
+      stopEventId: nullableInteger(trigger.stop_event_id, `${path}.trigger.stop_event_id`),
+      code: nullableStringAt(trigger.code, `${path}.trigger.code`),
+    },
+    attempts: arrayAt(record.attempts, `${path}.attempts`).map((item, index) => {
+      const attemptPath = `${path}.attempts[${index}]`;
+      const attempt = objectAt(item, attemptPath);
+      const error = attempt.error === null ? null : objectAt(attempt.error, `${attemptPath}.error`);
+      return {
+        nodeInstanceId: stringAt(attempt.node_instance_id, `${attemptPath}.node_instance_id`),
+        nodeId: stringAt(attempt.node_id, `${attemptPath}.node_id`),
+        nodeAttemptId: positiveIntegerAt(attempt.node_attempt_id, `${attemptPath}.node_attempt_id`),
+        outcome: stringAt(attempt.outcome, `${attemptPath}.outcome`),
+        startedUtcNs: wallUtcNsAt(attempt.started_at_wall, `${attemptPath}.started_at_wall`),
+        finishedUtcNs: wallUtcNsAt(attempt.finished_at_wall, `${attemptPath}.finished_at_wall`),
+        errorCode: error === null ? null : stringAt(error.code, `${attemptPath}.error.code`),
+      };
+    }),
+    overwritten: integerAt(record.overwritten, `${path}.overwritten`),
+    counts: (() => {
+      const counts = objectAt(record.counts, `${path}.counts`);
+      exactKeysAt(counts, ['window', 'totals', 'parts'], `${path}.counts`);
+      const window = objectAt(counts.window, `${path}.counts.window`);
+      const totals = objectAt(counts.totals, `${path}.counts.totals`);
+      return {
+        fromUtcNs: wallUtcNsAt(window.from_wall, `${path}.counts.window.from_wall`),
+        toUtcNs: wallUtcNsAt(window.to_wall, `${path}.counts.window.to_wall`),
+        succeeded: integerAt(totals.succeeded, `${path}.counts.totals.succeeded`),
+        failed: integerAt(totals.failed, `${path}.counts.totals.failed`),
+        parts: integerAt(counts.parts, `${path}.counts.parts`),
+      };
+    })(),
   };
 }

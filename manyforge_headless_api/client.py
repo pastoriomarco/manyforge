@@ -841,9 +841,6 @@ class HeadlessHttpClient:
             body=record,
         )
 
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", "/api/program/diagnostics", body=record)
-
     def record_program_node_attempts(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/program/node-attempts", body=batch)
 

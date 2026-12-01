@@ -6,8 +6,10 @@ import type { HistorianListQuery } from '../api/client';
 import {
   fullId, isApplicationStartId, parseIdFilter, type ApplicationStartId, type DisplayIdKind,
 } from '../api/applicationIdentity';
-import type { HistorianDetail, HistorianRetention } from '../types/headless';
+import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCounts } from '../types/headless';
 import { parseProgramRunEnd } from '../api/parsers/components';
+import { parseProgramNodeCounts } from '../api/parsers/historian';
+import { NodeCountsTable } from './ProgramHistoryRecords';
 import { localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
@@ -759,6 +761,7 @@ export function ExecutionHistoryPanel({
                 </span>
               </header>
               <HistoryRunEnd payload={selectedDetail.event.payload} />
+              <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
               <div className="history-detail-sections">
                 <details open>
@@ -805,6 +808,18 @@ function HistoryReferences({ payload, onUse }: {
       })}
     </p>
   );
+}
+
+/** OD-455: a count row of instant nodes shows its nodes as a table. */
+function HistoryNodeCounts({ event }: { event: HistorianEvent }) {
+  if (event.eventType !== 'program_node_counts') return null;
+  let counts: ProgramNodeCounts;
+  try {
+    counts = parseProgramNodeCounts(event.payload, 'history.payload');
+  } catch (reason) {
+    return <p className="error-state notice severity-error" role="alert">{reason instanceof Error ? reason.message : String(reason)}</p>;
+  }
+  return <NodeCountsTable counts={counts} />;
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {

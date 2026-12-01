@@ -303,8 +303,12 @@ terminal, with the typed error code and message (each payload's
   revision its verified readback left (`scene_revision_id`,
   `scene_content_hash`). The line reads
   like `Program reset succeeded · reloaded initial scene (scene revision 10)`.
-- `program_node_attempt_finished` — one per finished Program node attempt,
-  sent by the Program runner (component `manyforge.program_runner`). The
+- `program_node_attempt_finished` — one per finished attempt of an effect
+  node (motion, gripper, output write, Set TCP, scene), a wait, or any attempt
+  that did not succeed, sent by the Program engine (component
+  `manyforge.program_runner`). Successful instant nodes (Timer, Check
+  condition, Set value, Check value), and failed checks of those kinds, are not
+  recorded one by one: they appear in `program_node_counts`. The
   event's time is the attempt's end on the runner's clocks (`clock_owner`
   `program_runner:<start>`), not the time History received it. The
   payload has `subject` (the node type, for example `motion.move_to_pose`),
@@ -323,6 +327,19 @@ terminal, with the typed error code and message (each payload's
   `node_attempt_id`). The line reads like
   `Node pick_1 (motion.move_to_pose) failed: <code>: <message> · run 3 attempt 12 · 1.24 s`,
   with `· add object box_1` for a scene node.
+- `program_node_counts` — per run, how many times each instant node ran
+  (`succeeded`, `failed`) with its first and last time, written every 5
+  seconds while it runs, at the run's end, and with each flight-recorder save
+  (`reason`: `period`, `run_end`, `flight_recorder`). A large Program's counts
+  are split over several rows (`part`, `parts`). The History list shows the
+  nodes as a table. The line reads like
+  `Program run 7 · instant nodes · 4 nodes, 1,980 runs · 10:02:01.120 to 10:02:06.120`.
+- `program_flight_recorder` — the last 200 node attempts of a run, instant
+  nodes included, saved when the run fails, pauses on a failure, is touched by
+  a Stop or Halt, or when the cell latches. It opens a failure capture, so it
+  and the rows around it are kept like any failure capture. Its `counts` holds
+  the window and totals; the per-node counts are in the `program_node_counts`
+  rows saved with it. Severity: WARN.
 
   A node whose start a Stop, Stop all or Halt held before the start was
   admitted (or that waited because the simulation was not playing) records

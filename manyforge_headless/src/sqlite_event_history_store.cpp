@@ -239,11 +239,11 @@ const std::string kSearchSchema = [] {
          "CREATE VIRTUAL TABLE historian_search USING fts5(component,event_type,details,"
          "content='historian_search_content',content_rowid='sequence',tokenize='trigram');";
 }();
-// SQL list of retained Program diagnostic versions whose correlation
-// attribution is producer-level only.
-const std::string kProgramDiagnosticSchemaList = [] {
+// SQL list of the Program record versions whose correlation attribution is
+// producer-level (top-level) only (event_historian.hpp).
+const std::string kProgramRecordTopLevelIdentitySchemaList = [] {
   std::string list;
-  for (const auto version : kProgramDiagnosticSchemaVersions)
+  for (const auto version : kProgramRecordTopLevelIdentitySchemaVersions)
     list += (list.empty() ? "'" : ",'") + std::string(version) + "'";
   return list;
 }();
@@ -682,7 +682,13 @@ std::int64_t RetentionPartition(const HistorianEvent &event) {
       event.event_type.find("stop") != std::string::npos ||
       event.event_type.find("acknowledged") != std::string::npos)
     return 1;
-  return event.event_type == "program_node_attempt_finished" ? kNodeAttemptClass : 0;
+  // OD-455: a flight recorder is important evidence; the counts of instant
+  // nodes are the node attempts' kind of rows.
+  if (event.event_type == "program_flight_recorder") return 1;
+  return event.event_type == "program_node_attempt_finished" ||
+                 event.event_type == "program_node_counts"
+             ? kNodeAttemptClass
+             : 0;
 }
 
 std::string SummaryDigest(std::int64_t sequence, const std::string& event_digest,
@@ -813,11 +819,14 @@ void AccumulateUsage(RetainedUsage &usage, const HistorianStoredEvent &stored, s
   part.regressed_time += stored.wall_clock_regressed;
 }
 
-/// A failure is an event whose own severity is ERROR or CRITICAL. A client
+/// A failure is an event whose own severity is ERROR or CRITICAL, or a
+/// Program flight recorder (OD-455: saved at a run's failure, failure pause,
+/// Stop, Halt or cell latch; WARN, since a Stop is no error). A client
 /// incident's resolution record keeps its condition's severity for filtering
 /// but is itself INFO: it neither opens nor joins a capture as a trigger.
 bool IsFailureTrigger(const HistorianEvent &event) {
-  return event.severity == "ERROR" || event.severity == "CRITICAL";
+  return event.severity == "ERROR" || event.severity == "CRITICAL" ||
+         event.event_type == "program_flight_recorder";
 }
 
 } // namespace
@@ -1424,7 +1433,7 @@ private:
                        IndexedKeyCondition("") +
                        "AND "
                        "(COALESCE(json_extract(?2,'$.schema_version'),'') NOT IN (" +
-                       kProgramDiagnosticSchemaList + ") OR path='$')");
+                       kProgramRecordTopLevelIdentitySchemaList + ") OR path='$')");
     keys.Bind(1, sequence);
     keys.Bind(2, payload_json);
     keys.Bind(3, row_start);
@@ -2090,7 +2099,7 @@ private:
         "e,json_tree(e.payload_json) j "
         "WHERE " + IndexedKeyCondition("j.") +
         "AND (COALESCE(json_extract(e.payload_json,'$.schema_version'),'')"
-        " NOT IN (" + kProgramDiagnosticSchemaList + ") OR j.path='$')";
+        " NOT IN (" + kProgramRecordTopLevelIdentitySchemaList + ") OR j.path='$')";
     for (const bool missing : {false, true}) {
       const std::string actual = "SELECT sequence,kind,value,application_start_id FROM historian_event_keys";
       Statement difference(database_, (missing ? expected_keys + " EXCEPT " + actual

@@ -690,18 +690,6 @@ public:
     });
   }
 
-  std::string RecordProgramDiagnostic(const std::string& record_json) {
-    py::gil_scoped_release release;
-    return Invoke([this, &record_json]() {
-      if (record_json.size() > 64U * 1024U) {
-        throw OperatorAlarmError("program_diagnostic_invalid",
-                                 "Program diagnostic exceeds its byte bound");
-      }
-      auto record = deployment::parse_strict_json_model_yaml(record_json).root();
-      return core_->RecordProgramDiagnostic(std::move(record));
-    });
-  }
-
   std::string RecordActivity(const std::string& record_json) {
     py::gil_scoped_release release;
     return Invoke([this, &record_json]() {
@@ -1375,8 +1363,6 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("observe_workbench_previous_session_report",
            &HeadlessApiBridge::ObserveWorkbenchPreviousSessionReport,
            py::arg("report_json"))
-      .def("record_program_diagnostic",
-           &HeadlessApiBridge::RecordProgramDiagnostic, py::arg("record_json"))
       .def("record_activity", &HeadlessApiBridge::RecordActivity,
            py::arg("record_json"))
       .def("commit_program_model_attempt",

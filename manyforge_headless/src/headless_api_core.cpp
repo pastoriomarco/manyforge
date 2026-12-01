@@ -2096,19 +2096,6 @@ CanonicalValue HeadlessApiCore::HistorianHealth() {
   return AsyncHistorianHealthValue(historian_.Health());
 }
 
-CanonicalValue HeadlessApiCore::RecordProgramDiagnostic(CanonicalValue record) {
-  auto event = ProgramDiagnosticEvent(std::move(record));
-  const auto event_id = event.event_id;
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
-  const bool recorded = historian_.TryEnqueue(std::move(event));
-  return CanonicalValue(CanonicalValue::Object{
-      {"schema_version",
-       CanonicalValue("manyforge.program_diagnostic_record.v1")},
-      {"event_id", CanonicalValue(event_id)},
-      {"recorded", CanonicalValue(recorded)}});
-}
-
 CanonicalValue HeadlessApiCore::RecordActivity(CanonicalValue record) {
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed", "headless API core is closed");

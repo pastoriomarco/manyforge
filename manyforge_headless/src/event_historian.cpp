@@ -270,8 +270,8 @@ SummaryIdentities SummaryIdentityValues(const CanonicalValue &payload) {
   const auto* schema = StringMember(payload, "schema_version");
   const bool producer_identities_only =
       schema != nullptr &&
-      std::ranges::find(kProgramDiagnosticSchemaVersions, *schema) !=
-          kProgramDiagnosticSchemaVersions.end();
+      std::ranges::find(kProgramRecordTopLevelIdentitySchemaVersions, *schema) !=
+          kProgramRecordTopLevelIdentitySchemaVersions.end();
   std::size_t visited = 0U;
   bool complete = true;
   const auto visit = [&](auto &&self, const CanonicalValue &current, std::size_t depth) -> void {
@@ -297,8 +297,9 @@ SummaryIdentities SummaryIdentityValues(const CanonicalValue &payload) {
             target->insert(std::to_string(static_cast<std::uint64_t>(*number)));
           }
         }
-        // Blackboard/override values are user data, never producer attribution.
-        // Match the versioned diagnostic's correlation-index contract.
+        // Blackboard/override values are user data, never producer attribution;
+        // a flight recorder's attempts and a count record's nodes stay in
+        // the payload. Match the correlation index (top-level only).
         if (!producer_identities_only) self(self, child, depth + 1);
         if (!complete) return;
       }

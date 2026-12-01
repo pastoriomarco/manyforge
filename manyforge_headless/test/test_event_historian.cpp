@@ -24,6 +24,9 @@
 #include <manyforge_content_identity/content_identity.hpp>
 
 #include "manyforge_headless/event_historian.hpp"
+#include "manyforge_headless/history_records.hpp"
+
+#include <manyforge_program_engine/history_records.hpp>
 
 namespace manyforge::headless {
 namespace {
@@ -452,10 +455,11 @@ TEST(EventHistorian, IndexedFiltersFindOlderErrorsAcrossClockDomainsBeforePagina
   EXPECT_EQ(store.Query(query).events.size(), 1U);
 }
 
-TEST(EventHistorian, ProgramDiagnosticValuesAreNeitherSearchTextNorOwnerIdentities) {
+// The nested identities of a Program count record or flight recorder (its
+// nodes, its attempts) are neither correlation keys nor search text.
+TEST(EventHistorian, ProgramRecordNestedValuesAreNeitherSearchTextNorOwnerIdentities) {
   TemporaryDirectory directory;
-  // Originals recorded before the v3 cutover keep their version and derivation.
-  for (const auto version : kProgramDiagnosticSchemaVersions) {
+  for (const auto version : kProgramRecordTopLevelIdentitySchemaVersions) {
     const auto history = HistoryDirectory(directory, std::string(version));
     CanonicalValue::Object payload{
         {"schema_version", CanonicalValue(std::string(version))},
@@ -464,13 +468,6 @@ TEST(EventHistorian, ProgramDiagnosticValuesAreNeitherSearchTextNorOwnerIdentiti
                            {"operation_id", CanonicalValue(789.0)},
                            {"program_run_id", CanonicalValue(456.0)}})},
     };
-    if (version == "manyforge.program_diagnostic.v1" ||
-        version == "manyforge.program_diagnostic.v2") {
-      // Retained v1/v2 rows also carry the withdrawn runtime-override section.
-      payload.emplace_back("runtime_overrides",
-                           CanonicalValue(CanonicalValue::Object{
-                               {"operation_id", CanonicalValue(789.0)}}));
-    }
     const auto event = MakeHistorianEvent(
         "manyforge.program_runner", "program_failed", "ERROR", 100, "2026-09-08T00:00:00Z",
         CanonicalValue(std::move(payload)));
@@ -2042,6 +2039,124 @@ TEST(EventHistorian, AFailureCaptureProtectsNodeAttemptRowsAsBefore) {
   EXPECT_EQ(Field(Field(retention, "captures"), "protected_count").as_string(), "6");
   EXPECT_EQ(PartCount(retention, 2, "retained_count"), 4U);
   EXPECT_EQ(PartCount(retention, 0, "retained_count"), 0U);
+}
+
+// OD-455: the Program's records from the engine's real History recorder (a
+// manual clock), made into History events by Headless's real P4 reader.
+class ProgramHistory {
+ public:
+  ProgramHistory() { history_.OpenRun(7U, {{"set_1", "logic.set_value"}}); }
+
+  /// One count row: a counted attempt, then the end of its period.
+  HistorianEvent CountsEvent() {
+    Attempt("set_1", "logic.set_value", "succeeded", true);
+    clock_.now += program_engine::kNodeCountsPeriod;
+    history_.FlushDueCounts();
+    return EventOf(sink_.records.back());
+  }
+  /// A Stop saves the flight recorder (after the counts of that instant).
+  HistorianEvent FlightRecorderEvent(const std::uint64_t stop_event) {
+    Attempt("move_1", "motion.move_to_pose", "succeeded", false);
+    history_.SaveFlightRecorder(7U, program_engine::FlightRecorderTrigger{"stop", std::nullopt, std::nullopt,
+                                                                          stop_event, std::nullopt});
+    return EventOf(sink_.records.back());
+  }
+  [[nodiscard]] std::uint64_t refused() const { return history_.refused(); }
+
+ private:
+  class Clock final : public program_engine::MonotonicClock {
+   public:
+    [[nodiscard]] program_engine::Nanoseconds Now() const noexcept override { return now; }
+    program_engine::Nanoseconds now{100'000'000'000};
+  };
+  class Sink final : public program_engine::RecordSubmitter {
+   public:
+    void SubmitAttempt(CanonicalValue) noexcept override {}
+    void SubmitRunEvent(CanonicalValue) noexcept override {}
+    void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
+    std::vector<CanonicalValue> records;
+  };
+  class Log final : public program_engine::LogSink {
+   public:
+    void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
+  };
+
+  void Attempt(const std::string &node, const std::string &kind, const std::string &outcome, const bool counted) {
+    const program_engine::NodeAttempt attempt{7U, node, ++attempts_};
+    history_.AttemptStarted(attempt);
+    clock_.now += 1'000'000;
+    program_engine::AttemptRecordFacts facts;
+    facts.attempt = attempt;
+    facts.node_id = kind;
+    facts.outcome = outcome;
+    history_.AttemptFinished(std::move(facts), counted);
+  }
+  static HistorianEvent EventOf(const CanonicalValue &record) {
+    auto events = ProgramRecordEvents(record, kStart, 1, "2026-11-30T00:00:00Z",
+                                      [](const std::string &code, const std::string &message) {
+                                        throw std::logic_error(code + ": " + message);
+                                      });
+    if (events.size() != 1U) throw std::logic_error("one record is one History event");
+    return std::move(events.front());
+  }
+
+  Clock clock_;
+  Sink sink_;
+  Log log_;
+  program_engine::HistoryRecorder history_{
+      sink_, clock_, [this] { return 1'795'000'000'000'000'000 + clock_.now; }, log_, kStart};
+  std::uint64_t attempts_{0U};
+};
+
+// OD-455 test 10: a flight recorder (WARN) opens a failure capture that
+// protects the rows before it; a burst of count rows (the node-attempt
+// class, kept at 4 rows) afterwards does not prune them, and the capture
+// query still reads them.
+TEST(EventHistorian, FlightRecorderOpensACapture) {
+  TemporaryDirectory directory;
+  FakeWriterClock clock;
+  SqliteEventHistoryStore store(directory.path(), kStart, 4U, SmallCaptureLimits(), clock.Clock());
+  ProgramHistory program;
+  for (int index = 1; index <= 6; ++index)
+    ASSERT_EQ(store.Append(program.CountsEvent()), IEventHistoryStore::AppendStatus::kStored);
+  const auto saved = program.FlightRecorderEvent(5U);
+  EXPECT_EQ(saved.severity, "WARN");
+  ASSERT_EQ(store.Append(saved), IEventHistoryStore::AppendStatus::kStored);
+  for (int index = 8; index <= 30; ++index)
+    ASSERT_EQ(store.Append(program.CountsEvent()), IEventHistoryStore::AppendStatus::kStored);
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(Field(Field(captures.front(), "trigger"), "event_type").as_string(), "program_flight_recorder");
+  EXPECT_EQ(Field(captures.front(), "trigger_sequence").as_number(), 7.0);
+  // Three preceding count rows, the save and a two-row tail stay protected.
+  for (std::uint64_t sequence = 4; sequence <= 9; ++sequence) EXPECT_TRUE(store.Read(sequence)) << sequence;
+  EXPECT_FALSE(store.Read(3U));
+  EXPECT_FALSE(store.Read(10U));
+  HistorianQuery query;
+  query.capture_id = 1U;
+  const auto page = store.Query(query);
+  ASSERT_EQ(page.events.size(), 6U);
+  EXPECT_EQ(page.events[2].event.event_type, "program_flight_recorder");  // newest first
+  // Unprotected count rows are kept as the node-attempt class (4 rows).
+  EXPECT_EQ(PartCount(page.retention, 2, "retained_count"), 4U);
+  // The save is important (class 1), each count row a node-attempt row (2).
+  const auto retention_class = [&](const std::int64_t sequence) {
+    sqlite3 *database = nullptr;
+    EXPECT_EQ(sqlite3_open_v2(SqliteEventHistoryStore::DatabasePath(directory.path()).c_str(), &database,
+                              SQLITE_OPEN_READONLY, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt *statement = nullptr;
+    sqlite3_prepare_v2(database, "SELECT retention_class FROM historian_events WHERE sequence=?", -1, &statement,
+                       nullptr);
+    sqlite3_bind_int64(statement, 1, sequence);
+    const std::int64_t found = sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : -1;
+    sqlite3_finalize(statement);
+    sqlite3_close(database);
+    return found;
+  };
+  EXPECT_EQ(retention_class(7), 1);
+  EXPECT_EQ(retention_class(6), 2);
+  EXPECT_EQ(program.refused(), 0U);
 }
 
 // ---------------------------------------------------------------------------
