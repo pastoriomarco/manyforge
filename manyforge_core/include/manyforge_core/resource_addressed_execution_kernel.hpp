@@ -10,6 +10,7 @@
 #include <manyforge_core/bounded_stop_stage_attempt_executor.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/indexed_ledger.hpp>
+#include <manyforge_core/kernel_mutex.hpp>
 #include <manyforge_core/kernel_cell_admission_owner.hpp>
 #include <manyforge_core/ports/iaddressed_motion_preview.hpp>
 #include <manyforge_core/ports/iaddressed_operation_owner.hpp>
@@ -354,26 +355,6 @@ struct OperationTableDTO final {
   /// encoded: the reader publishes them (`get_operation_recovery_assessment`)
   /// and reads the table again.
   std::vector<OperationNumber> recovery_assessment_refresh_owed{};
-};
-
-/// The Kernel's state lock. A section that changes an operation in memory
-/// owes the event stream's change signal; the unlock raises it after the
-/// mutex is released, so no second lock and no system call run under it.
-class KernelStateMutex final {
- public:
-  void lock() { mutex_.lock(); }
-  [[nodiscard]] bool try_lock() { return mutex_.try_lock(); }
-  void unlock() noexcept {
-    const bool owed = std::exchange(change_signal_owed_, false);
-    mutex_.unlock();
-    if (owed) execution_event_change_signal().Notify();
-  }
-  /// Held: the change signal is raised at this section's unlock.
-  void owe_change_signal() noexcept { change_signal_owed_ = true; }
-
- private:
-  std::mutex mutex_;
-  bool change_signal_owed_{false};
 };
 
 /// Private, read-only orchestration input. Shared verified products and node
@@ -1159,10 +1140,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const CellAdmissionClaimDTO& claim, const CellAdmissionClaimReleaseDTO& release) const;
   [[nodiscard]] Result<std::optional<CellAdmissionSettlementEvidenceDTO>>
   manual_operation_settlement_locked(const CellAdmissionClaimDTO& claim) const;
-  /// Caller holds admission_mutex_. Returns whether a Program-run fence fact
-  /// changed (claim run, retire to ended); the caller raises the event change
-  /// signal once after it released its locks (contract 1.12).
-  [[nodiscard]] bool refresh_execution_claims();
+  /// Caller holds admission_mutex_. A changed Program-run fence fact (claim
+  /// run, retire to ended) owes the change at the state section; it is
+  /// posted after the caller's outermost Kernel unlock (contract 1.12, OD-456).
+  void refresh_execution_claims();
   [[nodiscard]] ActiveOperation* find_active_operation_locked(
       const OperationNumber& operation_id) noexcept;
   [[nodiscard]] const ActiveOperation* find_active_operation_locked(
@@ -1631,6 +1612,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
 
   RuntimeParticipantRegistry registry_;
   std::shared_ptr<std::recursive_mutex> admission_mutex_;
+  /// The Kernel's side of the shared admission mutex (counted, OD-456).
+  mutable KernelMutexRef<std::recursive_mutex> admission_lock_{*admission_mutex_};
   std::shared_ptr<ResourceSlotTable> resource_slots_;
   std::vector<RuntimeParticipantExecutionRegistration> registrations_;
   std::map<ControlDomainId, RuntimeRouteConfigurationReadbackDTO>
@@ -1684,8 +1667,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   // 3.8); motion takeover acceptance still advances under it. Speed scaling
   // never takes it: Execute reads the speed setting in the state_mutex_
   // section that inserts its operation.
-  mutable std::mutex submission_mutex_;
-  mutable std::mutex operation_recovery_mutex_;
+  mutable KernelMutex<std::mutex> submission_mutex_;
+  mutable KernelMutex<std::mutex> operation_recovery_mutex_;
   mutable KernelStateMutex state_mutex_;
   /// Raised (state_mutex_) at every change of an operation's state, residence
   /// or pending control; the stream's `operations.change`.

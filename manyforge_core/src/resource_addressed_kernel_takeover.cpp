@@ -61,7 +61,7 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
                                 0};
   OperationNumber candidate_id{0U};
   {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard lock(state_mutex_);
     auto* incumbent = find_active_operation_locked(incumbent_id);
     auto* physical = incumbent ? incumbent->participant_for(engine) : nullptr;

@@ -15,7 +15,7 @@ AuthoringAdmissionDTO ResourceAddressedExecutionKernel::GetAuthoringAdmission() 
 
 
 Result<void> ResourceAddressedExecutionKernel::SetRouteRecoveryPending(bool pending) {
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   return cell_admission_owner_->SetRouteRecoveryPending(pending);
 }
 
@@ -38,7 +38,7 @@ Result<AuthoringAdmissionDTO> ResourceAddressedExecutionKernel::UpdateCellAdmiss
   // motion is stopped below, after every Core lock is released.
   std::optional<ProgramRunNumber> lost_runner_run;
   auto updated = [&] {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     if (snapshot.program_runner_loss) {
       const auto valid = cell_admission_owner_->ValidateProgramRunnerContactLossSource(
           *snapshot.program_runner_loss);
@@ -138,7 +138,7 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
   // Selected idle Reset mutates the whole cell. Serialize the physical work
   // check with every command submission, then retain the admission lock
   // through the durable claim so Start cannot win in between.
-  std::unique_lock<std::mutex> submit_lock(submission_mutex_, std::defer_lock);
+  std::unique_lock submit_lock(submission_mutex_, std::defer_lock);
   const bool physical_mutation = intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset;
   if (physical_mutation) {
     const auto wait_start = detail::AdmissionTiming::Clock::now();
@@ -146,7 +146,7 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
     timing.record->submission_wait += detail::AdmissionTiming::Clock::now() - wait_start;
   }
   const auto admission_wait_start = detail::AdmissionTiming::Clock::now();
-  std::unique_lock admission_lock(*admission_mutex_);
+  std::unique_lock admission_lock(admission_lock_);
   timing.record->admission_wait += detail::AdmissionTiming::Clock::now() - admission_wait_start;
   if (intent.claim_kind == CellAdmissionClaimKindDTO::kProgramCycle) {
     // A cell latch refuses a new Program run.
@@ -202,14 +202,11 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
   auto acquired = program_reset_status
       ? cell_admission_owner_->AcquireProgramResetClaim(intent, *program_reset_status)
       : cell_admission_owner_->AcquireCellAdmissionClaim(intent);
-  bool fence_facts_changed = false;
   if (acquired.ok() && intent.claim_kind == CellAdmissionClaimKindDTO::kProgramCycle) {
     const auto refresh_start = detail::AdmissionTiming::Clock::now();
-    fence_facts_changed = refresh_execution_claims();
+    refresh_execution_claims();
     timing.record->refresh += detail::AdmissionTiming::Clock::now() - refresh_start;
   }
-  admission_lock.unlock();
-  if (fence_facts_changed) execution_event_change_signal().Notify();
   return acquired;
 }
 
@@ -218,7 +215,7 @@ ResourceAddressedExecutionKernel::AcquireConfigurationApplyCellAdmissionClaim(
     const CellAdmissionClaimIntentDTO& intent,
     const CellAdmissionConfigurationApplyValidator& validate) {
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   return cell_admission_owner_->AcquireConfigurationApplyClaim(intent, validate);
 }
 
@@ -227,7 +224,7 @@ ResourceAddressedExecutionKernel::ReleaseTerminalApplyClaimsAfterSuccess(
     const CellAdmissionClaimDTO& fresh_claim,
     const CellAdmissionClaimReleaseDTO& fresh_success_release,
     const CellAdmissionConfigurationApplySuccessValidator& validate) {
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   return cell_admission_owner_->ReleaseTerminalApplyClaimsAfterSuccess(
       fresh_claim, fresh_success_release, validate);
 }
@@ -236,21 +233,19 @@ Result<AuthoringAdmissionDTO> ResourceAddressedExecutionKernel::ReleaseCellAdmis
     const CellAdmissionClaimReleaseDTO& release) {
   detail::AdmissionTiming timing(true, {});
   const auto wait_start = detail::AdmissionTiming::Clock::now();
-  std::unique_lock admission_lock(*admission_mutex_);
+  std::unique_lock admission_lock(admission_lock_);
   timing.record->admission_wait += detail::AdmissionTiming::Clock::now() - wait_start;
   auto released = cell_admission_owner_->ReleaseCellAdmissionClaim(release);
-  bool fence_facts_changed = false;
   if (released.ok()) {
     const auto refresh_start = detail::AdmissionTiming::Clock::now();
-    fence_facts_changed = refresh_execution_claims();
+    refresh_execution_claims();
     timing.record->refresh += detail::AdmissionTiming::Clock::now() - refresh_start;
   }
   admission_lock.unlock();
-  if (fence_facts_changed) execution_event_change_signal().Notify();
   return released;
 }
 
-bool ResourceAddressedExecutionKernel::refresh_execution_claims() {
+void ResourceAddressedExecutionKernel::refresh_execution_claims() {
   // Read actual remaining authority, not a replayed receipt. Do not acquire the inner owner lock under state_mutex_.
   const auto claim = cell_admission_owner_->held_claim(CellAdmissionClaimKindDTO::kProgramCycle);
   auto manual = cell_admission_owner_->held_claim(CellAdmissionClaimKindDTO::kManualOperation);
@@ -290,8 +285,9 @@ bool ResourceAddressedExecutionKernel::refresh_execution_claims() {
     ++hold_revision_;
     fence_facts_changed = true;  // the facts now describe the new claim run
   }
+  // F3 and F8: posted after this thread's outermost Kernel unlock (OD-456).
+  if (fence_facts_changed) state_mutex_.owe_change_signal();
   // An exact still-held claim retains its immutable capture and all holds.
-  return fence_facts_changed;
 }
 
 Result<std::optional<CellAdmissionSettlementEvidenceDTO>>
@@ -420,7 +416,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
 }
 
 Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admission_locked() {
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   std::optional<CellAdmissionClaimDTO> claim;
   std::optional<CellAdmissionSettlementEvidenceDTO> evidence;
   {
@@ -440,7 +436,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
   // A manual claim release leaves the Program claim as recorded: every
   // Program-cycle claim change refreshes itself (Acquire/Release above), so no
   // Program-run fence fact changes here.
-  static_cast<void>(refresh_execution_claims());
+  refresh_execution_claims();
   return Result<void>::Ok();
 }
 
@@ -469,14 +465,14 @@ ResourceAddressedExecutionKernel::GetCellAdmissionRecoveryReceipt(
 
 Result<void> ResourceAddressedExecutionKernel::ValidateProgramResetSceneAuthorization(
     const ProgramResetSceneAuthorizationDTO& authorization) const {
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   return cell_admission_owner_->ValidateProgramResetSceneAuthorization(authorization);
 }
 
 Result<void> ResourceAddressedExecutionKernel::ValidateProgramResetPositionAuthorization(
     const ProgramResetPositionAuthorizationDTO& authorization) const {
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   {
     std::lock_guard state_lock(state_mutex_);
     if (pending_program_run_admission_ || !active_operations_.empty() ||
@@ -581,7 +577,11 @@ ResourceAddressedExecutionKernel::PublishOperatorAlarmAttention(
                 "operator_alarm_attention_generation_conflict"));
     }
   }
+  const bool reset_position_refused = program_reset_position_disk_refusal_locked().has_value();
   operator_alarm_attention_ = RetainedOperatorAlarmAttentionDTO{snapshot, clock_.now()};
+  // F19 reads the disk refusal (OD-219): marked at the unlock when it changed.
+  if (program_reset_position_disk_refusal_locked().has_value() != reset_position_refused)
+    state_mutex_.owe_change_signal();
   return Result<OperatorAlarmAttentionAcceptedDTO>::Ok(
       OperatorAlarmAttentionAcceptedDTO{snapshot.generation});
 }
@@ -1085,6 +1085,8 @@ void ResourceAddressedExecutionKernel::ContainInternalFault(
   try {
     {
       std::lock_guard state_lock(state_mutex_);
+      // F8's runtime faults (the fault and its later count), at the unlock.
+      state_mutex_.owe_change_signal();
       // One fault per runtime: a repeating throw only counts, so it requests
       // no further Halt (no journal growth per event).
       if (internal_fault_) {

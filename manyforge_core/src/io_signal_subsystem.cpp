@@ -17,6 +17,21 @@
 namespace manyforge::core {
 namespace {
 
+/// Declared before a section's lock: once that lock is released, marks F1
+/// when the section met a watch (D17, OD-456) and raises the event-stream
+/// change signal when it changed what a reader shows.
+struct ChangeAfterUnlock final {
+  bool changed{false};
+  bool watch_matched{false};
+  ChangeAfterUnlock() = default;
+  ChangeAfterUnlock(const ChangeAfterUnlock&) = delete;
+  ChangeAfterUnlock& operator=(const ChangeAfterUnlock&) = delete;
+  ~ChangeAfterUnlock() {
+    if (watch_matched) PostExecutionFactMarks(kFactMarkWatches);
+    if (changed || watch_matched) NotifyExecutionEventChange();
+  }
+};
+
 ErrorDTO invalid(const std::string& reason) {
   return {"invalid_request", "I/O signal request is invalid", {{"reason", reason}}};
 }
@@ -635,9 +650,11 @@ struct IoSignalSubsystem::State final {
   /// A watch was met since the last NotifySampleChanges (D17, F1).
   bool watch_matched_unnotified{};
 
-  /// Raises the event-stream change signal when a sample's value, source or
-  /// freshness changed since the last call; the age alone never does.
-  void NotifySampleChanges() {
+  /// Records in `after` whether a sample's value, source or freshness
+  /// changed since the last call (the age alone never does) and whether a
+  /// watch was met; `after` raises the change signal and marks F1 once the
+  /// caller's lock is released (OD-456: no second lock under this one).
+  void NotifySampleChanges(ChangeAfterUnlock& after) {
     const auto now = clock.now();
     bool changed = false;
     for (const auto& [id, signal] : signals) {
@@ -654,9 +671,9 @@ struct IoSignalSubsystem::State final {
         changed = true;
       }
     }
-    if (watch_matched_unnotified) changed = true;
+    after.changed = after.changed || changed;
+    after.watch_matched = after.watch_matched || watch_matched_unnotified;
     watch_matched_unnotified = false;
-    if (changed) execution_event_change_signal().Notify();
   }
 };
 
@@ -994,6 +1011,7 @@ Result<bool> IoSignalSubsystem::WasProgramBlackboardScopeRetired(
 Result<void> IoSignalSubsystem::InstallSource(
     const InterruptSourceId& id, const IoSourceIncarnation& incarnation,
     const std::optional<IoSourceIncarnation>& expected_current_incarnation) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto found = state_->sources.find(id);
   if (found == state_->sources.end()) return Result<void>::Err(invalid("io_source_unknown"));
@@ -1025,7 +1043,7 @@ Result<void> IoSignalSubsystem::InstallSource(
                                                            old_sequence, std::nullopt, std::nullopt,
                                                            std::nullopt, std::nullopt})
                            : std::nullopt);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return Result<void>::Ok();
 }
 
@@ -1037,12 +1055,13 @@ Result<void> IoSignalSubsystem::ValidateAcquisition(
 
 Result<IoSourceCursorDTO> IoSignalSubsystem::Publish(const IoSourceAcquisitionDTO& acquisition) {
   using Reply = Result<IoSourceCursorDTO>;
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto valid = state_->Validate(acquisition);
   if (!valid.ok()) return Reply::Err(valid.error());
   state_->EvaluateRegisteredRules(state_->clock.now(), false);
   const auto cursor = state_->Commit(acquisition);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return Reply::Ok(cursor);
 }
 
@@ -1060,6 +1079,7 @@ Result<IoSignalIngressConfigurationDTO> IoSignalSubsystem::IngressConfiguration(
 }
 
 Result<void> IoSignalSubsystem::ReportIngressLoss(const IoIngressLossBarrierDTO& barrier) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   // Typed loss evidence needs no generated error text or adapter error budget.
   // LoseSource fences incarnation before validating an obsolete event's shape.
@@ -1067,7 +1087,7 @@ Result<void> IoSignalSubsystem::ReportIngressLoss(const IoIngressLossBarrierDTO&
       barrier.source_id, barrier.incarnation,
       barrier.disconnected ? IoSourceLossReason::kDisconnected : IoSourceLossReason::kIngressLoss,
       std::nullopt, std::nullopt, barrier);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return lost;
 }
 
@@ -1091,19 +1111,21 @@ Result<void> IoSignalSubsystem::MarkSourceUnavailable(const InterruptSourceId& s
                                                       const IoSourceIncarnation& incarnation,
                                                       std::uint64_t expected_source_sequence,
                                                       const ErrorDTO& error) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   auto lost = state_->LoseSource(source, incarnation, IoSourceLossReason::kDisconnected, error,
                                  expected_source_sequence);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return lost;
 }
 
 Result<void> IoSignalSubsystem::ReportIngressOverflow(const InterruptSourceId& source,
                                                       const IoSourceIncarnation& incarnation,
                                                       const ErrorDTO& error) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   auto lost = state_->LoseSource(source, incarnation, IoSourceLossReason::kIngressOverflow, error);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return lost;
 }
 
@@ -1359,24 +1381,26 @@ Result<std::optional<TimePoint>> IoSignalSubsystem::NextRuleExpiry() const {
 }
 
 Result<void> IoSignalSubsystem::ClearOutsideChange(const IoSignalId& output) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto found = state_->signals.find(output);
   if (found == state_->signals.end()) return Result<void>::Err(invalid("io_signal_unknown"));
   if (!found->second.changed_outside)
     return Result<void>::Err(invalid("io_signal_changed_outside_unavailable"));
   state_->SetChangedOutside(output, false, state_->clock.now());
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return Result<void>::Ok();
 }
 
 Result<void> IoSignalSubsystem::ClearComponentOutsideChanges(
     const ControllableComponentId& component) {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto now = state_->clock.now();
   for (const auto& [id, signal] : state_->signals)
     if (id.controllable_component_id == component && signal.changed_outside)
       state_->SetChangedOutside(id, false, now);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
   return Result<void>::Ok();
 }
 
@@ -1399,8 +1423,9 @@ std::optional<TimePoint> IoSignalSubsystem::NextSampleExpiry() const {
 }
 
 void IoSignalSubsystem::RefreshSamples() {
+  ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
-  state_->NotifySampleChanges();
+  state_->NotifySampleChanges(after);
 }
 
 Result<IoSignalObservationDTO> IoSignalSubsystem::ReadSignal(const IoSignalId& signal) const {

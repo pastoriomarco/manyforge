@@ -799,7 +799,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
             {"operation_id", CanonicalValue(std::to_string(operation_id.value()))},
             {"program_binding_id", CanonicalValue(intent.program_binding_id.value())},
         })));
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     const auto current = cell_admission_owner_->GetAuthoringAdmission();
     CellAdmissionClaimIntentDTO claim_intent{
         CellAdmissionClaimKindDTO::kManualOperation,
@@ -845,7 +845,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
             : cell_admission_owner_->AcquireCellAdmissionClaim(claim_intent);
     if (!claim.ok()) return Result<OperationAcceptedDTO>::Err(claim.error());
     // A manual claim leaves the Program claim as recorded: no fence fact changes.
-    static_cast<void>(refresh_execution_claims());
+    refresh_execution_claims();
     manual_claim_acquired = true;
   }
   const OperationParticipantId participant_id{operation_id, 1U};
@@ -1146,7 +1146,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     // Acquire durable admission ordering before Kernel state. A pending
     // authoring claim may delay new Execute, but it must not make Execute hold
     // state while waiting and thereby delay recognized Stop.
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     // Close may retire command eligibility after this Execute's preflight.
     // Repeat the existing component check at the actual admission barrier,
@@ -2332,7 +2332,7 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
   if (handover) parent = handover->capture.claim_generation;
   // Keep the same admission -> state ordering as actual claim acquisition.
   // Stop bypasses this ordinary read just as it bypasses the claim write.
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   const auto ready = cell_admission_owner_->CheckManualCellAdmissionReadiness(parent);
   if (!ready.ok()) return unavailable(ready.error());
   const auto& binding = found.value().binding.value();
@@ -2649,7 +2649,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
   // state_lock is released.
   bool fence_facts_changed = false;
   const ScopeExit notify([&] {
-    if (fence_facts_changed) execution_event_change_signal().Notify();
+    if (fence_facts_changed) NotifyExecutionChange(kKernelFactMarks);
   });
   {
     std::lock_guard state_lock(state_mutex_);
@@ -3562,12 +3562,12 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
   // raised once, after both locks are released.
   bool fence_facts_changed = false;
   const ScopeExit notify([&] {
-    if (fence_facts_changed) execution_event_change_signal().Notify();
+    if (fence_facts_changed) NotifyExecutionChange(kKernelFactMarks);
   });
   // Run/Resume waits for an in-flight ordinary admission instead of refusing
   // a timing collision: the admitted child is then visible to the snapshot
   // below. Same admission -> state order as Execute; Stop never takes it.
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   const auto child_nodes = unsettled_children_of_run(*cell_admission_owner_, request.program_run_id);
   std::lock_guard state_lock(state_mutex_);
   // A cell latch refuses Program run and resume.
@@ -3660,12 +3660,12 @@ Result<std::optional<ProgramExecutionScopeStateDTO>> ResourceAddressedExecutionK
   // holds stay until Resume (APPROVED).
   bool fence_facts_changed = false;
   const ScopeExit notify([&] {
-    if (fence_facts_changed) execution_event_change_signal().Notify();
+    if (fence_facts_changed) NotifyExecutionChange(kKernelFactMarks);
   });
   // Wait for an in-flight ordinary admission (bounded, no Stop dependency):
   // its child is then visible to the unsettled-child check below. Stop never
   // takes this lock, so waiting here cannot delay it.
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!unsettled_children_of_run(*cell_admission_owner_, program_run_id).empty()) {
     return reject<std::optional<ProgramExecutionScopeStateDTO>>("Program transactions are still unresolved",
                                                  "program_children_unsettled",

@@ -56,7 +56,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_immediate
       }
       handover = std::move(held.value());
     }
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::unique_lock state_lock(state_mutex_, std::defer_lock);
     if (manual) {
       // Robot control's own manual work (a jog) already holds this

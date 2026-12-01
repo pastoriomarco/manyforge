@@ -91,6 +91,240 @@ TEST(PreparedCommandAdmissionTest, RechecksReplacementResidentAfterUnlockedObser
 }
 
 
+// OD-456: a Kernel section that changed state marks the Kernel's engine
+// facts once its lock is released, never while it is held.
+TEST(KernelStateMutexTest, ASectionMarksTheKernelsFactsAfterItsUnlock) {
+  KernelStateMutex mutex;
+  std::vector<ExecutionFactMarks::Mark> marks;
+  static_cast<void>(execution_fact_marks().Take(marks));
+  mutex.lock();
+  mutex.owe_change_signal();
+  static_cast<void>(execution_fact_marks().Take(marks));
+  EXPECT_TRUE(marks.empty());  // nothing posted under the lock
+  mutex.unlock();
+  static_cast<void>(execution_fact_marks().Take(marks));
+  ASSERT_EQ(marks.size(), 1U);
+  EXPECT_EQ(marks.front().kinds, kKernelFactMarks);
+  // A section that changed nothing marks nothing.
+  mutex.lock();
+  mutex.unlock();
+  static_cast<void>(execution_fact_marks().Take(marks));
+  EXPECT_TRUE(marks.empty());
+}
+
+// OD-456: every change of an engine fact's source is marked after the
+// changing entry released its locks. Each test takes the marks before the
+// change and checks the change marked F8 (or F19).
+[[nodiscard]] std::vector<ExecutionFactMarks::Mark> TakeFactMarks() {
+  std::vector<ExecutionFactMarks::Mark> marks;
+  static_cast<void>(execution_fact_marks().Take(marks));
+  return marks;
+}
+
+[[nodiscard]] bool MarksKind(const std::vector<ExecutionFactMarks::Mark>& marks,
+                             const std::uint32_t kind) {
+  return std::any_of(marks.begin(), marks.end(),
+                     [&](const auto& mark) { return (mark.kinds & kind) != 0U; });
+}
+
+[[nodiscard]] std::unique_ptr<ResourceAddressedExecutionKernel> ready_admission_kernel(
+    FakeClock& clock, ManualScheduler& scheduler, FakeParticipantEngine& engine,
+    FakeOperationJournal& journal) {
+  ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 16U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  config.cell_admission_settlement_validator = [](const auto&, const auto&) {
+    return Result<void>::Ok();
+  };
+  auto kernel = make_unclaimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, std::move(config));
+  EXPECT_TRUE(ready_cell_admission(*kernel).ok());
+  return kernel;
+}
+
+// The live startup defect: the Manager's Apply claim released, authoring
+// reopened, and F8 kept `authoring_allowed: false`, so the startup
+// Scenario's scene clear was refused `authoring_not_ready`.
+TEST(KernelFactMarksTest, AnApplyClaimsAcquireAndReleaseMarkTheCellFact) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  static_cast<void>(TakeFactMarks());
+  const CellAdmissionClaimIntentDTO intent{CellAdmissionClaimKindDTO::kManagerApply,
+                                           ApplicationRole::kManager,
+                                           CellAdmissionOwnerTransactionId(ApplyId(1U)),
+                                           TestRequestKey("marks.apply"),
+                                           kernel.GetAuthoringAdmission().admission_generation,
+                                           {}, {}, {}};
+  const auto claim = kernel.AcquireCellAdmissionClaim(intent);
+  ASSERT_TRUE(claim.ok()) << claim.error().message;
+  EXPECT_FALSE(kernel.GetAuthoringAdmission().authoring_allowed);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+  const auto released = kernel.ReleaseCellAdmissionClaim(
+      {claim.value().intent.owner_role, claim.value().intent.owner_transaction_id,
+       claim.value().intent.request_key, claim.value().acquired_admission_generation,
+       claim.value().claim_generation,
+       {CellAdmissionSettlementKindDTO::kTerminalEffectsSettled, ContentDigest(test_digest('2'))}});
+  ASSERT_TRUE(released.ok()) << released.error().message;
+  EXPECT_TRUE(kernel.GetAuthoringAdmission().authoring_allowed);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+}
+
+TEST(KernelFactMarksTest, RouteRecoveryMarksTheCellFactOnEachChange) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  static_cast<void>(TakeFactMarks());
+  ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
+  EXPECT_FALSE(kernel.GetAuthoringAdmission().authoring_allowed);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+  ASSERT_TRUE(kernel.SetRouteRecoveryPending(false).ok());
+  EXPECT_TRUE(kernel.GetAuthoringAdmission().authoring_allowed);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+  // No change, no mark.
+  ASSERT_TRUE(kernel.SetRouteRecoveryPending(false).ok());
+  EXPECT_TRUE(TakeFactMarks().empty());
+}
+
+TEST(KernelFactMarksTest, AManagerLivenessSetReplacementMarksTheCellFact) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  static_cast<void>(TakeFactMarks());
+  const auto before = kernel.GetAuthoringAdmission().admission_generation;
+  auto other = EmptyManagerLivenessSet();
+  other.active_bundle_id = RetainedBundleId("bundle.other");
+  ASSERT_TRUE(kernel.ReplaceManagerLivenessRequiredSet(other).ok());
+  EXPECT_NE(kernel.GetAuthoringAdmission().admission_generation, before);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+}
+
+TEST(KernelFactMarksTest, ARepeatedInternalFaultMarksTheCellFact) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  kernel.ContainInternalFault("marks.first");
+  static_cast<void>(TakeFactMarks());
+  // The repeat only counts (no Halt): F8's `later_count` changes.
+  kernel.ContainInternalFault("marks.again");
+  ASSERT_TRUE(kernel.get_internal_fault().has_value());
+  EXPECT_EQ(kernel.get_internal_fault()->later_count, 1U);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+}
+
+// OD-215: F8's `queue_full` is shown while the writer is the stalled party.
+TEST(KernelFactMarksTest, AJournalQueueOverflowMarksTheCellFactWhileTheWriterStalls) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  ASSERT_TRUE(drain_journal(kernel));
+  std::size_t batches = 0U;
+  {
+    std::lock_guard lock(journal.mutex);
+    batches = journal.batches.size();
+  }
+  journal.Block();
+  const auto change = [&](const std::uint64_t sequence) {
+    // An Active TCP change posts its row and raises only the plain change
+    // signal: no mark of its own.
+    kernel.post_active_tcp_change(ActiveTcpChangeDTO{ControllableComponentId("arm"),
+                                                     std::nullopt,
+                                                     std::nullopt,
+                                                     ActiveTcpChangeSource::kReset,
+                                                     false,
+                                                     1U,
+                                                     sequence});
+  };
+  change(0U);
+  ASSERT_TRUE(journal.WaitBatchesEntered(batches + 1U));
+  static_cast<void>(TakeFactMarks());
+  std::uint64_t sequence = 1U;
+  while (!(kernel.get_operation_journal_write_fault() &&
+           kernel.get_operation_journal_write_fault()->queue_full) &&
+         sequence < 100'000U)
+    change(sequence++);
+  ASSERT_TRUE(kernel.get_operation_journal_write_fault().has_value());
+  ASSERT_TRUE(kernel.get_operation_journal_write_fault()->queue_full);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+  journal.Unblock();
+  ASSERT_TRUE(drain_journal(kernel));
+}
+
+// OD-456: no mark and no change signal is posted while the thread holds a
+// Kernel lock. An entry that nests state sections inside its admission and
+// submission sections (as Execute and the readiness update do) posts once,
+// after its outermost unlock; also when the entry ends by exception.
+TEST(KernelStateMutexTest, NestedKernelSectionsPostOnlyAfterTheOutermostUnlock) {
+  KernelMutex<std::mutex> submission;
+  KernelMutex<std::recursive_mutex> admission;
+  KernelStateMutex state;
+  static_cast<void>(TakeFactMarks());
+  const auto signal = execution_event_change_signal().Generation();
+  {
+    std::lock_guard submit_lock(submission);
+    std::lock_guard admission_lock(admission);
+    {
+      std::lock_guard nested(admission);  // recursive, as the Kernel's
+      std::lock_guard state_lock(state);
+      state.owe_change_signal();
+    }
+    NotifyExecutionChange(kFactMarkJobs);  // a host source called under the lock
+    EXPECT_TRUE(KernelLockDepth::Held());
+    EXPECT_TRUE(TakeFactMarks().empty());
+    EXPECT_EQ(execution_event_change_signal().Generation(), signal);
+  }
+  const auto marks = TakeFactMarks();
+  ASSERT_EQ(marks.size(), 1U);  // one post for the entry
+  EXPECT_EQ(marks.front().kinds, kKernelFactMarks | kFactMarkJobs);
+  EXPECT_NE(execution_event_change_signal().Generation(), signal);
+  EXPECT_FALSE(KernelLockDepth::Held());
+
+  // An entry that ends by exception still posts at its guards' release.
+  try {
+    std::lock_guard admission_lock(admission);
+    std::lock_guard state_lock(state);
+    state.owe_change_signal();
+    throw std::runtime_error("entry failed");
+  } catch (const std::runtime_error&) {
+  }
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+  EXPECT_FALSE(KernelLockDepth::Held());
+}
+
+// A real Kernel entry run while this thread holds another Kernel lock posts
+// nothing until that lock is released.
+TEST(KernelFactMarksTest, AnEntryUnderAnOuterKernelLockPostsAfterItsRelease) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = ready_admission_kernel(clock, scheduler, engine, journal);
+  auto& kernel = *owner;
+  static_cast<void>(TakeFactMarks());
+  KernelMutex<std::mutex> outer;
+  outer.lock();
+  ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
+  EXPECT_TRUE(TakeFactMarks().empty());
+  outer.unlock();
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkCell));
+}
+
 TEST(ResourceAddressedExecutionKernelTest,
      ProjectsResidentOperationsOnlyForExactProgramRunIdentities) {
   FakeClock clock;
@@ -18884,6 +19118,37 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
   ASSERT_TRUE(kernel.PublishOperatorAlarmAttention(attention_snapshot(3U)).ok());
   EXPECT_TRUE(kernel.ValidateProgramResetPositionAuthorization(authorization).ok());
   EXPECT_FALSE(kernel.program_reset_position_disk_refusal().has_value());
+}
+
+// OD-456: F19 reads the disk refusal of the move back; its change marks
+// F19, and a snapshot that leaves it as it was marks nothing.
+TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
+     TheDiskRefusalOfTheMoveBackMarksTheResetCapabilityWhenItChanges) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto config = attention_config();
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto owner = make_unclaimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, std::move(config));
+  auto& kernel = *owner;
+  ASSERT_TRUE(kernel.PublishOperatorAlarmAttention(attention_snapshot(1U)).ok());
+  static_cast<void>(TakeFactMarks());
+  auto disk = attention_snapshot(2U, {alarm_member("disk.records", {})});
+  disk.disk_cannot_keep_records = true;
+  ASSERT_TRUE(kernel.PublishOperatorAlarmAttention(disk).ok());
+  ASSERT_TRUE(kernel.program_reset_position_disk_refusal().has_value());
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkResetCapability));
+  auto still = attention_snapshot(3U, {alarm_member("disk.records", {})});
+  still.disk_cannot_keep_records = true;
+  ASSERT_TRUE(kernel.PublishOperatorAlarmAttention(still).ok());
+  EXPECT_TRUE(TakeFactMarks().empty());
+  ASSERT_TRUE(kernel.PublishOperatorAlarmAttention(attention_snapshot(4U)).ok());
+  EXPECT_FALSE(kernel.program_reset_position_disk_refusal().has_value());
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkResetCapability));
 }
 
 TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,

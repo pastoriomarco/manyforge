@@ -170,7 +170,7 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
       std::move(context), std::move(catalog), std::move(service), held_fence, actual_parent_claim,
       {}, std::move(waiting_for_program)});
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // The original host Apply active-effect and composition pin remain held.
   // This short owner read ends before Kernel state; no nested host/ledger call.
   const auto held = cell_admission_owner_->GetCellAdmissionRecoveryReceipt(
@@ -214,7 +214,7 @@ Result<void> ResourceAddressedExecutionKernel::DiscardStagedGlobalIoRuleCatalog(
   // candidate alive until all Kernel/admission-owner locks have been released.
   std::unique_ptr<StagedGlobalIoRuleCatalog> discarded;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   const auto held = cell_admission_owner_->GetCellAdmissionRecoveryReceipt(
       {actual_parent_claim.intent, actual_parent_claim, std::nullopt});
   if (!held.ok()) return Result<void>::Err(held.error());
@@ -241,7 +241,7 @@ Result<void> ResourceAddressedExecutionKernel::ActivateGlobalIoRuleCatalog(
   std::shared_ptr<IIoSignalService> prior_io_service;
   std::unique_ptr<StagedGlobalIoRuleCatalog> consumed;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Result<void>::Err(global_rule_error("io_global_rule_apply_fence_held"));
@@ -283,7 +283,7 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
   std::shared_ptr<IIoSignalService> prior_io_service;
   std::unique_ptr<StagedGlobalIoRuleCatalog> consumed;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // SetRouteRecoveryPending uses this same admission mutex. Read that predicate
   // before state, then retain the actual Manager-health guard through bounded
   // state/signal commit; no host callback or journal/effect runs under it.
@@ -427,7 +427,7 @@ Result<void> ResourceAddressedExecutionKernel::install_global_io_rule_catalog_lo
     set_global_io_rule_state_locked(index, IoGlobalRuleState::kTripped,
                                     row.evidence->trip->triggering_acquisition);
   }
-  execution_event_change_signal().Notify();  // New catalog for event streams.
+  NotifyExecutionChange(kKernelFactMarks);  // New catalog for event streams and F6.
   return Result<void>::Ok();
 }
 
@@ -747,7 +747,7 @@ Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled
     const std::shared_ptr<IIoSignalService>& expected_service,
     std::span<const InterruptSourceId> sources, bool disabled) {
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   std::lock_guard lock(state_mutex_);
   if (expected_service != io_signal_service_)
     return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));

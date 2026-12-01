@@ -4,6 +4,7 @@
 #include <manyforge_core/io_signal_subsystem.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <utility>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
@@ -226,6 +227,27 @@ TEST(IoSignalSubsystemTest, LevelWatchRetainsSingleAcquiredMatchAfterLatestAndHi
   EXPECT_EQ(result.value().matched_sample->publication.value, true);
   EXPECT_EQ(result.value().observation->latest_sample->publication.value, false);
   EXPECT_EQ(result.value().observation->availability, IoSignalAvailability::kStale);
+}
+
+// OD-456: a met watch marks F1 for the facts publisher, after the
+// subsystem's section is released; a sample that meets no watch marks
+// nothing (its change only raises the event-stream signal).
+TEST(IoSignalSubsystemTest, AMetWatchMarksItsFactAfterTheSection) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->RegisterLevelWatch({scope(), signal_id(), true}).ok());
+  std::vector<ExecutionFactMarks::Mark> marks;
+  static_cast<void>(execution_fact_marks().Take(marks));
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, false), clock.now())).ok());
+  static_cast<void>(execution_fact_marks().Take(marks));
+  EXPECT_TRUE(marks.empty());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, true), clock.now())).ok());
+  static_cast<void>(execution_fact_marks().Take(marks));
+  ASSERT_EQ(marks.size(), 1U);
+  EXPECT_EQ(marks.front().kinds, kFactMarkWatches);
 }
 
 // D8, gap 7 (receiver side): a pulse far shorter than the old 10 ms tick,

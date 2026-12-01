@@ -2800,7 +2800,6 @@ inline constexpr std::string_view kProgramCycleStateStarting{"program_cycle_stat
 inline constexpr std::string_view kProgramCycleStateTerminalAwaitingReset{"program_cycle_state_terminal_awaiting_reset"};
 inline constexpr std::string_view kProgramCycleStatusIdentityInvalid{"program_cycle_status_identity_invalid"};
 inline constexpr std::string_view kProgramCycleStatusShapeInvalid{"program_cycle_status_shape_invalid"};
-inline constexpr std::string_view kProgramDiagnosticInvalid{"program_diagnostic_invalid"};
 inline constexpr std::string_view kProgramEndEffectorTcpUnavailable{"program_end_effector_tcp_unavailable"};
 inline constexpr std::string_view kProgramEngineInternalError{"program_engine_internal_error"};
 inline constexpr std::string_view kProgramEngineRequestInvalid{"program_engine_request_invalid"};
@@ -4051,7 +4050,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 4041> kSortedCodes{
+inline constexpr std::array<std::string_view, 4040> kSortedCodes{
     kAbsoluteMotionHasReference,
     kAbsoluteTargetHasReference,
     kAcceptanceException,
@@ -6844,7 +6843,6 @@ inline constexpr std::array<std::string_view, 4041> kSortedCodes{
     kProgramCycleStateTerminalAwaitingReset,
     kProgramCycleStatusIdentityInvalid,
     kProgramCycleStatusShapeInvalid,
-    kProgramDiagnosticInvalid,
     kProgramEndEffectorTcpUnavailable,
     kProgramEngineInternalError,
     kProgramEngineRequestInvalid,

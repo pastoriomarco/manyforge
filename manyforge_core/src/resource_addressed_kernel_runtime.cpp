@@ -58,7 +58,7 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
 
   try {
     std::lock_guard submit_lock(submission_mutex_);
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     if (config_.operation_admission_gate->current_fenced_resources(scope.resources) !=
         scope.resources) {
@@ -477,7 +477,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
   std::optional<ErrorDTO> publication_commit_error;
   std::unique_ptr<BoundedOperationControlExecutor> retired_control_executor;
   {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     table_route_publications.reserve(runtime_route_configuration_readbacks_.size());
     for (const auto& [domain_id, readback] : runtime_route_configuration_readbacks_) {
@@ -781,7 +781,7 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
   }
   {
     std::lock_guard submit_lock(submission_mutex_);
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     auto publications =
         route_publication_identities(runtime_route_configuration_readbacks_, &candidate);
@@ -854,7 +854,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
     }
   }
   {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     auto publications =
         route_publication_identities(runtime_route_configuration_readbacks_, &candidate);

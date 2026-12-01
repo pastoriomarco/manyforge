@@ -469,7 +469,7 @@ void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handof
     }
   }
   // (3) The event-stream change signal once.
-  if (handoff.fence_changed) execution_event_change_signal().Notify();
+  if (handoff.fence_changed) NotifyExecutionChange(kKernelFactMarks);
   // (4) The component-action listener (PD-2), no lock, no copy.
   if (handoff.accepted) {
     if (auto* listener = stop_listener_.load(std::memory_order_acquire)) {

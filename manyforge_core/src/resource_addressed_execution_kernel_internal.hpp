@@ -14,6 +14,7 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/detail/motion_resume_intent.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/execution_recovery_support.hpp>
 #include <manyforge_core/execution_stop_support.hpp>
 #include <manyforge_core/ports/imotion_preview.hpp>
@@ -3208,7 +3209,7 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
   PreviewSession(ResourceAddressedExecutionKernel& owner, RuntimeParticipantBinding primary_binding,
                  RuntimeParticipantPolicySelection primary_participant_policy,
                  IResolvedParticipantExecutionEngine& primary_engine, IMotionPreview& motion,
-                 std::unique_lock<std::mutex> submission_lock)
+                 std::unique_lock<KernelMutex<std::mutex>> submission_lock)
       : owner_(owner),
         primary_binding_(std::move(primary_binding)),
         primary_participant_policy_(std::move(primary_participant_policy)),
@@ -3340,7 +3341,7 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
   std::optional<PreviewTcpCapture> preview_tcp_capture_{};
   // This is intentionally retained for the complete multi-leg candidate
   // transaction. The independent control path never takes this mutex.
-  std::unique_lock<std::mutex> submission_lock_;
+  std::unique_lock<KernelMutex<std::mutex>> submission_lock_;
   std::uint64_t next_preview_id_{1U};
 };
 

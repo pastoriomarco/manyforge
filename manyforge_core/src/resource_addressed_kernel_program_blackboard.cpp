@@ -261,7 +261,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
       (scope.claim_generation && !scope.claim_generation->nonzero()))
     return Result<void>::Err(bb_error("program_bb_scope_stale"));
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // A matching pending Apply fence is an observation, never a source grant.
   // Real installation/publication still require the existing fence to clear.
   auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
@@ -306,7 +306,7 @@ Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardCo
     return Result<void>::Err(bb_error("program_bb_context_invalid", true));
   auto immutable = std::make_shared<const AppliedProgramBlackboardContextDTO>(std::move(context));
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Result<void>::Err(bb_error("program_bb_apply_fence_held"));
@@ -353,7 +353,7 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
   using Reply = Result<IoProgramBlackboardAcknowledgementDTO>;
   const auto trusted_received_at_ns = clock_.now();
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Reply::Err(bb_error("program_bb_apply_fence_held"));

@@ -351,7 +351,7 @@ class Transaction final {
     Exec(database_, "COMMIT");
     committed_ = true;
     // After COMMIT: a woken event-stream reader sees this write.
-    execution_event_change_signal().Notify();
+    NotifyExecutionEventChange();
   }
 
  private:
