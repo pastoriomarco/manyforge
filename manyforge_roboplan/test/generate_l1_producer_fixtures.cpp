@@ -220,7 +220,6 @@ void Generate() {
     }
     return rows;
   };
-  core::ExecutionEventChangeSignal signal;
   ef::EngineFactPublisher publisher(
       ef::Source{read_cell,
                  [&] { return ef::RunScopeRead{run.value(), EngineRunScopeValue(scope, stream), stop_id.value()}; },
@@ -261,8 +260,7 @@ void Generate() {
                                                         "StopEventStatusValue/EngineFactPublisher";
                  Emit(name, producer, el::Fact{++sequence, std::move(kind), std::move(subject), std::move(value)});
                  return true;
-               }},
-      signal);
+               }});
   publisher.BindOperation(submit_id, operation_id.value());
   const core::IoSignalId signal_id{core::ControllableComponentId("plc"), "sensor"};
   const core::InterruptSourceId source_id("source.fixture");
@@ -293,6 +291,7 @@ void Generate() {
   stop.completed_at_ns = 175;
   scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady},
                       {1U, core::ProgramNodeHoldStateDTO::kHeld}};
+  core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
   publisher.RunOnce();
 
   variant = "retired";
@@ -301,6 +300,7 @@ void Generate() {
   auto tcp_cleared = EngineActiveTcpFact(CanonicalValue("arm"), CanonicalValue(),
                                          CanonicalValue(7.0), CanonicalValue(2.0));
   publisher.PushChange(el::kFactSystemValue, std::move(tcp_cleared.subject), std::move(tcp_cleared.value));
+  core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
   publisher.RunOnce();
 
   core::ProgramExecutionSelectionAcceptedDTO accepted;

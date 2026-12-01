@@ -182,7 +182,9 @@ ExecutionCommandSurface::ExecutionCommandSurface(
         engine_link_(engine_link::kExecutionHostReceiver, start_id_text_,
                      [this](engine_link::Request request) {
                        RouteEngineRequest(std::move(request));
-                     }),
+                     },
+                     // OD-456: the engine's baseline once the link is held.
+                     [this] { engine_facts_.Resync(); }),
         engine_facts_(
             EngineFactSource(),
             engine_facts::Sink{
@@ -199,8 +201,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                        CanonicalValue::Object value) {
                   return engine_link_.SendFact(std::move(fact), std::move(subject),
                                                std::move(value));
-                }},
-            core::execution_event_change_signal()),
+                }}),
         engine_elements_(
             engine_host_,
             engine_elements::FactHooks{
@@ -5204,6 +5205,7 @@ CanonicalValue ExecutionCommandSurface::ReadVolatileMotionTrace(
 [[nodiscard]] CanonicalValue
   ExecutionCommandSurface::DeferredResponse(const Command &command, const std::stop_token cancellation,
                    const std::stop_token lane_stop_token) {
+    const ResetCapabilityMarkAfterUnlock reset_mark{command.kind == CommandKind::kResetRobotPosition};
     std::shared_lock composition_lock(composition_access_.mutex);
     if (composition_access_.product() == nullptr)
       return OwnerNotReadyResponse(command);

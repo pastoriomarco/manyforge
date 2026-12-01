@@ -208,6 +208,10 @@ struct Composition final : ExecutionProduct {
   std::shared_ptr<deployment::FilesystemVerifiedRetainedProviderManifestSource>
       provider_manifest_source;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> ros2_control_runtime_handle;
+  // An arm's component runtime identity as a simulated arm's reset-position
+  // target names it (no site fact): derived once when the arm's composition
+  // is built (Apply), never per read (OD-456; F19 and the Reset compare it).
+  std::optional<core::ContentDigest> reset_position_runtime_identity;
   // Prepared with the candidate; published only when this composition is selected.
   HostRobotTcpReader staged_robot_tcp_reader;
   void StageRobotTcpReader();

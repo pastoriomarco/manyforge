@@ -2814,6 +2814,7 @@ BuildRetainedProductComposition(CompositionBuildInput input) {
           "retained ROS component has no physical handle owner");
   composition->ros2_control_runtime_handle =
       predecessor->second.ros2_control_runtime_handle;
+  DeriveResetPositionRuntimeIdentity(*composition);
   composition->measured_joint_state_lane = predecessor->second.measured_joint_state_lane;
   composition->component_adapter = predecessor->second.component_adapter;
   CarryRetainedMembership(*composition, predecessor->second);
@@ -3057,15 +3058,8 @@ core::Result<MockResetPositionComponent> CaptureMockResetPositionComponent(
   const auto& runtime = owner.runtime;
   const auto& handle = owner.ros2_control_runtime_handle;
   const auto target = handle->mock_reset_position_target();
-  // A simulated arm has no device address (lane real only): its spec takes
-  // no site fact.
-  const auto identity = deployment::derive_component_runtime_identity(
-      *owner.bundle, deployment::SiteFacts{}, owner.controllable_component_id);
-  if (!target || !identity || target->component_runtime_identity != identity->value() ||
-      target->joint_names != handle->controller_joint_names() || target->positions.empty() ||
-      target->joint_names.size() != target->positions.size() ||
-      !std::all_of(target->positions.begin(), target->positions.end(), [](double value) { return std::isfinite(value); }))
-    return unavailable("reset_position_simulator_unsupported", "Position reset requires an arm whose adapter declares it (Mock, Isaac); real hardware never does.");
+  if (auto refused = ResetPositionTargetRefusal(owner, target, handle->controller_joint_names()))
+    return Result::Err(std::move(*refused));
   const auto& binding = runtime->motion_binding.value();
   if (!binding.control_path || binding.resources.size() != target->positions.size() ||
       !owner.measured_joint_state_lane || !runtime->motion_state_channel ||
@@ -3163,10 +3157,13 @@ MockResetPositionPhaseCallback MockResetPhase(const MockResetPositionComponent& 
 
 // Every motion arm of `composition`, each an enabled arm whose controller
 // and writer are ready and whose simulation plays; refuses before the
-// first effect.
+// first effect. `read_sample`: the Reset itself also reads each arm's live
+// measured sample; the published capability (F19) does not, since a
+// sample's age is no change it is marked for (OD-456).
 core::Result<std::vector<MockResetPositionComponent>>
 CaptureMockResetPositionComponents(Composition& composition,
-                                   const std::vector<core::ComponentState>& states) {
+                                   const std::vector<core::ComponentState>& states,
+                                   const bool read_sample) {
   using Result = core::Result<std::vector<MockResetPositionComponent>>;
   const auto unavailable = [](const char* reason, const char* message) {
     return Result::Err(ResetPositionError(reason, message));
@@ -3212,9 +3209,11 @@ CaptureMockResetPositionComponents(Composition& composition,
     auto source = CaptureMockResetMeasuredSource(arm.value());
     if (!source.ok())
       return Result::Err(ResetPositionError("reset_position_raw_source_unavailable", source.error().message));
-    const auto sample = ReadMockResetMeasuredSource(arm.value(), source.value());
-    if (!sample.ok())
-      return Result::Err(ResetPositionError("reset_position_raw_source_unavailable", sample.error().message));
+    if (read_sample) {
+      const auto sample = ReadMockResetMeasuredSource(arm.value(), source.value());
+      if (!sample.ok())
+        return Result::Err(ResetPositionError("reset_position_raw_source_unavailable", sample.error().message));
+    }
     captured.push_back(std::move(arm.value()));
   }
   return Result::Ok(std::move(captured));
@@ -3237,7 +3236,7 @@ core::Result<void> RunMockResetPosition(
     error.details["effect_disposition"] = "known_no_effect";
     return Result::Err(std::move(error));
   }
-  auto captured = CaptureMockResetPositionComponents(composition, states);
+  auto captured = CaptureMockResetPositionComponents(composition, states, true);
   if (!captured.ok()) return Result::Err(captured.error());
   const auto effect_possible = std::make_shared<bool>(false);
   for (const auto& component : captured.value()) {
@@ -5149,6 +5148,7 @@ BuildSingleProductComposition(CompositionBuildInput input) {
       std::move(input.status_motion_target), std::nullopt);
   composition->ros2_control_runtime_handle =
       std::move(ros2_control_runtime_handle);
+  DeriveResetPositionRuntimeIdentity(*composition);
   composition->StageRobotTcpReader();
   composition->measured_joint_state_lane = measured_lane;
   composition->controller_process = std::move(controller_process);
@@ -6831,7 +6831,7 @@ void ConfigureProgramResetPositionAccess(ExecutionCompositionAccess& access,
     using Result = core::Result<ProgramResetPositionCapability>;
     try {
       const auto components = CaptureMockResetPositionComponents(
-          composition, access.component_runtime->Read().states);
+          composition, access.component_runtime->Read().states, false);
       if (!components.ok()) return Result::Ok({false, components.error().message});
       // OD-219: the Kernel's own refusal of the move back, as its typed code.
       if (const auto* kernel = composition.active_addressed_kernel())
@@ -6844,6 +6844,9 @@ void ConfigureProgramResetPositionAccess(ExecutionCompositionAccess& access,
   };
   access.reset_robot_position = [application_start_id, &access](Composition& composition,
       const ProgramResetPositionRequest& request, std::stop_token stop_token) {
+    // The reset writer's state changes while this runs; the command's
+    // caller marks F19 once the composition lock is released (OD-456,
+    // ResetCapabilityMarkAfterUnlock).
     try {
       return RunMockResetPosition(composition, access.component_runtime->Read().states,
                                   request, application_start_id, stop_token);
@@ -7851,7 +7854,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             if (opened.ok()) PrepareGripperMeasuredSourceAfterRouteOpen(*product, component);
             return opened;
           },
-          [] { core::execution_event_change_signal().Notify(); },
+          // F8's component states and F19's lifecycle input (OD-456).
+          [] {
+            core::NotifyExecutionChange(core::kFactMarkCell | core::kFactMarkResetCapability);
+          },
           [generic_io_fault, adapter_transport_fault, &installed_generic_io_membership,
            &installed_adapter_transport_membership, &installed_retained_transport_membership,
            line_stalls = execution_composition.engine_line_stalls](const std::string &id)
@@ -8446,8 +8452,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             std::memory_order_release);
     }
     // O20 (S1.7 (b)): a NamedApply's outcome ends a value source's
-    // `program_bb_named_apply_pending` wait; raised after the unlock.
-    core::execution_event_change_signal().Notify();
+    // `program_bb_named_apply_pending` wait; marked after the unlock.
+    core::NotifyExecutionChange(core::kFactMarkValueSources | core::kFactMarkCell);
     // A Manager claim is found by its Apply id; an authoring parent, which
     // has no transaction id, by the release's claim generation.
     std::optional<core::CellAdmissionClaimDTO> claim;
@@ -9245,6 +9251,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     confirm_installed_projection_set(selection);
     publish_installed_liveness_handoff(selection);
     try_release_retired_composition();
+    // OD-456: a new composition: every engine fact kind is read again (the
+    // F7 and F18 baselines of added robots and grippers included).
+    core::NotifyExecutionChange(core::kFactMarkAll);
     return {HostApplyOutcome::kSucceeded, std::nullopt};
   };
 
@@ -10936,6 +10945,30 @@ int RunExecutionHostMain(int argc, char **argv) {
                   "Execution host failed with an unknown error");
     return 71;
   }
+}
+
+void DeriveResetPositionRuntimeIdentity(Composition &arm) {
+  arm.reset_position_runtime_identity = deployment::derive_component_runtime_identity(
+      *arm.bundle, deployment::SiteFacts{}, arm.controllable_component_id);
+}
+
+std::optional<core::ErrorDTO> ResetPositionTargetRefusal(
+    const Composition &arm, const std::optional<MockResetPositionTarget> &target,
+    const std::vector<std::string> &controller_joint_names) {
+  // A simulated arm has no device address (lane real only): its identity was
+  // derived without a site fact when the composition was built.
+  const auto &identity = arm.reset_position_runtime_identity;
+  if (!target || !identity || target->component_runtime_identity != identity->value() ||
+      target->joint_names != controller_joint_names || target->positions.empty() ||
+      target->joint_names.size() != target->positions.size() ||
+      !std::all_of(target->positions.begin(), target->positions.end(),
+                   [](double value) { return std::isfinite(value); }))
+    return core::ErrorDTO{"program_reset_position_unavailable",
+                          "Position reset requires an arm whose adapter declares it (Mock, Isaac); "
+                          "real hardware never does.",
+                          {{"reason", "reset_position_simulator_unsupported"},
+                           {"effect_disposition", "known_no_effect"}}};
+  return std::nullopt;
 }
 
 } // namespace manyforge::roboplan_backend::host_detail

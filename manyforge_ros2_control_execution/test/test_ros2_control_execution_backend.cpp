@@ -1,3 +1,4 @@
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_ros2_control_execution/ros2_control_execution_backend.hpp>
 #include <manyforge_ros2_control_execution/selected_ros_endpoint_facts.hpp>
@@ -919,6 +920,25 @@ TEST(JtcExecutionPort, CancelAfterExactAckJoinsItWithoutResending) {
   EXPECT_EQ(rig.cancel_count.load(), 1U);
   EXPECT_TRUE(rig.adapter->ReadGoal(key(1))
                   ->cancel_ack_local_receipt_stamp.has_value());
+}
+
+// OD-456: a readiness flag's transition, nothing else changing, marks the
+// published Reset-position capability (F19) at its source, after the
+// adapter's locks; the same readiness again marks nothing.
+TEST(JtcExecutionPort, AReadinessTransitionMarksTheResetCapability) {
+  Rig rig;
+  std::vector<ExecutionFactMarks::Mark> marks;
+  const auto reset_marks = [&] {
+    static_cast<void>(execution_fact_marks().Take(marks));
+    return std::count_if(marks.begin(), marks.end(), [](const auto &mark) {
+      return (mark.kinds & kFactMarkResetCapability) != 0U;
+    });
+  };
+  static_cast<void>(reset_marks());
+  rig.adapter->ObserveReadiness({true, true, true, ExecutionBindingEpoch{1}});
+  EXPECT_EQ(reset_marks(), 0);
+  rig.adapter->ObserveReadiness({false, true, true, ExecutionBindingEpoch{1}});
+  EXPECT_EQ(reset_marks(), 1);
 }
 
 // Readiness-loss cancels still leave through the StopControl scheduler; a

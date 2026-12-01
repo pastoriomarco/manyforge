@@ -113,7 +113,7 @@ public:
                             "No composed I/O service holds the system signal",
                             {}});
     }
-    core::execution_event_change_signal().Notify();  // Rows for event streams.
+    core::NotifyExecutionEventChange();  // Rows for event streams.
     return refused;
   }
 
@@ -145,7 +145,7 @@ public:
       });
       SeedLocked(seed);
     }
-    core::execution_event_change_signal().Notify();  // Rows may be dropped.
+    core::NotifyExecutionEventChange();  // Rows may be dropped.
   }
 
 private:

@@ -128,9 +128,13 @@ class EngineLinkReceiver {
   /// §1, §5.6), so its handler runs the scene request there.
   // TODO(S1.5): the execution host's element routing.
   using RequestHandler = std::function<void(Request)>;
+  /// Called once, on the serving thread with no lock held, when the link is
+  /// held (the engine's hello answered): frames queued from then on reach
+  /// the engine. Must not block.
+  using HeldHandler = std::function<void()>;
 
   EngineLinkReceiver(ReceiverProfile profile, std::string application_start_id,
-                     RequestHandler handler);
+                     RequestHandler handler, HeldHandler held = {});
   /// Ends the held link (its writer drops what is queued) and closes it.
   ~EngineLinkReceiver();
   EngineLinkReceiver(const EngineLinkReceiver &) = delete;

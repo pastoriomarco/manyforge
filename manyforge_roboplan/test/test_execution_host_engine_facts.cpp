@@ -5,16 +5,22 @@
 // Ordering R1, R3, R4, R5, R7 on one connection. Memory only: a fake source
 // stands in for the Kernel's reads and a recording sink for the link;
 // iterations run on the test thread (RunOnce), so no wait, sleep or clock.
+// OD-456: facts are read only where a source marked its kind; the test marks
+// what it changed (`Changed`), as the Kernel's sections and the host's
+// sources do.
 #include "execution_host_engine_facts.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,6 +63,8 @@ struct FakeKernel {
   /// Called inside the cut's rule read, after its F3 read (a Kernel change
   /// and a hand-off racing the rest of the cut).
   std::function<void()> after_scope;
+  /// Reads per source (OD-456: only marked kinds are read).
+  std::map<std::string, int> reads;
 };
 
 class FactsTest : public ::testing::Test {
@@ -65,10 +73,12 @@ class FactsTest : public ::testing::Test {
       : publisher_(
             Source{
                 [this]() -> std::optional<Object> {
+                  ++kernel_.reads["cell"];
                   if (kernel_.during_cut) std::exchange(kernel_.during_cut, nullptr)();
                   return kernel_.cell;
                 },
                 [this] {
+                  ++kernel_.reads["run_scope"];
                   RunScopeRead read;
                   read.program_run_id = kernel_.run;
                   read.value = kernel_.scope;
@@ -76,12 +86,14 @@ class FactsTest : public ::testing::Test {
                   return read;
                 },
                 [this](const std::uint64_t id) -> std::optional<Object> {
+                  ++kernel_.reads["stop"];
                   kernel_.stop_reads.push_back(id);
                   const auto found = kernel_.stops.find(id);
                   if (found == kernel_.stops.end()) return std::nullopt;
                   return found->second;
                 },
                 [this](const std::vector<std::uint64_t> &ids) {
+                  ++kernel_.reads["operations"];
                   std::vector<std::pair<std::uint64_t, Object>> rows;
                   for (const auto id : ids)
                     if (const auto found = kernel_.operations.find(id);
@@ -90,21 +102,28 @@ class FactsTest : public ::testing::Test {
                   return rows;
                 },
                 [this] {
+                  ++kernel_.reads["rules"];
                   if (kernel_.after_scope) std::exchange(kernel_.after_scope, nullptr)();
                   return std::vector<std::pair<std::string, Object>>(kernel_.rules.begin(),
                                                                      kernel_.rules.end());
                 },
                 [this]() -> std::optional<std::vector<SubjectValue>> {
+                  ++kernel_.reads["system_values"];
                   return kernel_.system_values;
                 },
                 [this] {
+                  ++kernel_.reads["jobs"];
                   return std::vector<std::pair<std::string, Object>>(kernel_.jobs.begin(),
                                                                      kernel_.jobs.end());
                 },
                 [this]() -> std::optional<std::vector<SubjectValue>> {
+                  ++kernel_.reads["gripper_statuses"];
                   return kernel_.gripper_statuses;
                 },
-                [this]() -> std::optional<Object> { return kernel_.reset_position; }},
+                [this]() -> std::optional<Object> {
+                  ++kernel_.reads["reset_position"];
+                  return kernel_.reset_position;
+                }},
             Sink{[this](const std::uint64_t id, Object value) {
                    sent_.push_back({"accepted", "", id, {}, std::move(value)});
                    return true;
@@ -121,13 +140,23 @@ class FactsTest : public ::testing::Test {
                    sent_.push_back({"fact", std::move(fact), 0U, std::move(subject),
                                     std::move(value)});
                    return true;
-                 }},
-            signal_) {}
+                 }}) {
+    // Marks a previous test left in the process's queue are not this one's.
+    std::vector<core::ExecutionFactMarks::Mark> stale;
+    static_cast<void>(core::execution_fact_marks().Take(stale));
+  }
 
-  /// Iterates until no binding asks for another cut; returns what was sent.
+  /// A source changed `kinds` (OD-456): what the Kernel's section unlock or
+  /// the host's source posts.
+  static void Changed(const std::uint32_t kinds = core::kFactMarkAll) {
+    core::execution_fact_marks().Post(kinds);
+  }
+
+  /// Two iterations (the second takes what was handed over during the
+  /// first's reads); returns what was sent.
   std::vector<Sent> Drain() {
-    while (publisher_.RunOnce()) {
-    }
+    publisher_.RunOnce();
+    publisher_.RunOnce();
     return std::exchange(sent_, {});
   }
 
@@ -153,7 +182,6 @@ class FactsTest : public ::testing::Test {
     return names.size();
   }
 
-  core::ExecutionEventChangeSignal signal_;
   FakeKernel kernel_;
   std::vector<Sent> sent_;
   EngineFactPublisher publisher_;
@@ -173,6 +201,7 @@ TEST_F(FactsTest, EverySubjectIsPushedOncePerChangeFromMemory) {
   // Nothing changed: nothing is sent (latest per subject).
   EXPECT_TRUE(Drain().empty());
   kernel_.rules["door"] = Object{{"sequence", N(3)}, {"state", S("clear")}};
+  Changed(core::kFactMarkRuleStates);
   const auto second = Drain();
   ASSERT_EQ(second.size(), 1U);
   EXPECT_EQ(second.front().fact, kRuleState);
@@ -234,12 +263,14 @@ TEST_F(FactsTest, AGripperStatusReachedBeforeConnectingIsTheCutsBaseline) {
           if (name == "revision") sent.push_back(value.as_number());
     return sent;
   };
-  // Reached before the engine connected: the cut sends it, with its scope.
+  // Reached before the engine connected: the baseline sends it, with its
+  // scope.
   kernel_.gripper_statuses.push_back({gripper, status(5, "completed")});
-  // A change recorded before the cut's read, handed over while it runs.
+  // A change recorded before the baseline's read, handed over while it
+  // runs: it goes first (it precedes the read's facts), then the newer
+  // baseline: revision order.
   kernel_.during_cut = [&] { publisher_.PushChange(kGripperStatus, gripper, status(4, "executing")); };
   auto frames = Drain();
-  // The older change first, then the cut's newer value: revision order.
   EXPECT_EQ(revisions(frames), (std::vector<double>{4.0, 5.0}));
   const Sent *last = nullptr;
   for (const auto &frame : frames)
@@ -250,16 +281,19 @@ TEST_F(FactsTest, AGripperStatusReachedBeforeConnectingIsTheCutsBaseline) {
   // The cut's value, with its scope, is the one the subject ends on.
   ASSERT_NE(last, nullptr);
   EXPECT_EQ(last->value, status(5, "completed"));
-  // Later changes, each pushed; the cut never resends or replaces them.
+  // Later changes, each pushed; a baseline read never resends or replaces
+  // them.
   publisher_.PushChange(kGripperStatus, gripper, status(6, "executing"));
   publisher_.PushChange(kGripperStatus, gripper, status(7, "completed"));
   kernel_.gripper_statuses.front().value = status(7, "completed");
+  Changed();
   EXPECT_EQ(revisions(Drain()), (std::vector<double>{6.0, 7.0}));
-  // A change queued before a cut whose read is already newer: the change
-  // goes first, then the cut's newer value; the newer change itself, pushed
-  // later, is not sent twice.
+  // A change queued before a baseline read that is already newer: the
+  // change goes first, then the read's newer value; the newer change
+  // itself, pushed later, is not sent twice.
   publisher_.PushChange(kGripperStatus, gripper, status(8, "idle"));
   kernel_.gripper_statuses.front().value = status(9, "executing");
+  Changed();
   EXPECT_EQ(revisions(Drain()), (std::vector<double>{8.0, 9.0}));
   publisher_.PushChange(kGripperStatus, gripper, status(9, "executing"));
   EXPECT_TRUE(revisions(Drain()).empty());
@@ -326,6 +360,7 @@ TEST_F(FactsTest, ACommitBeforeAStopPrecedesTheStopsFacts) {
   kernel_.last_stop = 1U;
   kernel_.stops[1U] = Object{{"state", S("pending")}};
   kernel_.scope = Object{{"hold_revision", N(2)}};
+  Changed(core::kKernelFactMarks);
   const auto names = Names(Drain());
   EXPECT_LT(Index(names, "fact:commit"), Index(names, "fact:stop_record"));
   EXPECT_LT(Index(names, "fact:commit"), Index(names, "fact:run_scope"));
@@ -338,6 +373,7 @@ TEST_F(FactsTest, AStopBeforeTheCommitPointPrecedesTheArmsNotStarted) {
   kernel_.last_stop = 1U;
   kernel_.stops[1U] = Object{{"state", S("pending")}};
   kernel_.scope = Object{{"hold_revision", N(2)}};
+  Changed(core::kKernelFactMarks);
   publisher_.Result(11U, Object{{"outcome", S("not_started")}});
   const auto names = Names(Drain());
   EXPECT_EQ(Count(sent_, kCommit), 0U);
@@ -352,6 +388,7 @@ TEST_F(FactsTest, HandOffsRacingTheCutKeepTheCommitStopOrder) {
   static_cast<void>(Drain());
   kernel_.last_stop = 1U;
   kernel_.stops[1U] = Object{{"state", S("complete")}};
+  Changed(core::kKernelFactMarks);
   kernel_.during_cut = [&] {
     publisher_.PushElementFact(kCommit, Object{{"robot", S("arm")}}, Object{{"b", N(21)}});
     publisher_.Result(30U, Object{{"outcome", S("not_started")}});
@@ -371,8 +408,10 @@ TEST_F(FactsTest, AResultDecidedAfterAChangeTheCutMissedFollowsTheNextCut) {
   static_cast<void>(Drain());
   kernel_.after_scope = [&] {
     kernel_.scope = Object{{"hold_revision", N(2)}};
+    Changed(core::kKernelFactMarks);  // the hold's section unlock
     publisher_.Result(50U, Object{{"outcome", S("interrupted")}});
   };
+  Changed(core::kKernelFactMarks);
   const auto frames = Drain();
   std::size_t scope_at = frames.size();
   std::size_t result_at = frames.size();
@@ -391,10 +430,11 @@ TEST_F(FactsTest, AResultDecidedAfterAChangeTheCutMissedFollowsTheNextCut) {
 // `stopped_by_earlier_failure`, also when all three race the cut.
 TEST_F(FactsTest, ALateFailureKeepsItsOrder) {
   static_cast<void>(Drain());
+  Changed(core::kKernelFactMarks);
   kernel_.during_cut = [&] {
     publisher_.Result(40U, Object{{"outcome", S("failed")}});
     publisher_.PushElementFact(kLateFailure, RequestSubject(40U),
-                               Object{{"stopped_request_id", N(39)}}, /*after_cut=*/true);
+                               Object{{"stopped_request_id", N(39)}});
     publisher_.Result(39U, Object{{"outcome", S("stopped_by_earlier_failure")}});
   };
   const auto names = Names(Drain());
@@ -413,6 +453,7 @@ TEST_F(FactsTest, EveryStopGetsItsRecordInEventOrder) {
   kernel_.stops[2U] = Object{{"state", S("pending")}, {"n", N(2)}};
   kernel_.stops[3U] = Object{{"state", S("pending")}, {"n", N(3)}};
   kernel_.last_stop = 3U;
+  Changed(core::kFactMarkStopRecords);
   const auto frames = Drain();
   std::vector<double> order;
   for (const auto &frame : frames)
@@ -421,6 +462,7 @@ TEST_F(FactsTest, EveryStopGetsItsRecordInEventOrder) {
   // Event 1 is complete: not read again; 2 changes and is pushed again.
   kernel_.stop_reads.clear();
   kernel_.stops[2U] = Object{{"state", S("complete")}, {"n", N(2)}};
+  Changed(core::kFactMarkStopRecords);
   const auto later = Drain();
   ASSERT_EQ(Count(later, kStopRecord), 1U);
   EXPECT_EQ(kernel_.stop_reads, (std::vector<std::uint64_t>{2, 3}));
@@ -441,6 +483,7 @@ TEST_F(FactsTest, JobStatesFollowTheirPlanRequest) {
   frames = Drain();
   EXPECT_EQ(Names(frames), (std::vector<std::string>{"fact:job", "result:12"}));
   kernel_.jobs["job-1"] = Object{{"state", S("cancelled")}};
+  Changed(core::kFactMarkJobs);
   EXPECT_TRUE(Drain().empty());
 }
 
@@ -454,6 +497,7 @@ TEST_F(FactsTest, AValueSourceReadyFactIsPushedOnceWhenTheSourceIsReady) {
   });
   EXPECT_TRUE(Drain().empty());
   ready = true;
+  Changed(core::kFactMarkValueSources);
   const auto frames = Drain();
   ASSERT_EQ(frames.size(), 1U);
   EXPECT_EQ(frames.front().fact, kValueSourceReady);
@@ -473,6 +517,7 @@ TEST_F(FactsTest, TheRunLessSourcesReadyFactNamesANullRun) {
   });
   EXPECT_TRUE(Drain().empty());
   ready = true;
+  Changed(core::kFactMarkValueSources);
   const auto frames = Drain();
   ASSERT_EQ(frames.size(), 1U);
   EXPECT_EQ(frames.front().fact, kValueSourceReady);
@@ -489,6 +534,7 @@ TEST_F(FactsTest, AnOperationBoundDuringAReadCutGetsItsRunningAndStoppedAssessme
     publisher_.Accepted(15U, Object{});
     publisher_.BindOperation(15U, 52U);
   };
+  Changed(core::kKernelFactMarks);
 
   const auto running = Drain();
   const auto names = Names(running);
@@ -515,8 +561,10 @@ TEST_F(FactsTest, RetiredSubjectsAreDropped) {
   EXPECT_EQ(Count(Drain(), kOperationAssessment), 1U);
   kernel_.operations.erase(50U);
   kernel_.run.reset();
+  Changed(core::kKernelFactMarks);
   EXPECT_TRUE(Drain().empty());
   kernel_.operations[50U] = Object{{"state", S("executing")}};
+  Changed(core::kKernelFactMarks);
   EXPECT_TRUE(Drain().empty());  // Unbound.
 }
 
@@ -529,6 +577,7 @@ TEST_F(FactsTest, ARetiredOperationGetsOneLastAssessmentWithResidentFalse) {
   publisher_.BindOperation(14U, 51U);
   EXPECT_EQ(Count(Drain(), kOperationAssessment), 1U);
   kernel_.operations[51U] = Object{{"state", S("stopped")}, {"resident", CanonicalValue(false)}};
+  Changed(core::kFactMarkOperations);
   const auto last = Drain();
   ASSERT_EQ(Count(last, kOperationAssessment), 1U);
   for (const auto &frame : last)
@@ -540,6 +589,7 @@ TEST_F(FactsTest, ARetiredOperationGetsOneLastAssessmentWithResidentFalse) {
     }
   kernel_.operations[51U] = Object{{"state", S("stopped")}, {"resident", CanonicalValue(false)},
                                    {"changed", CanonicalValue(true)}};
+  Changed(core::kFactMarkOperations);
   EXPECT_EQ(Count(Drain(), kOperationAssessment), 0U);  // unbound after its last F4
 }
 
@@ -550,6 +600,7 @@ TEST_F(FactsTest, ADroppedRuleGetsOneLastRowWithInstalledFalse) {
   kernel_.rules["door"] = Object{{"installed", CanonicalValue(true)}, {"sequence", N(1)}, {"state", S("clear")}};
   EXPECT_EQ(Count(Drain(), kRuleState), 1U);
   kernel_.rules.erase("door");
+  Changed(core::kFactMarkRuleStates);
   const auto last = Drain();
   ASSERT_EQ(Count(last, kRuleState), 1U);
   for (const auto &frame : last)
@@ -557,8 +608,10 @@ TEST_F(FactsTest, ADroppedRuleGetsOneLastRowWithInstalledFalse) {
       EXPECT_EQ(frame.subject, (Object{{"rule_id", S("door")}}));
       EXPECT_EQ(frame.value, (Object{{"installed", CanonicalValue(false)}}));
     }
+  Changed(core::kFactMarkRuleStates);
   EXPECT_EQ(Count(Drain(), kRuleState), 0U);
   kernel_.rules["door"] = Object{{"installed", CanonicalValue(true)}, {"sequence", N(1)}, {"state", S("clear")}};
+  Changed(core::kFactMarkRuleStates);
   EXPECT_EQ(Count(Drain(), kRuleState), 1U);
 }
 
@@ -579,20 +632,137 @@ TEST_F(FactsTest, TheResetPositionCapabilityIsABaselineThenEachChange) {
       EXPECT_TRUE(frame.subject.empty());
     }
   }
+  Changed(core::kFactMarkResetCapability);
   EXPECT_EQ(Count(Drain(), kResetPositionCapability), 0U);  // unchanged
   kernel_.reset_position = Object{{"available", CanonicalValue(false)},
                                   {"expected_deployment_identity", CanonicalValue(identity)},
                                   {"reason", S("program_reset_position_disk_full")}};
+  Changed(core::kFactMarkResetCapability);
   EXPECT_EQ(Count(Drain(), kResetPositionCapability), 1U);
   kernel_.reset_position.reset();  // composition busy: nothing
+  Changed(core::kFactMarkResetCapability);
   EXPECT_EQ(Count(Drain(), kResetPositionCapability), 0U);
 }
 
-// E6: a hand-off wakes the publisher through the change signal; no period.
-TEST_F(FactsTest, AHandOffRaisesTheChangeSignal) {
-  const auto before = signal_.Generation();
-  publisher_.Accepted(1U, Object{});
-  EXPECT_NE(signal_.Generation(), before);
+// OD-456: a mark reads only its kind. A met watch is read and sent; no
+// other source is read (before: every wake read every source, and one of
+// them cost 5-15 ms, C4).
+TEST_F(FactsTest, AMarkReadsOnlyItsKind) {
+  static_cast<void>(Drain());
+  bool met = false;
+  publisher_.Accepted(8U, Object{{"registration", N(1)}});
+  publisher_.BindWatch(8U, [&]() -> std::optional<Object> {
+    ++kernel_.reads["watch"];
+    if (!met) return std::nullopt;
+    return Object{{"trigger", S("level")}, {"matched_sample", N(2)}};
+  });
+  static_cast<void>(Drain());
+  kernel_.reads.clear();
+  met = true;
+  Changed(core::kFactMarkWatches);
+  const auto frames = Drain();
+  EXPECT_EQ(Names(frames), (std::vector<std::string>{"fact:watch_matched"}));
+  EXPECT_EQ(kernel_.reads, (std::map<std::string, int>{{"watch", 1}}));
+}
+
+// OD-456: the process change signal alone (a sample's age, an event-stream
+// row) reads nothing and sends nothing.
+TEST_F(FactsTest, AnUnmarkedChangeReadsNothing) {
+  static_cast<void>(Drain());
+  kernel_.reads.clear();
+  kernel_.cell = Object{{"latched", CanonicalValue(true)}};
+  core::execution_event_change_signal().Notify();
+  EXPECT_TRUE(Drain().empty());
+  EXPECT_TRUE(kernel_.reads.empty());
+}
+
+// OD-456, R3: the latest mark of a kind wins its position. F3 marked, a
+// result handed over, then F3 marked again (a hold): the result goes first,
+// then one F3 showing the hold (before: the read ran ahead of the result).
+TEST_F(FactsTest, TheLatestMarkOfAKindWinsItsPosition) {
+  static_cast<void>(Drain());
+  Changed(core::kFactMarkRunScope);
+  publisher_.Result(60U, Object{{"outcome", S("succeeded")}});
+  kernel_.scope = Object{{"hold_revision", N(2)}};
+  Changed(core::kFactMarkRunScope);
+  const auto frames = Drain();
+  EXPECT_EQ(Names(frames), (std::vector<std::string>{"result:60", "fact:run_scope"}));
+  EXPECT_EQ(frames.back().value, (Object{{"hold_revision", N(2)}}));
+}
+
+// OD-456: within one Kernel section's mark the kinds go F8, F5, F3, F4 (the
+// Stop record before the scope that names it). Kept from the cut's order.
+TEST_F(FactsTest, OneSectionsKindsGoInTheFixedOrder) {
+  kernel_.operations[70U] = Object{{"state", S("executing")}};
+  publisher_.Accepted(17U, Object{});
+  publisher_.BindOperation(17U, 70U);
+  static_cast<void>(Drain());
+  kernel_.cell = Object{{"latched", CanonicalValue(true)}};
+  kernel_.last_stop = 4U;
+  kernel_.stops[4U] = Object{{"state", S("pending")}};
+  kernel_.scope = Object{{"hold_revision", N(5)}};
+  kernel_.operations[70U] = Object{{"state", S("stopping")}};
+  Changed(core::kKernelFactMarks);
+  EXPECT_EQ(Names(Drain()),
+            (std::vector<std::string>{"fact:cell", "fact:stop_record", "fact:run_scope",
+                                      "fact:operation_assessment"}));
+}
+
+// OD-456: when marks were dropped (the queue's bound), every kind is read
+// once and every changed subject sent; nothing is lost (facts are state).
+TEST_F(FactsTest, DroppedMarksReadEveryKindOnce) {
+  static_cast<void>(Drain());
+  kernel_.cell = Object{{"latched", CanonicalValue(true)}};
+  kernel_.rules["door"] = Object{{"sequence", N(2)}, {"state", S("tripped")}};
+  for (std::size_t i = 0U; i <= core::ExecutionFactMarks::kCapacity; ++i)
+    Changed(core::kFactMarkJobs);  // the overflow drops a later mark
+  kernel_.reads.clear();
+  const auto frames = Drain();
+  EXPECT_EQ(Count(frames, kCell), 1U);
+  EXPECT_EQ(Count(frames, kRuleState), 1U);
+  EXPECT_EQ(kernel_.reads["cell"], 1);
+  EXPECT_EQ(kernel_.reads["rules"], 1);
+}
+
+// OD-456: once the engine link is held, every subject is sent anew (frames
+// sent before the link was held were dropped by the link).
+TEST_F(FactsTest, AResyncSendsEverySubjectAnew) {
+  kernel_.rules["door"] = Object{{"sequence", N(1)}, {"state", S("clear")}};
+  const auto baseline = Drain();
+  ASSERT_EQ(Count(baseline, kCell), 1U);
+  EXPECT_TRUE(Drain().empty());
+  publisher_.Resync();
+  const auto again = Drain();
+  EXPECT_EQ(Count(again, kCell), 1U);
+  EXPECT_EQ(Count(again, kRunScope), 1U);
+  EXPECT_EQ(Count(again, kRuleState), 1U);
+}
+
+// E6, OD-456: a hand-off wakes the publisher's thread; no period.
+TEST_F(FactsTest, AHandOffWakesThePublisherThread) {
+  std::atomic_bool accepted{false};
+  EngineFactPublisher threaded(
+      Source{[] { return std::optional<Object>(); }, [] { return RunScopeRead{}; },
+             [](std::uint64_t) { return std::optional<Object>(); },
+             [](const std::vector<std::uint64_t> &) {
+               return std::vector<std::pair<std::uint64_t, Object>>();
+             },
+             [] { return std::vector<std::pair<std::string, Object>>(); },
+             [] { return std::optional<std::vector<SubjectValue>>(); },
+             [] { return std::vector<std::pair<std::string, Object>>(); }, {}, {}},
+      Sink{[&](std::uint64_t, Object) {
+             accepted = true;
+             return true;
+           },
+           [](std::uint64_t, Object) { return true; },
+           [](std::uint64_t, el::LinkError) { return true; },
+           [](std::string, Object, Object) { return true; }});
+  threaded.Start();
+  threaded.Accepted(1U, Object{});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!accepted && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  threaded.Stop();
+  EXPECT_TRUE(accepted.load());
 }
 
 }  // namespace

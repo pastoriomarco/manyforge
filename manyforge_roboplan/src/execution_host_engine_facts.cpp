@@ -3,7 +3,9 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
+#include <limits>
 #include <type_traits>
 
 namespace manyforge::roboplan_backend::host_detail::engine_facts {
@@ -20,6 +22,15 @@ namespace {
       return member.is_bool() && !member.as_bool();
   return false;
 }
+
+/// The kinds, in the order one read sends them (F8, F19, F5, F3, F4, F6, F7
+/// and F18 baselines, F9, F1, O20): within one Kernel section's mark the
+/// Stop record precedes the scope that names it (contract §4, R3).
+constexpr std::array<std::uint32_t, 10U> kKinds{
+    core::kFactMarkCell,       core::kFactMarkResetCapability, core::kFactMarkStopRecords,
+    core::kFactMarkRunScope,   core::kFactMarkOperations,      core::kFactMarkRuleStates,
+    core::kFactMarkBaselines,  core::kFactMarkJobs,            core::kFactMarkWatches,
+    core::kFactMarkValueSources};
 
 [[nodiscard]] std::string Key(std::string_view fact, const CanonicalValue::Object &subject) {
   std::string key(fact);
@@ -40,9 +51,10 @@ CanonicalValue::Object RequestIndexSubject(const std::uint64_t request_id,
           {"request_id", Number(request_id)}};
 }
 
-EngineFactPublisher::EngineFactPublisher(Source source, Sink sink,
-                                         core::ExecutionEventChangeSignal &signal)
-    : source_(std::move(source)), sink_(std::move(sink)), signal_(signal) {}
+EngineFactPublisher::EngineFactPublisher(Source source, Sink sink)
+    : source_(std::move(source)), sink_(std::move(sink)) {
+  marks_.reserve(core::ExecutionFactMarks::kCapacity);
+}
 
 EngineFactPublisher::~EngineFactPublisher() { Stop(); }
 
@@ -60,34 +72,28 @@ void EngineFactPublisher::Stop() noexcept {
 }
 
 void EngineFactPublisher::Run(const std::stop_token stop) {
-  // E6: woken by the Kernel's change signal or a hand-off (which raises it);
-  // no period, no deadline. The generation is read before the iteration, so
-  // a change made during it wakes the next one.
-  std::uint64_t seen = signal_.Generation();
+  // E6, OD-456: woken by a fact mark or a hand-off; no period, no deadline.
+  // A mark or hand-off made during an iteration wakes the next one.
   while (!stop.stop_requested()) {
-    const bool again = RunOnce();
-    if (again) {
-      seen = signal_.Generation();
-      continue;
-    }
-    seen = signal_.WaitAfter(seen, stop);
+    RunOnce();
+    core::execution_fact_marks().Wait(stop);
   }
 }
 
 // --- Hand-offs --------------------------------------------------------------
 
 void EngineFactPublisher::Push(Entry entry) {
+  auto &marks = core::execution_fact_marks();
   {
     std::lock_guard lock(mutex_);
-    queue_.push_back(std::move(entry));
+    queue_.push_back(Sequenced{marks.NextSequence(), std::move(entry)});
   }
-  // After the unlock: wakes the publisher (and, at the cost of one re-read,
-  // the event stream's writers that share the signal).
-  signal_.Notify();
+  // After the unlock (no second lock under ours).
+  marks.Wake();
 }
 
-std::deque<EngineFactPublisher::Entry> EngineFactPublisher::Take() {
-  std::deque<Entry> taken;
+std::deque<EngineFactPublisher::Sequenced> EngineFactPublisher::Take() {
+  std::deque<Sequenced> taken;
   std::lock_guard lock(mutex_);
   taken.swap(queue_);
   return taken;
@@ -125,8 +131,8 @@ void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run
 
 void EngineFactPublisher::PushElementFact(const std::string_view fact,
                                           CanonicalValue::Object subject,
-                                          CanonicalValue::Object value, const bool after_cut) {
-  Push(ElementFactEntry{std::string(fact), std::move(subject), std::move(value), after_cut});
+                                          CanonicalValue::Object value) {
+  Push(ElementFactEntry{std::string(fact), std::move(subject), std::move(value)});
 }
 
 void EngineFactPublisher::PushChange(const std::string_view fact, CanonicalValue::Object subject,
@@ -138,50 +144,85 @@ void EngineFactPublisher::CloseRun(const std::uint64_t program_run_id) {
   Push(CloseRunEntry{program_run_id});
 }
 
+void EngineFactPublisher::Resync() { Push(ResyncEntry{}); }
+
 // --- One iteration ----------------------------------------------------------
 
-bool EngineFactPublisher::AfterCut(const Entry &entry) noexcept {
-  if (std::holds_alternative<ResultEntry>(entry)) return true;
-  if (const auto *fact = std::get_if<ElementFactEntry>(&entry)) return fact->after_cut;
-  return false;
+std::uint32_t EngineFactPublisher::KindsOf(const Entry &entry) noexcept {
+  if (std::holds_alternative<BindOperationEntry>(entry)) return core::kFactMarkOperations;
+  if (std::holds_alternative<BindWatchEntry>(entry)) return core::kFactMarkWatches;
+  if (std::holds_alternative<BindJobEntry>(entry)) return core::kFactMarkJobs;
+  if (std::holds_alternative<PendingSourceEntry>(entry)) return core::kFactMarkValueSources;
+  if (std::holds_alternative<ResyncEntry>(entry)) return core::kFactMarkAll;
+  return 0U;
 }
 
-bool EngineFactPublisher::RunOnce() {
-  again_ = false;
-  // 1. What was handed over before this iteration, up to its first frame
-  //    that must follow the facts (a result, an `after_cut` fact).
-  auto before = Take();
-  auto rest = std::find_if(before.begin(), before.end(),
-                           [](const Entry &entry) { return AfterCut(entry); });
-  for (auto entry = before.begin(); entry != rest; ++entry) Process(*entry);
-  // 2. One cut, no publisher lock held.
-  const auto cut = ReadCut();
-  // 3. What was handed over while the cut was read: decided before what the
-  //    cut shows, up to its first result, unless an earlier result waits.
-  auto during = Take();
-  auto during_rest = during.begin();
-  if (rest == before.end()) {
-    during_rest = std::find_if(during.begin(), during.end(),
-                               [](const Entry &entry) { return AfterCut(entry); });
-    for (auto entry = during.begin(); entry != during_rest; ++entry) Process(*entry);
+void EngineFactPublisher::RunOnce() {
+  // OD-456: the marks and the hand-offs since the last iteration, merged by
+  // the one sequence they were given when they were made visible.
+  const bool overflow = core::execution_fact_marks().Take(marks_);
+  auto entries = Take();
+  // The latest mark of a kind wins its position: a kind is read and sent
+  // once, where its last mark (or bind) of this batch stands, never ahead of
+  // a frame handed over before that mark.
+  std::array<std::uint64_t, kKinds.size()> last{};
+  const auto note = [&](const std::uint64_t sequence, const std::uint32_t kinds) {
+    for (std::size_t k = 0U; k < kKinds.size(); ++k)
+      if ((kinds & kKinds[k]) != 0U) last[k] = std::max(last[k], sequence);
+  };
+  for (const auto &mark : marks_) note(mark.sequence, mark.kinds);
+  for (const auto &entry : entries) note(entry.sequence, KindsOf(entry.entry));
+  // The first iteration (the baseline) and dropped marks read every kind,
+  // once, after everything handed over in this iteration.
+  const bool full = std::exchange(baseline_due_, false) || overflow;
+  if (full) note(std::numeric_limits<std::uint64_t>::max(), core::kFactMarkAll);
+  const auto at = [&](const std::uint64_t sequence, const std::uint32_t kinds) {
+    std::uint32_t due = 0U;
+    for (std::size_t k = 0U; k < kKinds.size(); ++k)
+      if ((kinds & kKinds[k]) != 0U && last[k] == sequence) due |= kKinds[k];
+    return due;
+  };
+  auto mark = marks_.begin();
+  auto entry = entries.begin();
+  while (mark != marks_.end() || entry != entries.end()) {
+    std::uint32_t due = 0U;
+    if (entry == entries.end() || (mark != marks_.end() && mark->sequence < entry->sequence)) {
+      due = at(mark->sequence, mark->kinds);
+      ++mark;
+    } else {
+      Process(entry->entry);
+      due = at(entry->sequence, KindsOf(entry->entry));
+      ++entry;
+    }
+    Publish(due, !full && mark == marks_.end() && entry == entries.end());
   }
-  // 4. The cut's changed subjects.
+  if (full) Publish(core::kFactMarkAll, true);
+}
+
+void EngineFactPublisher::Publish(const std::uint32_t kinds, const bool last) {
+  if (kinds == 0U) return;
+  const auto cut = ReadCut(kinds);
+  // Handed over while the read ran (the iteration's last step only, so
+  // nothing overtakes a frame handed over before): what comes before the
+  // first result or bind was decided before what the read shows and goes
+  // first (a commit decided before a Stop precedes the Stop's facts, R4); a
+  // result may have been decided after a change the read showed and a bind
+  // needs its own read: they and everything after them wait for the next
+  // iteration, ahead of everything handed over since (R1, R3).
+  auto during = last ? Take() : std::deque<Sequenced>{};
+  const auto rest = std::find_if(during.begin(), during.end(), [](const Sequenced &item) {
+    return std::holds_alternative<ResultEntry>(item.entry) || KindsOf(item.entry) != 0U;
+  });
+  for (auto item = during.begin(); item != rest; ++item) Process(item->entry);
   SendCut(cut);
-  // 5. The rest handed over before the cut, in hand-off order.
-  for (; rest != before.end(); ++rest) Process(*rest);
-  // A result handed over while the cut was read may have been decided after
-  // a Kernel change the cut read before it (a Stop's hold after F3 was read):
-  // it waits for the next cut, which shows that change (R1, R3), ahead of
-  // everything handed over since.
-  if (during_rest != during.end()) {
+  if (rest != during.end()) {
     {
       std::lock_guard lock(mutex_);
-      queue_.insert(queue_.begin(), std::make_move_iterator(during_rest),
+      queue_.insert(queue_.begin(), std::make_move_iterator(rest),
                     std::make_move_iterator(during.end()));
     }
-    again_ = true;
+    core::execution_fact_marks().Wake();
   }
-  return again_;
 }
 
 void EngineFactPublisher::Process(Entry &entry) {
@@ -212,16 +253,12 @@ void EngineFactPublisher::Process(Entry &entry) {
           // F4 stays bound until the operation retires (OD-396).
         } else if constexpr (std::is_same_v<T, BindOperationEntry>) {
           operations_[item.request_id] = item.operation_id;
-          again_ = true;
         } else if constexpr (std::is_same_v<T, BindWatchEntry>) {
-          watches_[item.request_id] = std::move(item.read);
-          again_ = true;  // R7: a level already met is pushed right after.
+          watches_[item.request_id] = std::move(item.read);  // R7: read at its position
         } else if constexpr (std::is_same_v<T, BindJobEntry>) {
           jobs_[item.job_id] = item.request_id;
-          again_ = true;
         } else if constexpr (std::is_same_v<T, PendingSourceEntry>) {
           pending_sources_[item.program_run_id] = std::move(item.probe);
-          again_ = true;
         } else if constexpr (std::is_same_v<T, ElementFactEntry>) {
           // An element's event, sent as it is: each one is its own state
           // change (no coalescing across two commits).
@@ -236,6 +273,13 @@ void EngineFactPublisher::Process(Entry &entry) {
           pending_sources_.erase(item.program_run_id);
           Forget(kRunScope, {{"program_run_id", Number(item.program_run_id)}});
           if (scope_run_ == item.program_run_id) scope_run_.reset();
+        } else if constexpr (std::is_same_v<T, ResyncEntry>) {
+          // The engine link is (again) held: every subject is sent anew at
+          // this position (a full read, KindsOf).
+          last_sent_.clear();
+          last_revision_.clear();
+          newest_stop_pushed_.reset();
+          open_stops_.clear();
         }
       },
       entry);
@@ -272,23 +316,27 @@ void EngineFactPublisher::RefreshRequest(const std::uint64_t request_id) {
   }
 }
 
-EngineFactPublisher::Cut EngineFactPublisher::ReadCut() {
+EngineFactPublisher::Cut EngineFactPublisher::ReadCut(const std::uint32_t kinds) {
   Cut cut;
-  cut.cell = source_.read_cell();
-  cut.run_scope = source_.read_run_scope();
-  // F5: every event since the newest pushed (a few Stops between two cuts
+  cut.kinds = kinds;
+  const auto read = [kinds](const std::uint32_t kind) { return (kinds & kind) != 0U; };
+  if (read(core::kFactMarkCell)) cut.cell = source_.read_cell();
+  if (read(core::kFactMarkRunScope | core::kFactMarkStopRecords))
+    cut.run_scope = source_.read_run_scope();
+  // F5: every event since the newest pushed (a few Stops between two reads
   // each get their record), and the open ones again.
-  if (const auto newest = cut.run_scope.last_stop_event_id) {
-    std::uint64_t from = newest_stop_pushed_ ? *newest_stop_pushed_ + 1U : *newest;
-    if (*newest >= from && *newest - from >= kMaximumStopRecordsPerCut)
-      from = *newest - kMaximumStopRecordsPerCut + 1U;
-    std::set<std::uint64_t> ids = open_stops_;
-    for (auto id = from; id <= *newest; ++id) ids.insert(id);
-    for (const auto id : ids)
-      if (auto record = source_.read_stop(id)) cut.stops.emplace_back(id, std::move(*record));
-      else open_stops_.erase(id);  // Left the ring.
-  }
-  if (!operations_.empty()) {
+  if (read(core::kFactMarkStopRecords))
+    if (const auto newest = cut.run_scope.last_stop_event_id) {
+      std::uint64_t from = newest_stop_pushed_ ? *newest_stop_pushed_ + 1U : *newest;
+      if (*newest >= from && *newest - from >= kMaximumStopRecordsPerCut)
+        from = *newest - kMaximumStopRecordsPerCut + 1U;
+      std::set<std::uint64_t> ids = open_stops_;
+      for (auto id = from; id <= *newest; ++id) ids.insert(id);
+      for (const auto id : ids)
+        if (auto record = source_.read_stop(id)) cut.stops.emplace_back(id, std::move(*record));
+        else open_stops_.erase(id);  // Left the ring.
+    }
+  if (read(core::kFactMarkOperations) && !operations_.empty()) {
     std::vector<std::uint64_t> ids;
     ids.reserve(operations_.size());
     cut.queried_operations.reserve(operations_.size());
@@ -298,23 +346,27 @@ EngineFactPublisher::Cut EngineFactPublisher::ReadCut() {
     }
     cut.operations = source_.read_operations(ids);
   }
-  cut.rules = source_.read_rule_states();
-  cut.system_values = source_.read_system_values();
-  if (!jobs_.empty()) cut.jobs = source_.read_jobs();
-  if (source_.read_gripper_statuses) cut.gripper_statuses = source_.read_gripper_statuses();
-  if (source_.read_reset_position_capability)
+  if (read(core::kFactMarkRuleStates)) cut.rules = source_.read_rule_states();
+  if (read(core::kFactMarkBaselines)) {
+    cut.system_values = source_.read_system_values();
+    if (source_.read_gripper_statuses) cut.gripper_statuses = source_.read_gripper_statuses();
+  }
+  if (read(core::kFactMarkJobs) && !jobs_.empty()) cut.jobs = source_.read_jobs();
+  if (read(core::kFactMarkResetCapability) && source_.read_reset_position_capability)
     cut.reset_position_capability = source_.read_reset_position_capability();
-  for (auto &[request_id, read] : watches_)
-    if (auto met = read()) cut.watches.emplace_back(request_id, std::move(*met));
-  for (auto &[run, probe] : pending_sources_)
-    if (auto ready = probe()) cut.ready.emplace_back(run, std::move(*ready));
+  if (read(core::kFactMarkWatches))
+    for (auto &[request_id, watch] : watches_)
+      if (auto met = watch()) cut.watches.emplace_back(request_id, std::move(*met));
+  if (read(core::kFactMarkValueSources))
+    for (auto &[run, probe] : pending_sources_)
+      if (auto ready = probe()) cut.ready.emplace_back(run, std::move(*ready));
   return cut;
 }
 
 void EngineFactPublisher::SendCut(const Cut &cut) {
   // F8.
   if (cut.cell) SendIfChanged(kCell, {}, *cut.cell);
-  // F19: the cut's baseline, then on every change (latest per subject).
+  // F19: the baseline, then on every change (latest per subject).
   if (cut.reset_position_capability)
     SendIfChanged(kResetPositionCapability, {}, *cut.reset_position_capability);
   // F5, by event id.
@@ -333,16 +385,18 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
     }
     if (!newest_stop_pushed_ || id > *newest_stop_pushed_) newest_stop_pushed_ = id;
   }
-  if (cut.run_scope.last_stop_event_id &&
+  if ((cut.kinds & core::kFactMarkStopRecords) != 0U && cut.run_scope.last_stop_event_id &&
       (!newest_stop_pushed_ || *cut.run_scope.last_stop_event_id > *newest_stop_pushed_))
     newest_stop_pushed_ = cut.run_scope.last_stop_event_id;
   // F3: the claimed run's scope; a run no longer claimed is forgotten.
-  if (scope_run_ && scope_run_ != cut.run_scope.program_run_id)
-    Forget(kRunScope, {{"program_run_id", Number(*scope_run_)}});
-  scope_run_ = cut.run_scope.program_run_id;
-  if (scope_run_)
-    SendIfChanged(kRunScope, {{"program_run_id", Number(*scope_run_)}}, cut.run_scope.value);
-  // F4, by request id. A bind handed over during this cut needs its own read.
+  if ((cut.kinds & core::kFactMarkRunScope) != 0U) {
+    if (scope_run_ && scope_run_ != cut.run_scope.program_run_id)
+      Forget(kRunScope, {{"program_run_id", Number(*scope_run_)}});
+    scope_run_ = cut.run_scope.program_run_id;
+    if (scope_run_)
+      SendIfChanged(kRunScope, {{"program_run_id", Number(*scope_run_)}}, cut.run_scope.value);
+  }
+  // F4, by request id.
   for (const auto &[request_id, operation_id] : cut.queried_operations) {
     const auto bound = operations_.find(request_id);
     if (bound == operations_.end() || bound->second != operation_id) continue;
@@ -363,18 +417,20 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
   }
   // F6. A rule an Apply dropped gets one last row, `installed: false` (the
   // F4 `resident: false` pattern), and is not pushed again.
-  std::set<std::string> installed;
-  for (const auto &[rule_id, value] : cut.rules) {
-    SendIfChanged(kRuleState, {{"rule_id", CanonicalValue(rule_id)}}, value);
-    installed.insert(rule_id);
-  }
-  for (const auto &rule_id : rules_)
-    if (!installed.contains(rule_id)) {
-      const CanonicalValue::Object subject{{"rule_id", CanonicalValue(rule_id)}};
-      SendIfChanged(kRuleState, subject, {{"installed", CanonicalValue(false)}});
-      Forget(kRuleState, subject);
+  if ((cut.kinds & core::kFactMarkRuleStates) != 0U) {
+    std::set<std::string> installed;
+    for (const auto &[rule_id, value] : cut.rules) {
+      SendIfChanged(kRuleState, {{"rule_id", CanonicalValue(rule_id)}}, value);
+      installed.insert(rule_id);
     }
-  rules_ = std::move(installed);
+    for (const auto &rule_id : rules_)
+      if (!installed.contains(rule_id)) {
+        const CanonicalValue::Object subject{{"rule_id", CanonicalValue(rule_id)}};
+        SendIfChanged(kRuleState, subject, {{"installed", CanonicalValue(false)}});
+        Forget(kRuleState, subject);
+      }
+    rules_ = std::move(installed);
+  }
   // F7.
   if (cut.system_values)
     for (const auto &row : *cut.system_values) SendIfNew(kSystemValue, row.subject, row.value);

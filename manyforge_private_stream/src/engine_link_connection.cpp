@@ -440,16 +440,18 @@ struct EngineLinkReceiver::Serving {
   EngineSequence sequence;
   std::string application_start_id;
   RequestHandler handler;
+  HeldHandler held;
   std::jthread writer;
 };
 
 EngineLinkReceiver::EngineLinkReceiver(const ReceiverProfile profile,
                                        std::string application_start_id,
-                                       RequestHandler handler)
+                                       RequestHandler handler, HeldHandler held)
     : state_(std::make_shared<State>(profile)),
       serving_(std::make_unique<Serving>()) {
   serving_->application_start_id = std::move(application_start_id);
   serving_->handler = std::move(handler);
+  serving_->held = std::move(held);
 }
 
 EngineLinkReceiver::~EngineLinkReceiver() {
@@ -541,6 +543,7 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
       serving.writer = std::jthread([state = state_](const std::stop_token stop) {
         RunWriter(state->core, &state->profile, stop);
       });
+      if (serving.held) serving.held();
       return true;
     }
     if (over) {

@@ -78,6 +78,9 @@ DecodeActionSpan(const CanonicalValue &value);
 
 [[nodiscard]] core::PublicRequestContextDTO
 DecodeRequestContext(const CanonicalValue &value);
+/// An I/O watch's `registration` (the `register_io_watch` reply's member).
+[[nodiscard]] core::IoWatchRegistrationDTO
+DecodeIoWatchRegistration(const CanonicalValue &value);
 
 [[nodiscard]] core::RequestAttributionDTO
 DecodeRequestAttribution(const CanonicalValue &value);

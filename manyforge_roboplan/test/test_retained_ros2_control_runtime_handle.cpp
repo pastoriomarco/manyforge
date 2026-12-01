@@ -4,6 +4,7 @@
 #include "ros2_control_fake_controller.hpp"
 #include "committed_tool_payload_follower.hpp"
 #include "../src/program_reset_position_observation.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 #include <gtest/gtest.h>
 
@@ -702,6 +703,33 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   caller.join();
   ASSERT_EQ(result.outcome, Outcome::kSucceeded) << SwitchFailureText(result);
   EXPECT_TRUE(finished_during_task);
+}
+
+// OD-456: the reset writer's subscription count changing (a second
+// subscriber joins the writer's topic), nothing else changing, marks the
+// published Reset-position capability (F19) at its source: the publisher's
+// matched event.
+TEST(RetainedRos2ControlRuntimeHandleTest, TheResetWritersSubscriptionChangeMarksTheResetCapability) {
+  ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, true);
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return world.handle->mock_reset_writer_inactive() &&
+           RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle);
+  }));
+  std::vector<core::ExecutionFactMarks::Mark> marks;
+  static_cast<void>(core::execution_fact_marks().Take(marks));
+  // A second subscriber on the writer's topic (the fake manager's process).
+  const auto peer = world.manager.node()->create_subscription<std_msgs::msg::Float64MultiArray>(
+      world.prefix + "/reset_writer/commands", rclcpp::QoS(1).reliable(),
+      [](std_msgs::msg::Float64MultiArray::ConstSharedPtr) {});
+  bool marked = false;
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    static_cast<void>(core::execution_fact_marks().Take(marks));
+    for (const auto &mark : marks)
+      marked = marked || (mark.kinds & core::kFactMarkResetCapability) != 0U;
+    return marked;
+  }));
+  EXPECT_TRUE(fake::WaitUntil([&] { return !world.handle->mock_reset_writer_inactive(); }));
 }
 
 TEST(RetainedRos2ControlRuntimeHandleTest,

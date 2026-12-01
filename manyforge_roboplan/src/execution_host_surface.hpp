@@ -31,6 +31,21 @@ namespace manyforge::roboplan_backend::host_detail {
 
 class ExecutionCommandSurface;
 
+/// Declared before a command's composition lock: once it is released, a
+/// Reset-position move (which changes the reset writer's state) marks F19
+/// (OD-456; never a second lock under the composition's).
+struct ResetCapabilityMarkAfterUnlock final {
+  explicit ResetCapabilityMarkAfterUnlock(const bool selected) noexcept : due(selected) {}
+  ResetCapabilityMarkAfterUnlock(const ResetCapabilityMarkAfterUnlock &) = delete;
+  ResetCapabilityMarkAfterUnlock &operator=(const ResetCapabilityMarkAfterUnlock &) = delete;
+  ~ResetCapabilityMarkAfterUnlock() {
+    if (due) core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  }
+
+ private:
+  bool due;
+};
+
 struct ManagedExecutionSurfaceControl final {
   std::filesystem::path run_root;
   ExecutionCompositionAccess *composition_access{};

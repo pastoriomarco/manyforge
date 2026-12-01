@@ -1229,6 +1229,8 @@ std::uint64_t IoCounter(const CanonicalValue& object, std::string_view name,
   return result;
 }
 
+}  // namespace
+
 core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue& value) {
   RequireExactObjectSize(value, 3U, "I/O watch registration");
   const auto& scope = Member(value, "scope");
@@ -1245,6 +1247,8 @@ core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue& val
           {core::ProgramRunNumber(Counter(scope, "program_run_id", 1U)),
            std::move(node_scope)}};
 }
+
+namespace {
 
 core::ProgramIoWatchScopeReleaseRequestDTO
 DecodeIoWatchScopeRelease(const CanonicalValue &request) {

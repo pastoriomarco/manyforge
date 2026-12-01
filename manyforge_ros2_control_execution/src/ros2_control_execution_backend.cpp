@@ -1,6 +1,7 @@
 #include <manyforge_ros2_control_execution/ros2_control_execution_backend.hpp>
 #include <manyforge_ros2_control_execution/selected_ros_endpoint_facts.hpp>
 #include <manyforge_ros2_control_execution/detail/leaf_timing.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 #include <algorithm>
 #include <array>
@@ -395,12 +396,16 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   std::size_t retired_count = 0;
   bool loss_pending = false;
   std::size_t overflow_skips = 0;
+  bool readiness_changed = false;
   {
     std::lock_guard command_lock(state_->command_mutex);
     std::lock_guard facts_lock(state_->mutex);
     if (state_->closed ||
         readiness.binding_epoch != state_->config.binding_epoch)
       return;
+    readiness_changed = state_->readiness.controller_bound != readiness.controller_bound ||
+                        state_->readiness.controller_active != readiness.controller_active ||
+                        state_->readiness.hardware_active != readiness.hardware_active;
     state_->readiness = readiness;
     if (!state_->ready()) {
       state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
@@ -433,6 +438,9 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
       loss_pending = state_->loss_cancel_count != 0;
     }
   }
+  // OD-456: a readiness flag's transition is an input of the published
+  // Reset-position capability (F19); marked after both locks are released.
+  if (readiness_changed) core::PostExecutionFactMarks(core::kFactMarkResetCapability);
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -586,6 +594,9 @@ void Ros2ControlExecutionBackend::close_admission_impl(
     }
     state_->sample.reset();
   }
+  // OD-456: closing clears the readiness flags (F19's input); marked after
+  // the locks are released.
+  core::PostExecutionFactMarks(core::kFactMarkResetCapability);
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");

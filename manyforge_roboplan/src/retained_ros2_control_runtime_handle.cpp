@@ -27,6 +27,7 @@
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
 #include <manyforge_core/time/received_sample_age.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
@@ -36,6 +37,18 @@
 
 namespace manyforge::roboplan_backend {
 namespace {
+
+/// OD-456: the reset writer's subscription arriving or leaving changes the
+/// published Reset-position capability (F19 reads the subscription count).
+/// Its source marks it: the matched event, a ROS callback, makes one bounded
+/// append on the terminal marks mutex and holds no other lock.
+[[nodiscard]] rclcpp::PublisherOptions ResetWriterPublisherOptions() {
+  rclcpp::PublisherOptions options;
+  options.event_callbacks.matched_callback = [](rclcpp::MatchedInfo &) {
+    core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  };
+  return options;
+}
 
 std::uint64_t next_active_tcp_registration() {
   static std::atomic<std::uint64_t> registrations{0U};
@@ -677,7 +690,8 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
     if (reset) {
       stage->reset_publisher = stage->candidate->retain_entity(
           node->create_publisher<std_msgs::msg::Float64MultiArray>(
-              reset->commands_topic, rclcpp::QoS(1).reliable().durability_volatile()));
+              reset->commands_topic, rclcpp::QoS(1).reliable().durability_volatile(),
+              ResetWriterPublisherOptions()));
       if (reset->command_echo_topic)
         stage->reset_echo_subscription = stage->candidate->retain_entity(
             node->create_subscription<sensor_msgs::msg::JointState>(
@@ -2933,7 +2947,8 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
       arm_->reset_publisher =
           node->create_publisher<std_msgs::msg::Float64MultiArray>(
               reset_target->commands_topic,
-              rclcpp::QoS(1).reliable().durability_volatile());
+              rclcpp::QoS(1).reliable().durability_volatile(),
+              ResetWriterPublisherOptions());
     if (reset_target && reset_target->command_echo_topic) {
       // The hardware publishes its commands every cycle; a message without
       // every target joint is another robot's.
@@ -3041,22 +3056,33 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
           }
           self->ObserveActivity(activity, gripper_activity);
           if (reset_target) {
-            std::lock_guard lock(self->mutex_);
-            self->arm_->reset_writer_loaded = false;
-            self->arm_->reset_writer_active = false;
-            for (const auto &row : message->controllers) {
-              if (row.name != reset_target->controller_name)
-                continue;
-              self->arm_->reset_writer_loaded =
-                  row.state.id ==
-                      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                  row.state.id ==
-                      lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-              self->arm_->reset_writer_active =
-                  row.state.id ==
-                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+            bool writer_changed = false;
+            {
+              std::lock_guard lock(self->mutex_);
+              const bool was_loaded = self->arm_->reset_writer_loaded;
+              const bool was_active = self->arm_->reset_writer_active;
+              self->arm_->reset_writer_loaded = false;
+              self->arm_->reset_writer_active = false;
+              for (const auto &row : message->controllers) {
+                if (row.name != reset_target->controller_name)
+                  continue;
+                self->arm_->reset_writer_loaded =
+                    row.state.id ==
+                        lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+                    row.state.id ==
+                        lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+                self->arm_->reset_writer_active =
+                    row.state.id ==
+                    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+              }
+              writer_changed = was_loaded != self->arm_->reset_writer_loaded ||
+                               was_active != self->arm_->reset_writer_active;
+              self->reset_observation_wake_->notify();
             }
-            self->reset_observation_wake_->notify();
+            // OD-456: the reset writer's state is an F19 input; marked after
+            // the handle's lock (one bounded append, no other lock held).
+            if (writer_changed)
+              core::PostExecutionFactMarks(core::kFactMarkResetCapability);
           }
         },
         options);

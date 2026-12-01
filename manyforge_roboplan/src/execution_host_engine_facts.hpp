@@ -12,34 +12,44 @@
 // One publisher thread is the link's single serializer for the host: every
 // `accepted`, `result` and fact frame the host sends on L1 goes through its
 // one FIFO, so frames leave in the order the deciding code handed them over
-// (ordering R2). The thread wakes on the Kernel's change signal or a
-// hand-off; no period drives it (E6), and it has no timer.
+// (ordering R2).
 //
-// One iteration, keeping the hand-off order throughout:
-//   1. the hand-offs queued before it, up to the first one that must follow
-//      the facts (a result, a refusal, an `after_cut` element fact);
-//   2. one cut: the sources read in turn, each a bounded memory section;
-//   3. if step 1 sent everything queued, the hand-offs queued while the cut
-//      was read, up to their first result: they were decided before what
-//      the cut shows;
-//   4. the cut's changed subjects, in the fixed order F8, F5 (by event id),
-//      F3, F4 (by request id), F6, F7, F9, F1, value_source_ready;
-//   5. the remaining hand-offs queued before the cut, in order. A result
-//      first sends the changed facts of its own request read again now (R1:
-//      every fact naming a request precedes its result; R7: a release
-//      crossing a match), then the frame; its request's watch and job are
-//      not pushed after it. Those queued while the cut was read, from their
-//      first result on, wait for the next iteration's cut (a result decided
-//      after a change the cut read before it follows the cut showing it).
-// A frame decided before a Kernel change is handed over before that change
-// is visible, so it goes before the cut that shows the change; a result
-// decided after it follows that cut. Hence on one robot a commit fact (F12)
-// that the element decided before a Stop precedes the Stop's facts, and an
-// arm's `not_started` decided after the Stop follows them (R4, E12). F3, F4,
-// F5 and results reach the engine in the Kernel's order (R3) at the
-// granularity of the cut: a result decided before a change shown in the
-// same cut follows that change's facts, and within one cut the subjects
-// follow the fixed order above.
+// Facts are published by exception (OD-456). A change to a fact's source
+// marks the kind it changed (`core::execution_fact_marks()`): a Kernel
+// section at its unlock (`KernelStateMutex`), the I/O subsystem when a watch
+// is met, the planning jobs, the component publication, a composition
+// install. The thread wakes on a mark or a hand-off; no period drives it
+// (E6), it has no timer and it does not wake on the process change signal.
+//
+// One iteration takes the marks and the hand-offs queued since the last one.
+// Both carry a position from one sequence, drawn when the mark or hand-off
+// was made, after the section that made the change visible; the iteration
+// walks them in that order:
+//   - a hand-off is sent as it is; a result first sends the changed facts of
+//     its own request read again now (R1: every fact naming a request
+//     precedes its result; R7: a release crossing a match), then the frame;
+//     its request's watch and job are not pushed after it;
+//   - a mark (and a bind, which marks its kind) reads and sends only its
+//     kinds, and only at the last position any mark of that kind has in the
+//     iteration: a kind is never sent ahead of a frame handed over before the
+//     change it shows;
+//   - within one mark the kinds go in the order F8, F19, F5, F3, F4, F6, the
+//     F7 and F18 baselines, F9, F1, value_source_ready (the Stop record
+//     before the scope that names it).
+//   - at the iteration's last read, what was handed over while that read ran,
+//     up to its first result or bind, was decided before what the read shows
+//     and is sent before the read's facts (a commit decided before a Stop
+//     precedes the Stop's facts, R4); that result or bind and everything
+//     after it wait for the next iteration (a result decided after a change
+//     the read showed follows it, R1, R3).
+// Every kind is read at the first iteration, after a composition install
+// (a mark of every kind), when the engine link is held (`Resync`: every
+// subject is sent anew) and when marks were dropped (the queue's bound).
+// F3, F4, F5 and results reach the engine in the Kernel's order (R3) at the
+// granularity of one read: a value read shows the source as it is then, so
+// a result decided before a change made visible after the iteration began
+// can follow that change's facts. The within-read order above is the host's,
+// not part of the contract (contract §4: the deciding order is).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
 // - One mutex guards the hand-off queue only: a push or a swap, memory only,
@@ -50,7 +60,9 @@
 // - Sends are memory hand-offs to the link's writer (`EngineLinkReceiver`).
 // - Bounded per iteration: the queue is bounded by the link capacities sized
 //   at `open_run` (S1.5), the subjects by the bound requests, the installed
-//   rules, the robots and the Kernel's stop ring.
+//   rules, the robots and the Kernel's stop ring; the marks by their queue's
+//   bound (`core::ExecutionFactMarks::kCapacity`), whose overflow reads every
+//   kind.
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
@@ -126,10 +138,11 @@ inline constexpr std::string_view kValueSourceReady = engine_link::kFactValueSou
 /// F17's value is engine_link::SceneRevisionValue (the Manager's, S1.8).
 
 // ---------------------------------------------------------------------------
-// Sources: what one cut reads. Each function is a bounded memory-only read
-// that takes and releases its own lock and never waits for one held across
-// slow work (composition reads use try_lock and return nullopt while busy:
-// the subject keeps its last sent value until a later cut).
+// Sources: what one read takes, per kind. Each function is a bounded
+// memory-only read that takes and releases its own lock and never waits for
+// one held across slow work (composition reads use try_lock and return
+// nullopt while busy: the subject keeps its last sent value until the kind's
+// next mark).
 // ---------------------------------------------------------------------------
 
 struct RunScopeRead {
@@ -193,7 +206,7 @@ struct Sink {
 
 class EngineFactPublisher {
  public:
-  EngineFactPublisher(Source source, Sink sink, core::ExecutionEventChangeSignal &signal);
+  EngineFactPublisher(Source source, Sink sink);
   /// Stop().
   ~EngineFactPublisher();
   EngineFactPublisher(const EngineFactPublisher &) = delete;
@@ -205,11 +218,10 @@ class EngineFactPublisher {
   /// host, OD-122).
   void Stop() noexcept;
   /// One iteration on the calling thread; for tests without the thread.
-  /// Returns true when a binding asks for another cut.
-  bool RunOnce();
+  void RunOnce();
 
   // Hand-offs: any thread, memory only, never blocking; sent in call order
-  // (see the header comment for results and `after_cut`).
+  // (see the header comment for results).
   void Accepted(std::uint64_t request_id, CanonicalValue::Object value);
   void Result(std::uint64_t request_id, CanonicalValue::Object value);
   void Refusal(std::uint64_t request_id, engine_link::LinkError error);
@@ -230,11 +242,11 @@ class EngineFactPublisher {
   /// with {program_run_id: null}.
   void NoteValueSourcePending(std::uint64_t program_run_id, ReadyProbe probe);
   /// An element's own fact, in its decision order: F2 (S5.2), F10 to F13
-  /// (S4.3), F14, F15 (S5.3), F16 (S5.1). `after_cut`: true for a fact that
-  /// must follow the frames decided before it (F16 after the effect's
-  /// result, R5); false otherwise (F12 before a later Stop's facts, R4).
+  /// (S4.3), F14, F15 (S5.3), F16 (S5.1); it follows every frame handed over
+  /// before it (F16 after the effect's result, R5) and precedes the facts of
+  /// a later Stop (F12, R4).
   void PushElementFact(std::string_view fact, CanonicalValue::Object subject,
-                       CanonicalValue::Object value, bool after_cut = false);
+                       CanonicalValue::Object value);
   /// A change pushed for every occurrence, in call order, never coalesced
   /// (OD-422 (2)): F7 `active_tcp` at each confirmed change, F7
   /// `grasp_lost` at each loss. The cut sends such a subject only as its
@@ -244,6 +256,9 @@ class EngineFactPublisher {
                   CanonicalValue::Object value);
   /// `close_run` (S1.7): the run's subjects are no longer pushed.
   void CloseRun(std::uint64_t program_run_id);
+  /// The engine link is held (its hello was answered): every subject is
+  /// read and sent anew, at this position (OD-456).
+  void Resync();
 
  private:
   struct AcceptedEntry {
@@ -274,7 +289,6 @@ class EngineFactPublisher {
     std::string fact;
     CanonicalValue::Object subject;
     CanonicalValue::Object value;
-    bool after_cut;
   };
   struct CloseRunEntry {
     std::uint64_t program_run_id;
@@ -284,12 +298,19 @@ class EngineFactPublisher {
     CanonicalValue::Object subject;
     CanonicalValue::Object value;
   };
+  struct ResyncEntry {};
   using Entry = std::variant<AcceptedEntry, ResultEntry, BindOperationEntry, BindWatchEntry,
                              BindJobEntry, PendingSourceEntry, ElementFactEntry, CloseRunEntry,
-                             ChangeEntry>;
+                             ChangeEntry, ResyncEntry>;
+  /// A hand-off and its position in the one sequence it shares with marks.
+  struct Sequenced {
+    std::uint64_t sequence{};
+    Entry entry;
+  };
 
-  /// One cut's reads (step 2).
+  /// One read of the marked kinds.
   struct Cut {
+    std::uint32_t kinds{};
     std::optional<CanonicalValue::Object> cell;
     RunScopeRead run_scope;
     std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> stops;
@@ -306,10 +327,14 @@ class EngineFactPublisher {
   };
 
   void Push(Entry entry);
-  [[nodiscard]] std::deque<Entry> Take();
-  [[nodiscard]] static bool AfterCut(const Entry &entry) noexcept;
+  [[nodiscard]] std::deque<Sequenced> Take();
+  /// The kinds a hand-off marks: a bind its own, a resync every kind.
+  [[nodiscard]] static std::uint32_t KindsOf(const Entry &entry) noexcept;
   void Process(Entry &entry);
-  [[nodiscard]] Cut ReadCut();
+  /// Reads `kinds` and sends what changed; `last`: the iteration's last
+  /// step, whose read may meet hand-offs made meanwhile.
+  void Publish(std::uint32_t kinds, bool last);
+  [[nodiscard]] Cut ReadCut(std::uint32_t kinds);
   void SendCut(const Cut &cut);
   /// R1: the changed facts naming `request_id`, read now.
   void RefreshRequest(std::uint64_t request_id);
@@ -330,10 +355,9 @@ class EngineFactPublisher {
 
   Source source_;
   Sink sink_;
-  core::ExecutionEventChangeSignal &signal_;
 
   std::mutex mutex_;  // guards queue_ only
-  std::deque<Entry> queue_;
+  std::deque<Sequenced> queue_;
 
   // Publisher-thread state (no lock: only the publisher thread, or RunOnce's
   // caller in tests, touches it).
@@ -357,13 +381,16 @@ class EngineFactPublisher {
   std::set<std::string> rules_;
   /// F3: the run whose scope was pushed last.
   std::optional<std::uint64_t> scope_run_;
-  bool again_{false};
+  /// The marks taken by the last iteration (capacity reserved once).
+  std::vector<core::ExecutionFactMarks::Mark> marks_;
+  /// The first iteration reads every kind.
+  bool baseline_due_{true};
 
   std::jthread thread_;
 };
 
 /// The Stop ring's span the publisher reads back after a gap (several Stops
-/// between two cuts); older events left the ring.
+/// between two reads); older events left the ring.
 inline constexpr std::uint64_t kMaximumStopRecordsPerCut = 64U;
 
 }  // namespace manyforge::roboplan_backend::host_detail::engine_facts

@@ -4,18 +4,34 @@
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
 
+struct Composition;
+
 int RunExecutionHostMain(int argc, char **argv);
+
+/// OD-456: derives an arm composition's reset-position runtime identity from
+/// its retained bundle, once, when the composition is built (Apply).
+void DeriveResetPositionRuntimeIdentity(Composition &arm);
+/// The static part of an arm's Reset-position capability: its reset target
+/// against the identity derived at build (never derived again here), the
+/// controller's joints and the target's positions; the typed refusal, or
+/// none.
+[[nodiscard]] std::optional<core::ErrorDTO> ResetPositionTargetRefusal(
+    const Composition &arm, const std::optional<MockResetPositionTarget> &target,
+    const std::vector<std::string> &controller_joint_names);
 
 /// `text` cut to at most `bytes` bytes on a UTF-8 character boundary.
 [[nodiscard]] inline std::string BoundedUtf8(const std::string_view text,

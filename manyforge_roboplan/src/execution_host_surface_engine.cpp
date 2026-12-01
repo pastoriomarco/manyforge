@@ -150,6 +150,7 @@ CanonicalValue ExecutionCommandSurface::EngineResponse(const Command &command,
     // outside the composition lock, OD-420 (A)).
     response = DeferredResponse(command, stop, stop);
   } else {
+    const ResetCapabilityMarkAfterUnlock reset_mark{command.kind == CommandKind::kResetRobotPosition};
     // At once on the link thread: the composition only by try_lock.
     std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
     if (!composition_lock.owns_lock())
@@ -670,6 +671,8 @@ void ExecutionCommandSurface::EngineHostPort::RunAnswered(const std::uint64_t pr
     answered_runs_.insert(program_run_id);
   } catch (...) {
   }
+  // OD-456: the run's F3 and its value sources now have their baseline.
+  core::PostExecutionFactMarks(core::kFactMarkRunScope | core::kFactMarkValueSources);
 }
 
 bool ExecutionCommandSurface::EngineHostPort::RunFactsOpen(const std::uint64_t program_run_id) {
@@ -688,11 +691,15 @@ engine_facts::WatchRead ExecutionCommandSurface::EngineHostPort::RuleWatchReader
 
 engine_facts::WatchRead ExecutionCommandSurface::EngineHostPort::IoWatchReader(
     const CanonicalValue &registration) {
-  return [this, registration]() -> std::optional<CanonicalValue::Object> {
-    auto answer = Run("read_io_watch", {{"attribution", Attribution()}, {"registration", registration}},
-                      Lane::kStableKernel, {});
-    const auto *value = std::get_if<CanonicalValue::Object>(&answer);
-    return value != nullptr ? EngineIoWatchMatchValue(*value) : std::nullopt;
+  // OD-456: the watch's stored match, read at its source in memory (no
+  // command round trip); a met watch stays met until it is released.
+  // The registration is the one this host's `register_io_watch` reply named
+  // (IoWatchRegistrationValue), so it decodes.
+  return [this, decoded = DecodeIoWatchRegistration(registration)]()
+             -> std::optional<CanonicalValue::Object> {
+    const auto observed = surface_.StableKernel().ReadProgramIoWatch(decoded);
+    if (!observed.ok()) return std::nullopt;
+    return EngineIoWatchMatchValue({{"result", IoWatchResultValue(observed.value())}});
   };
 }
 
