@@ -887,6 +887,21 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 - **The unused strict real-time profile is removed, with its setting
   `MANYFORGE_RT_RESOURCE_PROFILE` and the scheduler settings only it read.**
   Nothing changes for the normal profile; the setting is now ignored.
+- **The Program forensic capture is removed (OD-455).** Nothing produced
+  `manyforge.program_diagnostic.v5` since the Program engine replaced the
+  Python runner: the route `POST /api/program/diagnostics`, the engine's
+  forensic delivery and History's reader of that format are gone; the
+  flight recorder (see Fixed) replaces it. On P4 such a record is refused as
+  an unknown record (`program_records_frame_invalid`). The error code
+  `program_diagnostic_invalid` and the behaviour module
+  `manyforge_behavior.program_diagnostics` are gone too. History no longer
+  knows the format: a development History folder written by an earlier
+  0.4.0 build that holds such rows is cleared, not read (no released version
+  wrote History format 10). `GET /api/program/diagnostics/health`
+  is `manyforge.program_diagnostic_health.v3`: its top-level delivery
+  members describe the engine's standalone records (Program Reset outcomes,
+  node counts, flight recorders) in place of the forensic captures;
+  `node_attempts` is unchanged.
 
 ### Fixed
 
@@ -1095,6 +1110,46 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   already idle clears the mark, and the latch, with its controller's own
   idle report. Before, the latch stayed until the robot's state changed
   (OD-452).
+- **A waiting node reacts within a few milliseconds of its input.** The
+  execution host now sends the engine only the facts whose source changed,
+  in the order the changes were made: an input that meets a Wait for input
+  reaches the engine without first reading every other fact. Before, every
+  change re-read all facts, and the Reset-position capability alone took
+  5 to 15 ms per read, so a wait ended 14 to 19 ms after its input on the
+  laptop (C4). The Reset-position capability no longer reads the arm's live
+  joint sample to say "available"; the move back still checks it and
+  refuses with `reset_position_raw_source_unavailable` (OD-456).
+  Cell-admission changes (claims, route recovery, Manager liveness), the
+  journal's queue-full level, a repeated internal fault and the disk
+  refusal of the Reset's move back are marked at their source, and every
+  mark is posted after the Kernel's locks are released; this fixes the
+  startup Scenario refused `authoring_not_ready` after an Apply.
+- **Tight loops no longer flood History; History keeps what debugging
+  needs (OD-455).** A Program loop of instant nodes wrote one History row per
+  attempt, about 1,100 rows a second on Thor and the Orin, which filled
+  History's queue and raised the disk Halt (OD-215). Now the successful
+  attempts of an instant node (Timer, Check condition, Set value, Check
+  value: a catalog kind whose `execution.owner_api` is `orchestration.clock`,
+  or `orchestration.blackboard` without an awaited result) and its failed
+  checks are counted per node in `manyforge.program_node_counts.v1`
+  (History event `program_node_counts`, kept with the node attempts): one
+  row per run every 5 s while such nodes run, one at the run's end and one at
+  each flight-recorder save, each with the node's succeeded and failed counts
+  and its first and last time in the window (a window with more than 512
+  such nodes is split in parts). Every other attempt keeps its
+  `program_node_attempt_finished` row: motions, gripper, I/O writes, Set TCP,
+  scene nodes, waits, and every interrupted, stopped, preempted or not
+  started attempt. The engine also keeps each run's last 200 attempts,
+  instant ones included, in memory and saves them as
+  `manyforge.program_flight_recorder.v1` (History event
+  `program_flight_recorder`, WARN, important) when the run fails, takes a
+  failure pause, is touched by a Stop or Halt (once per Stop event) or the
+  cell latches, with the window and totals of the counts at that instant
+  (their nodes are in the count rows saved with it, so its size does not
+  grow with the Program); History opens a failure capture on it, so the
+  rows before it stay protected. History shows a count row's nodes as a table, and a
+  flight-recorder capture's trigger, attempts and counts in the failure
+  captures panel.
 
 ## 0.3.1 – 2026-11-19
 
