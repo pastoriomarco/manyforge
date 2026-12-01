@@ -121,6 +121,9 @@ struct OwnedLeaf {
   std::string node_id;
   /// The catalog entry's `execution.owner_api` (failure_details.py `failure_origin`).
   std::string owner_api;
+  /// OD-455: an instant kind; History counts its successful (and failed)
+  /// attempts instead of giving each a row (captured_program.cpp).
+  bool counted_in_history{false};
   /// The motion groups the node belongs to (its selection).
   std::vector<std::string> groups;
   StopPolicy stop_policy{StopPolicy::kHold};
@@ -727,6 +730,9 @@ class RunOwner final : public RunObserver,
   bool has_initial_scope_{false};
   std::set<std::string, std::less<>> initial_ready_nodes_;
   std::string frozen_{"none"};
+  /// OD-455: the Stop event whose Stop or Halt last saved the flight
+  /// recorder (one save per Stop event that touches the run).
+  std::optional<std::uint64_t> flight_recorder_stop_event_;
   /// F3's latest `program_run_hold` (the status's `halt` and a stopped
   /// run's `run_end` rule).
   std::optional<CanonicalValue::Object> run_hold_;

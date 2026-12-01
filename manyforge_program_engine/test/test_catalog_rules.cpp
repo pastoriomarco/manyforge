@@ -5,6 +5,11 @@
 
 #include "manyforge_program_engine/catalog_rules.hpp"
 
+#include <fstream>
+#include <optional>
+#include <set>
+#include <string>
+
 namespace manyforge::program_engine::test {
 namespace {
 
@@ -109,6 +114,47 @@ TEST(CatalogRules, AnEnumOutsideItsValuesIsRefused) {
   EXPECT_TRUE(rules->Check("logic.wait_for_value",
                            {{"key", Text("count")}, {"value", Int(1)}, {"operator", Text("<")}}, *store)
                   .has_value());
+}
+
+// OD-455: History counts exactly the instant kinds of the shipped catalog
+// (`execution.owner_api` orchestration.clock, or orchestration.blackboard
+// without an awaited result): Timer, Check condition, Set value, Check
+// value. Each entry is read from the catalog file itself (its top-level
+// `- id:` lines and their `execution` block's two fields).
+TEST(CatalogRules, CatalogCountedKinds) {
+  std::ifstream catalog(MANYFORGE_NODE_CATALOG_YAML);
+  ASSERT_TRUE(catalog.is_open()) << MANYFORGE_NODE_CATALOG_YAML;
+  struct Entry {
+    std::string id;
+    std::string owner_api;
+    std::string awaits_result;
+  };
+  std::vector<Entry> entries;
+  const auto value = [](const std::string &line, const std::string &prefix) {
+    return line.rfind(prefix, 0U) == 0U ? std::optional(line.substr(prefix.size())) : std::nullopt;
+  };
+  for (std::string line; std::getline(catalog, line);) {
+    if (const auto id = value(line, "- id: "))
+      entries.push_back({*id, {}, {}});
+    else if (const auto api = value(line, "    owner_api: "); api && !entries.empty())
+      entries.back().owner_api = *api;
+    else if (const auto awaits = value(line, "    awaits_result: "); awaits && !entries.empty())
+      entries.back().awaits_result = *awaits;
+  }
+  ASSERT_GE(entries.size(), 50U);
+  std::set<std::string> counted;
+  for (const auto &entry : entries) {
+    ASSERT_FALSE(entry.owner_api.empty()) << entry.id;
+    ASSERT_TRUE(entry.awaits_result == "true" || entry.awaits_result == "false") << entry.id;
+    if (CountedInHistory(entry.owner_api, entry.awaits_result == "true"))
+      counted.insert(entry.id);
+  }
+  EXPECT_EQ(counted, (std::set<std::string>{"logic.check_condition", "logic.check_value",
+                                            "logic.set_value", "timer"}));
+  // The waits on Program state stay per attempt.
+  EXPECT_FALSE(CountedInHistory("orchestration.blackboard", true));
+  EXPECT_TRUE(CountedInHistory("orchestration.clock", true));
+  EXPECT_FALSE(CountedInHistory("kernel.operation", false));
 }
 
 }  // namespace

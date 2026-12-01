@@ -285,6 +285,8 @@ class CycleOwner final : public LoopClient,
   void OnLinkLost(RequestRef request, const LinkLost &lost) override;
 
  private:
+  /// OD-455: F8's cell latch; its rise saves the active run's flight recorder.
+  void OnCellLatch(const CanonicalValue::Object &cell);
   /// What a Reset's reload left (runtime.py `_reset_of_thread.scene`, the
   /// Reset History row's members, OD-305).
   struct ResetScene {
@@ -527,6 +529,9 @@ class CycleOwner final : public LoopClient,
   /// answers never reach another phase.
   std::set<RequestRef> unawaited_;
   HistoryRecorder *history_{nullptr};
+  /// F8's `cell_latch.latched` as last pushed (OD-455: its rise saves the
+  /// active run's flight recorder).
+  bool cell_latched_{false};
   PublicationFaultLatch *fault_latch_{nullptr};
   ModelLinkPort *model_link_{nullptr};
   /// The run's model context (S2.6), built at the environment step.

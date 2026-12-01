@@ -402,7 +402,7 @@ struct KindRig {
     setup.store = rig.store.get();
     setup.clock = &engine.clock;
     history = std::make_unique<HistoryRecorder>(
-        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log);
+        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
     setup.history = history.get();
     owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
     rig.services.held = owner.get();

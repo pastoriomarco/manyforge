@@ -83,46 +83,8 @@ LogLineWriter Quiet() {
 UtcClock Utc() {
   return [] { return std::int64_t{1'700'000'000'000'000'000}; };
 }
-CanonicalValue Capture(const std::string &state, const int n) {
-  return CanonicalValue(Object{{"capture", CanonicalValue(static_cast<double>(n))},
-                               {"state", CanonicalValue(state)}});
-}
 CanonicalValue Attempt(const int n) {
   return CanonicalValue(Object{{"node_attempt_id", CanonicalValue(static_cast<double>(n))}});
-}
-
-TEST(RecordsDelivery, ARoutineFloodCannotDisplaceAPendingImportantCapture) {
-  Gate gate;
-  Channel channel;
-  channel.gate = &gate;
-  RecordsLimits limits;
-  limits.diagnostic_capacity = 2U;
-  RecordsWriter writer("0123456789abcdef", &channel, Quiet(), Utc(), limits);
-  writer.SubmitDiagnostic(Capture("succeeded", 0));
-  ASSERT_TRUE(gate.AwaitHeld());
-  writer.SubmitDiagnostic(Capture("failed", 1));
-  writer.SubmitDiagnostic(Capture("intervention_required", 2));
-  for (int i = 3; i < 20; ++i)
-    writer.SubmitDiagnostic(Capture("succeeded", i));  // Each dropped.
-  EXPECT_EQ(writer.DiagnosticHealth().lost_count, 17U);
-  gate.Open();
-  ASSERT_TRUE(channel.AwaitFrames(3U));
-  EXPECT_EQ(*channel.Record(1).find_object_member("capture"), CanonicalValue(1.0));
-  EXPECT_EQ(*channel.Record(2).find_object_member("capture"), CanonicalValue(2.0));
-}
-
-TEST(RecordsDelivery, AFailedDeliveryIsNotRetriedAndTheNextCaptureCarriesTheGap) {
-  Channel channel;
-  channel.failures = 1;
-  RecordsWriter writer("0123456789abcdef", &channel, Quiet(), Utc());
-  writer.SubmitDiagnostic(Capture("failed", 0));
-  ASSERT_TRUE(channel.AwaitFrames(1U));
-  writer.SubmitDiagnostic(Capture("failed", 1));
-  ASSERT_TRUE(channel.AwaitFrames(2U));
-  // Two frames in all: the failed one was not sent again.
-  EXPECT_EQ(*channel.Record(1).find_object_member("capture"), CanonicalValue(1.0));
-  EXPECT_EQ(*channel.Record(1).find_object_member("delivery_loss_count"), CanonicalValue(1.0));
-  EXPECT_EQ(writer.DiagnosticHealth().lost_count, 1U);
 }
 
 TEST(RecordsDelivery, AttemptsLostByAFailedSendAreCountedAndGoWithTheNextBatch) {

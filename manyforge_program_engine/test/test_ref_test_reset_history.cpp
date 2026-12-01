@@ -105,7 +105,7 @@ TEST(ResetHistoryReference, ALostHistoryRowNeverChangesTheResetResult) {
   FakeClock clock;
   RecordingLog log;
   LosingRecords losing;
-  HistoryRecorder history(losing, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, log);
+  HistoryRecorder history(losing, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, log, "0123456789abcdef");
   CycleRig rig;  // destroyed before the History producer it holds
   rig.owner.SetHistory(&history);
   rig.Post(1U, "reset_cycle", {}, kKey);

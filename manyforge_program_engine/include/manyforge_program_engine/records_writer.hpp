@@ -11,11 +11,11 @@
 // Runner map: manyforge_program_runner/diagnostics.py
 // `ProgramNodeAttemptPublisher` (one queue for attempts and run events,
 // capacity 512, batches of 64, `lost_since_last_batch`, the
-// unavailable/recovered notices) and `ProgramDiagnosticPublisher` (capacity
-// 16, a failed or intervention capture displaces a succeeded or held one,
-// `delivery_loss_count`), and the runner's own log lines, which it wrote
-// directly. Their capacities keep today's values (OD-415 NM-4); log lines
-// keep S2.1's 256.
+// unavailable/recovered notices), and the runner's own log lines, which it
+// wrote directly. Their capacities keep today's values (OD-415 NM-4); log
+// lines keep S2.1's 256. The standalone records (the Program Reset outcome,
+// and OD-455's node counts and flight recorders) have their own queue of 16;
+// the runner's forensic captures (`program_diagnostic`) are gone (OD-455).
 //
 // Rules: Submit and Line take one mutex for one bounded append and return;
 // they never wait and never do I/O. The writer takes what is queued under
@@ -80,8 +80,8 @@ using UtcClock = std::function<std::int64_t()>;
 struct RecordsLimits {
   std::size_t attempt_capacity{512U};
   std::size_t attempt_batch{64U};
-  std::size_t diagnostic_capacity{16U};
-  /// Standalone P4 records (the Program Reset outcome), sent one per frame.
+  /// Standalone P4 records (the Program Reset outcome, the node counts and
+  /// the flight recorders, OD-455), sent one per frame.
   std::size_t record_capacity{16U};
   std::size_t log_line_capacity{256U};
   std::size_t frame_bytes{kMaximumRecordFrameBytes};
@@ -127,14 +127,12 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   void SubmitAttempt(CanonicalValue attempt) noexcept override;
   /// One run event (started, finished, audit), stamped by its producer.
   void SubmitRunEvent(CanonicalValue event) noexcept override;
-  /// One standalone record (the Program Reset outcome): bounded, a full or
-  /// closed queue drops it and counts it (OD-215).
+  /// One standalone record (a Program Reset outcome, node counts, a flight
+  /// recorder): bounded, a full or closed queue drops it and counts it
+  /// (OD-215).
   void SubmitRecord(CanonicalValue record) noexcept override;
-  /// One forensic capture; its `state` decides the important tier.
-  void SubmitDiagnostic(CanonicalValue capture) noexcept;
 
   [[nodiscard]] DeliveryHealth AttemptHealth() const;
-  [[nodiscard]] DeliveryHealth DiagnosticHealth() const;
   [[nodiscard]] DeliveryHealth RecordHealth() const;
   [[nodiscard]] std::uint64_t dropped_log_lines() const;
 
@@ -165,7 +163,6 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   void LoseLocked(Delivery &delivery, std::uint64_t count, bool batch);
   void Unreport(const Loss &loss);
   void Deliver(std::deque<Entry> entries);
-  void DeliverDiagnostic(CanonicalValue capture, std::uint64_t lost);
   void DeliverRecord(CanonicalValue record);
   void WriteLines(std::deque<LogEntry> lines, std::uint64_t dropped);
   [[nodiscard]] bool SendRecord(const CanonicalValue &record);
@@ -180,13 +177,11 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   mutable std::mutex mutex_;
   std::condition_variable_any ready_;
   std::deque<Entry> entries_;
-  std::deque<CanonicalValue> diagnostics_;
   std::deque<CanonicalValue> records_;
   std::deque<LogEntry> log_lines_;
   std::uint64_t dropped_lines_{0U};
   std::uint64_t dropped_lines_total_{0U};
   Delivery attempts_;
-  Delivery diagnostics_delivery_;
   Delivery records_delivery_;
   std::optional<Loss> unreported_;
   bool closed_{false};

@@ -63,8 +63,11 @@ inline constexpr std::string_view kProgramCommandReplySchema =
 /// (those ports are no longer the engine's: O13).
 inline constexpr std::string_view kProgramRunnerHealthSchema =
     "manyforge.program_runner_health.v3";
+/// v3 (OD-455): the standalone records' delivery (Reset outcomes, node
+/// counts, flight recorders) in place of v2's forensic captures' (the
+/// `program_diagnostic` path is gone); `node_attempts` unchanged.
 inline constexpr std::string_view kProgramDiagnosticHealthSchema =
-    "manyforge.program_diagnostic_health.v2";
+    "manyforge.program_diagnostic_health.v3";
 inline constexpr std::string_view kProgramNodeAttemptHealthSchema =
     "manyforge.program_node_attempt_health.v1";
 inline constexpr std::string_view kProgramRunIndexSchema =
@@ -192,10 +195,10 @@ class CommandTransport {
 /// The engine-side facts of the `health` and `diagnostic_health` reads.
 struct SurfaceFacts {
   std::string application_start_id;
-  /// diagnostics.py `health()` of the node-attempt and the forensic
-  /// deliveries (the RecordsWriter in production).
+  /// diagnostics.py `health()` of the node-attempt and the standalone
+  /// record deliveries (the RecordsWriter in production).
   std::function<DeliveryHealth()> attempt_health;
-  std::function<DeliveryHealth()> diagnostic_health;
+  std::function<DeliveryHealth()> record_health;
 };
 
 class ProgramCommandIntake final : public CommandReplies {

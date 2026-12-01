@@ -218,6 +218,15 @@ void RunOwner::StartFromActiveTcp(const std::function<const Object *(const FactK
 
 void RunOwner::Attach(Run &run) {
   run_ = &run;
+  // OD-455: the run's counts and flight recorder, reserved for its counted
+  // leaves (instant kinds).
+  if (setup_.history != nullptr) {
+    std::vector<HistoryRecorder::CountedNode> counted;
+    for (const auto &[node, leaf] : setup_.leaves)
+      if (leaf.counted_in_history)
+        counted.push_back({node, leaf.node_id});
+    setup_.history->OpenRun(setup_.program_run_id, std::move(counted));
+  }
   // F7 is engine-wide: the run watches the subjects its keys mirror.
   const std::string fact(el::kFactSystemValue);
   for (const auto &component : setup_.active_tcp_components)
@@ -2050,6 +2059,20 @@ void RunOwner::OnRunScope(const Object &value) {
     }
     scope_ = *scope;
   }
+  // OD-455: a Stop or Halt that touches the run (a new freeze, or a hold of
+  // its nodes moved) saves the flight recorder, once per Stop event (F3's
+  // `last_stop_event_id`), before the run reacts (a Program Stop may end
+  // it in this fact).
+  if (const auto stop_event = CountMember(value, "last_stop_event_id");
+      setup_.history != nullptr && !RunStateTerminal(state_) && stop_event.has_value() && *stop_event >= 1U &&
+      stop_event != flight_recorder_stop_event_ &&
+      ((frozen != frozen_ && frozen != "none") ||
+       (holds_moved && (frozen != "none" || !scope_.held_nodes.empty())))) {
+    flight_recorder_stop_event_ = stop_event;
+    setup_.history->SaveFlightRecorder(
+        setup_.program_run_id,
+        FlightRecorderTrigger{frozen == "halt" ? "halt" : "stop", std::nullopt, std::nullopt, *stop_event, std::nullopt});
+  }
   if (const CanonicalValue *fact = Member(value, "scope"); fact != nullptr && fact->is_object())
     scope_fact_ = fact->as_object();
   UpdateHeldClock();
@@ -2557,7 +2580,7 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
   }
   if (const auto operation = kSceneOperations.find(leaf.node_id); operation != kSceneOperations.end())
     facts.scene_operation = operation->second;
-  setup_.history->AttemptFinished(std::move(facts));
+  setup_.history->AttemptFinished(std::move(facts), leaf.counted_in_history);
 }
 
 void RunOwner::EnterFailurePause(const std::string &node, const NodeFailure &failure) {
@@ -2568,6 +2591,13 @@ void RunOwner::EnterFailurePause(const std::string &node, const NodeFailure &fai
   record.offer_revision = 1U;
   failure_paused_ = true;
   dormant_ = true;
+  // OD-455: the failure pause saves the flight recorder (the failed attempt
+  // is its last).
+  if (setup_.history != nullptr)
+    setup_.history->SaveFlightRecorder(setup_.program_run_id,
+                                       FlightRecorderTrigger{"failure_pause", node, record.attempt, std::nullopt,
+                                                             failure.code.empty() ? std::nullopt
+                                                                                  : std::optional(failure.code)});
   // R4: the tree dormant, the Program clock standing still. Each failure of
   // the same turn still takes its own pause (run.cpp Tick: the branches that
   // take results are stepped; R4, OD-411 (7); O18, OD-414 (2)).
@@ -2722,6 +2752,24 @@ void RunOwner::FinishRun() {
       RecordAttempt(record.held_attempt->attempt, LeafEnd::kInterrupted, &ProgramNodeInterrupted(), record);
       record.held_attempt.reset();
     }
+  }
+  if (setup_.history != nullptr) {
+    // OD-455: a failed run saves its flight recorder (with the counts of
+    // this instant), then the counts since the last write close the run.
+    // Its cause as the run's end names it (StatusObject `run_end`): the
+    // owner's reason, else the tree's last failure and its node.
+    if (state_ == RunState::kFailed) {
+      FlightRecorderTrigger trigger{"run_failed", std::nullopt, std::nullopt, std::nullopt,
+                                    std::string(codes::kProgramTreeFailed)};
+      if (reason_.has_value()) {
+        trigger.code = reason_->code;
+      } else if (last_failure_.has_value()) {
+        trigger.node_instance_id = last_failure_->first;
+        trigger.code = last_failure_->second.code;
+      }
+      setup_.history->SaveFlightRecorder(setup_.program_run_id, std::move(trigger));
+    }
+    setup_.history->FlushCounts(setup_.program_run_id, "run_end");
   }
   state_sink_.OnRunEnded(setup_.program_run_id, state_);
   // Commands waiting for a Stop to settle end with the run's refusal.

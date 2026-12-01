@@ -399,12 +399,12 @@
     "manyforge_private_stream/src/engine_link.cpp": "sha256:9080dd9fcda1e0325bd91a3da5f518ab35420cb23db383ac6906d28349113e33",
     "manyforge_roboplan/src/cell_admission_command_codec.cpp": "sha256:268540295a8c1edab8860fcbf1685ae38e278014c0a4e48562b6011071040662",
     "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:240ee8221a876de59ed30266e1cbbb3be1a86b1ef136b32e1806cbb09e01a9a2",
-    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:82fbfd28882efa9db490c1a5457ec93bb4df655dfb2eb4260e4e24d2ca748ec0",
-    "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:5c342719a0a3beeaefbb35fb42cfc86d7953caa75e62d7785a7be889977d3324",
+    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:7a8f28dd8b291a3f949b525f5dd2320e59c66b953d63bfa68f4d128db74cfd08",
+    "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:04829731a17d1e4519c710acab55751f5111a73dce0ed1dc50f4f7b1f8010f0c",
     "manyforge_roboplan/src/execution_host_responses.cpp": "sha256:c2e48ec75c0fb6fa79e1b249db1987cbfa0f8916333c7f82dfddaa5938f186c5",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:15c955ae23bdc0acf0ac5bed87de05de6c964cc8d5b96c502282ccc37e3084ee",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:aaa4f34972976405a80ed39f9511aae698f33c3a8166861fcec8d822c1048e14",
-    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:d1e30b447db3ac8a5c4399848cbec2cc8c18e16e2a828ca9304eb469069532d7",
-    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:7dfef5680cb36d01c84a1e09ba15364fd3eae2084615c9ab8b68622555caf405"
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:ec0cea4fcb0d475135f1c344840ff56d7d7f244e222e654abcb7cd14ed76c19e",
+    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:81b410621c9adb4856c4c77456299c28019a16a076a9430eaa913c5f1ac206de",
+    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:a305a869d22a45c3a6af3670782fbfcffc06ba42e93dc0faaad0d8cbf279bfbf"
   }
 }

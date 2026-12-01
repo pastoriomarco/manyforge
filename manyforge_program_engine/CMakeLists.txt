@@ -200,6 +200,9 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
+  # OD-455: the instant-node rule over the shipped catalog.
+  target_compile_definitions(program_engine_test_catalog_rules PRIVATE
+    MANYFORGE_NODE_CATALOG_YAML="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_behavior/resources/node_catalog.yaml")
 endif()
 
 # S2.5: the process surface (P1, P2), the liveness answers (P3), the loop
@@ -220,6 +223,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_engine_surface
       test_engine_liveness
       test_history_records
+      test_history_flight_recorder
       test_records_delivery
       test_stored_value_commands
       test_retained_model_map)

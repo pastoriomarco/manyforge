@@ -251,7 +251,7 @@ int Serve(const engine::EngineOptions &options) {
       surface, liveness,
       engine::SurfaceFacts{options.application_start_id,
                            [&log] { return log.AttemptHealth(); },
-                           [&log] { return log.DiagnosticHealth(); }});
+                           [&log] { return log.RecordHealth(); }});
 
   engine::LoopOwnerRequests requests(loop);
   // S2.7: the Applied Program read into the run's setup. The simulator owner
@@ -261,9 +261,10 @@ int Serve(const engine::EngineOptions &options) {
                                options.manager_liveness_socket.has_value()});
   engine::AppliedSceneTargets scene_targets;  // RP-09 (S2.7)
   engine::CycleOwner owner(clock, loop, requests, starter, intake, status, journal, scene_targets);
-  // History on P4 (run started and finished, attempts, Reset outcomes), the
-  // runner fault of a publication fault, the stored-value commands.
-  engine::HistoryRecorder history(log, clock, UtcNow, log);
+  // History on P4 (run started and finished, attempts, instant-node counts,
+  // flight recorders, Reset outcomes), the runner fault of a publication
+  // fault, the stored-value commands.
+  engine::HistoryRecorder history(log, clock, UtcNow, log, options.application_start_id);
   engine::AppliedProgramValues applied_values;
   owner.SetHistory(&history);
   owner.SetFaultLatch(&liveness);

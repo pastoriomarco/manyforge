@@ -130,6 +130,8 @@ struct OwnerRigOptions {
   std::optional<std::vector<std::string>> free_stop_scope;
   /// Nodes whose `operator_stop_policy` is `continue` (the others hold).
   std::set<std::string> continue_nodes;
+  /// OD-455: nodes History counts as an instant kind's (no attempt rows).
+  std::set<std::string> counted_nodes;
 };
 
 struct OwnerRig {
@@ -203,9 +205,12 @@ struct OwnerRig {
     for (const auto &node : options.continue_nodes)
       if (setup.leaves.contains(node))
         setup.leaves.at(node).stop_policy = StopPolicy::kContinue;
+    for (const auto &node : options.counted_nodes)
+      if (setup.leaves.contains(node))
+        setup.leaves.at(node).counted_in_history = true;
     if (options.history) {
       history = std::make_unique<HistoryRecorder>(
-          records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log);
+          records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
       setup.history = history.get();
     }
     owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
@@ -339,7 +344,8 @@ struct OwnerRig {
              const std::uint64_t revision, const std::string &frozen = "none",
              const std::set<std::string> &faulted = {},
              const std::map<std::string, std::string> &program_held = {},
-             const std::set<std::string> &ready = {}) {
+             const std::set<std::string> &ready = {},
+             const std::optional<std::int64_t> last_stop_event = std::nullopt) {
     const std::vector<std::string> &order = this->nodes;  // F3's node indices (S2.8: with free_move)
     const auto indices = [&order](const std::set<std::string> &nodes) {
       CanonicalValue::Array out;
@@ -362,7 +368,10 @@ struct OwnerRig {
                                     {"faulted_node_indices", indices(faulted)},
                                     {"ready_node_indices", indices(ready)},
                                     {"program_held_nodes", CanonicalValue(std::move(pairs))}})},
-                     {"program_run_hold", Obj({{"frozen", Text(frozen)}})}});
+                     {"program_run_hold", Obj({{"frozen", Text(frozen)}})},
+                     // The newest Stop event (F3; OD-455's one save per event).
+                     {"last_stop_event_id",
+                      last_stop_event.has_value() ? IntegerValue(*last_stop_event) : CanonicalValue()}});
     engine.Settle();
   }
 

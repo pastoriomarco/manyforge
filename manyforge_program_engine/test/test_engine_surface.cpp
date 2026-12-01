@@ -467,6 +467,9 @@ TEST(ProgramCommandIntake, RetainedRunStatusesAreBoundedOldestFirst) {
   EXPECT_TRUE(state.RunStatus(5U).has_value());
 }
 
+// OD-455: `diagnostic_health` v3 carries the standalone records' delivery
+// (Reset outcomes, node counts, flight recorders) where v2 carried the
+// removed forensic captures'.
 TEST(ProgramCommandIntake, HealthAndDiagnosticHealthKeepTheRunnersShapes) {
   Surface surface;
   const CanonicalValue health = surface.Value("health", CanonicalValue(Object{}));
@@ -479,9 +482,10 @@ TEST(ProgramCommandIntake, HealthAndDiagnosticHealthKeepTheRunnersShapes) {
   EXPECT_EQ(*health.find_object_member("closed"), CanonicalValue(false));
   const CanonicalValue diagnostics = surface.Value("diagnostic_health", CanonicalValue(Object{}));
   EXPECT_EQ(*diagnostics.find_object_member("schema_version"),
-            Str("manyforge.program_diagnostic_health.v2"));
+            Str("manyforge.program_diagnostic_health.v3"));
   EXPECT_EQ(*diagnostics.find_object_member("lost_count"), Str("2"));
   EXPECT_EQ(*diagnostics.find_object_member("delivery_failed"), CanonicalValue(true));
+  EXPECT_EQ(*diagnostics.find_object_member("capacity"), Num(16));
   const CanonicalValue &attempts = *diagnostics.find_object_member("node_attempts");
   EXPECT_EQ(*attempts.find_object_member("schema_version"),
             Str("manyforge.program_node_attempt_health.v1"));

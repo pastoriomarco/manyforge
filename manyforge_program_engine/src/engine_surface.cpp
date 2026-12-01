@@ -432,18 +432,12 @@ CanonicalValue ProgramCommandIntake::Health() const {
 }
 
 CanonicalValue ProgramCommandIntake::DiagnosticHealth() const {
-  const DeliveryHealth diagnostics =
-      facts_.diagnostic_health ? facts_.diagnostic_health() : DeliveryHealth{};
+  const DeliveryHealth records = facts_.record_health ? facts_.record_health() : DeliveryHealth{};
   const DeliveryHealth attempts =
       facts_.attempt_health ? facts_.attempt_health() : DeliveryHealth{};
-  // runtime.py `diagnostic_health()`: the forensic delivery's members, and
-  // the node-attempt delivery's beside them.
-  Object value = Delivery(diagnostics, "manyforge.program_diagnostic_health.v1").as_object();
-  Object out;
-  for (auto &[name, member] : value)
-    if (name != "schema_version")
-      out.emplace_back(name, std::move(member));
-  out.emplace_back("schema_version", Str(kProgramDiagnosticHealthSchema));
+  // v3 (OD-455): the standalone records' delivery's members, and the
+  // node-attempt delivery's beside them.
+  Object out = Delivery(records, kProgramDiagnosticHealthSchema).as_object();
   out.emplace_back("node_attempts", Delivery(attempts, kProgramNodeAttemptHealthSchema));
   return CanonicalValue(std::move(out));
 }

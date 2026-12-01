@@ -98,6 +98,7 @@ class Starter final : public RunStarter {
     OwnedLeaf leaf;
     leaf.node_id = "test.wait";
     leaf.recovery_policy = policy;
+    leaf.counted_in_history = counted;
     described.owner.leaves = {{"a", leaf}};
     if (two_leaves || parallel_leaves) {  // S2.8: a second hold (`b`)
       described.owner.node_ids = {"a", "b"};
@@ -204,6 +205,8 @@ class Starter final : public RunStarter {
   std::vector<PreviewCall> preview_calls;
   /// S2.8: the leaf's recovery policy and the run's lane.
   RecoveryPolicy policy{RecoveryPolicy::kFail};
+  /// OD-455: the leaves are an instant kind's (History counts them).
+  bool counted{false};
   bool mock_lane{false};
   /// The run's capture (e.g. `node_policies` for a Retry's policy).
   Object capture;
@@ -280,14 +283,22 @@ struct CycleRig {
    public:
     void SubmitAttempt(CanonicalValue attempt) noexcept override { attempts.push_back(std::move(attempt)); }
     void SubmitRunEvent(CanonicalValue event) noexcept override { events.push_back(std::move(event)); }
-    void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
+    void SubmitRecord(CanonicalValue record) noexcept override {
+      const CanonicalValue *schema = record.find_object_member("schema_version");
+      if (schema != nullptr && *schema == CanonicalValue("manyforge.program_reset_outcome.v1"))
+        resets.push_back(record);
+      records.push_back(std::move(record));
+    }
     std::vector<CanonicalValue> attempts;
     std::vector<CanonicalValue> events;
+    /// Every standalone record (OD-455: also node counts and flight recorders).
     std::vector<CanonicalValue> records;
+    /// The Reset outcomes among them.
+    std::vector<CanonicalValue> resets;
   };
   void WithHistory() {
     history = std::make_unique<HistoryRecorder>(
-        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log);
+        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
     owner.SetHistory(history.get());
   }
 
@@ -610,7 +621,7 @@ struct CycleRig {
   std::set<std::uint64_t> released_answers;
   std::set<std::uint64_t> manager_answers;
   /// The Reset outcomes History received (`manyforge.program_reset_outcome.v1`).
-  [[nodiscard]] const std::vector<CanonicalValue> &ResetRecords() const { return records.records; }
+  [[nodiscard]] const std::vector<CanonicalValue> &ResetRecords() const { return records.resets; }
 
   Engine engine;
   LoopOwnerRequests requests;

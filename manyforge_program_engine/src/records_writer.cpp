@@ -15,27 +15,6 @@ constexpr std::uint64_t kMaximumCount = 9007199254740991ULL;
   return a > kMaximumCount - std::min(b, kMaximumCount) ? kMaximumCount : a + b;
 }
 
-[[nodiscard]] std::string StateOf(const CanonicalValue &capture) {
-  const auto *state = capture.is_object() ? capture.find_object_member("state") : nullptr;
-  return state != nullptr && state->is_string() ? state->as_string() : std::string();
-}
-
-[[nodiscard]] CanonicalValue WithMember(const CanonicalValue &value,
-                                        const std::string &name,
-                                        CanonicalValue member) {
-  CanonicalValue::Object object =
-      value.is_object() ? value.as_object() : CanonicalValue::Object{};
-  bool replaced = false;
-  for (auto &[existing, item] : object)
-    if (existing == name) {
-      item = member;
-      replaced = true;
-    }
-  if (!replaced)
-    object.emplace_back(name, std::move(member));
-  return CanonicalValue(std::move(object));
-}
-
 }  // namespace
 
 RecordsWriter::RecordsWriter(std::string application_start_id,
@@ -47,7 +26,6 @@ RecordsWriter::RecordsWriter(std::string application_start_id,
       utc_(std::move(utc)),
       limits_{.attempt_capacity = std::max<std::size_t>(limits.attempt_capacity, 1U),
               .attempt_batch = std::max<std::size_t>(limits.attempt_batch, 1U),
-              .diagnostic_capacity = std::max<std::size_t>(limits.diagnostic_capacity, 1U),
               .record_capacity = std::max<std::size_t>(limits.record_capacity, 1U),
               .log_line_capacity = std::max<std::size_t>(limits.log_line_capacity, 1U),
               .frame_bytes = limits.frame_bytes},
@@ -141,37 +119,6 @@ void RecordsWriter::SubmitRecord(CanonicalValue record) noexcept {
   }
 }
 
-void RecordsWriter::SubmitDiagnostic(CanonicalValue capture) noexcept {
-  try {
-    {
-      const std::lock_guard lock(mutex_);
-      if (closed_) {
-        LoseLocked(diagnostics_delivery_, 1U, false);
-        return;
-      }
-      if (diagnostics_.size() >= limits_.diagnostic_capacity) {
-        // Keep the important tier: a failed or intervention capture
-        // displaces the first succeeded or held one still queued.
-        const std::string state = StateOf(capture);
-        auto victim = diagnostics_.end();
-        if (state == "failed" || state == "intervention_required")
-          victim = std::find_if(diagnostics_.begin(), diagnostics_.end(),
-                                [](const CanonicalValue &pending) {
-                                  const std::string s = StateOf(pending);
-                                  return s == "succeeded" || s == "held";
-                                });
-        LoseLocked(diagnostics_delivery_, 1U, false);
-        if (victim == diagnostics_.end())
-          return;
-        diagnostics_.erase(victim);
-      }
-      diagnostics_.push_back(std::move(capture));
-    }
-    ready_.notify_one();
-  } catch (...) {
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Reads.
 // ---------------------------------------------------------------------------
@@ -186,13 +133,6 @@ DeliveryHealth RecordsWriter::RecordHealth() const {
   const std::lock_guard lock(mutex_);
   return DeliveryHealth{records_delivery_.failed, records_delivery_.lost, records_.size(),
                         records_delivery_.sent, limits_.record_capacity, closed_};
-}
-
-DeliveryHealth RecordsWriter::DiagnosticHealth() const {
-  const std::lock_guard lock(mutex_);
-  return DeliveryHealth{diagnostics_delivery_.failed, diagnostics_delivery_.lost,
-                        diagnostics_.size(), diagnostics_delivery_.sent,
-                        limits_.diagnostic_capacity, closed_};
 }
 
 std::uint64_t RecordsWriter::dropped_log_lines() const {
@@ -306,37 +246,6 @@ void RecordsWriter::Deliver(std::deque<Entry> entries) {
            "Program node-attempt delivery recovered; prior gaps remain recorded", {});
 }
 
-void RecordsWriter::DeliverDiagnostic(CanonicalValue capture,
-                                      const std::uint64_t lost) {
-  bool sent = false;
-  try {
-    sent = SendRecord(WithMember(capture, "delivery_loss_count",
-                                 CanonicalValue(static_cast<double>(lost))));
-  } catch (const std::exception &) {
-    sent = false;
-  }
-  bool notice = false;
-  bool recovered = false;
-  {
-    const std::lock_guard lock(mutex_);
-    if (!sent) {
-      LoseLocked(diagnostics_delivery_, 1U, false);
-    } else {
-      diagnostics_delivery_.sent = Saturated(diagnostics_delivery_.sent, 1U);
-      recovered = diagnostics_delivery_.failed && lost == diagnostics_delivery_.lost;
-      if (recovered)
-        diagnostics_delivery_.failed = false;
-    }
-    notice = std::exchange(diagnostics_delivery_.notice_pending, false);
-  }
-  if (notice)
-    lines_(core::LogSeverity::kError,
-           "Program forensic delivery unavailable; history may be incomplete", {});
-  if (recovered)
-    lines_(core::LogSeverity::kInfo,
-           "Program forensic delivery recovered; prior gaps remain recorded", {});
-}
-
 void RecordsWriter::DeliverRecord(CanonicalValue record) {
   bool sent = false;
   try {
@@ -370,15 +279,12 @@ void RecordsWriter::Write(const std::stop_token stop) {
     std::deque<LogEntry> lines;
     std::uint64_t dropped = 0U;
     std::deque<Entry> batch;
-    std::optional<CanonicalValue> capture;
     std::optional<CanonicalValue> standalone;
-    std::uint64_t capture_lost = 0U;
     bool last = false;
     {
       std::unique_lock lock(mutex_);
       ready_.wait(lock, stop, [this] {
-        return !log_lines_.empty() || !entries_.empty() || !diagnostics_.empty() ||
-               !records_.empty();
+        return !log_lines_.empty() || !entries_.empty() || !records_.empty();
       });
       lines.swap(log_lines_);
       dropped = std::exchange(dropped_lines_, 0U);
@@ -387,12 +293,9 @@ void RecordsWriter::Write(const std::stop_token stop) {
         closed_ = true;
         if (!entries_.empty())
           LoseLocked(attempts_, entries_.size(), true);
-        if (!diagnostics_.empty())
-          LoseLocked(diagnostics_delivery_, diagnostics_.size(), false);
         if (!records_.empty())
           LoseLocked(records_delivery_, records_.size(), false);
         entries_.clear();
-        diagnostics_.clear();
         records_.clear();
         last = true;
       } else {
@@ -400,11 +303,6 @@ void RecordsWriter::Write(const std::stop_token stop) {
         for (std::size_t i = 0U; i < take; ++i) {
           batch.push_back(std::move(entries_.front()));
           entries_.pop_front();
-        }
-        if (!diagnostics_.empty()) {
-          capture = std::move(diagnostics_.front());
-          diagnostics_.pop_front();
-          capture_lost = diagnostics_delivery_.lost;
         }
         if (!records_.empty()) {
           standalone = std::move(records_.front());
@@ -417,8 +315,6 @@ void RecordsWriter::Write(const std::stop_token stop) {
       return;
     if (!batch.empty())
       Deliver(std::move(batch));
-    if (capture.has_value())
-      DeliverDiagnostic(std::move(*capture), capture_lost);
     if (standalone.has_value())
       DeliverRecord(std::move(*standalone));
   }

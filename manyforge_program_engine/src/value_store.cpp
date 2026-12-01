@@ -11,7 +11,7 @@ namespace {
 namespace codes = core::error_codes;
 
 constexpr std::size_t kMaximumInputMessageBytes = 4096U;
-/// program_diagnostics.py `bounded_entry`: per-value display budgets.
+/// Per-value display budgets (the bounded entry of a value shown in History).
 constexpr std::size_t kDisplayNodes = 512U;
 constexpr std::size_t kDisplayDepth = 16U;
 constexpr std::size_t kDisplayStringBytes = 2048U;

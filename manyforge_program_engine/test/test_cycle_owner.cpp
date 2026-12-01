@@ -595,7 +595,7 @@ UtcClock FixedUtc() {
 TEST(CycleHistory, ARunsStartItsAttemptsAndItsEndGoToHistory) {
   CycleRig rig;
   Submitted records;
-  HistoryRecorder history(records, rig.engine.clock, FixedUtc(), rig.engine.log);
+  HistoryRecorder history(records, rig.engine.clock, FixedUtc(), rig.engine.log, "0123456789abcdef");
   rig.owner.SetHistory(&history);
   rig.Start();
   ASSERT_EQ(records.events.size(), 1U);
@@ -616,11 +616,91 @@ TEST(CycleHistory, ARunsStartItsAttemptsAndItsEndGoToHistory) {
   EXPECT_EQ(history.refused(), 0U);
 }
 
+// OD-455 test 3, on the loop: the count deadline is the cycle owner's (the
+// loop's NextDeadline includes it, no run is woken for it), and the counts
+// are written at the turn at that deadline, not before.
+TEST(CycleHistory, TheLoopTurnsAtTheCountDeadline) {
+  CycleRig rig;
+  rig.starter.counted = true;
+  rig.WithHistory();
+  rig.Start();
+  const auto counts = [&rig] {
+    std::size_t found = 0U;
+    for (const auto &record : rig.records.records)
+      found += Field(record, "schema_version") == Text("manyforge.program_node_counts.v1");
+    return found;
+  };
+  // The leaf's attempt ends as an instant kind's does: counted.
+  const NodeAttempt attempt{1U, "a", 1U};
+  rig.history->AttemptStarted(attempt);
+  AttemptRecordFacts facts;
+  facts.attempt = attempt;
+  facts.node_id = "test.wait";
+  facts.outcome = "succeeded";
+  rig.history->AttemptFinished(std::move(facts), true);
+  const Nanoseconds due = rig.engine.clock.Now() + kNodeCountsPeriod;
+  ASSERT_EQ(rig.history->Deadline(), std::optional(due));
+  ASSERT_TRUE(rig.engine.loop.NextDeadline().has_value());
+  EXPECT_LE(*rig.engine.loop.NextDeadline(), due);
+  rig.engine.clock.Advance(due - 1 - rig.engine.clock.Now());
+  rig.engine.Settle();
+  EXPECT_EQ(counts(), 0U);
+  // With the status published, the loop's next turn is the count deadline.
+  EXPECT_EQ(rig.owner.Deadline(), std::optional(due));
+  EXPECT_EQ(rig.engine.loop.NextDeadline(), std::optional(due));
+  rig.engine.clock.Advance(1);
+  rig.engine.Settle();
+  ASSERT_EQ(counts(), 1U);
+  EXPECT_EQ(Field(rig.records.records.back(), "reason"), Text("period"));
+  EXPECT_FALSE(rig.history->Deadline().has_value());
+}
+
+// OD-455 test 7, the alarm: F8's cell latch rising saves the active run's
+// flight recorder, once per rise.
+TEST(CycleHistory, ACellLatchSavesTheRunsFlightRecorderOncePerRise) {
+  CycleRig rig;
+  rig.WithHistory();
+  rig.Start();
+  const auto latch = [&rig](const bool latched) {
+    rig.engine.PostFact(
+        std::string(el::kFactCell), {},
+        {{"admission_generation", IntegerValue(41)},
+         {"authoring_allowed", CanonicalValue(true)},
+         {"cell_latch",
+          CanonicalValue(Object{
+              {"causes", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                             {"component_id", Text("arm")},
+                             {"kind", Text("fault")},
+                             {"reason", CanonicalValue(Object{{"code", Text("component_fault")},
+                                                              {"message", Text("driver lost")}})}})})},
+              {"latched", CanonicalValue(latched)}})}});
+    rig.engine.Settle();
+  };
+  const auto saves = [&rig] {
+    std::vector<CanonicalValue> found;
+    for (const auto &record : rig.records.records)
+      if (Field(record, "schema_version") == Text("manyforge.program_flight_recorder.v1"))
+        found.push_back(record);
+    return found;
+  };
+  latch(true);
+  ASSERT_EQ(saves().size(), 1U);
+  EXPECT_EQ(Field(Field(saves()[0], "trigger"), "kind"), Text("cell_latched"));
+  EXPECT_EQ(Field(Field(saves()[0], "trigger"), "code"), Text("component_fault"));
+  EXPECT_EQ(Field(saves()[0], "program_run_id"), CanonicalValue(1.0));
+  latch(true);  // still latched: no new save
+  EXPECT_EQ(saves().size(), 1U);
+  latch(false);
+  latch(true);
+  EXPECT_EQ(saves().size(), 2U);
+  EXPECT_EQ(rig.history->refused(), 0U);
+}
+
 // runtime.py `_record_reset`: every Reset's outcome, refused ones too.
 TEST(CycleHistory, EveryResetsOutcomeIsAP4Record) {
   CycleRig rig;
   Submitted records;
-  HistoryRecorder history(records, rig.engine.clock, FixedUtc(), rig.engine.log);
+  HistoryRecorder history(records, rig.engine.clock, FixedUtc(), rig.engine.log, "0123456789abcdef");
   rig.owner.SetHistory(&history);
   rig.Post(1U, "reset_cycle",
            {{"reset_robot_position", CanonicalValue(true)}}, "k-r1");

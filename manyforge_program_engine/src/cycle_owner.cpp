@@ -1925,9 +1925,36 @@ void CycleOwner::OnGlobalFact(const el::Fact &fact) {
       cell_source_->SourceReady();
   if (fact.fact == el::kFactResetPositionCapability)
     Changed();  // the status shows it
+  if (fact.fact == el::kFactCell)
+    OnCellLatch(fact.value);
   if (scene_ != nullptr && !scene_->finished() &&
       (fact.fact == el::kFactCell || fact.fact == el::kFactSceneRevision))
     scene_->OnSceneFact();
+}
+
+void CycleOwner::OnCellLatch(const Object &cell) {
+  // OD-455: the cell latching (an alarm) saves the active run's flight
+  // recorder, once per rise of F8's `cell_latch.latched`, with its first
+  // cause's typed code.
+  const CanonicalValue *latch = Member(cell, "cell_latch");
+  if (latch == nullptr || !latch->is_object())
+    return;
+  const CanonicalValue *latched = Member(latch->as_object(), "latched");
+  const bool now = latched != nullptr && latched->is_bool() && latched->as_bool();
+  const bool rose = now && !cell_latched_;
+  cell_latched_ = now;
+  if (!rose || history_ == nullptr || !run_.has_value() || owner_ == nullptr || RunStateTerminal(owner_->state()))
+    return;
+  std::optional<std::string> code;
+  if (const CanonicalValue *causes = Member(latch->as_object(), "causes");
+      causes != nullptr && causes->is_array() && !causes->as_array().empty() && causes->as_array().front().is_object())
+    if (const CanonicalValue *reason = Member(causes->as_array().front().as_object(), "reason");
+        reason != nullptr && reason->is_object())
+      if (const CanonicalValue *typed = Member(reason->as_object(), "code");
+          typed != nullptr && typed->is_string() && !typed->as_string().empty())
+        code = typed->as_string();
+  history_->SaveFlightRecorder(*run_, FlightRecorderTrigger{"cell_latched", std::nullopt, std::nullopt,
+                                                            std::nullopt, std::move(code)});
 }
 
 // ---------------------------------------------------------------------------
@@ -2302,9 +2329,19 @@ void CycleOwner::OnTurnEnd() {
     status_.Publish(Frame());
     PublishValues();
   }
+  // OD-455: the counts whose period ended (a records deadline, never a
+  // run's: no run is woken for it).
+  if (history_ != nullptr)
+    history_->FlushDueCounts();
 }
 
-std::optional<Nanoseconds> CycleOwner::Deadline() const { return rate_.Deadline(); }
+std::optional<Nanoseconds> CycleOwner::Deadline() const {
+  const auto status = rate_.Deadline();
+  const auto counts = history_ != nullptr ? history_->Deadline() : std::nullopt;
+  if (!counts.has_value())
+    return status;
+  return status.has_value() ? std::min(*status, *counts) : counts;
+}
 
 void CycleOwner::SetState(const CycleState state) {
   if (state_ == state)

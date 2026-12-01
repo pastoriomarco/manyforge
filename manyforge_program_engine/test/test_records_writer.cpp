@@ -1,7 +1,8 @@
 // S2.2: the records writer (OD-419): History records on P4 and log lines on
 // one ordinary thread, one bounded hand-off with counted drops. Reference:
-// diagnostics.py (ProgramNodeAttemptPublisher, ProgramDiagnosticPublisher;
-// test_program_diagnostics.py, KEEP), S2.1's log-writer bound.
+// diagnostics.py (ProgramNodeAttemptPublisher), S2.1's log-writer bound.
+// The runner's forensic captures (ProgramDiagnosticPublisher) are gone
+// (OD-455).
 //
 // The writer thread is held or released by latches the test owns; waits
 // for its progress are bounded condition waits, never sleeps.
@@ -90,11 +91,6 @@ UtcClock FixedUtc() {
 
 CanonicalValue Attempt(const int n) {
   return CanonicalValue(CanonicalValue::Object{{"node_attempt_id", Int(n)}});
-}
-
-CanonicalValue Capture(const std::string &state, const int n) {
-  return CanonicalValue(
-      CanonicalValue::Object{{"capture", Int(n)}, {"state", Text(state)}});
 }
 
 CanonicalValue Record(const std::string &frame) {
@@ -196,32 +192,6 @@ TEST(RecordsWriter, AFrameOverTheP4BoundIsLostAndCounted) {
   writer.SubmitAttempt(Attempt(1));  // Fits, and carries the loss.
   ASSERT_TRUE(channel.AwaitFrames(1U));
   EXPECT_GE(writer.AttemptHealth().lost_count, 1U);
-}
-
-TEST(RecordsWriter, AFailedOrInterventionCaptureDisplacesASucceededOneWhenFull) {
-  Gate gate;
-  RecordingChannel channel;
-  channel.gate = &gate;
-  Lines lines;
-  RecordsLimits limits;
-  limits.diagnostic_capacity = 2U;
-  RecordsWriter writer("0123456789abcdef", &channel, Into(lines), FixedUtc(), limits);
-  writer.SubmitDiagnostic(Capture("succeeded", 0));
-  ASSERT_TRUE(gate.AwaitHeld());
-  writer.SubmitDiagnostic(Capture("succeeded", 1));
-  writer.SubmitDiagnostic(Capture("held", 2));
-  writer.SubmitDiagnostic(Capture("succeeded", 3));  // Full: dropped.
-  writer.SubmitDiagnostic(Capture("failed", 4));     // Displaces capture 1.
-  EXPECT_EQ(writer.DiagnosticHealth().lost_count, 2U);
-  gate.Open();
-  ASSERT_TRUE(channel.AwaitFrames(3U));
-  const std::lock_guard lock(channel.mutex);
-  std::vector<CanonicalValue> sent;
-  for (const auto &frame : channel.frames)
-    sent.push_back(*Record(frame).find_object_member("capture"));
-  EXPECT_EQ(sent, (std::vector<CanonicalValue>{Int(0), Int(2), Int(4)}));
-  // Each carries the delivery's loss count when it was taken.
-  EXPECT_EQ(*Record(channel.frames[2]).find_object_member("delivery_loss_count"), Int(2));
 }
 
 TEST(RecordsWriter, LogLinesAreBoundedAndTheDropCountRidesOnTheNextLineWritten) {
