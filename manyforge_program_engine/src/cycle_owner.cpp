@@ -1159,6 +1159,19 @@ void CycleOwner::ResetNext() {
             row != nullptr && row->reset_members.has_value() ? Member(*row->reset_members, "source_label") : nullptr;
         owner_->MarkReset(reset_request_key_, label != nullptr ? *label : CanonicalValue());
       }
+      if (run_.has_value() && !host_run_closed_) {
+        // runtime.py 7700-7707 (`self._host.reset_run`): the ended run's
+        // terminal Kernel operations retire before any Reset effect (a
+        // Stopped motion stays resident until then, and the Kernel refuses
+        // the position reset while one is: `program_reset_effects_not_settled`).
+        // close_run releases everything scoped to the run (contract §3.2);
+        // what follows on the host is cycle-scoped (OD-429). Its answer moves
+        // the Reset on.
+        if (!host_close_run_.has_value())
+          host_close_run_ = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("run")}}, "close_run",
+                                             {{"program_run_id", Count(*run_)}});
+        return;
+      }
       if ((reload_initial_scene_ || reset_robot_position_) && !claim_.has_value() && !reset_claim_.has_value()) {
         // An idle Reload first reads the Applied selection: no Applied
         // Scenario refuses it before the cycle, the claim or the stored
@@ -1285,18 +1298,17 @@ void CycleOwner::ResetNext() {
       if (row != nullptr)
         OnStep(row->id, "releasing");
       if (run_.has_value()) {
-        // close_run releases everything scoped to the run (contract §3.2) and
-        // retires terminal Kernel operations (runtime.py 7700-7707); claim
-        // release waits for host close_run's result so a refused or late
-        // retirement keeps the claim.
-        releases_left_ = 3U;
-        claim_release_pending_ = claim_.has_value() || reset_claim_.has_value();
-        host_close_run_ = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("run")}}, "close_run",
-                                           {{"program_run_id", Count(*run_)}});
+        // The host closed the run in settling (its operations retired), so
+        // the claims go now: a refused or late retirement kept them.
+        releases_left_ = 2U + (reset_claim_.has_value() ? 1U : 0U) + (claim_.has_value() ? 1U : 0U);
         SendCycleRequest(LinkId::kManager, {{"kind", Str("scene")}}, "close_run",
                          {{"program_run_id", Count(*run_)}});
         // kernel_client.py `reset_rule_activation`: no members (every rule).
         SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation", {});
+        if (reset_claim_.has_value())
+          ReleaseResetClaim();
+        if (claim_.has_value())
+          ReleaseRunClaim();
         return;
       }
       if (reset_claim_.has_value()) {
@@ -1347,6 +1359,28 @@ void CycleOwner::ReleaseResetClaim() {
                                                            CanonicalValue(settlement))))}})}})}});
 }
 
+void CycleOwner::ReleaseRunClaim() {
+  const auto member = [&](const char *name) {
+    const CanonicalValue *value = Member(*claim_, name);
+    return value != nullptr ? *value : CanonicalValue();
+  };
+  const Row *reset_row = Current();
+  // After `close_run`: run 0 (the host no longer routes this run).
+  SendCycleRequest(
+      LinkId::kExecutionHost, {{"kind", Str("run")}}, "cell_admission_release",
+      {{"request",
+        CanonicalValue(Object{
+            {"owner_role", Str("program_runner")},
+            {"owner_transaction_id", Count(*run_)},
+            {"request_key", reset_row != nullptr ? Str(reset_row->request_key) : CanonicalValue()},
+            {"acquired_admission_generation", member("acquired_admission_generation")},
+            {"claim_generation", member("claim_generation")},
+            {"settlement", CanonicalValue(Object{
+                               {"settlement_kind", Str("explicit_reset")},
+                               {"evidence_digest",
+                                terminal_reference_.has_value() ? Str(*terminal_reference_) : CanonicalValue()}})}})}});
+}
+
 void CycleOwner::ResetRuleActivation() {
   // kernel_client.py `reset_rule_activation`: no members (every rule).
   if (auto sent = SendCycleRequest(LinkId::kExecutionHost, {{"kind", Str("rules")}}, "reset_rule_activation", {}))
@@ -1381,7 +1415,7 @@ void CycleOwner::FinishReset() {
   reset_payload_digest_.clear();
   reset_containment_settled_ = false;
   host_close_run_.reset();
-  claim_release_pending_ = false;
+  host_run_closed_ = false;
   ++generation_;
   SetState(CycleState::kIdleAfterReset);
   // The new Idle cycle's between-runs source (runtime.py: Reset's end).
@@ -1427,7 +1461,6 @@ CanonicalValue CycleOwner::FailureValue() const {
 void CycleOwner::ResetFailed(TypedError cause) {
   phase_ = Phase::kNone;
   host_close_run_.reset();
-  claim_release_pending_ = false;
   // cycle_journal.py `fail_reset`: a prior scene preparation failure is
   // kept, nested beneath the Reset's.
   prior_scene_failure_ = SceneFailure();
@@ -1543,42 +1576,15 @@ void CycleOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame)
     case Phase::kReleasing:
       if (releases_left_ > 0U)
         --releases_left_;
-      if (host_close_run_.has_value() && request == *host_close_run_) {
-        host_close_run_.reset();
-        if (claim_release_pending_) {
-          claim_release_pending_ = false;
-          if (reset_claim_.has_value()) {
-            ++releases_left_;
-            ReleaseResetClaim();
-          }
-          if (claim_.has_value() && run_.has_value()) {
-            ++releases_left_;
-            const auto member = [&](const char *name) {
-              const CanonicalValue *value = Member(*claim_, name);
-              return value != nullptr ? *value : CanonicalValue();
-            };
-            const Row *reset_row = Current();
-            // After `close_run`: run 0 (the host no longer routes this run).
-            SendCycleRequest(
-                LinkId::kExecutionHost, {{"kind", Str("run")}}, "cell_admission_release",
-                {{"request",
-                  CanonicalValue(Object{
-                      {"owner_role", Str("program_runner")},
-                      {"owner_transaction_id", Count(*run_)},
-                      {"request_key", reset_row != nullptr ? Str(reset_row->request_key) : CanonicalValue()},
-                      {"acquired_admission_generation", member("acquired_admission_generation")},
-                      {"claim_generation", member("claim_generation")},
-                      {"settlement", CanonicalValue(Object{
-                                         {"settlement_kind", Str("explicit_reset")},
-                                         {"evidence_digest", terminal_reference_.has_value()
-                                                                 ? Str(*terminal_reference_)
-                                                                 : CanonicalValue()}})}})}});
-          }
-        }
-      }
       ResetNext();
       return;
     case Phase::kSettling:
+      if (host_close_run_.has_value() && request == *host_close_run_) {
+        host_close_run_.reset();
+        host_run_closed_ = true;
+        ResetNext();  // kSettling again: the run's work has retired
+        return;
+      }
       if (applied_check_pending_) {
         applied_check_pending_ = false;
         ResetNext();  // kSettling again: now the claim

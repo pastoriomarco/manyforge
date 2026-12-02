@@ -160,6 +160,8 @@ TEST(CycleOwner, AResetRunsItsPhasesWithItsOptionsAndEndsIdle) {
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
   ASSERT_NE(rig.Last("stop_program_run"), nullptr);
   rig.ProgramEnd();  // the host ends the run; its tree ends
+  EXPECT_EQ(rig.starter.stored_value_resets, 0);  // the run closes on the host first
+  rig.AnswerHost("close_run", {});
   EXPECT_EQ(rig.starter.stored_value_resets, 1);
   rig.AnswerReleases();  // both links' close_run, the rule reset, the claim
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
@@ -212,6 +214,7 @@ TEST(CycleOwner, APositionResetSendsItsAuthorizationAndTheDeploymentIdentity) {
   rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   const el::Request *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
   EXPECT_EQ(Member(position->element, "kind"), Text("run"));
@@ -225,7 +228,69 @@ TEST(CycleOwner, APositionResetSendsItsAuthorizationAndTheDeploymentIdentity) {
             Member(capability.value, "expected_deployment_identity"));
   rig.engine.Answer(position->request_id);
   rig.engine.Settle();
-  ASSERT_NE(rig.Last("close_run"), nullptr);  // releasing
+  ASSERT_FALSE(rig.manager.sent.empty());
+  EXPECT_EQ(rig.manager.sent.back().command, "close_run");  // releasing
+}
+
+// runtime.py 7700-7707 (`settling`: `self._host.reset_run`): a run's Reset
+// retires the run's terminal Kernel operations (host `close_run`) before its
+// scene and position effects; the Kernel refuses the position reset while an
+// operation is resident (`program_reset_effects_not_settled`), e.g. the
+// motion a Stop left Stopped. The next step follows close_run's answer.
+TEST(CycleOwner, ARunResetClosesTheRunOnTheHostBeforeItsSceneAndPositionEffects) {
+  CycleRig rig;
+  rig.Capability(true);
+  rig.Start();
+  rig.Post(2U, "reset_cycle",
+           {{"reload_initial_scene", CanonicalValue(true)}, {"reset_robot_position", CanonicalValue(true)}},
+           "k-reset");
+  const std::size_t manager_before = rig.manager.sent.size();
+  rig.ProgramEnd();
+  const el::Request *close = rig.Last("close_run");
+  ASSERT_NE(close, nullptr);  // settling: the run's terminal work retires first
+  const std::uint64_t close_id = close->request_id;
+  EXPECT_EQ(rig.manager.sent.size(), manager_before);  // no scene request yet
+  EXPECT_EQ(rig.Last("reset_active_tcp"), nullptr);
+  EXPECT_EQ(rig.Last("reset_robot_position"), nullptr);
+  rig.AnswerHost("close_run", {});
+  rig.AnswerSceneReload();
+  const el::Request *position = rig.Last("reset_robot_position");
+  ASSERT_NE(position, nullptr);
+  EXPECT_LT(close_id, position->request_id);
+  rig.AnswerHost("reset_robot_position", {});
+  rig.AnswerReleases();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.Sent("close_run").size(), 1U);  // the host closes the run once
+  ASSERT_NE(rig.Last("cell_admission_release"), nullptr);  // the run's claim
+}
+
+// A run's Reset whose position step fails after the run closed on the host:
+// the next Reset does not close it again (the host knows the run no more)
+// and runs the position again.
+TEST(CycleOwner, AResetAfterAFailedPositionStepDoesNotCloseTheRunAgain) {
+  CycleRig rig;
+  rig.Capability(true);
+  rig.Start();
+  rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset");
+  rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
+  const el::Request *position = rig.Last("reset_robot_position");
+  ASSERT_NE(position, nullptr);
+  el::Result refused;
+  refused.seq = ++rig.engine.seq;
+  refused.request_id = position->request_id;
+  refused.outcome = el::LinkError{"position_refused", "refused", {{"effect_disposition", Text("known_no_effect")}},
+                                  "kernel"};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  rig.engine.Settle();
+  ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset-2");
+  EXPECT_EQ(rig.Sent("close_run").size(), 1U);
+  ASSERT_EQ(rig.Sent("reset_robot_position").size(), 2U);
+  rig.AnswerHost("reset_robot_position", {});
+  rig.AnswerReleases();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.Sent("close_run").size(), 1U);
 }
 
 // runtime.py 6807-6824: a failure that is not a known no-effect leaves the
@@ -237,6 +302,7 @@ TEST(CycleOwner, AFailedPositionResetLeavesThePositionUnknown) {
   rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   rig.engine.Answer(rig.Last("reset_robot_position")->request_id, false);
   rig.engine.Settle();
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
@@ -367,6 +433,7 @@ TEST(CycleOwner, AResetWithReloadPreparesTheAppliedSceneOnTheManager) {
   rig.Post(2U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            "k-reset");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   ASSERT_FALSE(rig.manager.sent.empty());
   EXPECT_EQ(rig.manager.sent.back().command, "applied_selection");
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);

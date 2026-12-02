@@ -70,6 +70,7 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
   rig.Post(2U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            kKey);
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
   el::Result refused;
   refused.seq = ++rig.engine.seq;

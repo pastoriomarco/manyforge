@@ -209,6 +209,7 @@ void ResettingScene() {
   rig.Post(2U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
            "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});  // settling: the run closes on the host first
   if (rig.owner.state() != CycleState::kResetting || rig.manager.sent.empty() ||
       rig.manager.sent.back().command != "applied_selection")
     throw std::logic_error("the Reset is not restoring the scene");

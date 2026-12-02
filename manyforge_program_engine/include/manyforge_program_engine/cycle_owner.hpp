@@ -412,6 +412,9 @@ class CycleOwner final : public LoopClient,
   /// The Reset's own Program Reset claim released (runtime.py
   /// `_release_reset_effect_claim`).
   void ReleaseResetClaim();
+  /// The run's cell claim released, settlement `explicit_reset` (after the
+  /// host closed the run).
+  void ReleaseRunClaim();
   /// Every global rule back to its start state, its answer awaited by
   /// nothing (runtime.py `_reset_rule_activation`: a failure is only logged).
   void ResetRuleActivation();
@@ -471,13 +474,17 @@ class CycleOwner final : public LoopClient,
   bool stop_requested_{false};
   /// Whether this cycle's Reset containment Stop already settled (runtime.py ~7584).
   bool reset_containment_settled_{false};
-  /// Host `close_run` in flight during Reset `kReleasing`: claim release waits
-  /// for its result so a refused or late retirement keeps the claim (runtime.py 7700-7707).
+  /// Host `close_run` in flight during Reset `kSettling`: it retires the
+  /// run's terminal Kernel operations before the Reset's effects (runtime.py
+  /// 7700-7707 `reset_run`; the Kernel refuses the position reset while one is
+  /// resident); its answer moves the Reset on.
   std::optional<RequestRef> host_close_run_;
+  /// The host closed this cycle's run (a later Reset of the same run does
+  /// not close it again; the claims are released only after it).
+  bool host_run_closed_{false};
   /// The Reset's containment Stop: its answer settles the containment and is
   /// never one of the releases, however late it arrives.
   std::optional<RequestRef> reset_stop_;
-  bool claim_release_pending_{false};
   Phase phase_{Phase::kNone};
   /// The Reset's accepted options.
   bool reload_initial_scene_{false};

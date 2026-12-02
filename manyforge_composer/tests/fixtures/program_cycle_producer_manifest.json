@@ -7,7 +7,7 @@
   "producer": "program_engine_generate_program_cycle_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:b820c16a6e83ee81483fbdbddc9949f854960fd06b737253340187ba5705e9ca",
+    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:470f3afe142580577ca09f6eeb59a7893f567cb7380da26f8c9dd0ed1d41e231",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:fbfa9f94fecb10e3b8944962e51bf6444b39b4b576e3b7cba5068d5a2d76cc17",
     "manyforge_program_engine/src/run.cpp": "sha256:2c910c085b0f7744e57a403104b85508a354969d68fff9465112491860dcca59",
     "manyforge_program_engine/src/run_owner.cpp": "sha256:bfa530379a9b3c2f5a75712e4f6cbfdeb1e7efef083ce7cc7ec4b140ed3f8ebe",
@@ -15,6 +15,6 @@
     "manyforge_program_engine/test/engine_test_support.hpp": "sha256:2a2a076ff751a3eb54a2efcb5152e1993e052b62cc1e38d9fcbf47e06c1140bb",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json": "sha256:1d33daf572845a2a03c704b735b2ead1caeae4e19e5197ee004889414e927687",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json": "sha256:f58ceb9caef7e440df6a6562f4e04cfc64db8991735f7afe8f90ed5d80a39ba4",
-    "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp": "sha256:e0c3a26fa78ccc11b26c85a8fb7d170c62a5b48c31488a6b62151a311168b9b8"
+    "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp": "sha256:e7bb70c1288952ca06035eb996f1eab825b1ea8f05e5a98a396b2462eb57c8cf"
   }
 }

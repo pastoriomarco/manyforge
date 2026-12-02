@@ -106,6 +106,7 @@ TEST(RuntimeRef8H05, AFailedPositionResetIsRetriedByTheNextReset) {
   rig.Start();
   Reset(rig, 2U, {{"reset_robot_position", CanonicalValue(true)}});
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   const el::Request *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
   rig.engine.Answer(position->request_id, false);
@@ -118,6 +119,7 @@ TEST(RuntimeRef8H05, AFailedPositionResetIsRetriedByTheNextReset) {
   AnswerStopsAndPositionsFrom(rig, first);
   rig.AnswerReleases();
   EXPECT_EQ(Count(rig, "reset_robot_position"), 2U);
+  EXPECT_EQ(Count(rig, "close_run"), 1U);  // the run closed on the host once
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(rig.owner.cycle_generation(), 2U);
 }

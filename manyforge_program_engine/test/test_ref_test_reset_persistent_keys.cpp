@@ -46,6 +46,7 @@ TEST(ResetPersistentKeysReference, AKeyResetThatCannotBeStoredRefusesTheResetBef
   const std::size_t reads = rig.manager.sent.size();
   rig.Post(2U, "reset_cycle", options, "k-reset-1");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});  // the run's terminal work retires first
   const Object end = LastEnd(rig);
   EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));
   EXPECT_EQ(Member(Member(end, "details").as_object(), "cause_code"), Text("persistent_key_storage_unavailable"));
@@ -91,6 +92,7 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyRunResetThatCannotBeStoredRe
   const std::size_t reads = rig.manager.sent.size();
   rig.Post(2U, "reset_cycle", options, "k-reset-1");
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});  // the run's terminal work retires first
   EXPECT_EQ(rig.starter.stored_value_resets, 1);
   const Object end = LastEnd(rig);
   EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));

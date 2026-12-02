@@ -311,11 +311,12 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
 
     ASSERT_NE(rig.owner.run_owner(), nullptr);
     EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kStopped);
-    EXPECT_EQ(Member(FrameOf(rig.owner), "reset_phase"), Text("releasing"));
+    // runtime.py 7700-7707 (`reset_run`): settling closes the run on the host
+    // (its terminal operations retire) before anything else; the claim is
+    // released only after the host's close_run result (DX-4290).
+    EXPECT_EQ(Member(FrameOf(rig.owner), "reset_phase"), Text("settling"));
     EXPECT_EQ(rig.Sent("close_run").size(), 1U);
-    EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 1U);
-    // runtime.py 7700-7707 (DX-4290): the claim is released only after the
-    // host's close_run result.
+    EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 0U);
     EXPECT_EQ(rig.Sent("cell_admission_release").size(), 0U);
 
     const Object controls =

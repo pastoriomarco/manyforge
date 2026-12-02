@@ -228,6 +228,7 @@ TEST(RuntimeReference, AResetSceneReloadFailureCarriesTheTypedOwnerCause) {
   rig.Start();
   Reset(rig, 2U, {{"reload_initial_scene", CanonicalValue(true)}});
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
   RefuseManager(rig, "scene_owner_unavailable", "logical scene owner unavailable");
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
@@ -682,6 +683,8 @@ TEST(RuntimeReference, TheEndOfARowFollowsTheCodesOfTheContract) {
   EXPECT_EQ(Member(end, "details"), CanonicalValue(Object{{"cause_code", Text("program_cycle_reset_failed")}}));
   // Unknown: the position step failed with an effect not known to be none.
   Reset(rig, 3U, {{"reset_robot_position", CanonicalValue(true)}}, "40000000000000030000000000000003");
+  ASSERT_EQ(rig.Sent("close_run").size(), 2U);  // the refused close is sent again
+  rig.AnswerHost("close_run", {});
   ASSERT_NE(rig.Last("reset_robot_position"), nullptr);
   RefuseHost(rig, "reset_robot_position", "position_refused");
   end = Member(Ended(rig), "end").as_object();
@@ -719,9 +722,9 @@ TEST(RuntimeReference, ALateContainmentStopAnswerIsNotARelease) {
 
 // Stop matrix 2026-11-29 (stop_all@failure_hold): a Reset that reloads the
 // scene, of a run whose end (F3) arrives before the containment Stop's
-// answer. That late answer is not the scene restore's: the Reset waits for
-// its reload (nothing released before it), then ends Idle with the reloaded
-// scene. Before, the late answer moved the Reset past its restore and the
+// answer. That late answer is not the run close's nor the scene restore's:
+// the Reset waits for the host's close_run, then its reload (no other release
+// before it), then ends Idle with the reloaded scene. Before, the late answer moved the Reset past its restore and the
 // abandoned restore kept committing in later cycles.
 TEST(RuntimeReference, ALateContainmentStopAnswerDoesNotSkipTheSceneReload) {
   CycleRig rig;
@@ -729,12 +732,12 @@ TEST(RuntimeReference, ALateContainmentStopAnswerDoesNotSkipTheSceneReload) {
   Reset(rig, 2U, {{"reload_initial_scene", CanonicalValue(true)}});
   ASSERT_NE(rig.Last("stop_program_run"), nullptr);
   rig.ProgramEnd();
-  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");  // the scene restore began
+  ASSERT_NE(rig.Last("close_run"), nullptr);  // settling: the run closes first
   rig.AnswerHost("stop_program_run", {});  // late: after the run's end
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
-  EXPECT_EQ(rig.Last("close_run"), nullptr);  // not past the scene restore
+  rig.AnswerHost("close_run", {});
+  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");  // the scene restore began
   rig.AnswerSceneReload();
-  ASSERT_NE(rig.Last("close_run"), nullptr);
   rig.AnswerReleases();
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(FailureCode(rig), "");
@@ -751,6 +754,7 @@ TEST(RuntimeReference, ALateRefusedContainmentStopAnswerDoesNotFailTheReset) {
   ASSERT_NE(stop, nullptr);
   const auto stop_request = stop->request_id;
   rig.ProgramEnd();
+  rig.AnswerHost("close_run", {});
   ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");  // the scene restore began
   el::Result refused;
   refused.seq = ++rig.engine.seq;
@@ -761,7 +765,6 @@ TEST(RuntimeReference, ALateRefusedContainmentStopAnswerDoesNotFailTheReset) {
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
   EXPECT_EQ(FailureCode(rig), "");
   rig.AnswerSceneReload();
-  ASSERT_NE(rig.Last("close_run"), nullptr);
   rig.AnswerReleases();
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(FailureCode(rig), "");

@@ -919,6 +919,11 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Fixed
 
+- **A Reset with both Reload initial scene and Reset robot position.** The
+  robot-position step was refused `program_reset_effects_not_settled` because
+  the stopped run's operations stayed open until the end of the Reset. The
+  Reset now closes the run on the execution host before its scene and
+  position steps; each option alone was not affected.
 - **A refused node `timing` names the authored value.** The refusal of a
   timing a node kind does not accept showed the value as `''` on some
   platforms (x86); it now names it.
