@@ -82,6 +82,7 @@ def _cycle(**_kwargs: Any) -> dict[str, Any]:
         ],
         "causal_request_key": None,
         "failure": None,
+        "failure_releases": [],
     }
 
 

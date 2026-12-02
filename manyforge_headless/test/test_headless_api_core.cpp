@@ -5816,7 +5816,7 @@ TEST(HeadlessApiCore,
 CanonicalValue ProgramFailureCondition(const std::string &resource) {
   return CanonicalValue(CanonicalValue::Object{
       {"schema_version",
-       CanonicalValue("manyforge.program_failure_condition.v2")},
+       CanonicalValue("manyforge.program_failure_condition.v3")},
       {"execution_control_revision", CanonicalValue(2.0)},
       {"program_run_id", CanonicalValue(1.0)},
       {"run_revision", CanonicalValue(4.0)},
@@ -5833,7 +5833,47 @@ CanonicalValue ProgramFailureCondition(const std::string &resource) {
        CanonicalValue(CanonicalValue::Array{CanonicalValue(resource)})},
       {"failure", CanonicalValue(CanonicalValue::Object{
                       {"code", CanonicalValue("planning_failed")},
-                      {"message", CanonicalValue("original failure")}})}});
+                      {"message", CanonicalValue("original failure")}})},
+      {"resolved_by", CanonicalValue(nullptr)}});
+}
+
+// OD-457: the caller of the operator command that released the hold.
+CanonicalValue ResolvedBy(const AlarmCallerAttribution &caller) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"request_key", CanonicalValue(caller.request_key)},
+      {"source_label", CanonicalValue(caller.source_label)},
+      {"transport_kind", CanonicalValue(caller.transport_kind)},
+      {"adapter_id", CanonicalValue(caller.adapter_id)},
+      {"assurance", CanonicalValue(caller.assurance)},
+      {"trusted_principal_id",
+       caller.trusted_principal_id.has_value()
+           ? CanonicalValue(*caller.trusted_principal_id)
+           : CanonicalValue(nullptr)}});
+}
+
+// The Program-failure alarm's History rows, oldest first, once `count` are
+// written.
+std::vector<CanonicalValue> ProgramFailureHistory(HeadlessApiCore &core,
+                                                  const std::size_t count) {
+  HistorianQuery query;
+  query.components = {"manyforge.alarm"};
+  std::vector<CanonicalValue> rows;
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  do {
+    rows.clear();
+    const auto page = core.HistoryPage(query);
+    for (const auto &stored : Array(page, "events")) {
+      const auto &event = Member(stored, "event");
+      const auto *definition =
+          Member(event, "payload").find_object_member("definition_id");
+      if (definition != nullptr && definition->is_string() &&
+          definition->as_string() == "manyforge.program.operation_failure")
+        rows.insert(rows.begin(), event); // the page is newest first
+    }
+    if (rows.size() >= count) break;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  return rows;
 }
 
 CanonicalValue ProgramFailureState(CanonicalValue value,
@@ -5933,6 +5973,114 @@ TEST(HeadlessApiCore,
             "returned_unacknowledged");
   EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
             "duplicate");
+}
+
+// OD-457: an operator release acknowledges the exact activation it
+// returned, by its own caller, with the ordinary History acknowledgement.
+TEST(HeadlessApiCore, ProgramFailureReleasedByAnOperatorIsAcknowledgedByThem) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  static_cast<void>(core.ObserveProgramFailureCondition(active));
+  const auto raised = OnlyAlarm(core.AlarmSnapshot());
+  AlarmCallerAttribution releaser{
+      manyforge::content_identity::sha256_digest("release.1").substr(7U, 32U),
+      "composer", "websocket", "manyforge.headless.websocket.v1",
+      "authenticated:test", "principal.operator"};
+  auto clear = ProgramFailureState(active, "clear", 3, 5);
+  clear = JournalField(clear, "resolved_by", ResolvedBy(releaser));
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
+            "observed");
+  // Returned and acknowledged: it leaves the live set.
+  EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
+            "duplicate");
+  const auto rows = ProgramFailureHistory(core, 3U);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(Text(rows[0], "event_type"), "operator_alarm_activated");
+  EXPECT_EQ(Text(rows[1], "event_type"), "operator_alarm_returned");
+  EXPECT_EQ(Text(rows[2], "event_type"), "operator_alarm_acknowledged");
+  const auto &payload = Member(rows[2], "payload");
+  EXPECT_EQ(Text(payload, "activation_id"), Text(raised, "activation_id"));
+  EXPECT_EQ(Text(payload, "current_state"), "returned_acknowledged");
+  const auto &caller = Member(payload, "caller");
+  EXPECT_EQ(Text(caller, "request_key"), releaser.request_key);
+  EXPECT_EQ(Text(caller, "source_label"), "composer");
+  EXPECT_EQ(Text(caller, "transport_kind"), "websocket");
+  EXPECT_EQ(Text(caller, "adapter_id"), "manyforge.headless.websocket.v1");
+  EXPECT_EQ(Text(caller, "trusted_principal_id"), "principal.operator");
+}
+
+// OD-457: a clear with no operator release stays to be acknowledged; an
+// alarm acknowledged while active is not acknowledged again by its release.
+TEST(HeadlessApiCore, ProgramFailureReleaseAcknowledgesOnlyAnUnacknowledgedReturn) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  static_cast<void>(core.ObserveProgramFailureCondition(active));
+  static_cast<void>(core.ObserveProgramFailureCondition(
+      ProgramFailureState(active, "clear", 3, 5)));
+  EXPECT_EQ(Text(OnlyAlarm(core.AlarmSnapshot()), "lifecycle_state"),
+            "returned_unacknowledged");
+
+  auto second =
+      JournalField(active, "occurrence",
+                   JournalField(Member(active, "occurrence"), "node_attempt_id",
+                                CanonicalValue(2.0)));
+  second = ProgramFailureState(second, "active", 4, 6);
+  static_cast<void>(core.ObserveProgramFailureCondition(second));
+  const auto snapshot = core.AlarmSnapshot();
+  ASSERT_EQ(Array(snapshot, "alarms").size(), 2U);
+  for (const auto &alarm : Array(snapshot, "alarms"))
+    if (Text(alarm, "lifecycle_state") == "active_unacknowledged")
+      static_cast<void>(core.AcknowledgeAlarm(
+          Text(alarm, "condition_id"), Text(alarm, "activation_id"),
+          Unsigned(alarm, "record_revision"), Caller(), std::nullopt, true));
+  auto release = ProgramFailureState(second, "clear", 5, 7);
+  release = JournalField(release, "resolved_by",
+                         ResolvedBy(Caller("release.2")));
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(release), "status"),
+            "observed");
+  // The acknowledged one returned and left; the first still waits.
+  const auto left = OnlyAlarm(core.AlarmSnapshot());
+  EXPECT_EQ(Text(left, "lifecycle_state"), "returned_unacknowledged");
+  const auto rows = ProgramFailureHistory(core, 5U);
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(std::count_if(rows.begin(), rows.end(),
+                          [](const CanonicalValue &row) {
+                            return Text(row, "event_type") ==
+                                   "operator_alarm_acknowledged";
+                          }),
+            1);
+}
+
+// OD-457: a caller is named only with a clear, in its closed shape.
+TEST(HeadlessApiCore, ProgramFailureResolutionCallerIsClosedAndOnlyOnAClear) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  EXPECT_THROW(static_cast<void>(core.ObserveProgramFailureCondition(
+                   JournalField(active, "resolved_by", ResolvedBy(Caller())))),
+               OperatorAlarmError);
+  auto unverified = Caller();
+  unverified.assurance = "unverified";
+  EXPECT_THROW(
+      static_cast<void>(core.ObserveProgramFailureCondition(JournalField(
+          ProgramFailureState(active, "clear", 3, 5), "resolved_by",
+          ResolvedBy(unverified)))),
+      OperatorAlarmError);
 }
 
 TEST(HeadlessApiCore,

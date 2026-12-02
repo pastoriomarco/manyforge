@@ -965,7 +965,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
   constexpr std::string_view definition = "manyforge.program.operation_failure";
   const std::string code = "headless_program_failure_condition_invalid";
   try {
-    Require(condition.is_object() && condition.as_object().size() == 9U, code,
+    Require(condition.is_object() && condition.as_object().size() == 10U, code,
             "Program failure observation has unsupported fields");
     const auto text = [&](const CanonicalValue &object, std::string_view name,
                           std::size_t maximum, bool empty = false) {
@@ -979,7 +979,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
       return value;
     };
     Require(text(condition, "schema_version", 128U) ==
-                "manyforge.program_failure_condition.v2",
+                "manyforge.program_failure_condition.v3",
             code, "Program failure observation version is unsupported");
     // The runner's conditions are one source for the whole start (its
     // owner is the role `program_runner` with this start's `A`, 1.16.4).
@@ -1011,6 +1011,25 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
         RequiredCounter(operation, "operation_revision", 1U);
     static_cast<void>(text(failure, "code", 256U));
     static_cast<void>(text(failure, "message", 4096U, true));
+    // OD-457: a clear an accepted operator command caused names that
+    // command's caller, who acknowledges this exact activation with it.
+    std::optional<AlarmCallerAttribution> resolved_by;
+    if (const auto &caller = RequiredMember(condition, "resolved_by");
+        !caller.is_null()) {
+      Require(state == "clear" && caller.is_object() &&
+                  caller.as_object().size() == 6U,
+              code, "Program failure resolution caller is invalid");
+      const auto &principal = RequiredMember(caller, "trusted_principal_id");
+      resolved_by = AlarmCallerAttribution{
+          text(caller, "request_key", 32U), text(caller, "source_label", 256U),
+          text(caller, "transport_kind", 256U), text(caller, "adapter_id", 256U),
+          text(caller, "assurance", 256U),
+          principal.is_null()
+              ? std::nullopt
+              : std::optional<std::string>(
+                    text(caller, "trusted_principal_id", 256U))};
+      ValidateAlarmCallerAttribution(*resolved_by);
+    }
     auto resources = StringArray(condition, "resource_ids");
     Require(
         !resources.empty() &&
@@ -1153,8 +1172,22 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
                                   correlations};
       if (const auto mutation = SubmitOperationConditionLocked(
               std::move(update), OperationConditionKind::kProgramFailure,
-              tracking_id))
+              tracking_id)) {
         static_cast<void>(DeliverFactsLocked(mutation->lifecycle_facts));
+        // OD-457: the operator's release acknowledges the activation it
+        // just returned, at the record revision this clear left; one that
+        // was already acknowledged has left the live set.
+        if (resolved_by.has_value() && mutation->status == "returned" &&
+            !mutation->records.empty() &&
+            mutation->records.front().lifecycle_state ==
+                AlarmLifecycleState::kReturnedUnacknowledged) {
+          const auto &returned = mutation->records.front();
+          const auto acknowledged = alarm_owner_.Acknowledge(
+              returned.condition_id, returned.activation_id,
+              returned.record_revision, *resolved_by, std::nullopt, true);
+          static_cast<void>(DeliverFactsLocked(acknowledged.lifecycle_facts));
+        }
+      }
     }
     program_failure_control_revision_ = control_revision;
     program_failure_run_revision_ = run_revision;

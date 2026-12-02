@@ -790,3 +790,99 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
     assert key is not None and key[:16] == "40" + "00000000000005"
     assert int(key[16:], 16) >= 1
     assert service.requests[2].request_context.request_key == key
+
+
+def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
+    """OD-457: the caller of each recent hold-releasing command is kept by
+    the key it was forwarded with, the oldest dropped beyond eight; other
+    commands keep none."""
+
+    class Service:
+        @staticmethod
+        def program_cycle_status(**_kwargs: Any) -> dict[str, Any]:
+            return {
+                "execution_control_revision": 7,
+                "cycle_generation": 3,
+                "program_run_id": 1,
+                "state": "running",
+                "allowed_commands": [
+                    {"command_kind": kind, "allowed": True, "disabled_reason": None}
+                    for kind in ("execution_recovery", "program_run")
+                ],
+            }
+
+        @staticmethod
+        def _reply(request: Any) -> dict[str, Any]:
+            return {
+                "schema_version": "manyforge.program_command_reply.v1",
+                "command": {
+                    "kind": "recovery_action",
+                    "request_key": request.request_key,
+                    "step": "admitting",
+                    "accepted_at_ns": "1763112345678901234",
+                    "end": None,
+                },
+            }
+
+        def cycle_recovery_action(self, request: Any) -> dict[str, Any]:
+            return self._reply(request)
+
+        def program_run_start(self, request: Any) -> dict[str, Any]:
+            return self._reply(request)
+
+    dispatch = _dispatch(Service())
+    ingress, _stamps = _ingress(_Clock())
+    recovery = {
+        "offer_id": "sha256:" + "b" * 64,
+        "offer_revision": 1,
+        "action_id": "retry_runtime_step",
+    }
+    stamp = ExecutionIngressStamp(
+        transport_kind="websocket",
+        received_server_sequence=1,
+        received_monotonic_ns=1,
+        trusted_principal_id="principal.operator",
+        assurance="authenticated:test",
+    )
+    try:
+        keys = []
+        for sequence in range(1, 10):
+            result, _reply = dispatch(
+                _request(
+                    ingress,
+                    kind="execution_recovery",
+                    client_sequence=sequence,
+                    payload=recovery,
+                ),
+                stamp,
+            )
+            keys.append(result.request_key)
+        assert dispatch.release_caller(keys[-1]) == {
+            "request_key": keys[-1],
+            "source_label": "test",
+            "transport_kind": "websocket",
+            "adapter_id": "manyforge.headless.websocket.v1",
+            "assurance": "authenticated:test",
+            "trusted_principal_id": "principal.operator",
+        }
+        assert dispatch.release_caller(keys[0]) is None  # dropped beyond eight
+        assert all(dispatch.release_caller(key) is not None for key in keys[1:])
+        digest = "sha256:" + "a" * 64
+        start, _reply = dispatch(
+            _request(
+                ingress,
+                kind="program_run",
+                client_sequence=20,
+                payload={
+                    "scenario_id": "cell.demo",
+                    "source_document_digest": digest,
+                    "expected_applied_record_digest": digest,
+                    "draft_program_revision": digest,
+                },
+            ),
+            stamp,
+        )
+        assert start.disposition == "received"
+        assert dispatch.release_caller(start.request_key) is None
+    finally:
+        ingress.close()

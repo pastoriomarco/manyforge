@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from collections import OrderedDict
 from collections.abc import Mapping
+import threading
 from typing import Any
 
 from pydantic import ValidationError
@@ -68,6 +70,19 @@ _NESTED_CONTEXT_KINDS = frozenset(
     }
 )
 _MANUAL_OPERATION_CONTROLS = frozenset({"operation_reset"})
+# OD-457: the operator commands that release a Program failure hold, and
+# the callers of the last ones, bounded as the runner's failure releases.
+_HOLD_RELEASING_KINDS = frozenset(
+    {"execution_recovery", "program_manual_result_stage", "program_reset"}
+)
+_MAXIMUM_RELEASE_CALLERS = 8
+# The alarm attribution's transport and adapter of each command transport.
+_ALARM_TRANSPORTS = {
+    "rest": ("http", "manyforge.headless.http.v1"),
+    "websocket": ("websocket", "manyforge.headless.websocket.v1"),
+    "ros2": ("ros2", "manyforge.headless.ros2.v1"),
+    "local": ("local", "manyforge.headless.local.v1"),
+}
 
 
 class HeadlessExecutionControlDispatch:
@@ -76,6 +91,39 @@ class HeadlessExecutionControlDispatch:
     def __init__(self, service: HeadlessService, admission: RequestAdmission) -> None:
         self._service = service
         self._admission = admission
+        # OD-457: the caller of each recent hold-releasing command, by the
+        # key it was forwarded with; the oldest is dropped beyond the bound.
+        self._release_callers: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._release_callers_lock = threading.Lock()
+
+    def release_caller(self, request_key: str) -> dict[str, Any] | None:
+        """The alarm caller attribution of a hold-releasing command the
+        runner names by its key (OD-457), or None when not kept."""
+
+        with self._release_callers_lock:
+            return self._release_callers.get(request_key)
+
+    def _keep_release_caller(
+        self,
+        request_key: str,
+        source_label: str,
+        stamp: ExecutionIngressStamp,
+        attribution: TrustedAttribution,
+    ) -> None:
+        transport_kind, adapter_id = _ALARM_TRANSPORTS[stamp.transport_kind]
+        caller = {
+            "request_key": request_key,
+            "source_label": source_label,
+            "transport_kind": transport_kind,
+            "adapter_id": adapter_id,
+            "assurance": attribution.assurance,
+            "trusted_principal_id": attribution.principal_id,
+        }
+        with self._release_callers_lock:
+            self._release_callers[request_key] = caller
+            self._release_callers.move_to_end(request_key)
+            while len(self._release_callers) > _MAXIMUM_RELEASE_CALLERS:
+                self._release_callers.popitem(last=False)
 
     def _manual_scope_conflict(
         self, request: ExecutionCommandRequestDTO, cycle: Mapping[str, Any]
@@ -346,6 +394,12 @@ class HeadlessExecutionControlDispatch:
 
         context = self._caller_context(request)
         formed_key = context["request_key"]
+        if envelope.command_kind in _HOLD_RELEASING_KINDS:
+            # Kept before the runner acts: its release can be published
+            # before this call returns.
+            self._keep_release_caller(
+                formed_key, context["source_label"], stamp, attribution
+            )
         if envelope.command_kind in _NESTED_CONTEXT_KINDS:
             payload.pop("request_context", None)
         try:

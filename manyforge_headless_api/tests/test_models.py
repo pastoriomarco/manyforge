@@ -2201,7 +2201,7 @@ def test_no_run_selected_reset_requires_retained_options_and_truthful_phase():
              "runner_commands": {"in_progress": {
                  "kind": "reset", "request_key": _KEY, "step": "restoring_scene",
                  "accepted_at_ns": "1", "end": None}, "ended": []},
-             "failure": None, "reset_phase": "restoring_scene",
+             "failure": None, "failure_releases": [], "reset_phase": "restoring_scene",
              "reset_options": {"reload_initial_scene": True, "reset_robot_position": False,
                                "reset_stored_values": False},
              "reset_robot_position": {"available": False, "reason": "unsupported"}, "allowed_commands": []}
@@ -2292,6 +2292,7 @@ def test_runtime_control_audit_rows_pass_through_the_cycle_frame_unchanged():
         "current_command_kind": None,
         "runner_commands": {"in_progress": None, "ended": []},
         "failure": None,
+        "failure_releases": [],
         "reset_phase": None,
         "reset_options": None,
         "reset_robot_position": {"available": False, "reason": "unsupported"},
@@ -2381,6 +2382,7 @@ def _cycle_status(**changes: object) -> dict[str, object]:
         "current_command_kind": "program_run",
         "runner_commands": {"in_progress": _row("start"), "ended": []},
         "failure": None,
+        "failure_releases": [],
         "reset_phase": None,
         "reset_options": None,
         "reset_robot_position": {"available": False, "reason": "unsupported"},

@@ -61,7 +61,7 @@ _ERROR_CODES = frozenset(
     if name.isupper() and isinstance(value, str)
 )
 _LOGGER = logging.getLogger(__name__)
-_PROGRAM_FAILURE_CONDITION_SCHEMA = "manyforge.program_failure_condition.v2"
+_PROGRAM_FAILURE_CONDITION_SCHEMA = "manyforge.program_failure_condition.v3"
 # Run states holding an unresolved failure: held for it, ended failed, or
 # stopped with it. Only the Run's own resolution clears the condition.
 _ORDINARY_FAILURE_EFFECTS = frozenset({"no_effect", "effect_settled"})
@@ -459,6 +459,7 @@ class HeadlessControlStateSource:
         incident_recorder: Callable[..., dict[str, Any]] | None = None,
         program_failure_observer: Callable[[str], dict[str, Any]] | None = None,
         runner_command_observer: Callable[[dict[str, Any]], None] | None = None,
+        release_caller: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._service = service
         self._ingress = ingress
@@ -525,6 +526,8 @@ class HeadlessControlStateSource:
         self._program_failure_observer = program_failure_observer
         # Told the runner command rows of every accepted cycle (OD-214).
         self._runner_command_observer = runner_command_observer
+        # The caller of a hold-releasing command, by its key (OD-457).
+        self._release_caller = release_caller
         self._program_failure_control_revision: int | None = None
         self._program_failures: dict[str, _ProgramFailureOccurrence] = {}
         self._program_failures_resend = False
@@ -1128,6 +1131,12 @@ class HeadlessControlStateSource:
         hold was released by Retry, Continue or a manual result, whatever
         other holds remain), a completed Reset, or another Run id (a new
         Run started). A missing run never clears.
+
+        A clear names who released the hold (``resolved_by``, OD-457) when
+        the runner names the operator command that released it
+        (``failure_releases``) and that command's caller is still kept;
+        a hold ended with its branch, or a Run gone without a named
+        release, clears with none.
         """
 
         if self._program_failure_observer is None:
@@ -1156,7 +1165,9 @@ class HeadlessControlStateSource:
                 )
             )
             if resolved:
-                if self._send_program_failure(occurrence, "clear", control):
+                if self._send_program_failure(
+                    occurrence, "clear", control, self._released_by(cycle, occurrence)
+                ):
                     del self._program_failures[key]
             elif resend:
                 self._send_program_failure(occurrence, "active", control)
@@ -1169,6 +1180,28 @@ class HeadlessControlStateSource:
                 continue
             self._send_program_failure(occurrence, "active", control)
 
+    def _released_by(
+        self, cycle: dict[str, Any], occurrence: _ProgramFailureOccurrence
+    ) -> dict[str, Any] | None:
+        """The caller of the operator command the runner names as the
+        release of this occurrence (newest first; a Reset names no node)."""
+
+        if self._release_caller is None:
+            return None
+        origin = occurrence.origin
+        node = origin["occurrence"]["node_instance_id"]
+        attempt = origin["occurrence"]["node_attempt_id"]
+        for release in cycle["failure_releases"]:
+            if release["program_run_id"] == origin["program_run_id"] and (
+                release["node_instance_id"] is None
+                or (
+                    release["node_instance_id"] == node
+                    and release["node_attempt_id"] == attempt
+                )
+            ):
+                return self._release_caller(release["request_key"])
+        return None
+
     def _report_program_failures_unknown(self) -> None:
         control = self._program_failure_control_revision
         if self._program_failure_observer is None or control is None:
@@ -1179,7 +1212,11 @@ class HeadlessControlStateSource:
             self._send_program_failure(occurrence, "unknown", control)
 
     def _send_program_failure(
-        self, occurrence: _ProgramFailureOccurrence, state: str, control: int
+        self,
+        occurrence: _ProgramFailureOccurrence,
+        state: str,
+        control: int,
+        resolved_by: dict[str, Any] | None = None,
     ) -> bool:
         observer = self._program_failure_observer
         assert observer is not None
@@ -1194,6 +1231,7 @@ class HeadlessControlStateSource:
             "operation": origin["operation"],
             "resource_ids": origin["resource_ids"],
             "failure": origin["failure"],
+            "resolved_by": resolved_by,
         }
         try:
             observer(rfc8785.dumps(condition).decode("utf-8"))

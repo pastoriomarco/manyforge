@@ -54,6 +54,7 @@ def _cycle(
     logic_only: bool = False,
     run_id: int = 1,
     omit_failures: bool = False,
+    releases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     cycle: dict[str, Any] = {
         "execution_control_revision": control,
@@ -76,6 +77,7 @@ def _cycle(
         "allowed_commands": [],
         "causal_request_key": None,
         "failure": None,
+        "failure_releases": [] if releases is None else releases,
     }
     if run_state is None:
         return cycle
@@ -287,7 +289,7 @@ def test_held_operation_failure_is_active_once(source_and_observer) -> None:
     )
     assert observer.calls == [
         {
-            "schema_version": "manyforge.program_failure_condition.v2",
+            "schema_version": "manyforge.program_failure_condition.v3",
             "execution_control_revision": 5,
             "program_run_id": 1,
             "run_revision": 2,
@@ -303,6 +305,7 @@ def test_held_operation_failure_is_active_once(source_and_observer) -> None:
             },
             "resource_ids": ["robot.arm"],
             "failure": {"code": "planning_failed", "message": "original failure"},
+            "resolved_by": None,
         }
     ]
 
@@ -600,3 +603,105 @@ def test_a_new_run_of_the_same_owner_clears_the_previous_runs_failures(
         ("clear", 1, 7),
     ]
     assert observer.calls[-1]["program_run_id"] == 1
+
+
+# OD-457: a clear names the caller of the operator command the runner says
+# released that exact hold; anything else clears with none.
+_RELEASE_KEY = "0123456789abcdef0123456789abcd91"
+_CALLER = {
+    "request_key": _RELEASE_KEY,
+    "source_label": "composer",
+    "transport_kind": "websocket",
+    "adapter_id": "manyforge.headless.websocket.v1",
+    "assurance": "authenticated:test",
+    "trusted_principal_id": "principal.operator",
+}
+
+
+def _release(node: str | None = "move", attempt: int | None = 1, run_id: int = 1):
+    return {
+        "program_run_id": run_id,
+        "node_instance_id": node,
+        "node_attempt_id": attempt,
+        "request_key": _RELEASE_KEY,
+    }
+
+
+@pytest.fixture
+def releasing_source():
+    ingress = _ingress()
+    observer = _Observer()
+    callers = {_RELEASE_KEY: _CALLER}
+    source = HeadlessControlStateSource(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        ingress,
+        program_status=None,
+        program_failure_observer=observer,
+        release_caller=callers.get,
+    )
+    try:
+        yield source, observer, callers
+    finally:
+        ingress.close()
+
+
+def test_a_release_the_runner_names_carries_its_caller(releasing_source) -> None:
+    source, observer, _callers = releasing_source
+    _accept(source, _cycle(control=5, run_state="intervention_required", rows=[_failure_row()]))
+    assert observer.calls[-1]["resolved_by"] is None
+    _accept(
+        source,
+        _cycle(control=6, run_state="running", run_revision=3, releases=[_release()]),
+    )
+    assert observer.states()[-1] == ("clear", 1, 6)
+    assert observer.calls[-1]["resolved_by"] == _CALLER
+
+
+@pytest.mark.parametrize(
+    "releases",
+    [
+        [],  # the hold ended with its branch: no command
+        [_release(attempt=2)],  # another attempt of the node
+        [_release(node="other")],
+        [_release(run_id=2)],
+    ],
+)
+def test_a_clear_no_named_release_covers_has_no_caller(releasing_source, releases) -> None:
+    source, observer, _callers = releasing_source
+    _accept(source, _cycle(control=5, run_state="intervention_required", rows=[_failure_row()]))
+    _accept(
+        source,
+        _cycle(control=6, run_state="running", run_revision=3, releases=releases),
+    )
+    assert observer.states()[-1] == ("clear", 1, 6)
+    assert observer.calls[-1]["resolved_by"] is None
+
+
+def test_a_named_release_whose_caller_is_no_longer_kept_has_no_caller(
+    releasing_source,
+) -> None:
+    source, observer, callers = releasing_source
+    callers.clear()
+    _accept(source, _cycle(control=5, run_state="intervention_required", rows=[_failure_row()]))
+    _accept(
+        source,
+        _cycle(control=6, run_state="running", run_revision=3, releases=[_release()]),
+    )
+    assert observer.calls[-1]["resolved_by"] is None
+
+
+def test_a_reset_release_covers_every_hold_of_its_run(releasing_source) -> None:
+    source, observer, _callers = releasing_source
+    _accept(
+        source,
+        _cycle(
+            control=5,
+            run_state="failed",
+            rows=[_failure_row(), _failure_row(2, node="grip")],
+        ),
+    )
+    _accept(source, _cycle(control=8, run_state=None, releases=[_release(None, None)]))
+    assert [state for state, _operation, _control in observer.states()] == [
+        "active", "active", "clear", "clear",
+    ]
+    assert [call["resolved_by"] for call in observer.calls[2:]] == [_CALLER, _CALLER]

@@ -18,6 +18,8 @@ PROGRAM_COMMAND_REPLY_SCHEMA = "manyforge.program_command_reply.v1"
 # Ended command rows the runner keeps (OD-214): one command at a time, so a
 # few cover a client's reconnect window.
 MAXIMUM_ENDED_COMMAND_ROWS = 8
+# OD-457: the kept operator failure-hold releases (the engine's bound).
+MAXIMUM_FAILURE_RELEASES = 8
 _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 _MAXIMUM_OPERATION_FAILURES = 4_096
 
@@ -261,6 +263,25 @@ class RunnerCommandsDTO(BaseModel):
         return self
 
 
+class FailureReleaseDTO(BaseModel):
+    """One failure hold an operator command released (OD-457): the held node
+    attempt of a run, or none for a Reset (every hold of that run), and the
+    operator's request key."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    program_run_id: Revision
+    node_instance_id: Annotated[str, Field(min_length=1, max_length=128)] | None
+    node_attempt_id: Revision | None
+    request_key: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+    @model_validator(mode="after")
+    def attempt_with_its_node(self) -> "FailureReleaseDTO":
+        if (self.node_instance_id is None) != (self.node_attempt_id is None):
+            raise ValueError("a released hold names its node and attempt together")
+        return self
+
+
 class ProgramCommandReplyDTO(BaseModel):
     """A runner command's reply: its row at acceptance (or a replay)."""
 
@@ -336,6 +357,10 @@ class ProgramCycleStatusDTO(BaseModel):
     # OD-144/OD-214: the runner command in progress and the last ended ones.
     runner_commands: RunnerCommandsDTO
     failure: dict[str, Any] | None
+    # OD-457: the failure holds operator commands released, newest first.
+    failure_releases: Annotated[
+        list[FailureReleaseDTO], Field(max_length=MAXIMUM_FAILURE_RELEASES)
+    ]
     reset_phase: Identity | None
     reset_options: ProgramResetOptionsDTO | None
     reset_robot_position: ProgramResetPositionAvailabilityDTO

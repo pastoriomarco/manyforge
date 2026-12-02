@@ -608,6 +608,8 @@ def create_app(
             if isinstance(service, HeadlessService)
             else None
         ),
+        # OD-457: a released hold's alarm is acknowledged by its releaser.
+        release_caller=control_dispatch.release_caller,
     )
     if isinstance(service, HeadlessService):
         service.initial_scene_observer = control_state_source.notify_cold
