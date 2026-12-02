@@ -50,6 +50,13 @@ describe('backend snapshot contract fixtures', () => {
     expect(() => parsers[record](value)).not.toThrow();
   });
 
+  it('keeps a Reset restoring the scene in its own step (once closed the control socket)', () => {
+    const resetting = entries.find(({ name }) => name === 'program-cycle.resetting-scene.json');
+    const cycle = parseProgramCycleStatus(resetting?.value);
+    expect(cycle.resetPhase).toBe('restoring_scene');
+    expect(cycle.runnerCommands.inProgress?.step).toBe('restoring_scene');
+  });
+
   it('keeps the held recovery offer and hold Stop scope that once closed the socket', () => {
     const held = entries.find(({ name }) => name === 'program-cycle.held-failures.json');
     const cycle = parseProgramCycleStatus(held?.value);

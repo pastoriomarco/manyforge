@@ -981,6 +981,15 @@ export interface ActivationPreparationRow extends CommandRow<'activation_prepara
   capturedInputDigest: string;
 }
 
+/** One failure hold an operator command released (OD-457). */
+export interface ProgramFailureRelease {
+  programRunId: number;
+  /** The held node attempt; null: a Reset released every hold of the run. */
+  nodeInstanceId: string | null;
+  nodeAttemptId: number | null;
+  requestKey: string;
+}
+
 export interface ProgramCycleStatus {
   cycleGeneration: number;
   state: 'idle_after_reset' | 'starting' | 'running'
@@ -1003,6 +1012,11 @@ export interface ProgramCycleStatus {
    */
   runnerCommands: CommandRows<RunnerCommandRowKind>;
   failure: Record<string, JsonValue> | null;
+  /**
+   * The failure holds operator commands released, newest first (OD-457):
+   * Headless acknowledges each released hold's alarm by that command's caller.
+   */
+  failureReleases: ProgramFailureRelease[];
   /** Why the cycle's last run ended (also on `run`). */
   runEnd?: ProgramRunEnd | null;
   resetPhase: string | null;

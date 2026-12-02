@@ -14,6 +14,7 @@ import type {
   ProgramBlendReason,
   ProgramBlendReasonCode,
   ProgramCycleStatus,
+  ProgramFailureRelease,
   ProgramLookAheadEntry,
   ProgramLookAheadStopCode,
   ProgramMotionMark,
@@ -77,7 +78,8 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
     'runtime_control_revision', 'recovery_offer', 'run', 'runtime_controls',
     'execution_control_revision',
     'causal_request_key', 'current_command_kind', 'runner_commands',
-    'failure', 'reset_phase', 'reset_options', 'reset_robot_position', 'allowed_commands',
+    'failure', 'failure_releases', 'reset_phase', 'reset_options', 'reset_robot_position',
+    'allowed_commands',
   ], ['run_end', 'causal_display'], 'programCycleStatus');
   const state = stringAt(record.state, 'programCycleStatus.state');
   if (!['idle_after_reset', 'starting', 'running',
@@ -143,6 +145,14 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
     failure: record.failure === null
       ? null
       : jsonRecordAt(record.failure, 'programCycleStatus.failure'),
+    failureReleases: boundedArrayAt(
+      record.failure_releases,
+      'programCycleStatus.failure_releases',
+      MAXIMUM_FAILURE_RELEASES,
+    ).map((value, index) => parseFailureRelease(
+      value,
+      `programCycleStatus.failure_releases[${index}]`,
+    )),
     ...(record.run_end === undefined ? {} : {
       runEnd: record.run_end === null
         ? null : parseProgramRunEnd(record.run_end, 'programCycleStatus.run_end'),
@@ -912,6 +922,25 @@ const RECOVERY_ACTION_IDS = new Set<CycleRecoveryActionId>([
   'continue_with_failure',
   'reset_cycle',
 ]);
+
+/** The engine's bound of kept failure-hold releases (OD-457). */
+const MAXIMUM_FAILURE_RELEASES = 8;
+
+function parseFailureRelease(value: unknown, path: string): ProgramFailureRelease {
+  const release = objectAt(value, path);
+  exactKeysAt(release, ['program_run_id', 'node_instance_id', 'node_attempt_id', 'request_key'], path);
+  const nodeInstanceId = nullableStringAt(release.node_instance_id, `${path}.node_instance_id`);
+  const nodeAttemptId = nullablePositiveIntegerAt(release.node_attempt_id, `${path}.node_attempt_id`);
+  if ((nodeInstanceId === null) !== (nodeAttemptId === null)) {
+    return fail(path, 'a released node with its attempt, or neither');
+  }
+  return {
+    programRunId: positiveIntegerAt(release.program_run_id, `${path}.program_run_id`),
+    nodeInstanceId,
+    nodeAttemptId,
+    requestKey: requestKeyAt(release.request_key, `${path}.request_key`),
+  };
+}
 
 function nullablePositiveIntegerAt(value: unknown, path: string): number | null {
   return value === null ? null : positiveIntegerAt(value, path);

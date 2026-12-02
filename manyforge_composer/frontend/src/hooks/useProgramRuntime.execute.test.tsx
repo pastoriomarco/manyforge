@@ -66,7 +66,7 @@ function facts(): { snapshot: ComposerHeadlessState; workspace: ProgramWorkspace
         runtimeControlRevision: null, executionControlRevision: 1,
         causalRequestKey: null,
         causalDisplay: null,
-        currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failure: null, resetPhase: null, resetOptions: null,
+        currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failureReleases: [], failure: null, resetPhase: null, resetOptions: null,
         resetRobotPosition: { available: false, reason: 'unsupported' },
         run: null, runtimeControls: null,
         allowedCommands: [{ commandKind: 'program_run', allowed: true,

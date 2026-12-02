@@ -173,6 +173,7 @@ ENGINE = ProducerGroup(
     fixtures=(
         "program-cycle.held-failures.json",
         "program-cycle.idle.json",
+        "program-cycle.resetting-scene.json",
     ),
     manifest=Path(__file__).resolve().parent / "fixtures/program_cycle_producer_manifest.json",
     producer="program_engine_generate_program_cycle_fixtures",

@@ -2004,7 +2004,7 @@ describe('Program product projections', () => {
       execution_control_revision: 4,
       causal_request_key: null,
       current_command_kind: null,
-      runner_commands: { in_progress: null, ended: [] },
+      runner_commands: { in_progress: null, ended: [] }, failure_releases: [],
       failure: null,
       reset_phase: null, reset_options: null,
       reset_robot_position: { available: false, reason: 'unsupported' },
@@ -2031,6 +2031,17 @@ describe('Program product projections', () => {
     expect(() => parseProgramCycleStatus(withoutCommands)).toThrow();
     for (const value of [null, '', 1, {}, { in_progress: null }]) {
       expect(() => parseProgramCycleStatus({ ...input, runner_commands: value })).toThrow();
+    }
+    // OD-457: the failure holds operator commands released; a Reset names no node.
+    expect(cycle.failureReleases).toEqual([]);
+    const released = { program_run_id: 1, node_instance_id: 'move', node_attempt_id: 2, request_key: 'b'.repeat(32) };
+    const reset = { ...released, node_instance_id: null, node_attempt_id: null };
+    expect(parseProgramCycleStatus({ ...input, failure_releases: [released, reset] }).failureReleases).toEqual([
+      { programRunId: 1, nodeInstanceId: 'move', nodeAttemptId: 2, requestKey: 'b'.repeat(32) },
+      { programRunId: 1, nodeInstanceId: null, nodeAttemptId: null, requestKey: 'b'.repeat(32) },
+    ]);
+    for (const value of [null, [{ ...released, node_attempt_id: null }], Array(9).fill(released)]) {
+      expect(() => parseProgramCycleStatus({ ...input, failure_releases: value })).toThrow();
     }
     // The removed member is refused.
     expect(() => parseProgramCycleStatus({ ...input, command_in_progress: null })).toThrow();
@@ -2074,7 +2085,7 @@ describe('Program product projections', () => {
       node_status_revision: null, runtime_control_revision: null,
       execution_control_revision: 4,
       causal_request_key: null,
-      current_command_kind: 'program_reset', runner_commands: { in_progress: null, ended: [] }, failure: null,
+      current_command_kind: 'program_reset', runner_commands: { in_progress: null, ended: [] }, failure_releases: [], failure: null,
       reset_phase: 'restoring_scene',
       reset_robot_position: { available: false, reason: 'unsupported' },
       reset_options: { reload_initial_scene: true, reset_robot_position: true, reset_stored_values: false },

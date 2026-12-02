@@ -160,7 +160,8 @@
   "cycle_generation": 1,
   "execution_control_revision": 5,
   "failure": null,
-  "node_status_revision": 5,
+  "failure_releases": [],
+  "node_status_revision": 6,
   "program_run_id": 1,
   "recovery_offer": {
     "actions": [
@@ -285,10 +286,11 @@
     "message": "original failure",
     "motion_marks": {},
     "node_running_since_utc_ns": {},
-    "node_status_revision": 5,
+    "node_status_revision": 6,
     "node_statuses": {
       "a": "held",
-      "b": "held"
+      "b": "held",
+      "root": "running"
     },
     "node_wait_values": {},
     "operation_failures": [

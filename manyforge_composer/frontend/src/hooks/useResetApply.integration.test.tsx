@@ -179,7 +179,7 @@ function heldCycle(hold: Hold, patch: Partial<ProgramCycleStatus>): ProgramCycle
     executionControlRevision: 1,
     causalRequestKey: null,
     causalDisplay: null,
-    currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] },
+    currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failureReleases: [],
     failure: null,
     resetPhase: null, resetOptions: null,
     resetRobotPosition: { available: false, reason: 'unsupported' },

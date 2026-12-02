@@ -160,6 +160,7 @@
   "cycle_generation": 1,
   "execution_control_revision": 1,
   "failure": null,
+  "failure_releases": [],
   "node_status_revision": null,
   "program_run_id": null,
   "recovery_offer": null,
