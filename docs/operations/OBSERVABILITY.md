@@ -498,6 +498,15 @@ alarm is still a standing abnormal condition. Only its catalogued source can
 report return-to-normal. Recovery acknowledgement (`acknowledge_and_continue`)
 is a separate, non-moving action in the current cycle recovery offer.
 
+The Program operation-failure alarm (`manyforge.program.operation_failure`)
+returns when its hold is resolved. When an accepted operator command released
+it (Retry, Continue or another recovery action, a manual result, or Reset), that
+same command also acknowledges it: the alarm goes to `returned_acknowledged`,
+and History records the acknowledgement under that command's caller. A
+release that no operator command caused (a hold that ended with its branch, or
+a new Run observed without its Reset) leaves it `returned_unacknowledged`
+until someone acknowledges it.
+
 ### Scene + visualization
 
 | Endpoint | Use it when |

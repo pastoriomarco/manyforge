@@ -567,6 +567,20 @@ Program v4 to v5, is done only by Upgrade and load.
 
 ### Changed
 
+- **A released Program failure hold acknowledges its alarm (OD-457).** When
+  Retry, Continue, a recovery action, a manual result or Reset releases a hold,
+  the same command acknowledges its `manyforge.program.operation_failure`
+  activation, and History records that command's caller. The Program cycle
+  status gains `failure_releases`, the holds operator commands released, newest
+  first, at most 8. The Program-failure observation is
+  `manyforge.program_failure_condition.v3`, with `resolved_by`.
+
+- **Node statuses after a Stop (OD-458).** Every node of a run, the root and
+  control nodes included, shows its own status. When a loop or retry runs its
+  body again, the nodes inside show idle until they run in that pass. After a
+  Program Stop, nodes that had finished keep their result instead of showing
+  idle.
+
 - **Program runs go through the Manager.** Run start, Resume and every other
   Program command and read reach the Program runner through the Manager
   (`manager-run.sock`), and the Program status through
