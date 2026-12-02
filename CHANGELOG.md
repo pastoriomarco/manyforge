@@ -9,6 +9,31 @@ formats; such changes are listed explicitly.
 
 ## 0.4.0 – unreleased
 
+ManyForge 0.4.0 replaces the Python Program runner with a C++ run engine built
+on the industrial execution model. A node is one action with one result,
+effects keep their place in the tree, loops are paced and the run moves on
+events only. Stops, Halts and Resets follow one Stop model, which a live
+matrix of 50 cells checks before each release.
+
+Measured against 0.3.1 on the same machines (Mock lane, p50, laptop / NVIDIA
+Thor / Jetson Orin):
+
+| Step | 0.3.1 | 0.4.0 |
+|------|-------|-------|
+| Input edge to the next action | 461 / 481 / 498 ms | 30 / 60 / 91 ms |
+| First request of a branch | 438 / 499 / 516 ms | 30 / 61 / 92 ms |
+| Speed scale change | 27.5 / 60 / 103 ms | 11.5 / 12 / 14 ms |
+| Motion | 116 / 265 / 310 ms | 114 / 248 / 295 ms |
+
+Stop latency is unchanged on Thor and the Orin. On a laptop with the
+powersave CPU governor it is about 3 ms slower (34 against 31 ms): the
+event-driven engine leaves the CPU idle between events, so it wakes from a
+deeper idle state. No work was added.
+
+Validated on an x86 laptop, NVIDIA Thor and Jetson Orin (JetPack 7.2) in the
+Mock lane; the Isaac lane and the Real lane (Lite 6 on Thor) were checked by
+the maintainer.
+
 Upgrading: Load refuses a Scenario saved with 0.3.x and offers **Upgrade and
 load**: after a confirmation that lists the conversions, it converts the
 Scenario folder in place (Program v5, Deployment intent v3, one name and
@@ -1169,6 +1194,19 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   rows before it stay protected. History shows a count row's nodes as a table, and a
   flight-recorder capture's trigger, attempts and counts in the failure
   captures panel.
+
+### Known issues
+
+- **History count rows in very fast loops.** A 5 s count window drops count
+  rows (counted and logged) only when more than about 8,000 different instant
+  nodes run in it.
+- **Network card resets on NVIDIA Thor.** Thor's Realtek `r8126` network card
+  occasionally resets (link down for about 3 s). With a real robot connected
+  through it, the robot's joint, I/O and status streams stop for those seconds,
+  and ManyForge raises component faults that block motion. Candidate checks:
+  the cable and switch port, then a newer `r8126` driver.
+- **The rare stock `ros2_control_node` freeze** at Load teardown (0.2.0) is
+  still open, with no root cause recorded.
 
 ## 0.3.1 – 2026-11-19
 
