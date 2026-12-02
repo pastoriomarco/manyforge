@@ -326,7 +326,13 @@ void RunOwner::Post(RunCommand command) {
     run_->DeliverLocal(Command{setup_.program_run_id, std::nullopt, "run_owner_command", {}});
 }
 
-void RunOwner::OnTickEnd() { PauseStop(); }
+void RunOwner::OnTickEnd() {
+  PauseStop();
+  // A composite's status moves inside the tree's steps, after the leaf
+  // callbacks that published the change (run.cpp Propagate).
+  if (run_->composite_revision() != composite_revision_seen_)
+    Changed();
+}
 
 void RunOwner::PauseStop() {
   if (pause_stops_.empty())
@@ -943,7 +949,7 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
       }
       if (!owner_retry) {
         progress_.OnStep(command.row, "recovering");
-        ReleaseFailureHold(node, ParkedOutcome::kEnterAgain);
+        ReleaseFailureHold(node, ParkedOutcome::kEnterAgain, command.row);
         NoteRetry(command.row, node);
         progress_.OnEnded(command.row, std::nullopt);
         return;
@@ -1121,7 +1127,7 @@ void RunOwner::OwnerRecoveryAnswered(const Pending &pending, const Object *envel
     resumed = true;
     progress_.OnStep(*pending.row, "resuming");
     if (record->failure_hold.has_value()) {
-      ReleaseFailureHold(pending.node, ParkedOutcome::kEnterAgain);
+      ReleaseFailureHold(pending.node, ParkedOutcome::kEnterAgain, *pending.row);
       if (retry_audits_.contains(*pending.row)) {
         NoteRetry(*pending.row, pending.node);  // counted, and its applied event
         progress_.OnEnded(*pending.row, std::nullopt);
@@ -1256,7 +1262,7 @@ void RunOwner::ApplyManualResult(const RunCommand &command) {
   if (const NodeRecord *held = Node(node); parked == ParkedOutcome::kFailed && held != nullptr &&
                                            held->failure_hold.has_value())
     last_failure_ = std::pair<std::string, NodeFailure>{node, *held->failure_hold};
-  ReleaseFailureHold(node, parked);
+  ReleaseFailureHold(node, parked, command.row);
   Object audit_details{
       {"node_instance_id", Str(node)}, {"node_attempt_id", Count(*attempt)}, {"outcome", Str(outcome)}};
   if (outcome == "succeeded" && output != nullptr && !output->is_null())
@@ -1281,7 +1287,7 @@ void RunOwner::SendRetryAfterAttention(const std::uint64_t row, const std::strin
   Send(std::move(pending), RunElement());
 }
 
-void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome outcome) {
+void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome outcome, const std::uint64_t row) {
   auto releases = FailureReleaseRequests(node, Node(node)->attempt, FailureHoldRelease(node));
   for (auto &request : releases) {
     Pending pending;
@@ -1289,7 +1295,7 @@ void RunOwner::ReleaseFailureHold(const std::string &node, const ParkedOutcome o
     pending.request = std::move(request);
     Send(std::move(pending), RunElement());
   }
-  ResolveFailureHold(node, outcome);
+  ResolveFailureHold(node, outcome, row);
 }
 
 bool RunOwner::ClearFailureHold(const std::string &node, NodeRecord &record) {
@@ -1301,13 +1307,13 @@ bool RunOwner::ClearFailureHold(const std::string &node, NodeRecord &record) {
   return had_row;
 }
 
-void RunOwner::ResolveFailureHold(const std::string &node, const ParkedOutcome outcome) {
+void RunOwner::ResolveFailureHold(const std::string &node, const ParkedOutcome outcome, const std::uint64_t row) {
   NodeRecord &record = *Node(node);
   // runtime.py `_released_failure_hold` (242-248) and `_complete_control`
   // (5247-5269): an accepted effect that resolved an operation-failure row
   // held before it advances the cycle's execution-control revision once.
   if (ClearFailureHold(node, record))
-    state_sink_.OnFailureHoldReleased(setup_.program_run_id);
+    state_sink_.OnFailureHoldReleased(setup_.program_run_id, node, record.attempt, row);
   // The parked branch propagates its result without finishing the leaf again.
   if (run_ != nullptr && run_->SetParkedOutcome(node, outcome) && outcome == ParkedOutcome::kFailed)
     record.status = "failed";
@@ -1445,7 +1451,7 @@ void RunOwner::AdvanceContinue(Pending pending) {
   // OD-442: the continued failure is the latest one: if it ends the tree,
   // it is the run's reason.
   last_failure_ = std::pair<std::string, NodeFailure>{pending.node, *record->failure_hold};
-  ResolveFailureHold(pending.node, ParkedOutcome::kFailed);
+  ResolveFailureHold(pending.node, ParkedOutcome::kFailed, *pending.row);
   Audit("cycle_recovery_action_applied",
         {{"offer_id", Str(pending.offer_id)}, {"action_id", Str("continue_with_failure")},
          {"node_instance_id", Str(pending.node)}, {"node_attempt_id", Count(pending.attempt)},
@@ -1654,7 +1660,7 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
         Send(std::move(recovery), element);
         return;
       }
-      ReleaseFailureHold(pending.node, ParkedOutcome::kEnterAgain);
+      ReleaseFailureHold(pending.node, ParkedOutcome::kEnterAgain, *pending.row);
       NoteRetry(*pending.row, pending.node);
       progress_.OnEnded(*pending.row, std::nullopt);
       return;
@@ -2700,7 +2706,7 @@ void RunOwner::OnHeldResultEnded(const NodeSpec &node) {
   const bool had_row = ClearFailureHold(id, *record);
   record->status = "failed";
   if (resolve && had_row)
-    state_sink_.OnFailureHoldReleased(setup_.program_run_id);
+    state_sink_.OnFailureHoldReleased(setup_.program_run_id, id, record->attempt, std::nullopt);
   UpdateInterventionState();
   Changed();
   if (!resolve)
@@ -3490,6 +3496,23 @@ std::map<std::string, std::string, std::less<>> RunOwner::NodeStatuses() const {
                            : PneumaticHeld(node, record) ? std::string("held")
                            : SucceededWhileHalted(record) ? std::string("succeeded")
                                                           : record.status);
+  if (run_ != nullptr) {
+    // OD-458: a node not reached yet in its enclosing composites' current
+    // pass shows idle, as 0.3.1 (py_trees resets a re-entered composite's
+    // children). Display only; a leaf that is running, waiting, held or
+    // stopping keeps its status.
+    static constexpr std::array<std::string_view, 4> kNames{"idle", "running", "succeeded", "failed"};
+    run_->VisitNodes([&statuses](const NodeSpec &node, const CompositeStatus status, const bool not_reached) {
+      if (node.kind != NodeKind::kLeaf) {
+        statuses.emplace(node.node_instance_id, not_reached ? "idle" : kNames[static_cast<std::size_t>(status)]);
+        return;
+      }
+      const auto shown = statuses.find(node.node_instance_id);
+      if (not_reached && shown != statuses.end() &&
+          (shown->second == "succeeded" || shown->second == "failed" || shown->second == "stopped"))
+        shown->second = "idle";
+    });
+  }
   return statuses;
 }
 
@@ -4088,16 +4111,19 @@ void RunOwner::PublishMotionGroupStates() {
 void RunOwner::Changed() {
   PublishMotionGroupStates();
   // The status's `node_status_revision` moves with the shown statuses.
+  if (run_ != nullptr)
+    composite_revision_seen_ = run_->composite_revision();
   auto statuses = V6NodeStatuses(NodeStatuses(), scope_);
   if (statuses != node_statuses_seen_) {
     node_statuses_seen_ = std::move(statuses);
     ++node_status_revision_;
     // runtime.py `_stamp_running_nodes`: the UTC time a node is first seen
-    // running, kept while it runs (at most 64).
+    // running, kept while it runs (at most 64); leaves only, whose waits
+    // it times.
     std::map<std::string, std::int64_t, std::less<>> running;
     if (setup_.utc)
       for (const auto &[node, status] : node_statuses_seen_) {
-        if (status != "running")
+        if (status != "running" || !nodes_.contains(node))
           continue;
         const auto seen = running_since_.find(node);
         running.emplace(node, seen != running_since_.end() ? seen->second : setup_.utc());

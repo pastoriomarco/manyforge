@@ -10,6 +10,8 @@
 #include "cycle_rig_support.hpp"
 
 #include <algorithm>
+#include <optional>
+#include <string>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -204,6 +206,68 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"})) << action;
     EXPECT_EQ(run.state(), RunState::kInterventionRequired) << action;
   }
+}
+
+// OD-457: each operator release names the hold it released and the
+// operator's key in the frame's `failure_releases`, newest first; a Reset
+// names its run's holds without a node.
+[[nodiscard]] Object Released(const std::uint64_t run, const std::optional<std::string> &node,
+                              const std::uint64_t attempt, const std::string &key) {
+  return Object{{"program_run_id", IntegerValue(static_cast<std::int64_t>(run))},
+                {"node_instance_id", node.has_value() ? Text(*node) : CanonicalValue()},
+                {"node_attempt_id",
+                 node.has_value() ? IntegerValue(static_cast<std::int64_t>(attempt)) : CanonicalValue()},
+                {"request_key", Text(key)}};
+}
+
+[[nodiscard]] CanonicalValue::Array FailureReleases(const CycleRig &rig) {
+  return Member(FrameOf(rig.owner), "failure_releases").as_array();
+}
+
+TEST(FailureReleaseKeyOd457, RetryContinueAndManualResultNameTheirOperatorKey) {
+  for (const std::string action : {"retry_runtime_step", "continue_with_failure", "manual_result"}) {
+    SCOPED_TRACE(action);
+    PausedCycle cycle(true);
+    EXPECT_TRUE(FailureReleases(cycle.rig).empty());
+    const RecoveryOffer offer = cycle.Run().Offers().at(0);
+    const std::string key = "0123456789abcdef0123456789abcd91";
+    if (action == "manual_result") {
+      cycle.rig.Post(2U, "stage_manual_result",
+                     {{"request_key", Text(key)},
+                      {"source_label", Text("test")},
+                      {"program_run_id", IntegerValue(1)},
+                      {"expected_run_revision", IntegerValue(static_cast<std::int64_t>(cycle.Run().revision()))},
+                      {"node_instance_id", Text(offer.node_instance_id)},
+                      {"node_attempt_id", IntegerValue(static_cast<std::int64_t>(offer.node_attempt_id))},
+                      {"outcome", Text("succeeded")}},
+                     key);
+    } else {
+      cycle.Apply(2U, action, key);
+      if (action == "continue_with_failure")
+        cycle.rig.AnswerHost("apply_operation_recovery",
+                             {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
+    }
+    ASSERT_TRUE(cycle.rig.replies.refused.empty());
+    const auto releases = FailureReleases(cycle.rig);
+    ASSERT_EQ(releases.size(), 1U);
+    EXPECT_EQ(releases[0], CanonicalValue(Released(1U, offer.node_instance_id, offer.node_attempt_id, key)));
+  }
+}
+
+TEST(FailureReleaseKeyOd457, AResetNamesItsRunAndKeyWithoutANode) {
+  PausedCycle cycle;
+  cycle.rig.Post(2U, "reset_cycle", {}, "0123456789abcdef0123456789abcd92");
+  ASSERT_TRUE(cycle.rig.replies.refused.empty());
+  const auto releases = FailureReleases(cycle.rig);
+  ASSERT_EQ(releases.size(), 1U);
+  EXPECT_EQ(releases[0], CanonicalValue(Released(1U, std::nullopt, 0U, "0123456789abcdef0123456789abcd92")));
+}
+
+TEST(FailureReleaseKeyOd457, ARefusedReleaseNamesNothing) {
+  PausedCycle cycle;
+  cycle.Apply(2U, "continue_with_failure", "0123456789abcdef0123456789abcd93", 1U);
+  ASSERT_FALSE(cycle.rig.replies.refused.empty());
+  EXPECT_TRUE(FailureReleases(cycle.rig).empty());
 }
 
 }  // namespace

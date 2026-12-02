@@ -274,7 +274,8 @@ class CycleOwner final : public LoopClient,
   // --- RunStateSink. ---
   void OnRunChanged(RunId run) override;
   void OnRunEnded(RunId run, RunState state) override;
-  void OnFailureHoldReleased(RunId run) override;
+  void OnFailureHoldReleased(RunId run, const std::string &node, std::uint64_t attempt,
+                             std::optional<std::uint64_t> command_row) override;
 
   // --- ScenePreparationSink (RP-09). ---
   void OnSceneStep(std::string_view step) override;
@@ -556,11 +557,25 @@ class CycleOwner final : public LoopClient,
   std::vector<std::unique_ptr<AppliedReads>> ended_reads_;
   std::optional<Row> current_;
   std::deque<Row> ended_;
+  /// OD-457: a failure hold an operator command released (`failure_releases`):
+  /// the run, the held node attempt (none: a Reset released all the run's
+  /// holds) and the operator's request key (an offer's nested Reset: the
+  /// offer action's own key). Newest first, kMaximumFailureReleases kept.
+  struct FailureRelease {
+    RunId run{};
+    std::optional<std::string> node;
+    std::uint64_t attempt{};
+    std::string request_key;
+  };
+  std::deque<FailureRelease> failure_releases_;
+  void RecordFailureRelease(FailureRelease release);
   std::uint64_t next_row_{1U};
   bool dirty_{false};
 };
 
 /// The kept ended command rows (RP-05, `MAXIMUM_ENDED_COMMAND_ROWS`).
 inline constexpr std::size_t kMaximumEndedCommandRows = 8U;
+/// The kept operator failure-hold releases (OD-457), bounded as the rows.
+inline constexpr std::size_t kMaximumFailureReleases = 8U;
 
 }  // namespace manyforge::program_engine

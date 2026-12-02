@@ -6,6 +6,7 @@
 #include "engine_test_support.hpp"
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -280,6 +281,142 @@ TEST(Tree, ACapturedProgramTheEngineCannotRunIsRefused) {
   empty.leaves = &engine.leaves;
   EXPECT_TRUE(
       std::holds_alternative<TypedError>(engine.loop.OpenRun(std::move(empty))));
+}
+
+// --- A composite's own status (run status `node_statuses`; the runner's
+// py_trees status, program_runtime.py `_presented_node_status`). ---
+
+using Status = CompositeStatus;
+using Statuses = std::map<std::string, CompositeStatus>;
+
+[[nodiscard]] Statuses StatusesOf(const ::manyforge::program_engine::Run &run) {
+  Statuses statuses;
+  // As shown: idle when not reached yet in the current pass (OD-458).
+  run.VisitNodes([&statuses](const NodeSpec &node, const CompositeStatus status, const bool not_reached) {
+    if (node.kind != NodeKind::kLeaf)
+      statuses.emplace(node.node_instance_id, not_reached ? CompositeStatus::kIdle : status);
+  });
+  return statuses;
+}
+
+TEST(CompositeStatus, IdleBeforeEntryRunningWhileEnteredThenItsResult) {
+  Engine engine;
+  engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
+  engine.leaves.scripts["b"] = Waits(Kind::kWaitRequest);
+  engine.leaves.scripts["c"] = Waits(Kind::kWaitRequest);
+  ::manyforge::program_engine::Run &run = engine.Open(
+      1, Sequence("root", {Parallel("p", "all", {Sequence("s", {Leaf("a"), Leaf("b")}), Leaf("c")}),
+                           Sequence("t", {Leaf("d")})}));
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kIdle}, {"p", Status::kIdle},
+                                       {"s", Status::kIdle}, {"t", Status::kIdle}}));
+  const std::uint64_t opened = run.composite_revision();
+  engine.Settle();  // a (request 1) and c (request 2) wait
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kRunning}, {"p", Status::kRunning},
+                                       {"s", Status::kRunning}, {"t", Status::kIdle}}));
+  EXPECT_NE(run.composite_revision(), opened);
+  engine.Answer(1);  // a succeeded: b (request 3)
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run).at("s"), Status::kRunning);
+  engine.Answer(3);  // b succeeded: `s` returns while `c` still runs
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kRunning}, {"p", Status::kRunning},
+                                       {"s", Status::kSucceeded}, {"t", Status::kIdle}}));
+  engine.Answer(2);  // c succeeded: `p` returns, `t` and its instant `d` follow
+  engine.Settle();
+  EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kSucceeded}, {"p", Status::kSucceeded},
+                                       {"s", Status::kSucceeded}, {"t", Status::kSucceeded}}));
+}
+
+TEST(CompositeStatus, AFailureFailsItsAncestorsAndAnEndedCompositeIsIdle) {
+  // py_trees: a Parallel that fails stops its running children INVALID
+  // (idle); the leaves it ended show their own end (run owner).
+  Engine engine;
+  engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
+  engine.leaves.scripts["c"] = Fails();
+  ::manyforge::program_engine::Run &run = engine.Open(
+      1, Sequence("root", {Parallel("p", "all", {Sequence("s", {Leaf("a")}), Leaf("c")})}));
+  engine.Settle();
+  EXPECT_EQ(run.tree_end(), TreeEnd::kFailed);
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kFailed}, {"p", Status::kFailed},
+                                       {"s", Status::kIdle}}));
+}
+
+TEST(CompositeStatus, AnInverterShowsItsOwnResultNotItsChilds) {
+  Engine engine;
+  engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
+  engine.leaves.scripts["b"] = Waits(Kind::kWaitRequest);
+  ::manyforge::program_engine::Run &run =
+      engine.Open(1, Fallback("f", {Inverter("i", Leaf("a")), Leaf("b")}));
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"f", Status::kRunning}, {"i", Status::kRunning}}));
+  engine.Answer(1);  // a succeeded: the Inverter failed, the Fallback goes on to b
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"f", Status::kRunning}, {"i", Status::kFailed}}));
+  engine.Answer(2);
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"f", Status::kSucceeded}, {"i", Status::kFailed}}));
+}
+
+TEST(CompositeStatus, ARepeatedChildKeepsItsResultUntilItIsEnteredAgain) {
+  // An iteration that waited for nothing yields (D6): its Sequence shows its
+  // success until the next iteration enters it (py_trees: SUCCESS until
+  // ticked again, then RUNNING; never idle between).
+  Engine engine;
+  ::manyforge::program_engine::Run &run = engine.Open(1, Repeat("r", 2, Sequence("s", {Leaf("a")})));
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kRunning}, {"s", Status::kSucceeded}}));
+  engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle);
+  EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kSucceeded}, {"s", Status::kSucceeded}}));
+}
+
+TEST(CompositeStatus, ARetryReentersItsFailedChildAsRunning) {
+  Engine engine;
+  engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
+  ::manyforge::program_engine::Run &run = engine.Open(1, Retry("r", 2, Sequence("s", {Leaf("a")})));
+  engine.Settle();
+  engine.Answer(1, false);  // the first attempt failed; it waited: retried at once
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kRunning}, {"s", Status::kRunning}}));
+  engine.Answer(2, false);  // the second failed too: the Retry fails
+  engine.Settle();
+  EXPECT_EQ(run.tree_end(), TreeEnd::kFailed);
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kFailed}, {"s", Status::kFailed}}));
+}
+
+TEST(CompositeStatus, ACompositeNotReachedYetInARetriedPassIsShownIdle) {
+  // OD-458: the Retry enters `s` again; `t` failed in pass 1 and shows idle
+  // until pass 2 reaches it.
+  Engine engine;
+  engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
+  engine.leaves.scripts["b"] = Waits(Kind::kWaitRequest);
+  ::manyforge::program_engine::Run &run =
+      engine.Open(1, Retry("r", 2, Sequence("s", {Leaf("a"), Sequence("t", {Leaf("b")})})));
+  engine.Settle();
+  engine.Answer(1);
+  engine.Settle();
+  engine.Answer(2, false);  // b failed: `t` and `s` fail, the Retry enters `s` again
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kRunning}, {"s", Status::kRunning}, {"t", Status::kIdle}}));
+  engine.Answer(3);
+  engine.Settle();
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"r", Status::kRunning}, {"s", Status::kRunning}, {"t", Status::kRunning}}));
+}
+
+TEST(CompositeStatus, TheTreesEndLeavesTheCompositesItEndedIdle) {
+  // A Program Stop or Reset (EndTree): py_trees `root.stop(INVALID)`. A
+  // composite that had already returned keeps its result.
+  Engine engine;
+  engine.leaves.scripts["b"] = Waits(Kind::kWaitRequest);
+  ::manyforge::program_engine::Run &run =
+      engine.Open(1, Sequence("root", {Sequence("done", {Leaf("a")}), Sequence("s", {Leaf("b")})}));
+  engine.Settle();
+  run.EndTree();
+  engine.Settle();
+  EXPECT_EQ(run.tree_end(), TreeEnd::kEnded);
+  EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kIdle}, {"done", Status::kSucceeded},
+                                       {"s", Status::kIdle}}));
 }
 
 }  // namespace

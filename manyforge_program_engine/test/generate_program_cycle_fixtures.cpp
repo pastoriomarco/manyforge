@@ -199,6 +199,22 @@ void HeldFailures() {
   Emit("program-cycle.held-failures.json", rig.owner);
 }
 
+/// A Reset with `reload_initial_scene` after the run's end, while the
+/// Applied scene is restored: the Reset row stays in `restoring_scene`.
+void ResettingScene() {
+  CycleRig rig;
+  Capability(rig, "reset_position_capability_retired");
+  rig.starter.capture = Capture();
+  Start(rig);
+  rig.Post(2U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}},
+           "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25");
+  rig.ProgramEnd();
+  if (rig.owner.state() != CycleState::kResetting || rig.manager.sent.empty() ||
+      rig.manager.sent.back().command != "applied_selection")
+    throw std::logic_error("the Reset is not restoring the scene");
+  Emit("program-cycle.resetting-scene.json", rig.owner);
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test
 
@@ -206,6 +222,7 @@ int main() {
   using namespace manyforge::program_engine::test;
   Idle();
   HeldFailures();
+  ResettingScene();
   // A rig expectation that failed (ADD_FAILURE / EXPECT_*): no fixture.
   if (testing::UnitTest::GetInstance()->ad_hoc_test_result().Failed())
     return 1;

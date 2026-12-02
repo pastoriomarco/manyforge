@@ -64,10 +64,17 @@ class StateSink final : public RunStateSink {
  public:
   void OnRunChanged(RunId) override { ++changes; }
   void OnRunEnded(RunId, const RunState state) override { ended = state; }
-  void OnFailureHoldReleased(RunId) override { ++failure_releases; }
+  void OnFailureHoldReleased(RunId, const std::string &node, std::uint64_t,
+                             const std::optional<std::uint64_t> command_row) override {
+    ++failure_releases;
+    released_by[node] = command_row;
+  }
   std::size_t changes{0U};
   /// S2.8: the failure-hold releases (the cycle's revision advances).
   std::size_t failure_releases{0U};
+  /// OD-457: the command row that released each node's hold (none: its
+  /// branch ended).
+  std::map<std::string, std::optional<std::uint64_t>> released_by;
   std::optional<RunState> ended;
 };
 
@@ -109,7 +116,9 @@ struct OwnerRigOptions {
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
-  enum class Tree : std::uint8_t { kParallelAll, kSequence, kFallback, kRepeat };
+  /// kRepeatSequence / kRetrySequence: a Repeat / Retry of 2 over the
+  /// Sequence `pass` of the two motions (OD-458).
+  enum class Tree : std::uint8_t { kParallelAll, kSequence, kFallback, kRepeat, kRepeatSequence, kRetrySequence };
   Tree tree{Tree::kParallelAll};
   /// A third motion, `free_move`, in no named group (only `all` selects
   /// it; its hold scope is itself). It is the composite's last child, or,
@@ -308,6 +317,12 @@ struct OwnerRig {
         break;
       case OwnerRigOptions::Tree::kRepeat:
         composite = Repeat(id, 2, MotionLeaf("arm_move"));
+        break;
+      case OwnerRigOptions::Tree::kRepeatSequence:
+        composite = Repeat(id, 2, Sequence("pass", std::move(motions)));
+        break;
+      case OwnerRigOptions::Tree::kRetrySequence:
+        composite = Retry(id, 2, Sequence("pass", std::move(motions)));
         break;
     }
     if (options.free_move && options.nested && options.nested_fallback)

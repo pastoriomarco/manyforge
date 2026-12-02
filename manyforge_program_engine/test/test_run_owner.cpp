@@ -753,6 +753,10 @@ TEST(FailurePause, AParallelEndingAHeldFailureResolvesItLikeContinue) {
   // close is sent at once, under the run's own key.
   EXPECT_TRUE(rig.owner->Offers().empty());
   EXPECT_TRUE(Member(rig.owner->StatusObject(), "operation_failures").as_array().empty());
+  // OD-457: Continue's command released `arm_move`; the branch's end names
+  // no command for `tool_move`.
+  EXPECT_EQ(rig.sink.released_by,
+            (std::map<std::string, std::optional<std::uint64_t>>{{"arm_move", 1U}, {"tool_move", std::nullopt}}));
   EXPECT_EQ(rig.owner->state(), RunState::kRunning);
   EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "failed");
   EXPECT_FALSE(rig.owner->HoldsResult(MotionLeaf("tool_move")));
@@ -2031,6 +2035,146 @@ TEST(ActiveOperations, TheCountIsUnknownWhileRunningAndCountsTheActiveOnesOnceSt
   rig.SettleInterrupted("tool_move");
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
   EXPECT_EQ(Member(rig.owner->StatusObject(), "active_operation_count"), IntegerValue(0));
+}
+
+// The run status shows every authored node, composites and the root
+// included, as the 0.3.1 runner did (program_runtime.py `node_statuses`):
+// a composite its own status, idle before it is entered; the revision moves
+// when only a composite's status changed.
+TEST(RunOwnerStatus, NodeStatusesShowTheCompositesAndTheRoot) {
+  OwnerRigOptions options;
+  options.free_move = true;
+  options.nested = true;  // root: Sequence {pair: Parallel all {arm, tool}, free_move}
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const auto statuses = [&rig] { return Member(rig.owner->StatusObject(), "node_statuses").as_object(); };
+  const auto revision = [&rig] { return Member(rig.owner->StatusObject(), "node_status_revision"); };
+  EXPECT_EQ(Member(statuses(), "root"), Text("running"));
+  EXPECT_EQ(Member(statuses(), "pair"), Text("running"));
+  EXPECT_EQ(Member(statuses(), "free_move"), Text("idle"));
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(Member(statuses(), "pair"), Text("running"));
+  const CanonicalValue before = revision();
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(Member(statuses(), "pair"), Text("success"));
+  EXPECT_EQ(Member(statuses(), "root"), Text("running"));
+  EXPECT_EQ(Member(statuses(), "free_move"), Text("running"));
+  EXPECT_NE(revision(), before);
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  EXPECT_EQ(Member(statuses(), "root"), Text("success"));
+  EXPECT_EQ(Member(statuses(), "pair"), Text("success"));
+  // Every authored node: the root, the Parallel and the three motions.
+  EXPECT_EQ(rig.owner->NodeStatuses().size(), 5U);
+}
+
+// The revision moves with a composite's status changed after the last leaf
+// change of a tick: the Parallel returns in the tick its last child
+// finished; the next node is entered at the next tick.
+TEST(RunOwnerStatus, ACompositeChangeAloneMovesTheNodeStatusRevision) {
+  OwnerRigOptions options;
+  options.free_move = true;
+  options.nested = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const auto revision = [&rig] { return Member(rig.owner->StatusObject(), "node_status_revision").as_number(); };
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  const double before = revision();
+  el::Result result;
+  result.seq = ++rig.engine.seq;
+  result.request_id = rig.Submit("tool_move");
+  result.outcome = Object{{"outcome", Text("succeeded")}};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+  ASSERT_TRUE(rig.engine.loop.Turn());
+  const Object statuses = Member(rig.owner->StatusObject(), "node_statuses").as_object();
+  ASSERT_EQ(Member(statuses, "free_move"), Text("idle"));  // entered at the next tick
+  EXPECT_EQ(Member(statuses, "pair"), Text("success"));
+  // tool_move's success, then the Parallel's at the tick's end.
+  EXPECT_EQ(revision(), before + 2.0);
+  rig.engine.Settle();
+}
+
+// OD-458: a composite entered again shows every node inside it idle until it
+// runs in that pass (0.3.1: py_trees resets a re-entered composite's
+// children); display only.
+[[nodiscard]] Object ShownStatuses(OwnerRig &rig) {
+  return Member(rig.owner->StatusObject(), "node_statuses").as_object();
+}
+
+void PostResult(OwnerRig &rig, const std::string &node, const bool ok) {
+  el::Result result;
+  result.seq = ++rig.engine.seq;
+  result.request_id = rig.Submit(node);
+  if (ok)
+    result.outcome = Object{{"outcome", Text("succeeded")}};
+  else
+    result.outcome = el::LinkError{"planning_no_feasible_plan", "refused", {}, "kernel"};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+}
+
+TEST(RunOwnerStatus, ARepeatedSequenceShowsItsNodesIdleUntilTheyRunInTheNextPass) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kRepeatSequence;  // root: Repeat 2 {pass: Sequence {arm, tool}}
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(Member(ShownStatuses(rig), "tool_move"), Text("running"));
+  PostResult(rig, "tool_move", true);
+  ASSERT_TRUE(rig.engine.loop.Turn());  // pass 1 ends; pass 2 is entered at the next tick
+  Object shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "pass"), Text("success"));
+  EXPECT_EQ(Member(shown, "arm_move"), Text("success"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("success"));
+  EXPECT_EQ(Member(shown, "root"), Text("running"));
+  const double before = Member(rig.owner->StatusObject(), "node_status_revision").as_number();
+  ASSERT_TRUE(rig.engine.loop.Turn());  // pass 2: `pass` and `arm_move` entered
+  shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "pass"), Text("running"));
+  EXPECT_EQ(Member(shown, "arm_move"), Text("running"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("idle"));
+  EXPECT_GT(Member(rig.owner->StatusObject(), "node_status_revision").as_number(), before);
+  rig.engine.Settle();
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "arm_move"), Text("success"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("running"));
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "root"), Text("success"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("success"));
+}
+
+TEST(RunOwnerStatus, ARetryShowsTheNodesNotYetRunAgainIdle) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kRetrySequence;  // root: Retry 2 {pass: Sequence {arm, tool}}
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");  // pass 1 fails: retried
+  Object shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "pass"), Text("running"));
+  EXPECT_EQ(Member(shown, "arm_move"), Text("running"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("idle"));
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(Member(ShownStatuses(rig), "tool_move"), Text("running"));
+}
+
+TEST(RunOwnerStatus, AProgramStopKeepsTheFinishedNodesResults) {
+  OwnerRigOptions options;
+  options.free_move = true;
+  options.nested = true;  // root: Sequence {pair: Parallel all {arm, tool}, free_move}
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  rig.Scope({"free_move"}, {}, 2U, "program_end");
+  for (const auto *cancel : rig.Sent("cancel"))
+    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("interrupted")}});
+  rig.SettleInterrupted("free_move");
+  ASSERT_EQ(rig.owner->state(), RunState::kStopped);
+  const Object shown = ShownStatuses(rig);
+  EXPECT_EQ(Member(shown, "pair"), Text("success"));
+  EXPECT_EQ(Member(shown, "arm_move"), Text("success"));
+  EXPECT_EQ(Member(shown, "tool_move"), Text("success"));
+  EXPECT_EQ(Member(shown, "free_move"), Text("interrupted"));
+  EXPECT_EQ(Member(shown, "root"), Text("idle"));
 }
 
 }  // namespace

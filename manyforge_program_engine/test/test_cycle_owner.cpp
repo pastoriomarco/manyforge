@@ -370,6 +370,12 @@ TEST(CycleOwner, AResetWithReloadPreparesTheAppliedSceneOnTheManager) {
   ASSERT_FALSE(rig.manager.sent.empty());
   EXPECT_EQ(rig.manager.sent.back().command, "applied_selection");
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  // A Reset's row keeps the Reset's own step while the scene is prepared
+  // (Composer RUNNER_COMMAND_STEPS.reset rejects `preparing_scene`).
+  const Object frame = FrameOf(rig.owner);
+  const Object &row = Member(Member(frame, "runner_commands").as_object(), "in_progress").as_object();
+  EXPECT_EQ(Member(row, "kind"), Text("reset"));
+  EXPECT_EQ(Member(row, "step"), Text("restoring_scene"));
 }
 
 // NM-7: published at once, then at most every 50 ms (the latest state).
@@ -771,7 +777,7 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
   const std::set<std::string> frame_members{
       "cycle_generation", "state", "program_run_id", "cycle_claim_generation",
       "terminal_or_settlement_reference", "execution_control_revision", "causal_request_key",
-      "current_command_kind", "runner_commands", "failure", "reset_phase", "reset_options",
+      "current_command_kind", "runner_commands", "failure", "failure_releases", "reset_phase", "reset_options",
       "reset_robot_position", "allowed_commands", "run_revision", "node_status_revision",
       "runtime_control_revision", "recovery_offer", "run", "runtime_controls", "run_end"};
   const Object idle = FrameOf(rig.owner);
@@ -1057,6 +1063,12 @@ TEST(CycleOwner, AnOffersResetCycleRunsTheResetUnderTheActionsNestedKey) {
   EXPECT_EQ(Member(row, "kind"), Text("recovery_action"));
   EXPECT_EQ(Member(row, "request_key"), Text("40000000000000040000000000000009"));
   EXPECT_EQ(Member(row, "step"), Text("stopping"));
+  // OD-457: the run's holds are released by the operator's own key, not the
+  // nested Reset's.
+  const auto &releases = Member(frame, "failure_releases").as_array();
+  ASSERT_EQ(releases.size(), 1U);
+  EXPECT_EQ(Member(releases[0].as_object(), "request_key"), Text("40000000000000040000000000000009"));
+  EXPECT_TRUE(Member(releases[0].as_object(), "node_instance_id").is_null());
 }
 
 }  // namespace

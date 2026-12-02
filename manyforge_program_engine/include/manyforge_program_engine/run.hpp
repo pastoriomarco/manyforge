@@ -22,6 +22,7 @@
 #include "manyforge_program_engine/wait.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -70,6 +71,16 @@ struct RunSetup {
 /// or manual result; recovery.py RecoveryAwareNode: retry enters the node
 /// again, manual success returns SUCCESS, every other resolution FAILURE).
 enum class ParkedOutcome : std::uint8_t { kAsRecorded, kEnterAgain, kSucceeded, kFailed };
+
+/// A composite's own status in the tree (the run status's `node_statuses`;
+/// the runner's py_trees status of the node, program_runtime.py
+/// `_presented_node_status`): idle before it is first entered and once its
+/// parent or the tree's end ended it (py_trees `stop(INVALID)`); running
+/// from each entry until it returns; then its result, kept until it is
+/// entered again (as a leaf's). OD-458: once an enclosing composite is
+/// entered again, a node not yet reached in that pass shows idle
+/// (VisitNodes).
+enum class CompositeStatus : std::uint8_t { kIdle, kRunning, kSucceeded, kFailed };
 
 class Run {
  public:
@@ -124,6 +135,14 @@ class Run {
   /// Ticks made so far (a run waiting on an edge makes none, gap 5).
   [[nodiscard]] std::uint64_t ticks() const noexcept;
   [[nodiscard]] std::optional<TreeEnd> tree_end() const noexcept;
+  /// Each node (the root first, in tree order) with a composite's own
+  /// status (kIdle for a leaf) and whether it is not reached yet in its
+  /// enclosing composites' current pass (OD-458: an enclosing composite was
+  /// entered since the node was last reached). One pass over the tree.
+  void VisitNodes(
+      const std::function<void(const NodeSpec &, CompositeStatus, bool not_reached)> &visit) const;
+  /// Moves when what VisitNodes reports changes.
+  [[nodiscard]] std::uint64_t composite_revision() const noexcept;
   /// The latest run-scoped fact of a subject (F3 `run_scope`).
   [[nodiscard]] const CanonicalValue::Object *LatestRunFact(
       const FactKey &key) const;

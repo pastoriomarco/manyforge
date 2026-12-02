@@ -271,9 +271,18 @@ class RunStateSink {
   virtual void OnRunChanged(RunId run) = 0;
   /// The run reached a terminal state and its tree has ended.
   virtual void OnRunEnded(RunId run, RunState state) = 0;
-  /// An accepted failure-hold release (Continue, Acknowledge, Retry): the
-  /// cycle advances its execution-control revision once (runtime.py; S2.8).
-  virtual void OnFailureHoldReleased(RunId run) { static_cast<void>(run); }
+  /// An accepted failure-hold release (Continue, Retry, manual result, or a
+  /// branch's end): the cycle advances its execution-control revision once
+  /// (runtime.py; S2.8). `command_row`: the operator command whose effect
+  /// released the hold of `node`'s `attempt`, none for a branch's end
+  /// (OD-445); the cycle publishes that command's key (OD-457).
+  virtual void OnFailureHoldReleased(RunId run, const std::string &node, std::uint64_t attempt,
+                                     std::optional<std::uint64_t> command_row) {
+    static_cast<void>(run);
+    static_cast<void>(node);
+    static_cast<void>(attempt);
+    static_cast<void>(command_row);
+  }
 };
 
 /// One recorded Stop outcome (the intervention registry row of base).
@@ -372,7 +381,9 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] const StopScope &scope() const noexcept { return scope_; }
   [[nodiscard]] const std::vector<RecordedStop> &recorded() const noexcept { return recorded_; }
   [[nodiscard]] std::vector<RecoveryOffer> Offers() const;
-  /// Per node: idle, running, held, waiting, succeeded, failed, stopped.
+  /// Per node: idle, running, held, waiting, succeeded, failed, stopped;
+  /// a composite (the root included) its own: idle, running, succeeded,
+  /// failed (CompositeStatus).
   [[nodiscard]] std::map<std::string, std::string, std::less<>> NodeStatuses() const;
   /// The groups' selection state: running, ready, held, mixed, stopping,
   /// faulted, unavailable (B `_selection_group_state`), with the release
@@ -628,8 +639,9 @@ class RunOwner final : public RunObserver,
   void FrameAnswered(std::uint64_t sequence);
   void ReleaseRouteIfDone(const std::string &node, RequestRef request);
   [[nodiscard]] bool BookkeepingPending(RequestRef request) const;
-  void ReleaseFailureHold(const std::string &node, ParkedOutcome outcome);
-  void ResolveFailureHold(const std::string &node, ParkedOutcome outcome);
+  /// `row`: the operator command releasing the hold (OD-457).
+  void ReleaseFailureHold(const std::string &node, ParkedOutcome outcome, std::uint64_t row);
+  void ResolveFailureHold(const std::string &node, ParkedOutcome outcome, std::uint64_t row);
   /// The engine's side of a failure hold's end: its hold, offer and
   /// operation-failure row; true when the row was there.
   bool ClearFailureHold(const std::string &node, NodeRecord &record);
@@ -739,6 +751,8 @@ class RunOwner final : public RunObserver,
   /// The status's `node_status_revision`: moves when a node status changes.
   std::uint64_t node_status_revision_{1U};
   std::map<std::string, std::string, std::less<>> node_statuses_seen_;
+  /// The Run's composite revision the shown statuses include.
+  std::uint64_t composite_revision_seen_{0U};
   std::optional<TypedError> reason_;
   bool stop_requested_{false};
   /// Any failure hold (R4).

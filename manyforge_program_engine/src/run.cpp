@@ -157,6 +157,10 @@ struct Run::Impl {
   };
 
   struct NodeState {
+    // A composite's own status (run.hpp CompositeStatus).
+    CompositeStatus status{CompositeStatus::kIdle};
+    // When the tree last reached the node (`entries` then; 0 never), OD-458.
+    std::uint64_t reached{0U};
     // Sequence and Fallback: the child they are at (memory, E2).
     std::size_t child{0U};
     // Repeat and Retry.
@@ -249,6 +253,7 @@ struct Run::Impl {
     if (auto refused = Add(setup.root, kNone, ids))
       return refused;
     state.resize(nodes.size());
+    reached_above.resize(nodes.size());
     return std::nullopt;
   }
 
@@ -436,6 +441,13 @@ struct Run::Impl {
     state[loop].iteration_started = clock.Now();
   }
 
+  void SetStatus(const Index node, const CompositeStatus status) {
+    if (state[node].status == status)
+      return;
+    state[node].status = status;
+    ++composite_revision;
+  }
+
   [[nodiscard]] bool Held(const Index node) const {
     return setup.holds != nullptr && setup.holds->Held(*nodes[node].spec);
   }
@@ -601,9 +613,13 @@ struct Run::Impl {
     for (;;) {
       const NodeSpec &spec = *nodes[node].spec;
       NodeState &here = state[node];
+      here.reached = ++entries;
+      if (spec.kind != NodeKind::kLeaf)
+        SetStatus(node, CompositeStatus::kRunning);
       switch (spec.kind) {
         case NodeKind::kLeaf:
           if (Held(node)) {
+            ++composite_revision;  // reached, not entered: no leaf callback
             Park(b, At::kEnter, node, false);
             return;
           }
@@ -801,6 +817,8 @@ struct Run::Impl {
   /// the branch finishes.
   void Propagate(const Index b, Index node, bool ok) {
     for (;;) {
+      if (nodes[node].spec->kind != NodeKind::kLeaf)
+        SetStatus(node, ok ? CompositeStatus::kSucceeded : CompositeStatus::kFailed);
       if (node == branches[b].root) {
         BranchFinished(b, ok);
         return;
@@ -875,6 +893,13 @@ struct Run::Impl {
     const bool ended = branches[b].ending;
     RemoveDeadline(b);
     Unqueue(b);
+    // An ended branch's composites have no result: idle (py_trees
+    // `stop(INVALID)`). Those it had not entered keep theirs.
+    if (ended)
+      for (Index node = branches[b].node; node != kNone;
+           node = node == branches[b].root ? kNone : nodes[node].parent)
+        if (state[node].status == CompositeStatus::kRunning)
+          SetStatus(node, CompositeStatus::kIdle);
     branches[b].at = At::kDone;
     if (parallel == kNone) {
       end = ended ? TreeEnd::kEnded : ok ? TreeEnd::kSucceeded : TreeEnd::kFailed;
@@ -1215,6 +1240,10 @@ struct Run::Impl {
   std::map<FactKey, CanonicalValue::Object> run_facts;
   std::uint64_t attempts{0U};
   std::uint64_t ticks{0U};
+  std::uint64_t composite_revision{0U};
+  std::uint64_t entries{0U};
+  // VisitNodes' scratch: the latest `reached` of each node's ancestors.
+  std::vector<std::uint64_t> reached_above;
   bool scheduled{true};
   bool halted{false};
   bool resume_after_halt{false};
@@ -1237,7 +1266,13 @@ std::variant<std::unique_ptr<Run>, TypedError> Run::Open(
 }
 
 Run::Run(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-Run::~Run() = default;
+Run::~Run() {
+  // The node actions end first, while the run is whole: an action's end may
+  // tell the observer (an open question closes), which reads the run's
+  // statuses (RunOwner::NodeStatuses).
+  for (auto &node : impl_->state)
+    node.action.reset();
+}
 
 RunId Run::id() const noexcept { return impl_->setup.program_run_id; }
 
@@ -1330,6 +1365,22 @@ void Run::UnwatchFact(const FactKey &key) {
 const ProgramClock &Run::program_clock() const noexcept { return impl_->clock; }
 std::uint64_t Run::ticks() const noexcept { return impl_->ticks; }
 std::optional<TreeEnd> Run::tree_end() const noexcept { return impl_->end; }
+
+void Run::VisitNodes(
+    const std::function<void(const NodeSpec &, CompositeStatus, bool)> &visit) const {
+  // Pre-order: a parent before its children.
+  auto &above = impl_->reached_above;
+  for (Index node = 0U; node < impl_->nodes.size(); ++node) {
+    const Index parent = impl_->nodes[node].parent;
+    above[node] = parent == kNone ? 0U : std::max(above[parent], impl_->state[parent].reached);
+    visit(*impl_->nodes[node].spec, impl_->state[node].status,
+          above[node] > impl_->state[node].reached);
+  }
+}
+
+std::uint64_t Run::composite_revision() const noexcept {
+  return impl_->composite_revision;
+}
 
 const CanonicalValue::Object *Run::LatestRunFact(const FactKey &key) const {
   const auto found = impl_->run_facts.find(key);

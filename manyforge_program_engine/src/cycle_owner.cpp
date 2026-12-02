@@ -1111,6 +1111,10 @@ void CycleOwner::StartReset(Row &row, const OperatorCommand &command) {
     lifecycle_kind_ = "program_reset";
     causal_key_ = reset_request_key_;
   }
+  // OD-457: the accepted Reset releases every failure hold of its run, by
+  // the operator's key (an offer's nested Reset: the offer action's key).
+  if (run_.has_value())
+    RecordFailureRelease({*run_, std::nullopt, 0U, row.request_key});
   // The phase before the state: a published Resetting frame always names
   // its phase (headless program_cycle.py "Resetting Program cycle requires
   // its phase").
@@ -1679,11 +1683,22 @@ void CycleOwner::OnRunChanged(const RunId run) {
     Changed();
 }
 
-void CycleOwner::OnFailureHoldReleased(const RunId run) {
+void CycleOwner::OnFailureHoldReleased(const RunId run, const std::string &node, const std::uint64_t attempt,
+                                       const std::optional<std::uint64_t> command_row) {
   if (run_ != run)
     return;
   ++pending_release_advances_;
+  // OD-457: released by the operator command in progress (commands run one
+  // at a time, OD-144); a branch's end names none.
+  if (command_row.has_value() && current_.has_value() && current_->id == *command_row)
+    RecordFailureRelease({run, node, attempt, current_->request_key});
   Changed();
+}
+
+void CycleOwner::RecordFailureRelease(FailureRelease release) {
+  failure_releases_.push_front(std::move(release));
+  while (failure_releases_.size() > kMaximumFailureReleases)
+    failure_releases_.pop_back();
 }
 
 void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
@@ -1793,6 +1808,11 @@ void CycleOwner::StartScene(ScenePreparation::Options options, const SceneFor pu
 }
 
 void CycleOwner::OnSceneStep(const std::string_view step) {
+  // The scene preparation's own step belongs to the scene-preparation
+  // command only; a Reset stays in its `restoring_scene` phase (runtime.py
+  // `_command_accepted("preparing_scene")` is on the command path only).
+  if (scene_for_ != SceneFor::kCommand)
+    return;
   if (Row *row = Current())
     OnStep(row->id, step);
 }
@@ -2272,6 +2292,13 @@ CycleFrame CycleOwner::Frame() const {
     run = CanonicalValue(std::move(status));
     controls = CanonicalValue(std::move(projection));
   }
+  // OD-457: the failure holds operator commands released, newest first.
+  CanonicalValue::Array releases;
+  for (const FailureRelease &release : failure_releases_)
+    releases.emplace_back(Object{{"program_run_id", Count(release.run)},
+                                 {"node_instance_id", release.node.has_value() ? Str(*release.node) : CanonicalValue()},
+                                 {"node_attempt_id", release.node.has_value() ? Count(release.attempt) : CanonicalValue()},
+                                 {"request_key", Str(release.request_key)}});
   Object frame{
       {"cycle_generation", Count(generation_)},
       {"state", Str(CycleStateName(state_))},
@@ -2288,6 +2315,7 @@ CycleFrame CycleOwner::Frame() const {
                                                   : CanonicalValue()},
                               {"ended", CanonicalValue(std::move(ended))}})},
       {"failure", FailureValue()},
+      {"failure_releases", CanonicalValue(std::move(releases))},
       {"reset_phase", phase.empty() ? CanonicalValue() : Str(phase)},
       {"reset_options",
        state_ == CycleState::kResetting
