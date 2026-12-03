@@ -109,6 +109,7 @@ section { padding-block: 4.5rem }
 .term .c { color: #7d8a97 }
 .term .p { color: var(--magenta-bright) }
 .term-note { padding: 0 1.1rem 1rem; font: 400 0.8rem/1.5 var(--f-mono); color: #93a0ad }
+.term-note span { white-space: nowrap }
 .platforms { margin-top: 1.5rem; font-size: 0.9rem; color: var(--muted) }
 
 /* Safety + footer */
@@ -121,6 +122,9 @@ footer a { color: var(--on-slate) }
 @media (max-width: 860px) {
   .hero-grid, .qs-grid { grid-template-columns: minmax(0, 1fr); gap: 2rem }
   .hero-grid { margin-top: 2.25rem }
+}
+@media (max-width: 480px) {
+  .term pre { font-size: 0.74rem; padding-inline: 0.9rem }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important } }
 </style>
@@ -190,7 +194,7 @@ footer a { color: var(--on-slate) }
 
 <span class="c"># start the Mock pick-and-place example</span>
 <span class="p">$</span> ./manyforge run --project examples/mock_lite6_pick_and_place.scenario</pre>
-        <p class="term-note">Then open http://localhost:9000 · ./manyforge status · ./manyforge stop</p>
+        <p class="term-note"><span>Then open http://localhost:9000</span> · <span>./manyforge status</span> · <span>./manyforge stop</span></p>
       </div>
     </div>
   </section>

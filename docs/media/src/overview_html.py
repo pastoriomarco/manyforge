@@ -86,7 +86,7 @@ CSS = f"""
 .ov-pipe {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); column-gap: 1.6rem; row-gap: 0.4rem }}
 .ov-group {{ text-align: center; font-weight: 700; font-size: 0.82rem; color: var(--c); border-top: 2px solid var(--c);
   border-radius: 6px 6px 0 0; padding-top: 0.35rem; margin-inline: 0.3rem }}
-.ov-step {{ position: relative; display: grid; justify-items: center; text-align: center; gap: 0.3rem;
+.ov-step {{ grid-row: 2; position: relative; display: grid; justify-items: center; text-align: center; gap: 0.3rem;
   background: var(--ov-card); border: 2px solid transparent; border-radius: 14px; padding: 1rem 0.6rem }}
 .ov-step.focus {{ background: var(--ov-card-hi); border-color: {NV} }}
 .ov-step:not(:last-child)::after {{ content: "→"; position: absolute; right: -1.3rem; top: 50%; transform: translateY(-50%);
@@ -110,8 +110,13 @@ CSS = f"""
   .ov-lane:not(:last-child)::after {{ display: none }}
   .ov-pipe {{ grid-template-columns: minmax(0, 1fr); row-gap: 1.4rem }}
   .ov-group {{ display: none }}
-  .ov-step small {{ display: block }}
-  .ov-step:not(:last-child)::after {{ content: "↓"; right: auto; left: 50%; top: auto; bottom: -1.3rem; transform: translateX(-50%) }}
+  .ov-step {{ grid-row: auto; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "disc small" "disc h3" "disc p";
+    justify-items: start; text-align: left; column-gap: 1rem; row-gap: 0.1rem; padding: 0.8rem 1.1rem }}
+  .ov-step .ov-disc {{ grid-area: disc; align-self: center }}
+  .ov-step small {{ display: block; grid-area: small }}
+  .ov-step h3 {{ grid-area: h3 }}
+  .ov-step p {{ grid-area: p }}
+  .ov-step:not(:last-child)::after {{ content: "↓"; right: auto; left: 2.6rem; top: auto; bottom: -1.3rem; transform: translateX(-50%) }}
 }}
 """
 
@@ -190,7 +195,7 @@ def overview():
     )
     group_of = {i: (lab, col) for s0, s1, lab, col in p["groups"] for i in range(s0, s1 + 1)}
     steps = "".join(
-        f'<div class="ov-step{" focus" if i == p["focus"] else ""}" style="--c:{group_of[i][1]};grid-row:2">'
+        f'<div class="ov-step{" focus" if i == p["focus"] else ""}" style="--c:{group_of[i][1]}">'
         f'<small>{e(group_of[i][0])}</small><span class="ov-disc">{icon(ic)}</span>'
         f"<h3>{e(t)}</h3><p>{e(s)}</p></div>"
         for i, (ic, t, s) in enumerate(p["steps"])
