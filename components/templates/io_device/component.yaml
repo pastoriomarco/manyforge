@@ -4,7 +4,7 @@
 # Provider form (this template), a separately connected device: each signal
 # names its provider. Inputs: geometric_contact, mock, ros2_control_gpio,
 # ros_bool; outputs: mock_output, ros2_control_gpio, ros_set_bool.
-# Model form, an I/O bank: a machine's member (e.g.
+# Model form, an I/O bank: a robot controller's member (e.g.
 # components/io_device/ufactory.lite6_controller_io) or a device of its own
 # such as a PLC's bank (components/io_device/manyforge.io_bank_64x64,
 # docs/authoring/IO_BANKS.md): signals without a provider, each with an

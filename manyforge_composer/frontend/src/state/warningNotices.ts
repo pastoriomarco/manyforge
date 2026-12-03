@@ -1,5 +1,5 @@
 /**
- * The warning row: everything that blocks nothing, plus a machine's e-stop
+ * The warning row: everything that blocks nothing, plus a robot controller's e-stop
  * (a stop, not a fault: it blocks motion but has its own amber state). Each
  * item stays until the operator acknowledges it, or until Reset or Scenario
  * New clears it; an e-stop notice has no Acknowledge and lasts as long as the
@@ -112,7 +112,7 @@ export function alarmWarningNotices(
 }
 
 /** A Reset reached Idle: the cycle entered `idle_after_reset` from another state. */
-/** One amber notice per machine the cell latch reports e-stopped. */
+/** One amber notice per robot controller the cell latch reports e-stopped. */
 export function estopWarningNotices(
   latch: CellLatch | null,
   openComponents: () => void,
@@ -123,7 +123,7 @@ export function estopWarningNotices(
     domain: 'recovery' as const,
     title: `E-stop: ${cause.component_id}`,
     message: cause.stop === undefined ? 'Emergency stop' : stopText(cause.stop),
-    details: 'Motion is blocked until the e-stop is released and the machine is recovered.',
+    details: 'Motion is blocked until the e-stop is released and the robot controller is recovered.',
     actions: [{ id: 'open_components', label: 'Open Components', run: openComponents }],
   }]));
 }

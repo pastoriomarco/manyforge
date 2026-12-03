@@ -6,7 +6,7 @@ import { codedErrorDetail } from './componentPresentation';
 /**
  * Why Recover and enable can't run from this preflight, one line per row;
  * empty when it can. A blocked or excluded row can't be recovered here; an
- * unknown member is fine only behind its recoverable machine.
+ * unknown member is fine only behind its recoverable robot controller.
  */
 export function recoveryBlockers(preflight: RecoveryPreflight): string[] {
   const rows = preflight.components;
@@ -16,7 +16,7 @@ export function recoveryBlockers(preflight: RecoveryPreflight): string[] {
       return [`${row.component_id}: ${detail}`];
     }
     if (row.eligibility === 'unknown' && !(index === 1 && rows[0]?.eligibility === 'recover')) {
-      return [`${row.component_id}: its state is unknown and its machine can't be recovered first.`];
+      return [`${row.component_id}: its state is unknown and its robot controller can't be recovered first.`];
     }
     return [];
   });
@@ -44,7 +44,7 @@ function causeKeys(preflight: RecoveryPreflight): string[] {
 
 /**
  * Whether a fresh preflight stays within what the operator confirmed: every
- * cause it still shows was among the confirmed ones (a recovered machine
+ * cause it still shows was among the confirmed ones (a recovered robot controller
  * simply drops out). A new or different cause needs a new confirmation.
  */
 export function withinConfirmed(fresh: RecoveryPreflight, confirmed: readonly RecoveryPreflight[]): boolean {

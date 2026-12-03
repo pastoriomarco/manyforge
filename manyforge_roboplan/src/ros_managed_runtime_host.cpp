@@ -1925,7 +1925,7 @@ struct CompositionBuildInput final {
   ros2_control_execution::Ros2TransportResources::ContextProvider ros_context_provider{};
   std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace{};
   std::vector<core::RuntimeRouteConfigurationReadbackDTO> retained_routes{};
-  // The machine's site facts (`manyforge.site.v2`); a Real
+  // The robot controller's site facts (`manyforge.site.v2`); a Real
   // component resolves its robot address here at activation.
   std::optional<component_manager::SiteSettings> site_settings{};
   // The installed adapter families, the host node their
@@ -3301,10 +3301,10 @@ MeasuredJointsOf(const std::shared_ptr<RetainedExecutionHost> &arm) {
 /// connection with the robot's tool context sources (`tool_context_source`);
 /// its display joint source drives the arm's display channel.
 ///
-/// An arm member (`profile.owner_component_id`) runs its machine's process,
-/// so its owner is built here first: with the machine's lane
+/// An arm member (`profile.owner_component_id`) runs its robot controller's process,
+/// so its owner is built here first: with the robot controller's lane
 /// row by that row's family (the owner's handle then goes to the arm and the
-/// I/O members), or, on a lane where the machine model has no row, as the
+/// I/O members), or, on a lane where the robot controller model has no row, as the
 /// host's passive adapter (the arm then is built owner-less).
 /// A file-name-safe form of `text` (controller launch artifact folders).
 [[nodiscard]] std::string LaunchPathToken(std::string text) {
@@ -3336,7 +3336,7 @@ struct ComponentBuildHost final {
   std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace;
   std::filesystem::path execution_run_root;
   std::filesystem::path manager_run_root;
-  /// Where this composition's arm and machine launches write their files (per
+  /// Where this composition's arm and robot controller launches write their files (per
   /// bundle and runtime epoch).
   std::filesystem::path launch_artifacts_root;
   std::optional<core::RuntimeUnitId> runtime_unit_id;
@@ -3542,23 +3542,23 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
   if (owner != nullptr && profile != nullptr && profile->owner_component_id) {
     Require(profile->member_role.has_value() &&
                 owner->controllable_component_id.value() == *profile->owner_component_id,
-            "member " + component.value() + " has no machine row");
-    const auto &machines = owner->host_configuration.machines;
-    const auto machine = std::find_if(machines.begin(), machines.end(), [&](const auto &row) {
+            "member " + component.value() + " has no robot controller row");
+    const auto &robot_controllers = owner->host_configuration.robot_controllers;
+    const auto robot_controller = std::find_if(robot_controllers.begin(), robot_controllers.end(), [&](const auto &row) {
       return row.controllable_component_id == owner->controllable_component_id;
     });
-    Require(machine != machines.end() && owner->execution_host == spec.execution_host,
+    Require(robot_controller != robot_controllers.end() && owner->execution_host == spec.execution_host,
             "member " + component.value() + " names an owner that isn't in its runtime unit");
     result.owner_id = *profile->owner_component_id;
     result.member_role = *profile->member_role;
-    if (machine->machine_lane_row) {
-      const auto owner_lane = ParseComponentLane(*profile->owner_component_id, machine->lane, "",
-                                                 *machine->machine_lane_row);
+    if (robot_controller->robot_controller_lane_row) {
+      const auto owner_lane = ParseComponentLane(*profile->owner_component_id, robot_controller->lane, "",
+                                                 *robot_controller->robot_controller_lane_row);
       auto owner_context = context;
       owner_context.component_id = owner->controllable_component_id;
       owner_context.row = owner_lane.row;
       owner_context.lane_row = owner_lane.value;
-      owner_context.machine_owner = true;
+      owner_context.robot_controller_owner = true;
       owner_context.lifecycle_command_timeout =
           std::chrono::nanoseconds(owner->lifecycle_command_timeout_ns);
       auto made_owner = input.adapter_registry->Make(owner_context);
@@ -3605,7 +3605,7 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
 }
 
 /// The adapter of a real-lane model-form I/O device (its signals are
-/// `component_adapter` rows): a machine's member is made by its owner's
+/// `component_adapter` rows): a robot controller's member is made by its owner's
 /// family with the owner's handle from the composition that built the owner;
 /// an owner-less device (OD-327) by the family its rows name (`adapter`).
 /// Its row is the model's lane row as its signal rows carry it, plus its
@@ -3706,8 +3706,8 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
   return std::move(made.value());
 }
 
-/// What a machine owner's process installation leaves for its view.
-struct MachineOwnerProcess final {
+/// What a robot controller owner's process installation leaves for its view.
+struct RobotControllerOwnerProcess final {
   std::shared_ptr<ControllerLaunchProcess> controller_process;
   ControllerLaunchSupervisor::Ensured prepared_controller_launch;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
@@ -3717,37 +3717,37 @@ struct MachineOwnerProcess final {
   std::shared_ptr<AdapterTransportConsumer> transport_consumer;
 };
 
-/// The owner of a machine whose arm is deactivated runs the
-/// machine's process itself, on the same ros2_control launch path as an arm:
+/// The owner of a robot controller whose arm is deactivated runs the
+/// robot controller's process itself, on the same ros2_control launch path as an arm:
 /// the arm's description and the family's launch contribution without the
 /// arm (no arm controllers, hardware left inactive, frames off the cell's
 /// TF). Its ros2_control connection observes only the process; the owner is
-/// made by its family as on an arm's composition (`machine_owner`), with the
+/// made by its family as on an arm's composition (`robot_controller_owner`), with the
 /// connection as its lane adapter, and its handle and family serve its I/O
 /// members. The view keeps the process, so the owner's driver restart finds
 /// it.
-/// From the owner's build input only: its machine row, address and
+/// From the owner's build input only: its robot controller row, address and
 /// lifecycle command time.
-[[nodiscard]] MachineOwnerProcess MakeMachineOwnerProcess(const ComponentBuildInput &build) {
+[[nodiscard]] RobotControllerOwnerProcess MakeRobotControllerOwnerProcess(const ComponentBuildInput &build) {
   const auto &spec = build.spec;
   const auto &input = build.host;
   const auto &id = spec.controllable_component_id.value();
-  const auto &machines = spec.host_configuration.machines;
-  const auto row = std::find_if(machines.begin(), machines.end(), [&](const auto &candidate) {
+  const auto &robot_controllers = spec.host_configuration.robot_controllers;
+  const auto row = std::find_if(robot_controllers.begin(), robot_controllers.end(), [&](const auto &candidate) {
     return candidate.controllable_component_id == spec.controllable_component_id;
   });
   Require(input.adapter_registry != nullptr && input.adapter_node != nullptr &&
               input.shared_clock != nullptr &&
-              row != machines.end() && row->machine_lane_row && row->deactivated_arm,
-          "machine " + id + " has no process to run");
-  const auto &machine = *row;
-  const auto &arm = *machine.deactivated_arm;
-  const auto owner_lane = ParseComponentLane(id, machine.lane, "", *machine.machine_lane_row);
-  const auto arm_lane = ParseComponentLane(id, machine.lane, arm.model_family_id, arm.lane_row);
+              row != robot_controllers.end() && row->robot_controller_lane_row && row->deactivated_arm,
+          "robot controller " + id + " has no process to run");
+  const auto &robot_controller = *row;
+  const auto &arm = *robot_controller.deactivated_arm;
+  const auto owner_lane = ParseComponentLane(id, robot_controller.lane, "", *robot_controller.robot_controller_lane_row);
+  const auto arm_lane = ParseComponentLane(id, robot_controller.lane, arm.model_family_id, arm.lane_row);
   std::string address;
-  if (machine.device_address_ref) {
+  if (robot_controller.device_address_ref) {
     const auto resolved =
-        component_manager::ResolveSpecDeviceAddress(spec, *machine.device_address_ref);
+        component_manager::ResolveSpecDeviceAddress(spec, *robot_controller.device_address_ref);
     if (!resolved.ok()) throw host_detail::SiteAddressRefusal(resolved.error(), id);
     address = resolved.value();
   }
@@ -3763,9 +3763,9 @@ struct MachineOwnerProcess final {
   const auto ensured = host_controller_launch_supervisor().ensure(
       ros2_control_launch_command(written), written.directory,
       input.controller_request_context.empty()
-          ? "Bootstrap machine=" + id + " epoch=" + input.runtime_epoch.value()
+          ? "Bootstrap robot_controller=" + id + " epoch=" + input.runtime_epoch.value()
           : input.controller_request_context);
-  MachineOwnerProcess result;
+  RobotControllerOwnerProcess result;
   result.controller_process = ensured.process;
   result.prepared_controller_launch = ensured;
   core::LogLine(core::LogSeverity::kInfo,
@@ -3842,7 +3842,7 @@ struct MachineOwnerProcess final {
   return result;
 }
 
-void AdoptMachineOwnerProcess(Composition &view, MachineOwnerProcess process,
+void AdoptRobotControllerOwnerProcess(Composition &view, RobotControllerOwnerProcess process,
                               const std::string &request_context) {
   view.controller_process = std::move(process.controller_process);
   view.controller_request_context = request_context;
@@ -5598,20 +5598,20 @@ BuildProductComposition(CompositionBuildInput input) {
   // A sensor (`sensors` row) is a standalone component like an I/O device:
   // its own view, whose adapter its family makes.
   std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::Sensor> sensors;
-  // A machine whose arm is deactivated has no arm composition
+  // A robot controller whose arm is deactivated has no arm composition
   // to build its owner; its owner is a view of its own, like a sensor.
-  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::Machine>
-      armless_machines;
+  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RobotController>
+      armless_robot_controllers;
   if (input.runtime_unit_id) {
     const auto configuration =
         deployment::ros2_control_execution_runtime_contract::require_configuration(
             *input.bundle, *input.runtime_unit_id);
     sensors = configuration.sensors;
-    armless_machines = retained_ros2_control_armless_machines(configuration);
+    armless_robot_controllers = retained_ros2_control_armless_robot_controllers(configuration);
   }
   for (const auto& sensor : sensors) io_component_ids.push_back(sensor.controllable_component_id);
-  for (const auto& machine : armless_machines)
-    io_component_ids.push_back(machine.controllable_component_id);
+  for (const auto& robot_controller : armless_robot_controllers)
+    io_component_ids.push_back(robot_controller.controllable_component_id);
   // A passive tool (OD-336: a tool component with no control binding, so no
   // target to drive and no lane) is a standalone component like a sensor:
   // its own view, with the host's passive adapter.
@@ -5637,7 +5637,7 @@ BuildProductComposition(CompositionBuildInput input) {
   // Each view's component is built from its build input only.
   const auto site_facts = component_manager::SiteFactsOf(input.site_settings);
   const auto with_io_bindings = [bindings = inventory.io,
-      sensors, armless_machines, passive_tools, site_facts, host = ComponentBuildHostOf(input),
+      sensors, armless_robot_controllers, passive_tools, site_facts, host = ComponentBuildHostOf(input),
       bundle = input.bundle, package_root = input.package_root,
       model_map = input.model_map, artifact_root = input.program_artifact_root,
       snapshots = input.retained_component_snapshots,
@@ -5666,7 +5666,7 @@ BuildProductComposition(CompositionBuildInput input) {
     }
     // Owners before their I/O members, which are made with the owner's handle.
     std::stable_partition(views.begin(), views.end(), [&](const auto* view) {
-      return std::any_of(armless_machines.begin(), armless_machines.end(), [&](const auto& row) {
+      return std::any_of(armless_robot_controllers.begin(), armless_robot_controllers.end(), [&](const auto& row) {
         return row.controllable_component_id == view->controllable_component_id;
       });
     });
@@ -5696,33 +5696,33 @@ BuildProductComposition(CompositionBuildInput input) {
         Require(view->component_adapter != nullptr, "retained sensor lost its adapter");
         continue;
       }
-      // The owner of a machine with its arm deactivated: where the machine
+      // The owner of a robot controller with its arm deactivated: where the robot controller
       // has a process (a lane row), the owner runs it and its family serves
       // the I/O members; otherwise the host's passive adapter (its I/O
       // members are Mock I/O). A retained owner keeps its adapter, handle and
       // process.
-      if (const auto machine = std::find_if(armless_machines.begin(), armless_machines.end(),
+      if (const auto robot_controller = std::find_if(armless_robot_controllers.begin(), armless_robot_controllers.end(),
               [&](const auto& row) {
                 return row.controllable_component_id == view->controllable_component_id;
               });
-          machine != armless_machines.end()) {
+          robot_controller != armless_robot_controllers.end()) {
         if (previous != snapshots.end()) {
           view->component_adapter = previous->second.component_adapter;
           view->ros2_control_runtime_handle = previous->second.ros2_control_runtime_handle;
           view->controller_process = previous->second.controller_process;
           CarryRetainedMembership(*view, previous->second);
-        } else if (const auto &own = spec.host_configuration.machines;
+        } else if (const auto &own = spec.host_configuration.robot_controllers;
                    std::any_of(own.begin(), own.end(), [](const auto& row) {
-                     return row.machine_lane_row.has_value();
+                     return row.robot_controller_lane_row.has_value();
                    })) {
-          AdoptMachineOwnerProcess(*view, MakeMachineOwnerProcess(component),
+          AdoptRobotControllerOwnerProcess(*view, MakeRobotControllerOwnerProcess(component),
                                    host.controller_request_context);
         } else {
           view->component_adapter = std::make_shared<PassiveComponentAdapter>();
         }
-        Require(view->component_adapter != nullptr, "retained machine owner lost its adapter");
+        Require(view->component_adapter != nullptr, "retained robot controller owner lost its adapter");
         view->owner_component =
-            core::CoordinatedComponent{machine->controllable_component_id.value(),
+            core::CoordinatedComponent{robot_controller->controllable_component_id.value(),
                                        view->component_adapter};
         continue;
       }
@@ -6104,7 +6104,7 @@ BuildProductComposition(CompositionBuildInput input) {
 }
 
 // The retained components with a view of their own in `candidate`: an armed
-// machine's owner rides on its arm member's view, which retains it. Only
+// robot controller's owner rides on its arm member's view, which retains it. Only
 // the ones this host keeps (`kept`, sorted): an unchanged component whose
 // process is dead is not kept, and this Apply rebuilds it like a replaced one.
 [[nodiscard]] std::vector<core::ControllableComponentId>
@@ -8743,7 +8743,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       }
       for (const auto &[id, owner] : keepers) {
         actual_retained_components.push_back(id);
-        // An armed machine's owner rides on its kept arm member: the
+        // An armed robot controller's owner rides on its kept arm member: the
         // arm's identity includes the owner's, so it is kept too.
         if (owner->owner_component && owner->owner_component->component_id != id.value() &&
             !keepers.contains(core::ControllableComponentId(owner->owner_component->component_id)))
@@ -8887,7 +8887,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
 
     // Stop the processes of removed and replaced components (no clean
     // disable: the refusal above kept every enabled one whose Disable didn't
-    // fail), before the candidate starts any: a machine's process moving
+    // fail), before the candidate starts any: a robot controller's process moving
     // between its arm and its owner never runs twice on one controller.
     for (const auto &process : processes_to_retire) {
       if (process->cleanup_observation().state != ControllerLaunchCleanupState::kDrained)

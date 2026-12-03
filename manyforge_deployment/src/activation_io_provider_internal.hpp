@@ -31,16 +31,16 @@ struct ActivationPreparedIoType final {
     std::span<const ActivationComponentProfile> profiles,
     std::span<const QualifiedCapabilityDefinition> capabilities);
 
-/// One derived component type per machine owner (tag
-/// `machine`, no command targets) with its `machines` runtime row
-/// `{controllable_component_id, lane, machine_lane_row?, device_address_ref?,
+/// One derived component type per robot controller owner (tag
+/// `robot_controller`, no command targets) with its `robot_controllers` runtime row
+/// `{controllable_component_id, lane, robot_controller_lane_row?, device_address_ref?,
 /// arm_lane_row?, arm_model_family_id?, arm_description?, arm_joint_names?}`
-/// (`machine_lane_row`: the machine model's `lanes.<lane>` row as canonical
+/// (`robot_controller_lane_row`: the robot controller model's `lanes.<lane>` row as canonical
 /// JSON, absent on a lane it has no row for; the `arm_*` fields: its
 /// deactivated arm's lane row (canonical JSON), model family, description
-/// (URDF) and joints, present exactly when the owner runs the machine's process itself).
+/// (URDF) and joints, present exactly when the owner runs the robot controller's process itself).
 [[nodiscard]] std::vector<ActivationPreparedIoType>
-prepare_activation_machine_types(
+prepare_activation_robot_controller_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles);
 

@@ -35,9 +35,10 @@ def _entry(catalog: dict, scenario: str, component_id: str) -> dict:
 
 
 def _row_entries(catalog: dict) -> list[dict]:
-    """The example-row entries (machine entries have their own snake_case shape)."""
+    """The example-row entries (robot controller entries have their own
+    snake_case shape)."""
 
-    return [entry for entry in catalog["entries"] if entry["kind"] != "machine"]
+    return [entry for entry in catalog["entries"] if entry["kind"] != "robot_controller"]
 
 
 def _intent(rows: list[dict]) -> dict:
@@ -91,21 +92,20 @@ def test_catalog_offers_curated_rows_with_kinds_tags_and_assemblies() -> None:
 
     assert catalog["schemaVersion"] == "manyforge.composer_component_catalog.v1"
     kinds = {entry["kind"] for entry in catalog["entries"]}
-    assert {"robot", "io_device", "pose_source", "ai_model"} <= kinds
-    # Merge 6: the robot stands alone; the pneumatic tool names its I/O
-    # device, so both are added together.
-    robot = _entry(catalog, "mock_ur10e_pick_and_place.scenario", "ur10e_robot")
-    assert robot["kind"] == "robot"
-    assert robot["componentProfileId"] == "universal_robots.ur10e"
-    assert robot["modelFamilyId"] == "ur10e"
-    assert "articulated-arm" in robot["tags"] and "gripper" not in robot["tags"]
-    assert robot["lane"] == "mock"  # the row's own placement lane
-    assert [row["component_id"] for row in robot["components"]] == ["ur10e_robot"]
-    # A UFactory arm is always a machine member, added with its machine
-    # entry; no catalog entry offers it (or any machine row) alone.
+    assert {"robot_controller", "tool", "io_device", "pose_source", "ai_model"} <= kinds
+    # An arm is always a robot controller member, added with its robot
+    # controller entry; no catalog entry offers it (or any robot controller
+    # row) alone (OD-462).
     assert not [entry for entry in _row_entries(catalog)
-                if {"lite6_robot", "lite6", "uf850_robot"}
+                if {"lite6_robot", "lite6", "uf850_robot", "ur10e_robot", "ur10e",
+                    "ur5e_robot", "ur5e"}
                 & {row["component_id"] for row in entry["components"]}]
+    # The UR arms are robot controller members too: never a plain robot entry.
+    assert not [entry for entry in _row_entries(catalog)
+                if entry["componentProfileId"] in {
+                    "universal_robots.ur10e", "universal_robots.ur5e",
+                    "ufactory.lite6", "ufactory.uf850"}]
+    # The pneumatic tool names its I/O device, so both are added together.
     tool = _entry(catalog, "mock_lite6_pneumatic_pick_and_place.scenario", "lite_gripper")
     assert tool["kind"] == "tool"
     assert tool["componentProfileId"] == "ufactory.lite_gripper"
@@ -114,14 +114,15 @@ def test_catalog_offers_curated_rows_with_kinds_tags_and_assemblies() -> None:
         "gripper_io", "lite_gripper",
     ]
     # Facts cover every component model, for the Draft's rows: its lanes too.
-    assert catalog["componentProfiles"]["universal_robots.ur10e"]["tags"] == robot["tags"]
-    assert catalog["componentProfiles"]["universal_robots.ur10e"]["lanes"] == ["isaac", "mock"]
+    ur10e = catalog["componentProfiles"]["universal_robots.ur10e"]
+    assert "articulated-arm" in ur10e["tags"] and "gripper" not in ur10e["tags"]
+    assert ur10e["lanes"] == ["isaac", "mock"]
     assert catalog["componentProfiles"]["ufactory.lite6"]["lanes"] == ["isaac", "mock", "real"]
     device = _entry(catalog, "mock_lite6_pneumatic_pick_and_place.scenario", "gripper_io")
     assert device["kind"] == "io_device"
     assert [row["component_id"] for row in device["components"]] == ["gripper_io"]
     # Identical rows of several Scenarios are one entry listing every source.
-    shared = _entry(catalog, "mock_dual_arm_workbench.scenario", "ur5e_robot")
+    shared = _entry(catalog, "mock_dual_arm_workbench.scenario", "robotiq_2f_85")
     assert {
         "examples/mock_dual_arm_shared_group.scenario",
         "examples/mock_dual_arm_separate_groups.scenario",
@@ -143,9 +144,11 @@ def test_profiles_without_a_curated_row_are_named_not_invented() -> None:
 def test_model_sources_resolve_to_the_same_files_from_any_project(tmp_path: Path) -> None:
     project = tmp_path / "cell.scenario"
     project.mkdir()
-    absolute = _entry(component_catalog(None), "mock_ur10e_pick_and_place.scenario", "ur10e_robot")
+    absolute = _entry(
+        component_catalog(None), "mock_ur10e_pick_and_place.scenario", "robotiq_2f_140"
+    )
     relative = _entry(
-        component_catalog(str(project)), "mock_ur10e_pick_and_place.scenario", "ur10e_robot"
+        component_catalog(str(project)), "mock_ur10e_pick_and_place.scenario", "robotiq_2f_140"
     )
 
     absolute_paths = [
@@ -403,15 +406,16 @@ def test_maintained_models_declare_one_tcp_target_each() -> None:
     assert all(len(facts["tcpTargets"]) <= 1 for facts in profiles.values())
 
 
-# --- machines ---------------------------------------------------------------
+# --- robot controllers ---------------------------------------------------------------
 
 
-def test_machine_entries_come_from_the_machine_models() -> None:
+def test_robot_controller_entries_come_from_the_robot_controller_models() -> None:
     catalog = component_catalog(None)
-    machines = {
-        entry["model_id"]: entry for entry in catalog["entries"] if entry["kind"] == "machine"
+    controllers = {
+        entry["model_id"]: entry for entry in catalog["entries"]
+        if entry["kind"] == "robot_controller"
     }
-    lite6 = machines["ufactory.lite6_machine"]
+    lite6 = controllers["ufactory.lite6_controller"]
     assert set(lite6) == {
         "kind", "model_id", "title", "lanes", "default_owner_id", "owner_row", "members",
     }
@@ -419,7 +423,7 @@ def test_machine_entries_come_from_the_machine_models() -> None:
     assert lite6["default_owner_id"] == "lite6"
     assert lite6["owner_row"] == {
         "component_id": "lite6",
-        "component_profile_id": "ufactory.lite6_machine",
+        "component_profile_id": "ufactory.lite6_controller",
         "configuration": {},
     }
     assert [(m["role"], m["model_id"]) for m in lite6["members"]] == [
@@ -459,13 +463,36 @@ def test_machine_entries_come_from_the_machine_models() -> None:
     fault = row["configuration"]["default_fault_stop_profile"]
     assert fault["stop_mode"] == "soft_on_path"
     assert fault["per_joint_max_deceleration_rad_s2"] == {f"joint{i}": 10.0 for i in range(1, 7)}
-    # Filled with ids, owner and role, the rows are a valid machine in a Draft.
+    # Filled with ids, owner and role, the rows are a valid robot controller
+    # in a Draft.
     rows = [
         {**lite6["owner_row"], "lane": "mock"},
         {**row, "owner": "lite6", "role": "arm"},
         {**controller_io["row"], "owner": "lite6", "role": "controller_io"},
     ]
-    validate_deployment_intent(_intent(rows), source="machine")
+    validate_deployment_intent(_intent(rows), source="robot_controller")
+    # The UR robot controllers (OD-462): the same owner and member slots.
+    for arm_model, lanes in (("ur10e", ["isaac", "mock"]), ("ur5e", ["mock"])):
+        entry = controllers[f"universal_robots.{arm_model}_controller"]
+        assert entry["default_owner_id"] == arm_model
+        assert entry["lanes"] == lanes  # its arm's lanes
+        assert entry["owner_row"] == {
+            "component_id": arm_model,
+            "component_profile_id": f"universal_robots.{arm_model}_controller",
+            "configuration": {},
+        }
+        assert [(m["role"], m["model_id"]) for m in entry["members"]] == [
+            ("arm", f"universal_robots.{arm_model}"),
+            ("controller_io", f"universal_robots.{arm_model}_controller_io"),
+            ("tool_io", f"universal_robots.{arm_model}_tool_io"),
+        ]
+        ur_arm, ur_controller_io, ur_tool_io = (m["row"] for m in entry["members"])
+        validate_deployment_intent(_intent([
+            {**entry["owner_row"], "lane": "mock"},
+            {**ur_arm, "owner": arm_model, "role": "arm"},
+            {**ur_controller_io, "owner": arm_model, "role": "controller_io"},
+            {**ur_tool_io, "owner": arm_model, "role": "tool_io"},
+        ]), source=entry["model_id"])
 
 
 def test_sensor_entries_come_from_the_sensor_models() -> None:
@@ -572,7 +599,7 @@ def test_owner_less_io_banks_come_from_their_models() -> None:
     # It runs on every lane: Mock and Isaac through the host's Mock I/O.
     assert catalog["componentProfiles"]["manyforge.io_bank_64x64"]["lanes"] == [
         "isaac", "mock", "real"]
-    # A machine's I/O banks are offered only with their machine.
+    # A robot controller's I/O banks are offered only with their robot controller.
     assert not [entry for entry in catalog["entries"]
                 if entry.get("componentProfileId") == "ufactory.lite6_controller_io"]
     validate_deployment_intent(_intent(entry["components"]), source=entry["entryId"])
@@ -612,7 +639,7 @@ def test_the_assistant_model_is_offered_like_a_sensor(monkeypatch) -> None:
     assert _kind(entry["components"][0], []) == "assistant"
 
 
-def test_machine_rows_are_not_offered_alone_and_owner_is_not_followed() -> None:
+def test_robot_controller_rows_are_not_offered_alone_and_owner_is_not_followed() -> None:
     catalog = component_catalog(None)
     real = [
         entry for entry in _row_entries(catalog)
@@ -620,7 +647,7 @@ def test_machine_rows_are_not_offered_alone_and_owner_is_not_followed() -> None:
     ]
     offered = {row["component_id"] for entry in real for row in entry["components"]}
     # The owner, its members and the gripper wired to a member's output come
-    # with the machine entry, never as separate rows.
+    # with the robot controller entry, never as separate rows.
     assert not offered & {
         "lite6", "lite6_robot", "lite6_robot_controller_io", "lite6_robot_tool_io",
         "lite_gripper",

@@ -941,7 +941,7 @@ def _validate_model_semantics(
 def _validate_component_models(
     value: object, root: Path, model_ids: set[str]
 ) -> None:
-    """`component_models`: sorted, distinct descriptor paths of machines,
+    """`component_models`: sorted, distinct descriptor paths of robot controllers,
     model-form I/O devices (an `io_device` with `lanes`), sensors, the
     assistant and simulators (with `lanes`), each a distinct id."""
     if value is None:
@@ -962,12 +962,12 @@ def _validate_component_models(
         model_id = _identifier(descriptor.get("id"), path=f"{path}.id")
         kind = descriptor.get("kind")
         if model_id in model_ids or not (
-            kind in ("machine", "sensor", "assistant")
+            kind in ("robot_controller", "sensor", "assistant")
             or (kind in ("io_device", "simulator")
                 and isinstance(descriptor.get("lanes"), dict))
         ):
             raise SourceDescriptionError(
-                f"{path} must name one distinct machine, model-form io_device, sensor,"
+                f"{path} must name one distinct robot controller, model-form io_device, sensor,"
                 " assistant or simulator"
             )
         model_ids.add(model_id)
@@ -986,7 +986,7 @@ def validate(source: Path, root: Path) -> None:
     top = _exact(
         value,
         required=frozenset({"api_version", "model_families"})
-        # Machines and model-form I/O devices the compiler reads without a
+        # Robot controllers and model-form I/O devices the compiler reads without a
         # URDF (`manyforge component register`).
         | frozenset(
             {"component_models"}

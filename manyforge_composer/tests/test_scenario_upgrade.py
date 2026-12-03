@@ -44,9 +44,9 @@ _PROGRAM = from_program(
 )
 _ALL = ["collision_rules", "scenario_identity", "program_profile", "lane_labels",
         "execution_timing"]
-# A Scenario as 0.3.1 saved it (examples/mock_ur5_pick_and_place_minimal.scenario
-# at v0.3.1).
-_V031 = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1/mock_ur5_pick_and_place_minimal"
+# Scenarios as 0.3.1 saved them (examples/<name>.scenario at v0.3.1).
+_V031_ROOT = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1"
+_V031 = _V031_ROOT / "mock_ur5_pick_and_place_minimal"
 
 
 def _deployment() -> dict:
@@ -359,7 +359,8 @@ def test_an_upgraded_0_3_1_scenario_builds(tmp_path: Path) -> None:
     reply = _upgrade(_client(tmp_path), project)
 
     assert reply.status_code == 200, reply.text
-    assert [row["conversion"] for row in reply.json()["conversions"]] == _ALL
+    assert [row["conversion"] for row in reply.json()["conversions"]] == [
+        "robot_controllers", *_ALL]
     program = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
     assert "lanes" not in program["compatibility"]
     lane_changes = next(row["changes"] for row in reply.json()["conversions"]
@@ -374,6 +375,120 @@ def test_an_upgraded_0_3_1_scenario_builds(tmp_path: Path) -> None:
     validate_deployment_intent(
         json.loads((project / "deployment.yaml").read_text(encoding="utf-8")),
         source="deployment.yaml")
+
+
+def _upgraded_0_3_1(tmp_path: Path, name: str) -> tuple[dict, list[dict]]:
+    """Upgrade a 0.3.1 Scenario fixture; its valid upgraded Deployment and
+    the conversion rows. (Its model sources name the repository's models by
+    a relative path, so the Scenario isn't loaded from the test folder.)"""
+
+    project = tmp_path / f"{name}.scenario"
+    project.mkdir()
+    for member in ("scenario.yaml", "program.yaml", "deployment.yaml"):
+        (project / member).write_bytes((_V031_ROOT / name / member).read_bytes())
+    reply = _upgrade(_client(tmp_path), project)
+    assert reply.status_code == 200, reply.text
+    deployment = json.loads((project / "deployment.yaml").read_text(encoding="utf-8"))
+    validate_deployment_intent(deployment, source="deployment.yaml")
+    return deployment, reply.json()["conversions"]
+
+
+def _controller_rows(deployment: dict) -> dict[str, dict]:
+    """The robot controller rows (owner and members), without the arm's
+    model, settings and configuration."""
+
+    rows = {row["component_id"]: row for row in deployment["components"]}
+    owners = {row["owner"] for row in rows.values() if "owner" in row}
+    return {
+        component_id: {key: value for key, value in row.items()
+                       if key not in ("model_source", "target_settings", "configuration",
+                                      "root_pose_in_cell", "frame_prefix")}
+        for component_id, row in rows.items() if "owner" in row or component_id in owners
+    }
+
+
+def test_an_upgraded_0_3_1_lite6_scenario_names_the_robot_controller_model(
+    tmp_path: Path,
+) -> None:
+    """OD-462: `ufactory.lite6_machine` is `ufactory.lite6_controller`; the
+    rows are otherwise unchanged."""
+
+    deployment, conversions = _upgraded_0_3_1(tmp_path, "real_lite6_arm_observation")
+
+    assert conversions[0] == {"conversion": "robot_controllers", "changes": [
+        "deployment.yaml: lite6: component_profile_id ufactory.lite6_machine is now "
+        "ufactory.lite6_controller"]}
+    assert [row["conversion"] for row in conversions[1:]] == _ALL
+    assert _controller_rows(deployment) == {
+        "lite6": {"component_id": "lite6", "component_profile_id": "ufactory.lite6_controller",
+                  "lane": "real"},
+        "lite6_robot": {"component_id": "lite6_robot", "component_profile_id": "ufactory.lite6",
+                        "owner": "lite6", "role": "arm"},
+        "lite6_robot_controller_io": {
+            "active": False, "component_id": "lite6_robot_controller_io",
+            "component_profile_id": "ufactory.lite6_controller_io",
+            "owner": "lite6", "role": "controller_io"},
+        "lite6_robot_tool_io": {
+            "active": False, "component_id": "lite6_robot_tool_io",
+            "component_profile_id": "ufactory.lite6_tool_io",
+            "owner": "lite6", "role": "tool_io"},
+    }
+
+
+def test_an_upgraded_0_3_1_ur10e_scenario_gains_its_robot_controller(tmp_path: Path) -> None:
+    """OD-462: a UR arm without an owner becomes the arm member of a new UR
+    robot controller on its lane, with inactive I/O members; it keeps its id."""
+
+    deployment, conversions = _upgraded_0_3_1(tmp_path, "mock_ur10e_pick_and_place")
+
+    assert conversions[0] == {"conversion": "robot_controllers", "changes": [
+        "deployment.yaml: ur10e_robot: arm of the new robot controller ur10e "
+        "(universal_robots.ur10e_controller, lane mock), with the inactive I/O members "
+        "ur10e_robot_controller_io, ur10e_robot_tool_io"]}
+    assert [row["conversion"] for row in conversions[1:]] == _ALL
+    assert _controller_rows(deployment) == {
+        "ur10e": {"component_id": "ur10e",
+                  "component_profile_id": "universal_robots.ur10e_controller",
+                  "lane": "mock"},
+        "ur10e_robot": {"component_id": "ur10e_robot",
+                        "component_profile_id": "universal_robots.ur10e",
+                        "owner": "ur10e", "role": "arm"},
+        "ur10e_robot_controller_io": {
+            "active": False, "component_id": "ur10e_robot_controller_io",
+            "component_profile_id": "universal_robots.ur10e_controller_io",
+            "owner": "ur10e", "role": "controller_io"},
+        "ur10e_robot_tool_io": {
+            "active": False, "component_id": "ur10e_robot_tool_io",
+            "component_profile_id": "universal_robots.ur10e_tool_io",
+            "owner": "ur10e", "role": "tool_io"},
+    }
+    ids = [row["component_id"] for row in deployment["components"]]
+    assert ids == sorted(ids)
+
+
+@pytest.mark.parametrize("name", [
+    "mock_ur10e_pick_and_place", "mock_ur5_pick_and_place_minimal",
+    "real_lite6_arm_observation", "mock_dual_arm_workbench",
+])
+def test_an_upgraded_0_3_1_example_is_the_current_example(tmp_path: Path, name: str) -> None:
+    """The 0.3.1 example upgrades to exactly the Deployment the current
+    example holds (OD-462 robot controllers included)."""
+
+    upgraded, _conversions = _upgraded_0_3_1(tmp_path, name)
+    example = json.loads((_ROOT / f"examples/{name}.scenario/deployment.yaml").read_text(
+        encoding="utf-8"))
+    assert upgraded == example
+
+
+def test_a_v3_deployment_is_not_converted_by_robot_controllers(tmp_path: Path) -> None:
+    """Unreleased v3 files with the old ids are not converted (no shim)."""
+
+    project = _current(tmp_path)
+    _edit(project, "deployment.yaml", lambda value: value["components"][0].update(
+        component_profile_id="universal_robots.ur10e", lane="mock"))
+    checked = _check(_client(tmp_path), project).json()
+
+    assert checked["status"] == "current"
 
 
 def test_the_load_list_skips_upgrade_backups_and_staging_copies(tmp_path: Path) -> None:

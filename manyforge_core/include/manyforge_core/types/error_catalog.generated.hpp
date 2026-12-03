@@ -676,7 +676,6 @@ inline constexpr std::string_view kDeploymentDraftOversized{"deployment_draft_ov
 inline constexpr std::string_view kDeploymentDraftPathInvalid{"deployment_draft_path_invalid"};
 inline constexpr std::string_view kDeploymentDraftStale{"deployment_draft_stale"};
 inline constexpr std::string_view kDeploymentDraftUnavailable{"deployment_draft_unavailable"};
-inline constexpr std::string_view kDeploymentMachinePartWithoutMachine{"deployment_machine_part_without_machine"};
 inline constexpr std::string_view kDeploymentMemberMissing{"deployment_member_missing"};
 inline constexpr std::string_view kDeploymentMemberOwnerInactive{"deployment_member_owner_inactive"};
 inline constexpr std::string_view kDeploymentMemberOwnerMissing{"deployment_member_owner_missing"};
@@ -688,6 +687,7 @@ inline constexpr std::string_view kDeploymentMotionTargetLimitInvalid{"deploymen
 inline constexpr std::string_view kDeploymentMotionTargetLimitScopeMismatch{"deployment_motion_target_limit_scope_mismatch"};
 inline constexpr std::string_view kDeploymentMotionTargetLimitUnavailable{"deployment_motion_target_limit_unavailable"};
 inline constexpr std::string_view kDeploymentRetainedDraftInvalid{"deployment_retained_draft_invalid"};
+inline constexpr std::string_view kDeploymentRobotControllerPartWithoutRobotController{"deployment_robot_controller_part_without_robot_controller"};
 inline constexpr std::string_view kDeploymentSavedPathUnavailable{"deployment_saved_path_unavailable"};
 inline constexpr std::string_view kDeploymentSavedUnavailable{"deployment_saved_unavailable"};
 inline constexpr std::string_view kDeploymentSignalMemberInactive{"deployment_signal_member_inactive"};
@@ -4719,7 +4719,6 @@ inline constexpr std::array<std::string_view, 4040> kSortedCodes{
     kDeploymentDraftPathInvalid,
     kDeploymentDraftStale,
     kDeploymentDraftUnavailable,
-    kDeploymentMachinePartWithoutMachine,
     kDeploymentMemberMissing,
     kDeploymentMemberOwnerInactive,
     kDeploymentMemberOwnerMissing,
@@ -4731,6 +4730,7 @@ inline constexpr std::array<std::string_view, 4040> kSortedCodes{
     kDeploymentMotionTargetLimitScopeMismatch,
     kDeploymentMotionTargetLimitUnavailable,
     kDeploymentRetainedDraftInvalid,
+    kDeploymentRobotControllerPartWithoutRobotController,
     kDeploymentSavedPathUnavailable,
     kDeploymentSavedUnavailable,
     kDeploymentSignalMemberInactive,

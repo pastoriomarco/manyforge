@@ -526,7 +526,7 @@ TEST_F(HostIoProviderInstallationTest, AdapterRecoveryStagesSharedConsumerOnceBe
   auto shared = std::make_shared<Consumer>();
   auto other = std::make_shared<Consumer>();
   std::vector<std::pair<std::string, std::shared_ptr<AdapterTransportConsumer>>> rows{
-      {"machine", shared}, {"arm", shared}, {"sensor", other}};
+      {"robot_controller", shared}, {"arm", shared}, {"sensor", other}};
   auto staged = StageAdapterTransportRecovery(rows, old_owner, new_owner);
   ASSERT_TRUE(staged.ok());
   EXPECT_EQ(shared->staged, 1);
@@ -573,7 +573,7 @@ TEST_F(HostIoProviderInstallationTest, CommonProductViewBorrowsTheActualComposit
   }
 }
 
-// The owner of a machine with its arm deactivated is a view of
+// The owner of a robot controller with its arm deactivated is a view of
 // its own (its adapter and its `owner_component` are the same): it is
 // coordinated once, as an owner, and its I/O members carry it.
 TEST_F(HostIoProviderInstallationTest, AnOwnerViewIsCoordinatedOnceAsTheOwner) {

@@ -137,16 +137,16 @@ describe('Component list', () => {
     expect(markup).toContain('aria-pressed="true"');
   });
 
-  it('shows a machine with its members, a deactivated member greyed with its badge', () => {
+  it('shows a robot controller with its members, a deactivated member greyed with its badge', () => {
     const rows: ComponentManagerRow[] = [
-      { componentId: 'lite6', profileId: 'ufactory.lite6_machine', kind: 'machine', mount: null, owner: null, role: null, active: true, change: 'applied', depth: 0 },
+      { componentId: 'lite6', profileId: 'ufactory.lite6_controller', kind: 'robot_controller', mount: null, owner: null, role: null, active: true, change: 'applied', depth: 0 },
       { componentId: 'lite6_robot_tool_io', profileId: 'ufactory.lite6_tool_io', kind: 'io_device', mount: null, owner: 'lite6', role: 'tool_io', active: false, change: 'applied', depth: 1 },
     ];
     const markup = renderToStaticMarkup(<ComponentList rows={rows}
       states={{ lite6: { component_id: 'lite6', lifecycle: 'prepared', activity: 'idle',
         streams: [], capabilities: [], observed_at_ns: 1 } }}
       selectedId={null} onSelect={vi.fn()} />);
-    expect(markup).toContain('<strong>lite6</strong><span><small>Machine · ufactory.lite6_machine</small></span>'
+    expect(markup).toContain('<strong>lite6</strong><span><small>Robot controller · ufactory.lite6_controller</small></span>'
       + '<span class="status-pill">Prepared</span>');
     expect(markup).toMatch(/class="dpick component-row component-inactive" style="--component-depth:1"/);
     // Deactivated: a dashed Off badge, its meaning in the row's title.

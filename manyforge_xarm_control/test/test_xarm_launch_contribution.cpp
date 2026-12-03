@@ -204,7 +204,7 @@ TEST(XArmLaunchContribution, MockAndIsaacRowsTakeTheVendorControllersWithoutTheR
   }
 }
 
-// The machine's process with its arm
+// The robot controller's process with its arm
 // deactivated: the same hardware (starting inactive) and driver parameters
 // (the I/O stream), and no arm controller at all.
 TEST(XArmLaunchContribution, ArmDeactivatedProcessHasNoArmController) {

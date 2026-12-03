@@ -36,11 +36,11 @@ using ComponentStatesSink = std::function<void(const std::vector<ComponentState>
 struct CoordinatedComponent final {
   std::string component_id;
   std::shared_ptr<IComponentAdapter> adapter;
-  /// The owner (machine) of a member and its role; absent for
+  /// The owner (robot controller) of a member and its role; absent for
   /// owners and owner-less components.
   std::optional<std::string> owner_id{};
   std::optional<std::string> role{};
-  /// The component is a machine's owner, also while every
+  /// The component is a robot controller's owner, also while every
   /// member is deactivated: no `enable`/`disable`; its `power_off`/`reboot`
   /// disable its members first.
   bool owner{};

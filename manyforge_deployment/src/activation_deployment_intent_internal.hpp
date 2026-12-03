@@ -46,9 +46,9 @@ struct ActivationDeploymentComponent final {
   /// The authored lane (`mock`, `isaac`, `real`): which of the model's lane
   /// rows runs this component. Absent for model-free components and for a
   /// lane-free tool; the profile resolution checks it against the row.
-  /// A machine member has none: it runs on its owner's lane.
+  /// A robot controller member has none: it runs on its owner's lane.
   std::optional<std::string> lane{};
-  /// A member names its owner (the machine's component id)
+  /// A member names its owner (the robot controller's component id)
   /// and its member slot (`arm`, `controller_io`, ...). Absent for owners
   /// and owner-less components.
   std::optional<std::string> owner{};
@@ -96,7 +96,7 @@ struct ActivationDeploymentIntent final {
 /// exactly one captured source row and every captured row must be consumed.
 /// Model-free provider components carry neither a model source nor a pose.
 ///
-/// Machines: an owner row `{component_id,
+/// Robot controllers: an owner row `{component_id,
 /// component_profile_id, lane, configuration: {device_address_ref?},
 /// active?}` has no `owner`, no `model_source` and no
 /// `configuration.runtime_kind`; a member row names `owner` and `role` and

@@ -59,10 +59,10 @@ std::string RefusalCode(detail::ActivationDeploymentComponent component) {
 
 TEST(ActivationComponentLane, AuthoredLaneSelectsTheModelLaneRow) {
   for (const std::string lane : {"isaac", "mock"}) {
-    const auto profiles = Resolve(Component("universal_robots.ur10e", lane));
+    const auto profiles = Resolve(Component("robotiq.robotiq_2f_140", lane));
     ASSERT_EQ(profiles.size(), 1U);
     EXPECT_EQ(profiles.front().lane, lane);
-    EXPECT_EQ(profiles.front().model_family_id, "ur10e");
+    EXPECT_EQ(profiles.front().model_family_id, "robotiq_2f_140");
     ASSERT_TRUE(profiles.front().lane_row.has_value());
     // The row is the descriptor's `lanes.<lane>` row, verbatim.
     EXPECT_EQ(*profiles.front().lane_row,
@@ -74,14 +74,16 @@ TEST(ActivationComponentLane, AuthoredLaneSelectsTheModelLaneRow) {
 }
 
 TEST(ActivationComponentLane, ModelWithLanesRequiresOneOfThem) {
-  EXPECT_EQ(RefusalCode(Component("universal_robots.ur10e", std::nullopt)),
+  EXPECT_EQ(RefusalCode(Component("robotiq.robotiq_2f_140", std::nullopt)),
             "component_lane_required");
-  // A machine's arm is placed only as a member of its machine.
+  // A robot controller's arm is placed only as a member of its robot controller.
   EXPECT_EQ(RefusalCode(Component("ufactory.lite6", "mock")),
-            "deployment_machine_part_without_machine");
-  EXPECT_EQ(RefusalCode(Component("universal_robots.ur5e", "isaac")),
+            "deployment_robot_controller_part_without_robot_controller");
+  EXPECT_EQ(RefusalCode(Component("universal_robots.ur5e", "mock")),
+            "deployment_robot_controller_part_without_robot_controller");
+  EXPECT_EQ(RefusalCode(Component("robotiq.robotiq_2f_85", "isaac")),
             "component_lane_unknown");
-  EXPECT_EQ(RefusalCode(Component("universal_robots.ur5e", "simulator")),
+  EXPECT_EQ(RefusalCode(Component("robotiq.robotiq_2f_140", "simulator")),
             "component_lane_unknown");
   // A position-commanded tool has no lane-free form.
   EXPECT_EQ(RefusalCode(Component("robotiq.robotiq_2f_85", std::nullopt)),

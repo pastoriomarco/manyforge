@@ -41,11 +41,11 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     client = fake_client(_unanswered)
     commands = []
     preflight = {"snapshot_id": "native-snapshot", "components": [
-        {"component_id": "machine", "cause": {"code": "estop", "message": "E-stop",
+        {"component_id": "controller", "cause": {"code": "estop", "message": "E-stop",
          "vendor_code": "C2", "clearable": True, "operator_action": "recover", "concerns": ["arm"]},
          "stop": {"code": "estop", "message": "E-stop", "since_ns": 1,
                   "since_utc_ns": "1795122990477663500", "vendor_code": "C2"}, "eligibility": "recover"},
-        {"component_id": "arm", "owner_id": "machine", "cause": None, "eligibility": "ready"},
+        {"component_id": "arm", "owner_id": "controller", "cause": None, "eligibility": "ready"},
     ]}
     def exchange(command):
         commands.append(command)
@@ -55,7 +55,7 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     _answer(client, exchange)
     assert client.component_recovery_preflight("arm")["preflight"] == preflight
     confirmation = {"snapshot_id": "native-snapshot", "confirmed": [
-        {"component_id": "machine", "cause_code": "estop", "vendor_code": "C2", "stop_code": "estop", "stop_vendor_code": "C2", "eligibility": "recover"},
+        {"component_id": "controller", "cause_code": "estop", "vendor_code": "C2", "stop_code": "estop", "stop_vendor_code": "C2", "eligibility": "recover"},
         {"component_id": "arm", "cause_code": None, "vendor_code": None, "stop_code": None, "stop_vendor_code": None, "eligibility": "ready"},
     ]}
     assert RecoveryPreflightConfirmation.model_validate(confirmation).model_dump(mode="json") == confirmation
@@ -77,7 +77,7 @@ def test_recover_enable_rejects_non_actionable_confirmations(eligibility):
 
 
 def test_unknown_member_requires_a_confirmed_recoverable_owner():
-    owner = {"component_id": "machine", "cause_code": "estop", "vendor_code": "C2",
+    owner = {"component_id": "controller", "cause_code": "estop", "vendor_code": "C2",
              "stop_code": "estop", "stop_vendor_code": "C2", "eligibility": "recover"}
     member = {"component_id": "arm", "cause_code": None, "vendor_code": None,
               "stop_code": None, "stop_vendor_code": None, "eligibility": "unknown"}

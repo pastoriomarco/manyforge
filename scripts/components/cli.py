@@ -3,7 +3,7 @@
 Run through the CLI shim from the repository root, in the workbench container:
 
     scripts/manyforge component check <folder> [--scenario <scenario folder>]
-    scripts/manyforge component new <robot|tool|io_device|machine> <vendor>.<name> [--into <folder>]
+    scripts/manyforge component new <robot|tool|io_device|robot_controller> <vendor>.<name> [--into <folder>]
     scripts/manyforge component register <folder>
     scripts/manyforge component list [--json]
     scripts/manyforge component export <parameters.yaml> <out_dir> [--format urdf|srdf|usda ...]

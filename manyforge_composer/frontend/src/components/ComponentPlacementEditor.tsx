@@ -327,7 +327,7 @@ export function ComponentPlacementEditor({ row, controller, profiles, onRemoved,
         {lanes === undefined && <small>The component catalog does not list this model's lanes.</small>}
       </label>}
       <div className="dactions">
-        {/* A machine member is never removed on its own, only deactivated. */}
+        {/* A robot controller member is never removed on its own, only deactivated. */}
         {row.owner === null && (
           <button type="button" disabled={disabled} onClick={() => { void remove(); }}>Remove from Draft</button>
         )}

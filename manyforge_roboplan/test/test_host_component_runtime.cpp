@@ -318,8 +318,8 @@ TEST(HostComponentRuntime, SharedTransportRecoveryUsesTheRecordedMemberAction) {
     };
   };
   HostComponentRuntime runtime(clock, std::move(hooks));
-  static_cast<void>(runtime.SetComponents({{"machine", owner, std::nullopt, std::nullopt, true},
-                                           {"io", member, "machine", "io"}}));
+  static_cast<void>(runtime.SetComponents({{"robot_controller", owner, std::nullopt, std::nullopt, true},
+                                           {"io", member, "robot_controller", "io"}}));
   ASSERT_TRUE(runtime.Submit("io", ComponentAction::kRecover).ok());
   WaitForLastAction(runtime, "io");
   const auto states = runtime.Read().states;

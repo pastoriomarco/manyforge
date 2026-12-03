@@ -439,12 +439,12 @@ TEST(ApplyAffectedScope, ExecutionHostOwnerRowChangeFencesItsMembers) {
           {"controllable_component_id", core::JsonValueDTO{std::string("component-b")}},
           {"owner_component_id", core::JsonValueDTO{std::string("owner")}},
           {"member_role", core::JsonValueDTO{std::string("arm")}}}});
-  HostTable(predecessor, "machines")
+  HostTable(predecessor, "robot_controllers")
       .push_back(core::JsonValueDTO{core::JsonObjectDTO{
           {"controllable_component_id", core::JsonValueDTO{std::string("owner")}},
           {"model", core::JsonValueDTO{std::string("model-1")}}}});
   auto candidate = predecessor;
-  std::get<core::JsonObjectDTO>(HostTable(candidate, "machines").front().value)
+  std::get<core::JsonObjectDTO>(HostTable(candidate, "robot_controllers").front().value)
       .at("model") = core::JsonValueDTO{std::string("model-2")};
 
   ExpectOnlyComponentB(derive_apply_configuration_fence_scope_verified_values(

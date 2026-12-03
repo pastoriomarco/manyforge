@@ -122,7 +122,7 @@ std::vector<std::string> XArmOwnerAdapter::Concerns(const XArmFaultScope scope) 
                                                              : std::string_view{};
   std::vector<std::string> ids;
   for (const auto &member : Members())
-    if (!member.adapter.expired() && (scope == XArmFaultScope::kMachine || member.role == role))
+    if (!member.adapter.expired() && (scope == XArmFaultScope::kRobotController || member.role == role))
       ids.push_back(member.component_id);
   return ids;
 }
@@ -231,7 +231,7 @@ core::ComponentState XArmOwnerAdapter::State(const std::int64_t now_ns) const {
   if (lane.fault && (lane.fault->code == core::FaultCode::kProcessExited ||
                      lane.fault->code == core::FaultCode::kRosTransportFailed)) {
     fault = lane.fault;
-    fault->concerns = Concerns(XArmFaultScope::kMachine);
+    fault->concerns = Concerns(XArmFaultScope::kRobotController);
   } else if (!fresh) {
     fault = core::Fault{core::FaultCode::kCommunication,
                         "the robot controller's status report is missing or out of date",
@@ -239,14 +239,14 @@ core::ComponentState XArmOwnerAdapter::State(const std::int64_t now_ns) const {
                         core::FaultOperatorAction::kRecover,
                         std::nullopt,
                         std::nullopt,
-                        Concerns(XArmFaultScope::kMachine),
+                        Concerns(XArmFaultScope::kRobotController),
                         0};
   } else if (observed.error_code > 0 &&
              !(observed.error_code >= 1 && observed.error_code <= 3)) {
     fault = xarm_fault(observed.error_code, 0);
     fault->concerns = Concerns(xarm_fault_scope(observed.error_code));
   } else if (gpio && (gpio->state != 0 || gpio->code != 0)) {
-    // The controller I/O's own error, not the machine's connection.
+    // The controller I/O's own error, not the robot controller's connection.
     const auto vendor =
         "gpio state=" + std::to_string(gpio->state) + " code=" + std::to_string(gpio->code);
     fault = core::Fault{core::FaultCode::kCommunication,
@@ -298,7 +298,7 @@ ActionResult XArmOwnerAdapter::Run(const ComponentAction action, const std::stop
   case ComponentAction::kSimReset: break;
   }
   return failed(action, "component_action_unsupported",
-                "the xArm machine doesn't support this action; its members do");
+                "the xArm robot controller doesn't support this action; its members do");
 }
 
 std::optional<ActionResult> XArmOwnerAdapter::ClearError(const ComponentAction action,
@@ -333,7 +333,7 @@ std::optional<ActionResult> XArmOwnerAdapter::ClearError(const ComponentAction a
   }
   return failed(action, "robot_error_not_cleared",
                 "Couldn't clear the robot error. If the e-stop is pressed, release it, then "
-                "Recover the machine and Enable the arm.",
+                "Recover the robot controller and Enable the arm.",
                 xarm_vendor_code(error), std::string(xarm_error_text(error)));
 }
 
@@ -362,7 +362,7 @@ std::optional<ActionResult> XArmOwnerAdapter::AwaitClearedReport(const Component
   if (observed.error_code > 0)
     return failed(action, "robot_error_not_cleared",
                   "Couldn't clear the robot error. If the e-stop is pressed, release it, then "
-                  "Recover the machine and Enable the arm.",
+                  "Recover the robot controller and Enable the arm.",
                   xarm_vendor_code(observed.error_code),
                   std::string(xarm_error_text(observed.error_code)));
   const auto state = State(Now());
@@ -400,7 +400,7 @@ std::optional<ActionResult> XArmOwnerAdapter::Connect(const ComponentAction acti
     since = Now();
   }
   // Not connected, or after a shutdown or reboot (the driver doesn't
-  // reconnect by itself): restart the machine's process, then its first
+  // reconnect by itself): restart the robot controller's process, then its first
   // report connects it.
   if (auto restarted = ports_.restart_driver(stop); !restarted.ok())
     return failed(action, restarted.error().code, restarted.error().message);
@@ -447,7 +447,7 @@ ActionResult XArmOwnerAdapter::Clear(const ComponentAction action, const std::st
       return failed(action, "component_action_interrupted_by_stop",
                     "a Stop interrupted the wait for the controller manager");
     return failed(action, "controller_manager_unavailable",
-                  "the machine's controller manager didn't answer within the lifecycle command time");
+                  "the robot controller's controller manager didn't answer within the lifecycle command time");
   }
   // The clear pauses the controller's streams: its I/O members' stale
   // stream is no fault meanwhile (`Arming`), on every return path.

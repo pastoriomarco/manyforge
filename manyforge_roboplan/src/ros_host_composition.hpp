@@ -241,15 +241,15 @@ struct Composition final : ExecutionProduct {
   /// `ComponentAdapters::simulation_requests`, OD-427): the clients the
   /// host's simulator element calls; null for every other component.
   std::shared_ptr<ISimulationRequests> simulation_requests;
-  /// This component's owner (machine) and member role, when
+  /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
   std::optional<std::string> member_role;
   /// On an arm member's composition (the
-  /// machine's process runs here), its owner component, built before the arm;
+  /// robot controller's process runs here), its owner component, built before the arm;
   /// with a lane row, also the owner's family and the handle its members get.
   /// With the arm deactivated the owner is a view of its own and these name
-  /// that view (it then runs the machine's process).
+  /// that view (it then runs the robot controller's process).
   std::optional<core::CoordinatedComponent> owner_component;
   std::shared_ptr<void> owner_handle;
   const ComponentAdapterFamily *owner_family{};
@@ -301,8 +301,8 @@ struct Composition final : ExecutionProduct {
       std::optional<core::ProgramTargetReferenceDTO> selected_status_gripper_target);
 };
 
-/// The machine owners that ride on a member's view (an armed
-/// machine's owner is built on its arm's composition, with no view of its
+/// The robot controller owners that ride on a member's view (an armed
+/// robot controller's owner is built on its arm's composition, with no view of its
 /// own), sorted. A retained member keeps its carried owner.
 [[nodiscard]] std::vector<core::ControllableComponentId>
 MemberCarriedOwnerIds(const Composition &cell);
@@ -469,7 +469,7 @@ struct ExecutionCompositionAccess final {
 /// owner (on an arm member's view), its component adapter, then the I/O
 /// provider components of its driver group; members carry owner and role.
 /// Owners come before their members (the arm builds the owner; I/O member
-/// views follow the robot views). The owner of a machine with its arm
+/// views follow the robot views). The owner of a robot controller with its arm
 /// deactivated is a view of its own (`owner_component` names the view
 /// itself): it is listed once, as the owner.
 [[nodiscard]] std::vector<core::CoordinatedComponent> CoordinatedComponentsOf(

@@ -1973,6 +1973,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
   }
 
   runtime.motion_binding = std::move(input.motion_binding);
+  runtime.PublishMotionMeasuredSourceLocked();
   runtime.motion_binding_aliases = std::move(input.motion_binding_aliases);
   runtime.control_binding_representatives =
       std::move(input.control_binding_representatives);
@@ -2703,6 +2704,7 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
     prepared_measured_sources_.swap(candidate);
     if (prepared_measured_sources_)
       enable_prepared_measured_sources(*prepared_measured_sources_);
+    PublishMotionMeasuredSourceLocked();
     lock.unlock();
     if (!source_view)
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
@@ -2719,18 +2721,26 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
   }
 }
 
+void RetainedExecutionHost::PublishMotionMeasuredSourceLocked() {
+  const auto &motion = motion_binding.value();
+  motion_measured_source_.store(
+      std::make_shared<const MotionMeasuredSourceSnapshot>(
+          MotionMeasuredSourceSnapshot{motion.controllable_component_id,
+                                       motion.command_target_id,
+                                       prepared_measured_sources_}),
+      std::memory_order_release);
+}
+
 std::optional<core::RequiredRobotMeasuredStateSource>
 RetainedExecutionHost::TryReadMotionMeasuredSource() const {
-  const auto *root = cell_runtime_root != nullptr ? cell_runtime_root : this;
-  std::unique_lock lock(root->route_publication_mutex_, std::try_to_lock);
-  if (!lock.owns_lock() || !prepared_measured_sources_)
+  const auto snapshot = motion_measured_source_.load(std::memory_order_acquire);
+  if (!snapshot || !snapshot->sources)
     return std::nullopt;
-  const auto &motion = motion_binding.value();
-  for (const auto &source : prepared_measured_sources_->source_view.sources) {
+  for (const auto &source : snapshot->sources->source_view.sources) {
     const auto &query = source.descriptor.publication.query_context;
     if (source.reader &&
-        query.controllable_component_id == motion.controllable_component_id &&
-        query.command_target_id == motion.command_target_id)
+        query.controllable_component_id == snapshot->controllable_component_id &&
+        query.command_target_id == snapshot->command_target_id)
       return source;
   }
   return std::nullopt;
@@ -3137,6 +3147,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       if (prepared_measured_sources_)
         enable_prepared_measured_sources(*prepared_measured_sources_);
     }
+    PublishMotionMeasuredSourceLocked();
 
     return readback;
   } catch (const std::exception &exception) {

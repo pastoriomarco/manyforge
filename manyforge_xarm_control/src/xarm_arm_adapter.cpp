@@ -290,7 +290,7 @@ ActionResult XArmArmAdapter::Run(const ComponentAction action, const std::stop_t
   case ComponentAction::kSimReset: break;
   }
   return failed(action, "component_action_unsupported",
-                "the xArm arm doesn't support this action; power actions are its machine's");
+                "the xArm arm doesn't support this action; power actions are its robot controller's");
 }
 
 ActionResult XArmArmAdapter::Lane(const ComponentAction lane_action,

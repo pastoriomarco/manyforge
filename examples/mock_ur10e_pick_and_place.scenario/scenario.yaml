@@ -6,12 +6,12 @@
   },
   "description": "Mock UR10e pick and place with a Robotiq 2F-140 gripper using RoboPlan planning. Load and Execute the Program to watch the arm pick the part and place it.",
   "members": {
-    "deployment.yaml": "sha256:0f69eb08f5ecf8345fc9e3313821b7cf9e9cc5f22c545bce2f951357f7aa8a0f",
+    "deployment.yaml": "sha256:d0726db0827f4b273f884de0b57d3b60b1d0497a28bf0ca6f42269d0a11cadfe",
     "program.yaml": "sha256:6725ee740016c3b851100b0efe5833d3d7d87b0605c76f44fb4e9b691bce440f"
   },
   "name": "mock_ur10e_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:73113712117cac44d47cc603bd0034f12607336d95b404b403e95b33b2577d6a",
+    "checked_content_digest": "sha256:17ce93fddcc8d8f184ef3a0805e3915eda2facd6f52fb5644be010278b92340e",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

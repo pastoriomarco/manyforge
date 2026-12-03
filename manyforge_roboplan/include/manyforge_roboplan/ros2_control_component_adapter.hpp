@@ -57,7 +57,7 @@ private:
 };
 
 /// The component adapter of a ros2_control lane family without vendor steps
-/// (Mock, Isaac): the lane adapter, plus what an xArm machine does with its
+/// (Mock, Isaac): the lane adapter, plus what an xArm robot controller does with its
 /// driver. Prepare and Recover with an exited launch (`launch_exited`) start
 /// it again through the host's driver-restart entry (`restart_driver`), then
 /// run Prepare's step on the new launch (its controllers spawned and loaded,

@@ -163,6 +163,18 @@ inline constexpr std::size_t kMaximumComponentProcessInventoryEntries = 4096U;
   }
   return any;
 }
+/// Whether an Apply that replaces or removes `component` (its predecessor
+/// row) is refused `apply_requires_inactive_component`: it is Active and its
+/// launch processes are not gone. A simulator never is (OD-427): an Apply
+/// leaves it as it is.
+[[nodiscard]] inline bool LeavingComponentRefusesApply(
+    const manyforge::core::ControllableComponentDTO &component,
+    const manyforge::core::ComponentLifecycleStateDTO state,
+    const std::vector<ManagerComponentProcessOccurrenceDTO> &occurrences) noexcept {
+  return !manyforge::deployment::is_simulator_component(component) &&
+         state == manyforge::core::ComponentLifecycleStateDTO::kActive &&
+         !ComponentLaunchProcessesDrained(component.controllable_component_id, occurrences);
+}
 /// A component's current process owners with the wanted runtime identity:
 /// one present launch process, or its local owners, one per gripper target
 /// (a tool with several gripper targets has several, counted as one owner).

@@ -38,8 +38,8 @@ from .robot_defaults import (
 # COMPONENT_DEFAULTS (same source): per component with its own lifecycle
 # (robots, tools, pose sources, AI models, sensors, the assistant); optional
 # (absent = this default, the host's kDefaultLifecycleBudgetNs). An I/O device
-# authors its own in `io_provider_devices`; a machine owner and an I/O member
-# have none.
+# authors its own in `io_provider_devices`; a robot controller owner and an I/O
+# member have none.
 # Per point-cloud source (a `kind: sensor` component, runtime_kind `sensor`):
 # the bridge's former defaults. The compiler requires them, so they are
 # filled before compile.

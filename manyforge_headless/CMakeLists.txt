@@ -818,7 +818,7 @@ if(BUILD_TESTING)
       add_custom_target(${target} DEPENDS "${fixture_root}/metadata.json")
     endfunction()
 
-    # The Lite 6 machine with its mounted Lite gripper.
+    # The Lite 6 robot controller with its mounted Lite gripper.
     set(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_FIXTURE_ROOT
       "${CMAKE_CURRENT_BINARY_DIR}/manager-apply-test-fixture")
     set(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT

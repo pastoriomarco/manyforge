@@ -95,11 +95,11 @@ def test_parse_keeps_the_contract_field_names() -> None:
 def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
     stop = {"code": "estop", "message": "Emergency stop (C2)", "since_ns": 1,
             "vendor_code": "C2", "vendor_text": "Emergency input"}
-    owner = _state("machine", "prepared", stop=stop)
-    member = _state("robot", "prepared", owner_id="machine",
+    owner = _state("controller", "prepared", stop=stop)
+    member = _state("robot", "prepared", owner_id="controller",
                     reason={"code": "stopped_by_estop", "message": "Stopped by e-stop"})
     model = _model(component_states=[owner, member], cell_latch={
-        "latched": True, "causes": [{"component_id": "machine", "kind": "stop", "stop": stop}],
+        "latched": True, "causes": [{"component_id": "controller", "kind": "stop", "stop": stop}],
     })
     assert model.component_states[0]["stop"] == stop
     readiness = _ready(model)
@@ -107,7 +107,7 @@ def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
                for row in readiness["blocked_reasons"])
     assert not readiness["can_execute"]
     assert any(row["code"] == "cell_latched" for row in readiness["blocked_reasons"])
-    assert any(row.get("component_id") == "machine" and row["code"] == "component_unhealthy"
+    assert any(row.get("component_id") == "controller" and row["code"] == "component_unhealthy"
                for row in readiness["blocked_reasons"])
 
 
@@ -122,8 +122,8 @@ def test_estop_precedes_simulation_paused_readiness_exemption() -> None:
 
 
 def test_stop_change_is_visible_to_component_event_deduplication() -> None:
-    before = {"component_state": [_state("machine", "prepared")]}
-    after = {"component_state": [_state("machine", "prepared", stop={
+    before = {"component_state": [_state("controller", "prepared")]}
+    after = {"component_state": [_state("controller", "prepared", stop={
         "code": "estop", "message": "E-stop (C2)", "since_ns": 1, "vendor_code": "C2",
     })]}
     assert control_shell_fact_key(before, "component_state") != control_shell_fact_key(after, "component_state")
@@ -172,7 +172,7 @@ def test_parse_refuses_a_malformed_reply(override: dict[str, Any]) -> None:
     assert refused.value.code == "execution_command_response_invalid"
 
 
-def _machine() -> list[dict[str, Any]]:
+def _robot_controller() -> list[dict[str, Any]]:
     """Cell order: an owner-less tool, a member listed before its owner, the
     owner, its second member."""
 
@@ -566,7 +566,7 @@ def test_enable_all_targets_prepared_components_in_cell_order() -> None:
 
 
 def test_enable_all_skips_owners_which_have_no_enable() -> None:
-    assert enable_all_targets(_machine()) == ["gripper", "lite6_arm", "lite6_controller_io"]
+    assert enable_all_targets(_robot_controller()) == ["gripper", "lite6_arm", "lite6_controller_io"]
 
 
 @pytest.mark.parametrize("action,expected", [
@@ -578,11 +578,11 @@ def test_enable_all_skips_owners_which_have_no_enable() -> None:
     ("enable", ["gripper", "lite6_arm", "lite6", "lite6_controller_io"]),
 ])
 def test_group_action_order_follows_owners_and_members(action: str, expected: list[str]) -> None:
-    assert group_action_order(_machine(), action) == expected
+    assert group_action_order(_robot_controller(), action) == expected
 
 
 def test_a_prepared_owner_does_not_block_execute_but_its_prepared_member_does() -> None:
-    states = _machine()
+    states = _robot_controller()
     for row in states:
         row["lifecycle"] = "enabled" if row["component_id"] != "lite6" else "prepared"
     assert _ready(_model(component_states=states))["can_execute"]
@@ -880,7 +880,7 @@ def test_a_group_prepare_skips_the_members_of_an_owner_whose_prepare_failed() ->
     assert execution.actions == [("lite6", "prepare"), ("gripper", "prepare")]
 
 
-def test_a_group_enable_prepares_an_unprepared_target_and_its_machine_first() -> None:
+def test_a_group_enable_prepares_an_unprepared_target_and_its_robot_controller_first() -> None:
     # 2026-11-08: Enable all after a failed Load (e-stop) brings every member up.
     reply = _reply(component_states=[
         _state("lite6", "not_prepared"),
@@ -908,7 +908,7 @@ def test_a_group_enable_does_not_enable_a_target_whose_prepare_failed() -> None:
     assert execution.actions == [("lite6_arm", "prepare"), ("gripper", "enable")]
 
 
-def test_a_group_enable_recovers_a_stopped_machine_first_and_skips_its_members_if_that_fails() -> None:
+def test_a_group_enable_recovers_a_stopped_robot_controller_first_and_skips_its_members_if_that_fails() -> None:
     estop = {"code": "estop", "message": "E-stop", "vendor_code": "C2", "since_ns": 0}
     reply = _reply(component_states=[
         _state("lite6", "prepared", stop=estop),
@@ -929,7 +929,7 @@ def test_a_group_enable_recovers_a_stopped_machine_first_and_skips_its_members_i
     assert pressed.actions == [("lite6", "recover"), ("gripper", "enable")]
 
 
-def test_a_machine_recover_prepares_its_unprepared_members_after_it() -> None:
+def test_a_robot_controller_recover_prepares_its_unprepared_members_after_it() -> None:
     reply = _reply(component_states=[
         _state("lite6", "prepared"),
         _state("lite6_arm", "not_prepared", owner_id="lite6", role="arm"),

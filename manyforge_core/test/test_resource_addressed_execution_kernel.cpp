@@ -31540,7 +31540,7 @@ TEST(ResourceAddressedExecutionKernelTest, EstopPresentationDoesNotClearOutsideC
   ASSERT_TRUE(fixture.kernel->SetRouteRecoveryPending(false).ok());
 
   ComponentState owner;
-  owner.component_id = "machine";
+  owner.component_id = "robot_controller";
   owner.lifecycle = ComponentLifecycle::kPrepared;
   owner.activity = ComponentActivity::kIdle;
   ComponentState io;

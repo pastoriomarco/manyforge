@@ -36,7 +36,7 @@ constexpr std::string_view kSpecApiVersion = "manyforge.component-spec.v1";
 /// One component's rows, which the host launches it with.
 constexpr std::array<std::string_view, 6> kHostLaunchRows{
     "controller_profiles", "default_fault_stop_profiles",
-    "gripper_target_configurations", "io_signals", "machines",
+    "gripper_target_configurations", "io_signals", "robot_controllers",
     "motion_target_limits"};
 /// One component's adapter configuration rows.
 constexpr std::array<std::string_view, 6> kHostAdapterRows{
@@ -330,12 +330,12 @@ struct Membership final {
       {"models", CanonicalValue(std::move(models))},
       {"mounts", CanonicalValue(std::move(mounts))},
   };
-  // A machine owner's process launches its arm member's
+  // A robot controller owner's process launches its arm member's
   // description (the arm's models, custom TCPs and the mounts on it).
   if (with_arm_member) {
     if (const auto arm = ArmMemberOf(bundle.value(), graph, id)) {
       const auto *member = FindComponent(bundle.value(), core::ControllableComponentId(*arm));
-      if (member == nullptr) Fail("machine " + id + " lost its arm member");
+      if (member == nullptr) Fail("robot controller " + id + " lost its arm member");
       description.emplace_back("arm", Description(bundle, *member, false));
     }
   }
@@ -438,7 +438,7 @@ TypedHostShare(const RetainedBundle &bundle, const core::RuntimeUnitId &unit,
 [[nodiscard]] CanonicalValue Address(const CanonicalValue &graph, std::string_view id,
                                      const SiteFacts &site_facts) {
   std::set<std::string> references;
-  for (const std::string_view table : {"controller_profiles", "machines", "io_provider_devices"})
+  for (const std::string_view table : {"controller_profiles", "robot_controllers", "io_provider_devices"})
     for (const auto &row : HostRows(graph, table, id))
       if (const auto *reference = StringMember(row, "device_address_ref"))
         references.insert(*reference);
@@ -592,7 +592,7 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
               requirement_units)},
       {"host", CanonicalValue(std::move(launch))},
   });
-  // A machine owner's process is launched with its arm
+  // A robot controller owner's process is launched with its arm
   // member (its controllers, host rows, adapter and bindings): the host
   // rebuilds the owner with that arm, so a change to it replaces the owner.
   // The arm's description is already in the owner's description.
@@ -619,7 +619,7 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
   spec.owner = CanonicalValue(nullptr);
   if (const auto membership = with_owner ? MembershipOf(graph, id) : std::nullopt) {
     const core::ControllableComponentId owner(membership->owner);
-    if (FindComponent(bundle.value(), owner) == nullptr) Fail("machine member " + id + " lost its owner");
+    if (FindComponent(bundle.value(), owner) == nullptr) Fail("robot controller member " + id + " lost its owner");
     spec.owner = CanonicalValue(
         component_spec_fingerprint(component_spec(bundle, site_facts, owner)).value());
   }

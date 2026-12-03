@@ -3,9 +3,9 @@ import { useEffect, useState } from 'react';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import type { ApplicationStartId } from '../api/applicationIdentity';
 import type { JsonValue } from '../types/api';
-import type { ComponentProfileFacts, MachineCatalogEntry } from '../types/componentCatalog';
+import type { ComponentProfileFacts, RobotControllerCatalogEntry } from '../types/componentCatalog';
 import type { ComponentState } from '../types/components';
-import { componentRowText, withoutMachine, type ComponentManagerRow } from '../utils/componentManager';
+import { componentRowText, withoutRobotController, type ComponentManagerRow } from '../utils/componentManager';
 import {
   actionLabel,
   actionResultText,
@@ -31,25 +31,25 @@ function object(value: JsonValue | undefined): Row | null {
 }
 
 /**
- * A machine is one card: the
- * header names it and its model with the machine-wide state; then the lane
+ * A robot controller is one card: the
+ * header names it as the robot controller and its model with its state, which covers the arm and I/O; then the lane
  * and the address, the owner's state rows, faults and actions; then one row
  * per member (deactivate switch, name selecting its settings, state, inline
  * messages and actions), and Remove. No nested cards. Members
- * come from the machine's package and are always all present: any member may
+ * come from the robot controller's package and are always all present: any member may
  * be deactivated, none removed. Every state shown is the
  * pushed `ComponentState`; edits are Draft edits.
  */
-export function MachineCard({
-  owner, members, machine, profiles, controller, states, enabled, selectedId, onSelect, onRemoved,
+export function RobotControllerCard({
+  owner, members, robotController, profiles, controller, states, enabled, selectedId, onSelect, onRemoved,
   applicationStartId = null,
 }: {
   /** The current application start; recover-enable names it (null: unknown). */
   applicationStartId?: ApplicationStartId | null;
   owner: ComponentManagerRow;
   members: readonly ComponentManagerRow[];
-  /** The machine model's catalog entry (lanes, member slots); undefined until read. */
-  machine: MachineCatalogEntry | undefined;
+  /** The robot controller model's catalog entry (lanes, member slots); undefined until read. */
+  robotController: RobotControllerCatalogEntry | undefined;
   profiles: Readonly<Record<string, ComponentProfileFacts>>;
   controller: DeploymentWorkspaceController;
   /** The cell's pushed states (null: not read yet). */
@@ -68,7 +68,7 @@ export function MachineCard({
   const cell = states ?? [];
   const stateOf = (id: string) => cell.find((state) => state.component_id === id) ?? null;
   const ownerState = stateOf(owner.componentId);
-  const lanes = machine?.lanes ?? (owner.profileId === null ? undefined : profiles[owner.profileId]?.lanes);
+  const lanes = robotController?.lanes ?? (owner.profileId === null ? undefined : profiles[owner.profileId]?.lanes);
   const lane = typeof component?.lane === 'string' ? component.lane : null;
   const configuration = object(component?.configuration);
   const address = typeof configuration?.device_address_ref === 'string' ? configuration.device_address_ref : '';
@@ -82,11 +82,11 @@ export function MachineCard({
       ? controller.mutate(['components', index, 'configuration'], 'set', { device_address_ref: value })
       : controller.mutate(['components', index, 'configuration', 'device_address_ref'], 'set', value);
   };
-  const removeMachine = async () => {
+  const removeRobotController = async () => {
     if (document === null) return;
     // Attachments first, so the Draft never names a missing component; then
     // the owner and its members in one edit.
-    const kept = withoutMachine(document, owner.componentId);
+    const kept = withoutRobotController(document, owner.componentId);
     const attachments = Array.isArray(document.attachments) ? document.attachments : [];
     if (kept.attachments.length !== attachments.length
       && await controller.mutate(['attachments'], 'set', kept.attachments) === null) return;
@@ -94,11 +94,11 @@ export function MachineCard({
   };
 
   return (
-    <section className="dcard machine-card" aria-labelledby="machine-card-title">
+    <section className="dcard robot-controller-card" aria-labelledby="robot-controller-card-title">
       <header>
-        <h3 id="machine-card-title">{owner.componentId}</h3>
-        <small className="machine-card-model">
-          {[machine?.title, owner.profileId ?? 'not in the Draft'].filter(Boolean).join(' · ')}
+        <h3 id="robot-controller-card-title">{owner.componentId} · robot controller</h3>
+        <small className="robot-controller-card-model">
+          {[robotController?.title, owner.profileId ?? 'not in the Draft'].filter(Boolean).join(' · ')}
         </small>
         {ownerState !== null && (
           <span className={TONE_BADGE_CLASSES[componentTone(ownerState)]}>{LIFECYCLE_LABELS[ownerState.lifecycle]}</span>
@@ -117,7 +117,7 @@ export function MachineCard({
               {(lane === null || !(lanes ?? []).includes(lane)) && <option value={lane ?? ''}>{lane ?? 'not set'}</option>}
               {(lanes ?? []).map((choice) => <option key={choice} value={choice}>{choice}</option>)}
             </select>
-            <small>Every member runs on the machine&apos;s lane.</small>
+            <small>The arm and its I/O run on the robot controller&apos;s lane.</small>
           </label>
           <AddressField ownerId={owner.componentId} address={address} disabled={disabled} onCommit={setAddress} />
         </div>
@@ -137,10 +137,10 @@ export function MachineCard({
           <p className="field-help">As the controller reports it; shown for diagnosis only.</p>
         </div>
       )}
-      <h4 className="settings-subheading machine-members-heading">
-        Members<small>Select a member for its settings</small>
+      <h4 className="settings-subheading robot-controller-members-heading">
+        Arm and I/O<small>Select one for its settings</small>
       </h4>
-      <div className="drows" aria-label={`${owner.componentId} members`}>
+      <div className="drows" aria-label={`${owner.componentId} arm and I/O`}>
         {members.map((member) => (
           <MemberRow key={member.componentId} member={member} index={indexOf(member.componentId)}
             controller={controller} state={stateOf(member.componentId)} states={cell}
@@ -150,12 +150,12 @@ export function MachineCard({
       </div>
       {component !== null && (
         <div className="dactions">
-          <button type="button" disabled={disabled} onClick={() => { void removeMachine(); }}>Remove machine from Draft</button>
+          <button type="button" disabled={disabled} onClick={() => { void removeRobotController(); }}>Remove robot from Draft</button>
         </div>
       )}
       <p className="field-help">
-        Removing the machine removes its members too; Preview lists them. A member can&apos;t be removed on its
-        own: a deactivated member stays in the Deployment, greyed, and is left out of the cell at the next Apply.
+        Removes the robot controller, the arm and its I/O; Preview lists them. The arm or an I/O bank can&apos;t be
+        removed on its own: deactivate it instead. It stays in the Deployment, greyed, and is left out of the cell at the next Apply.
       </p>
     </section>
   );
@@ -190,13 +190,13 @@ function AddressField({ ownerId, address, disabled, onCommit }: {
         onBlur={() => { if (problem === null && trimmed !== address) void onCommit(trimmed); }} />
       {problem !== null
         ? <small className="deployment-field-error" role="alert">{problem}</small>
-        : <small>The key in the site settings&apos; device_addresses whose address this machine connects to (real lane).</small>}
+        : <small>The key in the site settings&apos; device_addresses whose address this robot controller connects to (real lane).</small>}
     </label>
   );
 }
 
 /**
- * One member as a house row inside its machine's card: the deactivate switch,
+ * One member as a house row inside its robot controller's card: the deactivate switch,
  * its name over kind and model (selects its settings below), its state; then
  * its messages inline (owner fault, fault, reason, progress, last result,
  * streams, controller status) and its actions.
@@ -224,7 +224,7 @@ function MemberRow({
     : controller.mutate(['components', index, 'active'], 'set', false));
   const shown = member.active ? state : null;
   return (
-    <div className={`machine-member${member.active ? '' : ' component-inactive'}`} role="group"
+    <div className={`robot-controller-member${member.active ? '' : ' component-inactive'}`} role="group"
       aria-label={`${id} member`}>
       {member.change !== 'removed' && index >= 0 ? (
         <label className="toggle-control"
@@ -244,7 +244,7 @@ function MemberRow({
         ? <span className="status-pill status-pill-off">Off</span>
         : shown === null ? <span />
           : <span className={TONE_BADGE_CLASSES[componentTone(shown)]}>{LIFECYCLE_LABELS[shown.lifecycle]}</span>}
-      <div className="machine-member-body">
+      <div className="robot-controller-member-body">
         {!member.active ? (
           <p className="inline-message severity-info">Deactivated: left out of the cell at the next Apply.</p>
         ) : shown === null ? (
@@ -310,7 +310,7 @@ function MemberStatus({ state, states, enabled, applicationStartId }: {
           {details.map((detail) => `${detail.name} ${detail.value}`).join(' · ')}
         </p>
       )}
-      <ComponentActions state={state} enabled={enabled} states={states} className="dactions machine-member-actions"
+      <ComponentActions state={state} enabled={enabled} states={states} className="dactions robot-controller-member-actions"
         applicationStartId={applicationStartId} />
     </>
   );

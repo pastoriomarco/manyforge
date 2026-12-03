@@ -50,7 +50,7 @@ with `./manyforge`) as described in
 
 Robot execution and the AI assistant are independent. Each component of the
 Scenario's Deployment runs on one execution lane (`components[].lane`; a
-machine member runs on its owner's lane); the assistant is the Deployment's
+member of a robot controller runs on its owner's lane); the assistant is the Deployment's
 lane-free `assistant` component, which chats through an `ai_model` component
 and never changes motion authority,
 controller binding, or robot-state precedence. All lanes run ros2_control with
@@ -115,13 +115,14 @@ through the vendor driver; Lite 6 is the model measured on hardware, and
 physical execution is not qualified and requires attended sessions. Put the
 robot address in the site settings (`device_addresses`), set
 `MANYFORGE_DEV_SITE_SETTINGS`, and Load a Real Scenario such as
-`examples/real_lite6_arm_observation.scenario`. The robot is a machine: its
-owner component carries the lane (`real`) and, on its machine card, the
-address key (`configuration.device_address_ref`); the adapter comes from the
-machine model's `lanes.real` row. Load and Prepare only connect, with the
-motors off, and clear no controller error; Recover on the machine clears
-errors, and the motors switch on only at the arm's **Enable**. See [Real robot setup](REAL_ROBOT_SETUP.md) for the full
-procedure, what each action does and troubleshooting.
+`examples/real_lite6_arm_observation.scenario`. The arm comes with its robot controller:
+the robot controller is the owner component and carries the lane (`real`)
+and, on its card, the address key (`configuration.device_address_ref`); the
+adapter comes from the robot controller model's `lanes.real` row. Load and
+Prepare only connect, with the motors off, and clear no controller error;
+Recover on the robot controller clears errors, and the motors switch on only
+at the arm's **Enable**. See [Real robot setup](REAL_ROBOT_SETUP.md) for the
+full procedure, what each action does and troubleshooting.
 
 Execute, Run, Resume and Robot Control motion stay unavailable until the arm
 is enabled and the cell is not latched. Browser state is only an operator aid:
@@ -196,9 +197,9 @@ late-request residual is described in [TCPs](../authoring/TCPS.md#the-controller
 vendor hardware plugin). **Disable** switches off the trajectory controller
 and the ros2_control hardware interface, so ManyForge sends no more commands;
 it does not call `motion_enable(false)`. To power the arm down, press the
-emergency stop, use **Power off** on the machine, or the vendor tools. An
+emergency stop, use **Power off** on the robot controller, or the vendor tools. An
 error left after an emergency stop (for example C2) is normal: release the
-e-stop, then Recover the machine and Enable the arm
+e-stop, then Recover the robot controller and Enable the arm
 ([Real robot setup](REAL_ROBOT_SETUP.md#what-each-action-does-on-an-xarm)).
 
 ### Optional model and assistant surfaces

@@ -94,7 +94,7 @@ export interface ComponentStream {
 /** The one view of a component. */
 export interface ComponentState {
   component_id: string;
-  /** The machine (owner component) this component is a member of. */
+  /** The robot controller (owner component) this component is a member of. */
   owner_id?: string;
   /** Its member slot (arm, controller_io, tool_io, ...). */
   role?: string;
@@ -130,7 +130,7 @@ export interface ComponentEndpoint {
 export const OWNER_UNAVAILABLE = 'owner_unavailable';
 /** A member action refused while its owner isn't prepared. */
 export const OWNER_NOT_PREPARED = 'owner_not_prepared';
-/** A member's reason while its machine reports an e-stop. */
+/** A member's reason while its robot controller reports an e-stop. */
 export const STOPPED_BY_ESTOP = 'stopped_by_estop';
 
 export const LATCH_CAUSE_KINDS = ['fault', 'offline', 'activity_unknown', 'stop'] as const;

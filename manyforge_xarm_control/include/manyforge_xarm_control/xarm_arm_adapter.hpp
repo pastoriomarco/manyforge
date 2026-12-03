@@ -93,7 +93,7 @@ struct XArmArmAdapterPorts final {
   std::function<bool(std::function<void()> answered)> deactivate_controllers{};
 };
 
-/// The arm member of an xArm machine (xArm 5/6/7, Lite 6,
+/// The arm member of an xArm robot controller (xArm 5/6/7, Lite 6,
 /// UF850). It runs around the ros2_control lane adapter and reads the
 /// controller's report through its owner; the controller's error register,
 /// `clean_error` and the power actions are the owner's.
@@ -148,7 +148,7 @@ public:
   /// The installed transport owner was replaced; prior presentation is stale.
   void ForgetOwnerEstop() noexcept;
   /// Its own arming runs (Enable's `Arm`, a TCP offset's re-arm): its
-  /// hardware switch pauses the machine's streams meanwhile, which is not a
+  /// hardware switch pauses the robot controller's streams meanwhile, which is not a
   /// fault (the action verifies its streams before it succeeds).
   [[nodiscard]] bool Arming() const;
 

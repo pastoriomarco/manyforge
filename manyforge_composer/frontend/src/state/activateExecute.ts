@@ -20,14 +20,14 @@ export function activationClears(reason: RunBlockedReason, states: readonly Comp
   const state = states.find((candidate) => candidate.component_id === reason.component_id);
   if (state === undefined) return false;
   // A fault or e-stop that Recover and enable may clear (the dialog shows the causes;
-  // one it can't recover keeps the button disabled), on the component or on a machine
+  // one it can't recover keeps the button disabled), on the component or on a robot controller
   // whose members need it.
   return state.lifecycle === 'offline' || needsRecovery(state, states)
     || recoveryTargets(states).some((id) => states.find((member) => member.component_id === id)
       ?.owner_id === state.component_id);
 }
 
-/** Components Execute has to recover and enable: not enabled, not a machine, and their own or their machine's fault or e-stop. */
+/** Components Execute has to recover and enable: not enabled, not a robot controller, and their own or their robot controller's fault or e-stop. */
 export function recoveryTargets(states: readonly ComponentState[]): string[] {
   const owners = ownerIds(states);
   return states.filter((state) => state.lifecycle !== 'enabled' && !owners.has(state.component_id)
@@ -106,7 +106,7 @@ export function activationStep(
  * is a failure. The group runs its targets one at a time, and a target's
  * fault is judged only once its own action for this step ran and ended (its
  * last action differs from the one before the step) or the whole group
- * finished: an action owns the transient states of its machine while it
+ * finished: an action owns the transient states of its robot controller while it
  * runs (e.g. an xArm Enable's arming briefly stops the joint states, a
  * stale-stream fault that clears within the Enable, and may show on a
  * gripper or I/O member still waiting its turn). A Stop ends the group

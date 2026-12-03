@@ -258,7 +258,7 @@ Result<ComponentRecoveryPreflight> ComponentCoordinator::RecoveryPreflight(
         return row.component_id == *entry->owner_id;
       });
       if (found == entries_.end())
-        return Reply::Err(action_error("owner_not_prepared", "The component's machine is not in the cell",
+        return Reply::Err(action_error("owner_not_prepared", "The component's robot controller is not in the cell",
                                        component_id, ComponentAction::kEnable));
       owner = copy(*found);
     }
@@ -305,7 +305,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
       return action_error("component_not_found", "The component is not in the cell",
                           component_id, ComponentAction::kEnable);
     if (entry->owner)
-      return action_error("component_action_unsupported", "A machine has no Enable action",
+      return action_error("component_action_unsupported", "A robot controller has no Enable action",
                           component_id, ComponentAction::kEnable);
     if (entry->action || entry->composite_reserved)
       return action_error("component_action_in_progress", "Another component action is running",
@@ -316,16 +316,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
         return row.component_id == *entry->owner_id;
       });
       if (owner == entries_.end())
-        return action_error("owner_not_prepared", "The machine is not in the cell",
+        return action_error("owner_not_prepared", "The robot controller is not in the cell",
                             component_id, ComponentAction::kEnable);
       if (owner->action || owner->composite_reserved)
-        return action_error("component_action_in_progress", "Another machine action is running",
+        return action_error("component_action_in_progress", "Another robot controller action is running",
                             component_id, ComponentAction::kEnable);
       const auto busy_member = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
         return row.owner_id == entry->owner_id && (row.action || row.composite_reserved);
       });
       if (busy_member != entries_.end())
-        return action_error("component_action_in_progress", "Another machine member action is running",
+        return action_error("component_action_in_progress", "Another robot controller member action is running",
                             component_id, ComponentAction::kEnable);
     }
     return std::nullopt;
@@ -564,16 +564,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
       if (owner_id) {
         if (owner_entry != entries_.end() && owner_entry->composite_reserved)
           return Reply::Err(action_error("component_action_in_progress",
-                                         "The machine has a recovery action in progress",
+                                         "The robot controller has a recovery action in progress",
                                          component_id, action));
         // An owner's stop (an e-stop and its latched error) is normal: it gates
         // motion (Enable, Reset position), never its members' Prepare, Disable
-        // or Recover. Its explicit clear is the machine's Recover (Recover and
+        // or Recover. Its explicit clear is the robot controller's Recover (Recover and
         // enable, or Enable all).
         if (owner_state && owner_state->lifecycle == ComponentLifecycle::kPrepared &&
             !owner_state->fault && owner_state->stop && motion_action && !prepared_recovery) {
           auto refused = action_error("owner_estop_active",
-                                      "The machine " + *owner_id +
+                                      "The robot controller " + *owner_id +
                                           " reports an e-stop; Recover it once the e-stop is released",
                                       component_id, action);
           refused.details.emplace("owner_id", *owner_id);
@@ -584,7 +584,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
                                  !owner_state->fault;
         if (owner_entry == entries_.end() || (!owner_ready && !prepared_recovery)) {
           auto refused = action_error("owner_not_prepared",
-                                      "The machine " + *owner_id + " isn't prepared",
+                                      "The robot controller " + *owner_id + " isn't prepared",
                                       component_id, action);
           refused.details.emplace("owner_id", *owner_id);
           return Reply::Err(std::move(refused));

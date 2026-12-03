@@ -276,7 +276,7 @@ void add_second_pneumatic_valve(V::Object &document) {
   auto rows = components->second.as_array();
   for (auto &component : rows) {
     const auto id = component.find_object_member("component_id")->as_string();
-    // Machine owner and inactive member rows carry no runtime configuration.
+    // Robot controller owner and inactive member rows carry no runtime configuration.
     if (id != "lite_gripper" && id != "gripper_io") continue;
     auto configuration = *component.find_object_member("configuration");
     auto runtime = *configuration.find_object_member("runtime_configuration");

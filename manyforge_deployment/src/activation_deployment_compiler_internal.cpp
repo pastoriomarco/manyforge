@@ -1030,7 +1030,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
         {"model_family_id", CanonicalValue(profile.model_family_id)},
     };
     // A Real row names its address through a site-settings
-    // reference (never an address); the other lanes carry none. A machine's
+    // reference (never an address); the other lanes carry none. A robot controller's
     // arm member takes its owner's and has none of its own.
     if (profile.owner_component_id.has_value()) {
       if (configuration.find_object_member("device_address_ref") != nullptr)
@@ -2010,7 +2010,7 @@ CanonicalValue compile_activation_deployment(
         "controller_profiles",         "io_signals",
         "io_provider_devices",         "pose_sources",
         "ai_models",                   "component_streams",
-        "lifecycle_command_timeouts",  "machines",
+        "lifecycle_command_timeouts",  "robot_controllers",
         "sensors"};
     for (const std::string_view name : merged_fields) {
       if (name.empty()) continue;
@@ -2480,13 +2480,13 @@ CanonicalValue compile_activation_deployment(
              "definition");
     }
   };
-  // A machine owner, a sensor, the assistant and a simulator have no
+  // A robot controller owner, a sensor, the assistant and a simulator have no
   // targets and no target provider binding.
   const auto target_less = [&](std::string_view component_id) {
     return std::any_of(component_profiles.begin(), component_profiles.end(),
                        [&](const auto &row) {
                          return row.component_id == component_id &&
-                                (row.runtime_kind == ActivationRuntimeKind::kMachine ||
+                                (row.runtime_kind == ActivationRuntimeKind::kRobotController ||
                                  row.runtime_kind == ActivationRuntimeKind::kSensor ||
                                  row.runtime_kind == ActivationRuntimeKind::kAssistant ||
                                  row.runtime_kind == ActivationRuntimeKind::kSimulator);

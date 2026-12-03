@@ -18,7 +18,7 @@ TEST(ComponentActionResponseTest, CompositePhasesPreserveOrderAndUnknownCause) {
   result.action = core::ComponentAction::kEnable;
   result.outcome = core::ActionOutcome::kUnknown;
   result.phases = {
-      {"machine", core::ComponentAction::kRecover, core::ActionOutcome::kSucceeded, std::nullopt},
+      {"robot_controller", core::ComponentAction::kRecover, core::ActionOutcome::kSucceeded, std::nullopt},
       {"arm", core::ComponentAction::kRecover, core::ActionOutcome::kUnknown,
        core::ActionError{"recovery_unknown", "answer missing", std::nullopt, std::nullopt}}};
   const auto value = ActionResultValue(result);
@@ -26,7 +26,7 @@ TEST(ComponentActionResponseTest, CompositePhasesPreserveOrderAndUnknownCause) {
   ASSERT_NE(phases, nullptr);
   ASSERT_TRUE(phases->is_array());
   ASSERT_EQ(phases->as_array().size(), 2U);
-  EXPECT_EQ(phases->as_array()[0].find_object_member("component_id")->as_string(), "machine");
+  EXPECT_EQ(phases->as_array()[0].find_object_member("component_id")->as_string(), "robot_controller");
   EXPECT_EQ(phases->as_array()[0].find_object_member("action")->as_string(), "recover");
   EXPECT_EQ(phases->as_array()[1].find_object_member("outcome")->as_string(), "unknown");
   ASSERT_NE(phases->as_array()[1].find_object_member("error"), nullptr);

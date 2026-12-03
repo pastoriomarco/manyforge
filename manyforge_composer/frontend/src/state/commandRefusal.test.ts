@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { parseApiErrorDto } from '../api/parsers/programRuntime';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import {
-  commandRefusalText, errorCatalogRow, errorPresentation, isRuleHoldsRefusal, receiptRefusal, ruleHoldsMessage,
+  commandRefusalText, errorCatalogRow, errorPresentation, isRuleHoldsRefusal, programRuntimeErrorTitle,
+  receiptRefusal, ruleHoldsMessage,
 } from './commandRefusal';
 
 describe('command refusal text', () => {
@@ -125,5 +126,21 @@ describe('command refusal text', () => {
     expect(detail).toMatch(
       /^Motion stopped: the robot's position feedback was lost during motion; this is not a detected collision\./,
     );
+  });
+});
+
+describe('program runtime error title', () => {
+  const stale = { code: 'program_runtime_control_stale', message: 'Program run changed', details: null, origin: null };
+  it('names the command the operator used', () => {
+    expect(programRuntimeErrorTitle('blackboard:p05.cycle_on', stale)).toBe('Program key write failed');
+    expect(programRuntimeErrorTitle('manual-result:succeeded', stale)).toBe('Manual result failed');
+    expect(programRuntimeErrorTitle('recovery:offer-1:retry', stale)).toBe('Recovery action failed');
+    expect(programRuntimeErrorTitle('motion-stop', null)).toBe('Motion Stop or Resume failed');
+    expect(programRuntimeErrorTitle('reset', null)).toBe('Program Run, Stop, or Reset failed');
+    expect(programRuntimeErrorTitle(null, null)).toBe('Program Run, Stop, or Reset failed');
+  });
+  it('keeps a holding rule\'s title whatever the command was', () => {
+    expect(programRuntimeErrorTitle('blackboard:k', { code: 'rule_holds', message: 'held', details: null, origin: null }))
+      .toBe('Held by a global rule');
   });
 });

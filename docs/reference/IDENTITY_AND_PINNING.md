@@ -26,7 +26,7 @@ Digests are SHA-256 over RFC 8785 canonical JSON, from one codec in
 
 | Identity | Checked when | Protects |
 | --- | --- | --- |
-| Component fingerprint: the digest of the component's build spec (`component_spec_fingerprint` in `manyforge_deployment`); a machine member's spec holds its owner's fingerprint | Apply preview and Apply (the component delta) | A component restarts exactly when what it is launched or constructed with changes; the replacement reasons are the spec sections that differ (`adapter`, `address`, `bindings`, `controllers`, `description`, `launch`, `owner`, `providers`) |
+| Component fingerprint: the digest of the component's build spec (`component_spec_fingerprint` in `manyforge_deployment`); a robot controller member's spec holds its owner's fingerprint | Apply preview and Apply (the component delta) | A component restarts exactly when what it is launched or constructed with changes; the replacement reasons are the spec sections that differ (`adapter`, `address`, `bindings`, `controllers`, `description`, `launch`, `owner`, `providers`) |
 | Applied composition: retained bundle, graph revision, Program Binding, Program revision, node-environment digest, applied record digest | Execute (`program_node_availability_stale`) and Runner binding | The robot runs exactly what was Applied |
 | Retained bundle against this build's closed-schema registry | Bundle verification | Bundle and build agree on every schema |
 | Stop contract roles of each provider | Activation | Every arm and gripper provider can be stopped as configured |

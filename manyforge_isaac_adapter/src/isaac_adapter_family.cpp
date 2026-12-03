@@ -23,7 +23,7 @@ namespace contract = manyforge::deployment::ros2_control_execution_runtime_contr
 }
 
 /// The lane adapter is the component's adapter: Isaac has no vendor steps. As an
-/// xArm machine's driver, an exited launch is started again by Prepare or
+/// xArm robot controller's driver, an exited launch is started again by Prepare or
 /// Recover through the host's driver-restart entry.
 ComponentAdapters make_isaac_adapter(const ComponentAdapterContext &context) {
   if (!context.lane_adapter || !context.ros2_control || !context.restart_driver)

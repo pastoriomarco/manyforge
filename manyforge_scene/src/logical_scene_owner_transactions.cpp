@@ -1532,6 +1532,36 @@ UncertainProjectionResult(const core::SceneTransactionDTO &transaction,
   return result;
 }
 
+// A typed refusal the projection client gave before it sent the transaction
+// (`effect: none`, e.g. its execution host is busy with an Apply step): the
+// native projection never saw it, so it is unchanged at the predecessor its
+// preflight proved healthy. Rollback is proven, not uncertain.
+[[nodiscard]] bool RefusedBeforeSend(const core::TypedError &error) {
+  const auto effect = error.details().find("effect");
+  return effect != error.details().end() && effect->second == "none";
+}
+
+core::ProjectionCommitResultDTO
+RefusedBeforeSendResult(const core::SceneTransactionDTO &transaction,
+                        const core::ProjectionHealthDTO &preflight_health,
+                        ErrorDTO error) {
+  core::ProjectionCommitResultDTO result{
+      transaction.transaction_sequence,
+      transaction.proposed_projection_revision,
+      core::ProjectionCommitResultStateDTO::kRejectedRollbackProven,
+      std::nullopt,
+      preflight_health.native_projection_generation,
+      true,
+      preflight_health,
+      std::move(error),
+  };
+  if (!result.presence_valid()) {
+    throw LogicalSceneOwnerIntegrityError(
+        "cannot construct a refused-before-send projection result");
+  }
+  return result;
+}
+
 core::ProjectionCommitResultDTO
 NormalizeProjectionResult(const core::SceneTransactionDTO &transaction,
                           const core::ProjectionHealthDTO &preflight_health,
@@ -2263,6 +2293,15 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         return NormalizeProjectionResult(
             transaction, *projection.preflight_health,
             projection.projection->ApplyTransaction(transaction));
+      } catch (const core::TypedError &error) {
+        if (RefusedBeforeSend(error)) {
+          return RefusedBeforeSendResult(transaction,
+                                         *projection.preflight_health,
+                                         error.error());
+        }
+        return UncertainProjectionResult(
+            transaction, *projection.preflight_health,
+            SceneError("scene_projection_call_failed", error.what()));
       } catch (const std::exception &error) {
         return UncertainProjectionResult(
             transaction, *projection.preflight_health,

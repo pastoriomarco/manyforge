@@ -21,9 +21,9 @@ time within which a new reading must arrive for the value to count as
 current. An available signal read by a rule is `true` or `false`; an
 unavailable reading is not false.
 
-A signal's id is `<component_id>/<signal_name>`. The I/O banks of a machine
-(for example an xArm's control box and tool I/O) are I/O members of the
-machine, so their signals are `<member_id>/<signal_name>`.
+A signal's id is `<component_id>/<signal_name>`. The I/O banks of a robot
+controller (for example an xArm's control box and tool I/O) are I/O members of
+the robot controller, so their signals are `<member_id>/<signal_name>`.
 
 You can use a signal in several places:
 
@@ -54,7 +54,7 @@ At every sample, ManyForge reads the current Active TCP and collision geometry. 
 but it does not store those live values or the contact result. Manual and timed Mock writes do not apply. See
 [Adding a component](ADDING_A_COMPONENT.md#geometric-contact-inputs) for every unavailable reason and the
 sample-age rule. The same input may instead watch two selections (for example a carried object against a Scene
-object) and turn true only beyond a trip depth; a machine's input can follow such a check on Mock and Isaac
+object) and turn true only beyond a trip depth; a robot controller's input can follow such a check on Mock and Isaac
 while Real reads the device ([Mock inputs from geometry](ADDING_A_COMPONENT.md#mock-inputs-from-geometry)).
 
 **Changed outside.** For every output with read-back that isn't
@@ -516,7 +516,7 @@ A condition compares values. Each comparison reads one of these:
     `{signal: {target_role: arm, resource_role: part_present}}`.
   - In a global rule, choose an input of a Deployment component, written
     `{signal: {controllable_component_id: station_io, signal_name: part_present}}`.
-    For a machine's I/O bank, `controllable_component_id` is the I/O
+    For a robot controller's I/O bank, `controllable_component_id` is the I/O
     member's id. `signal_name: <output>.changed_outside` reads the
     changed-outside signal of that output.
 - **A user key**: a blackboard key the Program declares, with type `bool`,
@@ -940,7 +940,7 @@ value does not change. Each input's source kind tells how:
 | Geometric contact | Periodic |
 | ROS topic declared **periodic** (with a minimum rate) | Current while readings arrive within the expected time |
 | ROS topic declared **change only** | Unproven between changes |
-| A machine's I/O bank on the real lane (for example the xArm control box and tool I/O) | Periodic: current while readings arrive within the model's `input_maximum_age_ms` |
+| A robot controller's I/O bank on the real lane (for example the xArm control box and tool I/O) | Periodic: current while readings arrive within the model's `input_maximum_age_ms` |
 | Changed outside (`<output>.changed_outside`) | Always current (held by ManyForge) |
 
 A change-only input cannot be used in any interrupt condition: the editor

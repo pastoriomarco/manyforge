@@ -317,7 +317,7 @@ ResolveRetainedIoSignalCatalog(
           } else {
             throw InvalidConfiguration("io_signal_provider_unsupported");
           }
-          // A machine's I/O bank output: one channel per
+          // A robot controller's I/O bank output: one channel per
           // signal of its component.
           const bool component_adapter =
               address.profile == kComponentAdapterIoProfile;
@@ -336,7 +336,7 @@ ResolveRetainedIoSignalCatalog(
                   ? typed_output_resource(address)
                   : output_resource(address.profile, channel)};
           // `controller_owned` is authored, default false.
-          // Read-back: a machine's I/O bank reports its outputs, and Mock
+          // Read-back: a robot controller's I/O bank reports its outputs, and Mock
           // outputs report the written value back; ros_set_bool and
           // ros2_control_gpio outputs have none.
           descriptor.readback =
@@ -475,7 +475,7 @@ ResolveRetainedIoSignalCatalog(
             throw InvalidConfiguration("io_signal_provider_unsupported");
           descriptor.liveness = core::IoSignalLivenessMode::kPeriodic;
         } else if (!IsGenericIoProviderProfile(address.profile)) {
-          // An adapter input, a machine's I/O bank included: sampled
+          // An adapter input, a robot controller's I/O bank included: sampled
           // periodically by its adapter (the xArm `xarm_io_states` stream).
           address.adapter_fields = adapter_fields(provider);
           descriptor.liveness = core::IoSignalLivenessMode::kPeriodic;
@@ -835,7 +835,7 @@ ResolveRetainedIoProviderDevices(
                 "io_provider_device_output_budget_invalid");
           output_budget_ns = static_cast<core::Duration>(output_ns);
         }
-        // A machine member's owner and role.
+        // A robot controller member's owner and role.
         const auto optional_text = [&](std::string_view key) {
           return row.contains(key) ? std::optional(text(row, key)) : std::nullopt;
         };

@@ -119,7 +119,7 @@ constexpr std::string_view kStoppableMotionProfile =
     "assistant-ros2-control-stoppable-motion";
 
 [[nodiscard]] Profile SelectProfile(const std::string_view name) {
-  // The Lite 6 machine (owner `lite6`, arm member `lite6_robot`) with its
+  // The Lite 6 robot controller (owner `lite6`, arm member `lite6_robot`) with its
   // mounted pneumatic Lite gripper.
   if (name == "ros2-control")
     return {"examples/mock_lite6_pick_and_place.scenario", nullptr, "lite6_robot", "arm", true};

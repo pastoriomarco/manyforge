@@ -7,7 +7,7 @@ It does the GUI steps in the same order, with the same routes the GUI uses:
   1. New                 POST /api/scenario/new
   2. Add components      POST /api/deployment/draft/components
                          (rows from GET /api/deployment/component-catalog:
-                         a Lite 6 machine and a 64x64 I/O bank, both Mock)
+                         a Lite 6 robot controller and a 64x64 I/O bank, both Mock)
   3. Add a Program root  POST /api/program/draft/mutations
   4. Preview             POST /api/deployment/preview
   5. Apply               POST /api/deployment/apply
@@ -47,7 +47,7 @@ import uuid
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
-MACHINE_MODEL = "ufactory.lite6_machine"
+ROBOT_CONTROLLER_MODEL = "ufactory.lite6_controller"
 IO_BANK_MODEL = "manyforge.io_bank_64x64"
 LANE = "mock"
 SCENARIO_NAME = "smoke_new_scenario_api"
@@ -279,22 +279,22 @@ def step_1_new(workbench: Workbench, limit: float) -> None:
     passed(step, "cell is empty")
 
 
-def machine_rows(step: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rows of the Lite 6 machine entry, as the Add panel builds them: owner_row with the lane, each member's row with owner and role."""
+def robot_controller_rows(step: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows of the Lite 6 robot controller entry, as the Add panel builds them: owner_row with the lane, each member's row with owner and role."""
 
-    machine = None
+    robot_controller = None
     for entry in entries:
-        if entry.get("kind") == "machine" and entry.get("model_id") == MACHINE_MODEL:
-            machine = entry
-    if machine is None:
-        raise StepFailed(f"{step}: the catalog has no machine entry for {MACHINE_MODEL}")
-    if LANE not in machine["lanes"]:
-        raise StepFailed(f"{step}: {MACHINE_MODEL} offers lanes {machine['lanes']}, not {LANE}")
-    owner_id = machine["default_owner_id"]
-    owner_row = dict(machine["owner_row"])
+        if entry.get("kind") == "robot_controller" and entry.get("model_id") == ROBOT_CONTROLLER_MODEL:
+            robot_controller = entry
+    if robot_controller is None:
+        raise StepFailed(f"{step}: the catalog has no robot controller entry for {ROBOT_CONTROLLER_MODEL}")
+    if LANE not in robot_controller["lanes"]:
+        raise StepFailed(f"{step}: {ROBOT_CONTROLLER_MODEL} offers lanes {robot_controller['lanes']}, not {LANE}")
+    owner_id = robot_controller["default_owner_id"]
+    owner_row = dict(robot_controller["owner_row"])
     owner_row["lane"] = LANE
     rows = [owner_row]
-    for member in machine["members"]:
+    for member in robot_controller["members"]:
         member_row = dict(member["row"])
         member_row["owner"] = owner_id
         member_row["role"] = member["role"]
@@ -316,7 +316,7 @@ def step_2_add_components(workbench: Workbench) -> list[str]:
 
     step = "2 Add components"
     catalog = composer(step, workbench, "GET", "/api/deployment/component-catalog")
-    rows = machine_rows(step, catalog["entries"]) + io_bank_rows(step, catalog["entries"])
+    rows = robot_controller_rows(step, catalog["entries"]) + io_bank_rows(step, catalog["entries"])
     expected = sorted(row["component_id"] for row in rows)
     body = deployment_fence(step, workbench)
     body["components"] = rows

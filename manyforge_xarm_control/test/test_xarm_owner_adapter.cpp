@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The xArm machine owner against a fake driver and lane: its actions, its
+// The xArm robot controller owner against a fake driver and lane: its actions, its
 // faults with the members they concern, the power actions (the core disables
 // the members first), and the I/O stream handed to the I/O members.
 
@@ -132,7 +132,7 @@ TEST(XArmOwnerAdapter, PrepareRestartsTheProcessWhenNotConnectedThenWaitsForItsR
   EXPECT_TRUE(world.driver->Calls().empty());
 }
 
-// The restarted process's first report is awaited for the machine's
+// The restarted process's first report is awaited for the robot controller's
 // lifecycle command time (not one freshness window), then the prepare fails.
 TEST(XArmOwnerAdapter, PrepareWaitsForTheReportWithinTheLifecycleCommandTime) {
   World world;
@@ -229,7 +229,7 @@ TEST(XArmOwnerAdapter, AnEstopStillPressedOrNoAnswerOrAServoErrorFailsTyped) {
   EXPECT_EQ(failed.error->code, "robot_error_not_cleared");
   EXPECT_EQ(failed.error->message,
             "Couldn't clear the robot error. If the e-stop is pressed, release it, then "
-            "Recover the machine and Enable the arm.");
+            "Recover the robot controller and Enable the arm.");
   EXPECT_EQ(failed.error->vendor_code, "C2");
   // Three reads, 150 ms apart.
   EXPECT_EQ(world.driver->Calls(), (Ids{"clean_error", "get_err_warn_code", "get_err_warn_code",
@@ -417,7 +417,7 @@ TEST(XArmOwnerAdapter, ControllerFaultsAreTheOwnersAndNameTheMembersTheyConcern)
   world.owner->OnGpioModuleStatus({0, 0, {}});
   auto state = world.owner->State(world.clock.now());
 
-  // A stale report is a lost connection of the whole machine.
+  // A stale report is a lost connection of the whole robot controller.
   world.clock.advance(kXArmStatusFreshnessNs + 1);
   state = world.owner->State(world.clock.now());
   EXPECT_EQ(state.fault->code, core::FaultCode::kCommunication);

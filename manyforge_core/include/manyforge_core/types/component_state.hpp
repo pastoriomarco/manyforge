@@ -194,7 +194,7 @@ struct ComponentEndpoint final {
 
 struct ComponentState final {
   std::string component_id;
-  /// The machine (owner component) this component is a member
+  /// The robot controller (owner component) this component is a member
   /// of, and its member slot; both absent for an owner-less component.
   std::optional<std::string> owner_id;
   std::optional<std::string> role;

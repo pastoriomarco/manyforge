@@ -1669,7 +1669,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindProcessOnly(
       (clock_owner && clock_owner.get() != &clock)) {
     cleanup();
     return reject<void>("ros2_control_process_only_binding_invalid",
-                        "A machine's process requires its controller manager, hardware and clock");
+                        "A robot controller's process requires its controller manager, hardware and clock");
   }
   // The no-arm state of a gripper-only binding, without a gripper: its
   // activity subscription observes the controller manager and the hardware.

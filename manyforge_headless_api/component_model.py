@@ -122,7 +122,7 @@ class ComponentEndpoint(TypedDict):
 
 class ComponentState(TypedDict):
     component_id: str
-    # The machine this component is a member of, and its member slot.
+    # The robot controller this component is a member of, and its member slot.
     owner_id: NotRequired[str]
     role: NotRequired[str]
     lifecycle: Lifecycle
@@ -473,7 +473,7 @@ def group_action_order(states: Iterable[ComponentState], action: str) -> list[st
 
     `prepare` runs each owner before its members, and anything that stops or
     removes (`STOPPING_ACTIONS`) runs the members before their owner; a
-    machine takes its owner's place in cell order. Other actions, and
+    robot controller takes its owner's place in cell order. Other actions, and
     owner-less components, keep cell order.
     """
 
@@ -491,9 +491,9 @@ def group_action_order(states: Iterable[ComponentState], action: str) -> list[st
         component_id = state["component_id"]
         if state.get("owner_id") in present:
             continue  # placed with its owner
-        machine = members.get(component_id, [])
+        owned = members.get(component_id, [])
         result.extend(
-            [component_id, *machine] if action == "prepare" else [*machine, component_id]
+            [component_id, *owned] if action == "prepare" else [*owned, component_id]
         )
     return result
 

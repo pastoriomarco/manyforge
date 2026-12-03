@@ -42,7 +42,7 @@ set(
   CACHE PATH
   "Path to the ManyForge RoboPlan source tree (the adapter interfaces)")
 
-# The xArm vendor adapter: the machine owner,
+# The xArm vendor adapter: the robot controller owner,
 # arm and I/O member adapters, the driver services, the status and I/O
 # subscriptions, the vendor plugin's controller-manager stand-in and the
 # launch contribution.

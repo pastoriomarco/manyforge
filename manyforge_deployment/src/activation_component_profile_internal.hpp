@@ -17,8 +17,8 @@ enum class ActivationRuntimeKind {
   kIoProvider = 2,
   kPoseSource = 3,
   kAiModel = 4,
-  /// A machine's owner component (no targets, no model).
-  kMachine = 5,
+  /// A robot controller's owner component (no targets, no model).
+  kRobotController = 5,
   /// A sensor component (`kind: sensor` model, e.g. a point-cloud source):
   /// no targets, no model asset; its runtime row is `sensors`.
   kSensor = 6,
@@ -31,14 +31,14 @@ enum class ActivationRuntimeKind {
   kSimulator = 8
 };
 
-/// I/O devices, pose sources, AI models, machine owners, sensors, the
+/// I/O devices, pose sources, AI models, robot controller owners, sensors, the
 /// assistant and simulators select no model and no physical type.
 [[nodiscard]] constexpr bool
 is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
   return kind == ActivationRuntimeKind::kIoProvider ||
          kind == ActivationRuntimeKind::kPoseSource ||
          kind == ActivationRuntimeKind::kAiModel ||
-         kind == ActivationRuntimeKind::kMachine ||
+         kind == ActivationRuntimeKind::kRobotController ||
          kind == ActivationRuntimeKind::kSensor ||
          kind == ActivationRuntimeKind::kAssistant ||
          kind == ActivationRuntimeKind::kSimulator;
@@ -53,7 +53,7 @@ struct ActivationComponentProfile final {
   std::string component_id;
   std::string component_profile_id;
   // Model identity fields are empty and model_family is null for model-free
-  // kinds (kIoProvider, kPoseSource, kAiModel, kMachine, kSensor, kAssistant,
+  // kinds (kIoProvider, kPoseSource, kAiModel, kRobotController, kSensor, kAssistant,
   // kSimulator); they never select a model or physical
   // component type.
   std::string model_family_id;
@@ -68,7 +68,7 @@ struct ActivationComponentProfile final {
   /// kinds and for a lane-free (pneumatic or passive) tool.
   std::optional<std::string> lane;
   /// The model's `lanes.<lane>` row, verbatim.
-  /// A machine owner's is its machine model's row (absent on a lane it has
+  /// A robot controller owner's is its robot controller model's row (absent on a lane it has
   /// none for: the host's passive owner).
   std::optional<CanonicalValue> lane_row;
   /// A member's owner and role (absent otherwise), and the
@@ -77,8 +77,8 @@ struct ActivationComponentProfile final {
   std::optional<std::string> owner_component_id{};
   std::optional<std::string> member_role{};
   std::optional<CanonicalValue> owner_device_address_ref{};
-  /// A machine owner whose arm member is deactivated on a
-  /// lane where the machine has a process (its model has a lane row): the
+  /// A robot controller owner whose arm member is deactivated on a
+  /// lane where the robot controller has a process (its model has a lane row): the
   /// arm model's `lanes.<lane>` row and family, the arm's description (URDF)
   /// and its joints (`arm_joints`), which the owner's process runs with the
   /// hardware left inactive.
@@ -99,7 +99,7 @@ struct ActivationComponentProfile final {
 
 /// Resolve every authored component: `component_profile_id` names a
 /// component model (the descriptor `id` of a `model_families` row's
-/// `component_descriptor`, or of a `component_models` descriptor: a machine,
+/// `component_descriptor`, or of a `component_models` descriptor: a robot controller,
 /// a model-form I/O device or a sensor) or one of the model-free profiles
 /// (`io_device_v0`, `pose_source_v0`, `ai_model_v0`).
 ///
@@ -112,13 +112,13 @@ struct ActivationComponentProfile final {
 /// (`component_lane_unknown`); that row is its `lane_row`. A Deployment has
 /// at most one.
 ///
-/// Machines: an owner selects a `kind: machine` model and
+/// Robot controllers: an owner selects a `kind: robot_controller` model and
 /// names the lane its members run on; each member's role is a slot of that
 /// model, at most once per owner; every slot has a member, active or
 /// deactivated (members are never removed; any may be deactivated). A
-/// machine's member model is never placed without an owner. Typed failures: `deployment_member_role_unknown`,
+/// robot controller's member model is never placed without an owner. Typed failures: `deployment_member_role_unknown`,
 /// `deployment_member_role_repeated`, `deployment_member_missing`,
-/// `deployment_machine_part_without_machine`. The authored lane must be a key of the
+/// `deployment_robot_controller_part_without_robot_controller`. The authored lane must be a key of the
 /// model's `lanes`; only a pneumatic tool or a passive tool (no `gripper`
 /// section, `lanes: {}`) may name none (lane-free).
 ///
@@ -138,7 +138,7 @@ resolve_activation_component_profiles(
 /// `member_role`) and one `io_signals` row per model signal on target `io`.
 /// Real lane: provider `component_adapter` with the model's `{bank}`; Mock
 /// and Isaac: inputs `mock`, outputs `mock_output`.
-void expand_activation_machine_members(
+void expand_activation_robot_controller_members(
     ActivationDeploymentIntent &intent,
     const std::vector<ActivationComponentProfile> &profiles);
 

@@ -39,7 +39,7 @@ using ComponentIoUpdateSink = std::function<void(
 /// What the execution host hands an adapter family to
 /// make the adapter of one component (an owner, a member or an owner-less
 /// component alike). `row` is the model's `lanes.<lane>` row the Deployment's
-/// lane selected (scalar keys typed; an owner's is its machine model's row);
+/// lane selected (scalar keys typed; an owner's is its robot controller model's row);
 /// `lane_row` is the whole row, for an adapter's non-scalar keys. An I/O
 /// member's row is its model's lane row plus its declared signals:
 /// `{adapter, bank, inputs: [name], outputs: [name]}`.
@@ -78,9 +78,9 @@ struct ComponentAdapterContext final {
   /// I/O update sink: where the family's I/O components hand
   /// their stream samples.
   ComponentIoUpdateSink io_updates;
-  /// Whether this call makes a machine's owner: `role` is
+  /// Whether this call makes a robot controller's owner: `role` is
   /// empty and its members get `ComponentAdapters::owner_handle`.
-  bool machine_owner{};
+  bool robot_controller_owner{};
   /// The component's compiled lifecycle command time
   /// (`lifecycle_command_timeout_ns`): the deadline of each of its prepare,
   /// enable, disable and recover actions, counted from the action's start.

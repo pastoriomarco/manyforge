@@ -71,8 +71,8 @@ function listText(items: readonly string[]): string {
 
 /**
  * The confirmation of a power action: the host disables
- * the machine's members first, then shuts its controller down or restarts it
- * (a reboot prepares the machine again once its controller answers).
+ * the robot controller's members first, then shuts its controller down or restarts it
+ * (a reboot prepares the robot controller again once its controller answers).
  */
 export function confirmedActionText(action: string, state: ComponentState,
   states: readonly ComponentState[]): { title: string; body: string[] } {
@@ -88,11 +88,11 @@ export function confirmedActionText(action: string, state: ComponentState,
   }
   return { title: `Power off ${id}?`, body: [
     `Power off${first} shuts down the controller of ${id}.`,
-    `It stays off until it is switched on again at the machine; then Prepare ${id}.`,
+    `It stays off until it is switched on again at the robot controller; then Prepare ${id}.`,
   ] };
 }
 
-/** The components some other component names as its owner (the machines). */
+/** The components some other component names as its owner (the robot controllers). */
 export function ownerIds(states: readonly ComponentState[]): Set<string> {
   return new Set(states.flatMap((state) => (state.owner_id === undefined ? [] : [state.owner_id])));
 }
@@ -117,7 +117,7 @@ export interface ComponentTreeNode<T> {
 }
 
 /**
- * The items as one tree, in the given order: a machine's members under their
+ * The items as one tree, in the given order: a robot controller's members under their
  * owner, a mounted component under the component it is mounted on (the
  * owner wins when an item has both). An item whose parent isn't listed stays
  * at the top.
@@ -172,7 +172,7 @@ export function prepareAllTargets(states: readonly ComponentState[]): string[] {
 
 /**
  * Enable every non-simulator member and owner-less component that isn't
- * enabled yet; the backend prepares an unprepared one (and its machine) first.
+ * enabled yet; the backend prepares an unprepared one (and its robot controller) first.
  */
 export function enableAllTargets(states: readonly ComponentState[]): string[] {
   const owners = ownerIds(states);
@@ -265,7 +265,7 @@ export function stateLabel(state: ComponentState): string {
 
 /**
  * Whether Enable on this component has to recover first: it, or the
- * machine it belongs to, reports a fault or an e-stop. The preflight
+ * robot controller it belongs to, reports a fault or an e-stop. The preflight
  * decides what can be recovered; the simulator is never part of it.
  */
 export function needsRecovery(state: ComponentState, states: readonly ComponentState[]): boolean {
@@ -282,7 +282,7 @@ export function recoveryCauseText(row: RecoveryComponent): string {
   const vendor = row.cause?.vendor_code ?? null;
   const cause = row.stop !== null ? stopText({ ...row.stop })
     : row.cause !== null ? `${codedErrorText(row.cause)}${vendor === null ? '' : ` (${vendor})`}`
-      : row.eligibility === 'unknown' ? 'state unknown until its machine recovers' : 'ready';
+      : row.eligibility === 'unknown' ? 'state unknown until its robot controller recovers' : 'ready';
   return `${row.component_id}: ${cause}`;
 }
 
@@ -356,7 +356,7 @@ export function actionResultText(result: ActionResult): string {
 }
 
 /**
- * Cell latch cause kinds, as the operator reads them. A machine is one
+ * Cell latch cause kinds, as the operator reads them. A robot controller is one
  * cause: its fault names the members it concerns.
  */
 export function latchCauseText(cause: CellLatch['causes'][number]): string {

@@ -32,8 +32,8 @@ API, `http://127.0.0.1:9020`.
 | Isaac robot shows **Simulation not playing**; the run holds with "Waiting for Run on <node>: Simulation not playing" | Simulation paused or stopped, or the workbench can't reach Isaac (DDS) | See [§Simulation not playing](#simulation-not-playing) below |
 | Isaac moves abort with `aborted_path_tolerance` ("State tolerances failed for joint …") although the plan is slow | Isaac runs slower than real time (overloaded host); the arm controller runs on wall-clock time | See [§Isaac slower than real time](#isaac-slower-than-real-time) |
 | Isaac arm stays not prepared or offline | Controller not active, DDS isolation | See [§Isaac controller discovery failing](#isaac-controller-discovery-failing) below |
-| Real machine won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
-| Machine e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
+| Real robot controller won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
+| Robot controller e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
 | A component process dies with SIGSEGV (exit code -11) or aborts (exit code -6) while it is being stopped | Known Fast DDS 3.6.2 / rclcpp 32.0.x shutdown bugs; harmless to motion | See [§Component process crashes on shutdown](#component-process-crashes-on-shutdown) below |
 | Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
@@ -256,9 +256,9 @@ keeps the file it started with.
 
 At Load or Apply, a Real component whose address can't be resolved is refused
 with `site_settings_unavailable` (no site file configured) or
-`site_device_address_ref_unknown` (the machine card's key is not in
-`device_addresses`). A machine on the `real` lane needs an address key, and
-only the `real` lane takes one.
+`site_device_address_ref_unknown` (the robot controller card's key is not in
+`device_addresses`). A robot controller on the `real` lane needs an address
+key, and only the `real` lane takes one.
 
 ### Simulation not playing
 
@@ -292,21 +292,21 @@ blocks Execute. Robot and tool health still follows their own reported states.
 
 ### Real robot does not connect
 
-**Symptom**: the machine's Prepare fails with `xarm_status_unavailable`, or
-the machine is in fault `fault_communication`; its members show offline with
-`owner_unavailable`.
+**Symptom**: the robot controller's Prepare fails with
+`xarm_status_unavailable`, or the robot controller is in fault
+`fault_communication`; its members show offline with `owner_unavailable`.
 
 **Steps**: `ping` the robot's address from the ManyForge host; check that the
-machine card's **Address (site settings key)** names a key in
+robot controller card's **Address (site settings key)** names a key in
 `device_addresses`, that `MANYFORGE_DEV_SITE_SETTINGS` was exported before
-`start`, and that the control box is on; then Prepare (or Recover) the
-machine. The full table is in
+`start`, and that the control box is on; then Prepare (or Recover) the robot
+controller. The full table is in
 [Real robot setup](REAL_ROBOT_SETUP.md#troubleshooting).
 
 ### Error left after an e-stop
 
-**Symptom**: the machine shows an e-stop with vendor code C2 (the control
-box emergency input) and **Controller status** shows the error, before or
+**Symptom**: the robot controller shows an e-stop with vendor code C2 (the
+control box emergency input) and **Controller status** shows the error, before or
 after the e-stop is released.
 
 **Cause**: normal. The xArm controller keeps an e-stop error until it is
@@ -314,11 +314,11 @@ cleared. An e-stop gates motion only: Load, Prepare and Disable still work,
 and nothing is cleared until you ask for it.
 
 **Steps**: release the e-stop, then either **Enable all** (it recovers the
-machine first, clearing the error with the motors off, then enables), **Recover
-and enable** the arm, or **Recover** the machine then **Enable**. If the clear
-fails with `robot_error_not_cleared` or `robot_estop_active`, the e-stop is
-still engaged. Enabling a member while its machine still reports the e-stop
-is refused with `owner_estop_active`. Servo errors (C10–C17) are not cleared
+robot controller first, clearing the error with the motors off, then
+enables), **Recover and enable** the arm, or **Recover** the robot controller
+then **Enable**. If the clear fails with `robot_error_not_cleared` or
+`robot_estop_active`, the e-stop is still engaged. Enabling a member while its
+robot controller still reports the e-stop is refused with `owner_estop_active`. Servo errors (C10–C17) are not cleared
 by Recover: power-cycle the robot.
 
 ### Component process crashes on shutdown

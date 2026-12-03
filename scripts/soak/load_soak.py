@@ -89,12 +89,29 @@ def call(method: str, path: str, body: Any = None, timeout: float = 60) -> tuple
         return st, {"raw": raw[:2000].decode(errors="replace")}
 
 
+# Program run and cycle routes name the application start they act on
+# (`start_identity_required` otherwise), as the GUI's requests do.
+_START_SCOPED = ("/api/program/runs", "/api/program/cycle")
+
+
+def application_start_id() -> str:
+    st, rt = call("GET", "/api/runtime")
+    if st != 200 or not isinstance(rt, dict):
+        raise StepFailed("runtime", {"http": st, "error": err(rt)})
+    return rt["application_start_id"]
+
+
 def get(path: str, **k: Any) -> tuple[int, Any]:
+    if path.startswith(_START_SCOPED) and "application_start_id=" not in path:
+        path = f"{path}{'&' if '?' in path else '?'}application_start_id={application_start_id()}"
     return call("GET", path, **k)
 
 
 def post(path: str, body: Any = None, **k: Any) -> tuple[int, Any]:
-    return call("POST", path, {} if body is None else body, **k)
+    body = {} if body is None else body
+    if path.startswith(_START_SCOPED) and isinstance(body, dict) and "application_start_id" not in body:
+        body = {"application_start_id": application_start_id(), **body}
+    return call("POST", path, body, **k)
 
 
 def rid(prefix: str) -> str:
@@ -290,6 +307,16 @@ def start_run() -> str:
 LAST: dict[str, float] = {}
 
 
+def run_status(rn: str) -> dict[str, Any]:
+    """The run's status. The route names the application start it reads
+    (`start_identity_required` otherwise); a refused read is a failed step,
+    never an ended run."""
+    st, r = get(f"/api/program/runs/{rn}")
+    if st != 200:
+        raise StepFailed("run_status", {"http": st, "error": err(r)})
+    return r
+
+
 def controls(rn: str) -> dict[str, Any] | None:
     st, cc = get(f"/api/program/runs/{rn}/runtime-controls")
     return cc if st == 200 else None
@@ -314,7 +341,7 @@ def drive_run(rn: str, scenario: str, timeout: float,
     t0 = time.time()
     r: dict[str, Any] = {}
     while time.time() - t0 < timeout:
-        st, r = get(f"/api/program/runs/{rn}")
+        r = run_status(rn)
         if r.get("state") not in ACTIVE_RUN:
             return r
         cc = controls(rn)
@@ -339,7 +366,7 @@ def drive_run(rn: str, scenario: str, timeout: float,
 
 
 def halt(rn: str) -> None:
-    st, r = get(f"/api/program/runs/{rn}")
+    r = run_status(rn)
     if r.get("state") not in ACTIVE_RUN:
         return
     # Halt names no run: every operation stops and the Program is frozen.
@@ -347,7 +374,7 @@ def halt(rn: str) -> None:
         "request_context": {"request_key": uuid.uuid4().hex, "source_label": "operator_ui"}})
     for _ in range(60):
         time.sleep(1)
-        st, r = get(f"/api/program/runs/{rn}")
+        r = run_status(rn)
         if r.get("state") not in ACTIVE_RUN:
             return
 

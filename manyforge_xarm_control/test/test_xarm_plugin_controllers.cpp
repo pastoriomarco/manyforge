@@ -132,7 +132,7 @@ private:
   bool reactivate_controller_later_{false};
 };
 
-/// The machine's stand-in on the host node, the plugin's node and a fake
+/// The robot controller's stand-in on the host node, the plugin's node and a fake
 /// controller manager whose `switch_controller` answers when the test says.
 struct World final {
   explicit World(std::shared_ptr<std::atomic<bool>> gate = nullptr)

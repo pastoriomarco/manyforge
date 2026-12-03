@@ -358,7 +358,7 @@ public:
       std::shared_ptr<core::IClock> clock_owner = {},
       std::optional<RetainedMeasuredJointStateLane> measured_lane = {});
 
-  /// A machine's process with its arm deactivated (the owner
+  /// A robot controller's process with its arm deactivated (the owner
   /// runs it; no arm, no gripper). Only the controller manager and its
   /// hardware are observed (`controller` names no controller), so the
   /// observation is the process's: its exit, and the controller manager

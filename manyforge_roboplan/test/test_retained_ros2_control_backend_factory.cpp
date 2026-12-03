@@ -1503,14 +1503,14 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   EXPECT_FALSE(config.arm.gripper_controller.has_value());
 }
 
-// A machine whose arm member is deactivated has no arm
+// A robot controller whose arm member is deactivated has no arm
 // composition to build its owner, so the host builds that owner on its own
-// (running the machine's process where it has one); a machine with an arm
+// (running the robot controller's process where it has one); a robot controller with an arm
 // member keeps its owner on the arm's composition.
-TEST(RetainedRos2ControlLaneConfigTest, ArmlessMachinesAreThoseNoArmMemberNames) {
+TEST(RetainedRos2ControlLaneConfigTest, ArmlessRobotControllersAreThoseNoArmMemberNames) {
   using Configuration = deployment::ros2_control_execution_runtime_contract::Configuration;
   Configuration configuration{};
-  configuration.machines = {
+  configuration.robot_controllers = {
       {core::ControllableComponentId("lite6"), "mock", std::nullopt, std::nullopt},
       {core::ControllableComponentId("uf850"), "isaac", std::nullopt, std::nullopt},
   };
@@ -1522,16 +1522,16 @@ TEST(RetainedRos2ControlLaneConfigTest, ArmlessMachinesAreThoseNoArmMemberNames)
       std::nullopt, std::nullopt, true, std::nullopt, std::nullopt};
   configuration.controller_profiles = {arm, ownerless};
 
-  const auto armless = retained_ros2_control_armless_machines(configuration);
+  const auto armless = retained_ros2_control_armless_robot_controllers(configuration);
   ASSERT_EQ(armless.size(), 1U);
   EXPECT_EQ(armless.front().controllable_component_id.value(), "uf850");
   EXPECT_EQ(armless.front().lane, "isaac");
-  EXPECT_FALSE(armless.front().machine_lane_row.has_value());
+  EXPECT_FALSE(armless.front().robot_controller_lane_row.has_value());
 
   configuration.controller_profiles = {ownerless};
-  EXPECT_EQ(retained_ros2_control_armless_machines(configuration).size(), 2U);
-  configuration.machines.clear();
-  EXPECT_TRUE(retained_ros2_control_armless_machines(configuration).empty());
+  EXPECT_EQ(retained_ros2_control_armless_robot_controllers(configuration).size(), 2U);
+  configuration.robot_controllers.clear();
+  EXPECT_TRUE(retained_ros2_control_armless_robot_controllers(configuration).empty());
 }
 
 } // namespace

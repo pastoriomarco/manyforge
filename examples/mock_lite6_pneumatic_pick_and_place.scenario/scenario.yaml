@@ -6,12 +6,12 @@
   },
   "description": "Mock pneumatic Lite6 pick and place. The separate Mock I/O device echoes the valve command to a synthetic workpiece input after 100 ms; this is not physical grasp evidence.",
   "members": {
-    "deployment.yaml": "sha256:e7f349bedadff5147e9683394ed5e48ba5deb785e681d5037e48c594c7e26b63",
+    "deployment.yaml": "sha256:965561df94435f8d11f5247de02c7e4779fad2395e081adfb9b66bee4c40fbea",
     "program.yaml": "sha256:07eddee5000872f0d7d2bbe2f99effc80defe9874ed0cb3afcd830d56d186724"
   },
   "name": "mock_lite6_pneumatic_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:12b8c28e1abaa9e0ed69e39fc07e9cbc1b0b75a1b01ae5f4df3addb0420097d0",
+    "checked_content_digest": "sha256:2a5265ae2560a47bbbb5d656729d48719ee805aca67b9167a14030ef7c2d2821",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

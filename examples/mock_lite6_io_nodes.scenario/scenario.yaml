@@ -6,12 +6,12 @@
   },
   "description": "Mock Lite6 I/O nodes. Mock: read_part_initial scripts part_present false and reads it; wait_part scripts part_present false then true after 250 ms (timeout 2 s); check_part reads the value left true; set clamp and lamp. ROS: set plc_start (SetBool ack, 500 ms), wait for plc_ready (Bool topic, timeout 5 s). wait_operator_ack scripts operator_ack false with no change, so it times out after 5 s into a Fallback unless operator_ack is set true in the Tool & I/O panel during the wait.",
   "members": {
-    "deployment.yaml": "sha256:929507995843e09254d4ebe4c9bd8b0b131c3b228e32e674e58cafdfdae79f03",
+    "deployment.yaml": "sha256:8e9d34d057c20421539b4fdc51181822a506d75e896ddbebf57efedd65f6f463",
     "program.yaml": "sha256:c764a33bb5e5c935904bd3683600725e1bfb1cfaf0c865dca75c569793767058"
   },
   "name": "mock_lite6_io_nodes",
   "saved_status": {
-    "checked_content_digest": "sha256:0bbf778af2974f851da673697bdd12b2f76fc254adf46772ae7f79e88feaba1e",
+    "checked_content_digest": "sha256:7259251ec9321fc83174b1c22f19f75a9290aa7587030bffb9862007a679ac01",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },

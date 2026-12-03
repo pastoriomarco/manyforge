@@ -1828,12 +1828,12 @@ require_configuration(const RetainedBundle &retained_bundle,
               return left.controllable_component_id <
                      right.controllable_component_id;
             });
-  // The machine owners (the closed schema proved each row).
-  if (const auto found = unit.configuration.find("machines");
+  // The robot controller owners (the closed schema proved each row).
+  if (const auto found = unit.configuration.find("robot_controllers");
       found != unit.configuration.end()) {
     const auto *rows = std::get_if<core::JsonValueDTO::Array>(&found->second.value);
     if (rows == nullptr)
-      throw RetainedBundleError("ros2_control runtime has invalid machines");
+      throw RetainedBundleError("ros2_control runtime has invalid robot controllers");
     for (const auto &row : *rows) {
       const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
       const auto text = [&](const std::string_view name) -> std::optional<std::string> {
@@ -1842,17 +1842,17 @@ require_configuration(const RetainedBundle &retained_bundle,
         if (field == object->end()) return std::nullopt;
         const auto *value = std::get_if<std::string>(&field->second.value);
         if (value == nullptr || value->empty())
-          throw RetainedBundleError("ros2_control runtime has an invalid machine row");
+          throw RetainedBundleError("ros2_control runtime has an invalid robot controller row");
         return *value;
       };
       auto component = text("controllable_component_id");
       auto lane = text("lane");
       if (!component || !lane)
-        throw RetainedBundleError("ros2_control runtime has an invalid machine row");
-      result.machines.push_back({core::ControllableComponentId(*component),
-                                 std::move(*lane), text("machine_lane_row"),
+        throw RetainedBundleError("ros2_control runtime has an invalid robot controller row");
+      result.robot_controllers.push_back({core::ControllableComponentId(*component),
+                                 std::move(*lane), text("robot_controller_lane_row"),
                                  text("device_address_ref")});
-      // A deactivated arm on a lane where the machine has a process.
+      // A deactivated arm on a lane where the robot controller has a process.
       auto arm_lane_row = text("arm_lane_row");
       auto arm_family = text("arm_model_family_id");
       auto arm_description = text("arm_description");
@@ -1860,22 +1860,22 @@ require_configuration(const RetainedBundle &retained_bundle,
       if (arm_lane_row.has_value() != arm_description.has_value() ||
           arm_lane_row.has_value() != arm_family.has_value() ||
           arm_lane_row.has_value() != (joints != object->end()) ||
-          (arm_lane_row && !result.machines.back().machine_lane_row))
-        throw RetainedBundleError("ros2_control runtime has an invalid machine row");
+          (arm_lane_row && !result.robot_controllers.back().robot_controller_lane_row))
+        throw RetainedBundleError("ros2_control runtime has an invalid robot controller row");
       if (arm_lane_row) {
-        Configuration::Machine::DeactivatedArm arm{std::move(*arm_lane_row),
+        Configuration::RobotController::DeactivatedArm arm{std::move(*arm_lane_row),
                                                    std::move(*arm_family),
                                                    std::move(*arm_description), {}};
         const auto *names = std::get_if<core::JsonValueDTO::Array>(&joints->second.value);
         if (names == nullptr || names->empty())
-          throw RetainedBundleError("ros2_control runtime has an invalid machine row");
+          throw RetainedBundleError("ros2_control runtime has an invalid robot controller row");
         for (const auto &name : *names) {
           const auto *joint = std::get_if<std::string>(&name.value);
           if (joint == nullptr || joint->empty())
-            throw RetainedBundleError("ros2_control runtime has an invalid machine row");
+            throw RetainedBundleError("ros2_control runtime has an invalid robot controller row");
           arm.joint_names.push_back(*joint);
         }
-        result.machines.back().deactivated_arm = std::move(arm);
+        result.robot_controllers.back().deactivated_arm = std::move(arm);
       }
     }
   }
@@ -2177,7 +2177,7 @@ Configuration require_component_configuration(
     return row.controllable_component_id != component_id;
   };
   std::erase_if(result.controller_profiles, unrelated);
-  std::erase_if(result.machines, unrelated);
+  std::erase_if(result.robot_controllers, unrelated);
   std::erase_if(result.sensors, unrelated);
   std::erase_if(result.pose_sources, unrelated);
   std::erase_if(result.ai_models, unrelated);
@@ -2215,7 +2215,7 @@ CanonicalValue component_configuration_projection(
                  name == "io_signals" || name == "io_provider_devices" ||
                  name == "pose_sources" || name == "ai_models" ||
                  name == "component_streams" ||
-                 name == "lifecycle_command_timeouts" || name == "machines" ||
+                 name == "lifecycle_command_timeouts" || name == "robot_controllers" ||
                  name == "sensors") {
         CanonicalValue::Array rows;
         for (const auto &row : value.as_array()) {

@@ -44,7 +44,7 @@ inline constexpr std::string_view
 inline constexpr std::string_view
     kRos2ControlExecutionRuntimeConfigurationSchemaRevision =
         "sha256:"
-        "d64c2c161977740644788fb1962c89b00777c38d3a592020fc916c4e7600de21";
+        "8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958";
 inline constexpr std::string_view kRos2ControlExecutionRuntimeRoleId =
     ros2_control_execution_runtime_contract::kRuntimeRoleId;
 inline constexpr std::string_view

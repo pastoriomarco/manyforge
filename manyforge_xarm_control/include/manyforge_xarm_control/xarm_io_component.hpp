@@ -100,7 +100,7 @@ struct XArmIoComponentConfig final {
   std::function<void()> pause{};
 };
 
-/// An I/O member of an xArm machine (controller I/O or tool I/O),
+/// An I/O member of an xArm robot controller (controller I/O or tool I/O),
 /// on the pushed `xarm_io_states` stream its owner subscribes to.
 ///
 /// - Reading: each stream sample gives the bank's inputs (source `device`).

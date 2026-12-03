@@ -119,10 +119,10 @@ const catalog: ComponentCatalog = {
   schemaVersion: 'manyforge.composer_component_catalog.v1',
   projectRoot: '/projects/cell.scenario',
   entries: [robot, tool, sensor, assistant],
-  machines: [{
-    modelId: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
+  robotControllers: [{
+    modelId: 'ufactory.lite6_controller', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
     defaultOwnerId: 'lite6',
-    ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', configuration: {} },
+    ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', configuration: {} },
     members: [
       { role: 'arm', modelId: 'lite6_mock_commanded_v0', title: 'Arm', row: {
         ...robotRow, component_id: 'lite6_arm',
@@ -170,7 +170,9 @@ async function mount(components: JsonValue[], {
     controller, control, all, find, onAdded,
     type: (label: string, value: string) => act(() => control(label).onChange?.({ target: { value } })),
     click: (text: string) => act(() => find((props) => props.type === 'button' && props.children === text).onClick?.()),
-    pick: () => act(() => find((props) => props.role === 'option').onClick?.()),
+    /** Picks the first entry, or the one with this title (its description). */
+    pick: (title?: string) => act(() => find((props) => props.role === 'option'
+      && (title === undefined || props.title === title)).onClick?.()),
     kind: (label: string) => act(() => find((props) => props.role === 'radio' && props.children === label).onClick?.()),
     unmount: () => act(() => root.unmount()),
   };
@@ -181,12 +183,17 @@ function alerts(all: (match: (props: MountedProps) => boolean) => MountedProps[]
 }
 
 describe('Add component', () => {
-  it('adds a machine model: the owner on its lane plus its members, ids following the owner', async () => {
+  it('adds a robot controller model under Robots: the owner on its lane plus its members, ids following the owner', async () => {
     const mounted = await mount([]);
     try {
       await mounted.click('Add component');
-      await mounted.kind('Machine');
-      await mounted.pick();
+      // Every arm is offered under Robots: no separate kind for robot controllers.
+      expect(mounted.all((props) => props.role === 'radio').map((props) => props.children))
+        .toEqual(['Robot', 'Tool', 'I/O device', 'Pose source', 'AI model', 'Sensor', 'AI assistant', 'Simulator']);
+      expect(mounted.all((props) => props.role === 'listbox').map((props) => props['aria-label']))
+        .toEqual(['Other components', 'UFACTORY components']);
+      await mounted.pick('UFactory Lite 6');
+      expect(mounted.control('New robot controller lane').value).toBe('mock');
       expect(mounted.control('Component id for lite6').value).toBe('lite6');
       expect(mounted.control('Component id for lite6_arm').value).toBe('lite6_arm');
       expect(mounted.control('Component id for lite6_controller_io').value).toBe('lite6_controller_io');
@@ -197,13 +204,13 @@ describe('Add component', () => {
       await mounted.type('Component id for lite6', 'cell_b');
       expect(mounted.control('Component id for lite6_arm').value).toBe('cell_b_arm');
       expect(mounted.control('Component id for lite6_controller_io').value).toBe('cell_a_plc_io');
-      await mounted.type('New machine lane', 'real');
+      await mounted.type('New robot controller lane', 'real');
       await mounted.type('New component base y', '0.5');
       await mounted.click('Add to Draft');
       const [rows, attachments] = vi.mocked(mounted.controller.addComponents).mock.calls[0];
       expect(attachments).toEqual([]);
       expect(rows[0]).toEqual({
-        component_id: 'cell_b', component_profile_id: 'ufactory.lite6_machine', lane: 'real', configuration: {},
+        component_id: 'cell_b', component_profile_id: 'ufactory.lite6_controller', lane: 'real', configuration: {},
       });
       expect(rows[1]).toMatchObject({ component_id: 'cell_b_arm', component_profile_id: 'lite6_mock_commanded_v0',
         owner: 'cell_b', role: 'arm', model_source: robotRow.model_source,
@@ -286,7 +293,7 @@ describe('Add component', () => {
     const mounted = await mount([]);
     try {
       await mounted.click('Add component');
-      await mounted.pick();
+      await mounted.pick('Mock Lite6');
       expect(mounted.control('Component id for lite6_robot').value).toBe('lite6_robot');
       await mounted.type('New component base y', '0.5');
       await mounted.click('Add to Draft');
@@ -305,7 +312,7 @@ describe('Add component', () => {
     const mounted = await mount([other]);
     try {
       await mounted.click('Add component');
-      await mounted.pick();
+      await mounted.pick('Mock Lite6');
       expect(mounted.control('Component id for lite6_robot').value).toBe('lite6_robot');
       expect(mounted.control('New component frame prefix').value).toBe('lite6_robot/');
     } finally { await mounted.unmount(); }
@@ -315,7 +322,7 @@ describe('Add component', () => {
     const mounted = await mount([robotRow]);
     try {
       await mounted.click('Add component');
-      await mounted.pick();
+      await mounted.pick('Mock Lite6');
       expect(mounted.control('Component id for lite6_robot').value).toBe('lite6_robot_2');
       expect(mounted.control('New component frame prefix').value).toBe('lite6_robot_2/');
       await mounted.click('Add to Draft');
@@ -329,7 +336,7 @@ describe('Add component', () => {
     const mounted = await mount([{ ...robotRow, component_id: 'other', model_source: { urdf: { project_path: 'x.urdf' }, package_roots: {} } }]);
     try {
       await mounted.click('Add component');
-      await mounted.pick();
+      await mounted.pick('Mock Lite6');
       await mounted.type('Component id for lite6_robot', 'other');
       await mounted.click('Add to Draft');
       expect(mounted.controller.addComponents).not.toHaveBeenCalled();
@@ -342,7 +349,7 @@ describe('Add component', () => {
     try {
       vi.mocked(mounted.controller.addComponents).mockResolvedValueOnce(null);
       await mounted.click('Add component');
-      await mounted.pick();
+      await mounted.pick('Mock Lite6');
       await mounted.click('Add to Draft');
       expect(alerts(mounted.all)).toEqual([]);
       const pointer = mounted.find((props) => props.role === 'status'

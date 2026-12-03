@@ -6,7 +6,7 @@ import type { JsonValue } from '../types/api';
  * interface-freeze01, and runtime.io_provider_execution.v1 for an I/O device
  * component). Boolean inputs (Mock / ROS Bool / ros2_control GPIO /
  * geometric contact) and outputs (ROS SetBool / Mock / ros2_control GPIO) are
- * authored here. Any other row is kept verbatim. A machine's own I/O banks are
+ * authored here. Any other row is kept verbatim. A robot controller's own I/O banks are
  * not authored here: they are I/O members whose signals come from their model.
  */
 

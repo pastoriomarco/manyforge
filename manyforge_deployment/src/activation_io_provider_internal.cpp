@@ -126,7 +126,7 @@ derived_type_of_shape(const std::string &component_id, std::string_view tag,
 }
 
 // One component type derived from its targets (an I/O device's `io`
-// targets; none for a machine owner): model-free, never mounted.
+// targets; none for a robot controller owner): model-free, never mounted.
 ActivationPreparedIoType
 derived_type(const std::string &component_id, std::string_view tag,
              Array target_rows,
@@ -251,22 +251,22 @@ std::vector<ActivationPreparedIoType> prepare_activation_io_types(
 } // namespace manyforge::deployment::detail
 
 namespace manyforge::deployment::detail {
-std::vector<ActivationPreparedIoType> prepare_activation_machine_types(
+std::vector<ActivationPreparedIoType> prepare_activation_robot_controller_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
   if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("machine component profile join differs");
+    throw std::invalid_argument("robot controller component profile join differs");
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
-    if (profile.runtime_kind != ActivationRuntimeKind::kMachine)
+    if (profile.runtime_kind != ActivationRuntimeKind::kRobotController)
       continue;
     const auto &component = intent.components[index];
     // The owner's compiled row.
     Object row{{"controllable_component_id", Value(component.component_id)},
                {"lane", Value(*profile.lane)}};
     if (profile.lane_row)
-      row.emplace_back("machine_lane_row", Value(canonical_json(*profile.lane_row)));
+      row.emplace_back("robot_controller_lane_row", Value(canonical_json(*profile.lane_row)));
     if (profile.owner_device_address_ref)
       row.emplace_back("device_address_ref", *profile.owner_device_address_ref);
     if (const auto &arm = profile.deactivated_arm) {
@@ -278,8 +278,8 @@ std::vector<ActivationPreparedIoType> prepare_activation_machine_types(
       row.emplace_back("arm_joint_names", Value(std::move(joints)));
     }
     result.push_back(derived_type(
-        component.component_id, "machine", Array{}, {},
-        Value(Object{{"machines", Value(Array{Value(std::move(row))})}})));
+        component.component_id, "robot_controller", Array{}, {},
+        Value(Object{{"robot_controllers", Value(Array{Value(std::move(row))})}})));
   }
   return result;
 }

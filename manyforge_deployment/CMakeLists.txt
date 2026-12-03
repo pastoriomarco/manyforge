@@ -1168,14 +1168,14 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_activation_component_lane
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  add_executable(test_activation_machine test/test_activation_machine.cpp)
-  target_compile_definitions(test_activation_machine PRIVATE
+  add_executable(test_activation_robot_controller test/test_activation_robot_controller.cpp)
+  target_compile_definitions(test_activation_robot_controller PRIVATE
     MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}")
-  target_include_directories(test_activation_machine PRIVATE
+  target_include_directories(test_activation_robot_controller PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(test_activation_machine PRIVATE
+  target_link_libraries(test_activation_robot_controller PRIVATE
     manyforge_preparation_support manyforge_deployment GTest::gtest_main)
-  gtest_discover_tests(test_activation_machine
+  gtest_discover_tests(test_activation_robot_controller
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_activation_sensor test/test_activation_sensor.cpp)

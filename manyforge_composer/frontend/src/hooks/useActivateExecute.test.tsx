@@ -24,7 +24,7 @@ function state(component_id: string, lifecycle: ComponentState['lifecycle'], pat
   return { component_id, lifecycle, activity: 'idle', streams: [], capabilities: [], observed_at_ns: 1, ...patch };
 }
 
-// A machine not prepared yet (its arm offline through it) and a tool not enabled.
+// A robot controller not prepared yet (its arm offline through it) and a tool not enabled.
 const member = { owner_id: 'lite6', role: 'arm' };
 const down = [
   state('lite6', 'not_prepared'),
@@ -430,7 +430,7 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
         { component_id: 'lite6_robot', cause_code: null, vendor_code: null, stop_code: null, stop_vendor_code: null, eligibility: 'unknown' },
       ] }, START);
       expect(mounted.controller.flow?.phase).toBe('recover');
-      // The machine recovered with the arm: the gripper now has nothing to recover, so it stays within what was confirmed.
+      // The robot controller recovered with the arm: the gripper now has nothing to recover, so it stays within what was confirmed.
       api.recoverEnablePreflight.mockImplementation(async (id: string) => ({ snapshot_id: `t-${id}`,
         components: [{ ...ownerRow, stop: null, cause: null, eligibility: 'ready' }, memberRow(id, 'ready')] }));
       const armDone = [state('lite6', 'prepared'),
@@ -502,7 +502,7 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
       await flush();
       expect(api.recoverEnable).toHaveBeenCalledTimes(1);
       expect(mounted.controller.flow?.phase).toBe('recover');
-      // The machine recovered; the arm then showed a cause nobody confirmed.
+      // The robot controller recovered; the arm then showed a cause nobody confirmed.
       api.recoverEnablePreflight.mockImplementation(async (id: string) => ({ snapshot_id: `u-${id}`,
         components: [{ ...ownerRow, stop: null, cause: null, eligibility: 'ready' },
           id === 'lite6_robot' ? collision : memberRow(id, 'ready')] }));

@@ -1128,10 +1128,10 @@ def test_recorded_fallbacks_read_legacy_substitution_and_refuse_both() -> None:
     assert fallback_candidates("hard_deceleration") == ()
 
 
-# --- machines: owner and member rows ------------------------------------
+# --- robot controllers: owner and member rows ---------------------------
 
 
-def _machine_intent() -> dict:
+def _robot_controller_intent() -> dict:
     """`robot_b` becomes the arm member of owner `cell_arm`, plus I/O members."""
     intent = _intent()
     arm = intent["components"][0]
@@ -1140,7 +1140,7 @@ def _machine_intent() -> dict:
     intent["components"] += [
         {
             "component_id": "cell_arm",
-            "component_profile_id": "ufactory.lite6_machine",
+            "component_profile_id": "ufactory.lite6_controller",
             "lane": "real",
             "configuration": {"device_address_ref": "lite6_main"},
         },
@@ -1161,12 +1161,12 @@ def _machine_intent() -> dict:
     return intent
 
 
-def test_machine_rows_round_trip_and_keep_inactive_members() -> None:
-    normalized = validate_deployment_intent(_machine_intent(), source="test")
+def test_robot_controller_rows_round_trip_and_keep_inactive_members() -> None:
+    normalized = validate_deployment_intent(_robot_controller_intent(), source="test")
     rows = {row["component_id"]: row for row in normalized["components"]}
     assert rows["cell_arm"] == {
         "component_id": "cell_arm",
-        "component_profile_id": "ufactory.lite6_machine",
+        "component_profile_id": "ufactory.lite6_controller",
         "lane": "real",
         "configuration": {"device_address_ref": "lite6_main"},
     }
@@ -1181,13 +1181,13 @@ def test_machine_rows_round_trip_and_keep_inactive_members() -> None:
     # Inactive rows stay in the file; only the compiler leaves them out.
     assert rows["cell_arm_tool_io"]["active"] is False
     # Members without a model source add no source reference.
-    assert [ref for _path, ref, _dir in iter_source_references(_machine_intent())] == [
+    assert [ref for _path, ref, _dir in iter_source_references(_robot_controller_intent())] == [
         ref for _path, ref, _dir in iter_source_references(_intent())
     ]
 
 
-def test_machine_active_true_is_the_default() -> None:
-    intent = _machine_intent()
+def test_robot_controller_active_true_is_the_default() -> None:
+    intent = _robot_controller_intent()
     intent["components"][-1]["active"] = True
     rows = {
         row["component_id"]: row
@@ -1210,8 +1210,8 @@ def test_machine_active_true_is_the_default() -> None:
         (lambda rows: rows["robot_b"].pop("role"), "missing role"),
     ],
 )
-def test_machine_rows_are_closed(mutate, message: str) -> None:
-    intent = _machine_intent()
+def test_robot_controller_rows_are_closed(mutate, message: str) -> None:
+    intent = _robot_controller_intent()
     mutate({row["component_id"]: row for row in intent["components"]})
     with pytest.raises(DeploymentIntentError, match=message):
         validate_deployment_intent(intent, source="test")
@@ -1230,9 +1230,9 @@ def _open_session(intent: dict) -> tuple[DeploymentDraftSession, dict]:
     return session, session.retained_state()
 
 
-def test_draft_adds_a_machine_and_toggles_a_member() -> None:
-    machine = _machine_intent()
-    added = [row for row in machine["components"] if row["component_id"] != "robot_a"]
+def test_draft_adds_a_robot_controller_and_toggles_a_member() -> None:
+    controller = _robot_controller_intent()
+    added = [row for row in controller["components"] if row["component_id"] != "robot_a"]
     intent = _intent()
     intent["components"] = [intent["components"][1]]  # robot_a only
     session, state = _open_session(intent)
@@ -1256,7 +1256,7 @@ def test_draft_adds_a_machine_and_toggles_a_member() -> None:
 
 
 def test_draft_removing_an_owner_removes_its_members() -> None:
-    session, state = _open_session(_machine_intent())
+    session, state = _open_session(_robot_controller_intent())
     ids = [row["component_id"] for row in session.snapshot()["draft"]["document"]["components"]]
     compiled = session.preview_update(
         ["components", ids.index("cell_arm")], None, "remove",

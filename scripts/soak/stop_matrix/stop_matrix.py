@@ -722,8 +722,11 @@ def key() -> str:
 class Workbench:
     """The Composer REST API, read and commanded as the GUI does."""
 
-    def __init__(self, scenario_path: str):
+    def __init__(self, scenario_path: str, reset_robot_position: bool = False):
         self.scenario_path = scenario_path
+        # Each Reset also puts the robots back to their initial position (the
+        # GUI's "Reset robot position"; Mock and Isaac only).
+        self.reset_robot_position = reset_robot_position
         self.start_id = ""
         # operation -> (its run, its node): the latest operation of a node is
         # read within the run observed, never an earlier run's.
@@ -885,7 +888,7 @@ class Workbench:
                 expected_claim_generation=cycle["cycle_claim_generation"],
                 terminal_reference=cycle["terminal_or_settlement_reference"],
                 settlement_evidence_digest=cycle["terminal_or_settlement_reference"],
-                reload_initial_scene=True, reset_robot_position=False), "reset")
+                reload_initial_scene=True, reset_robot_position=self.reset_robot_position), "reset")
         except CellError as error:
             raise BrokenCell("reset_failed", {"reset": error.info, "cycle": cut(self.cycle(), FULL_CUT)}) from None
         ok, after = until(self.cycle, lambda c: c.get("state") == "idle_after_reset" or broken_reason(c) is not None,
@@ -1240,7 +1243,8 @@ def provenance(args: argparse.Namespace) -> dict[str, Any]:
         except OSError:
             commit = "unknown"
     return {"machine": args.machine or socket.gethostname(), "commit": commit, "lane": args.lane,
-            "base_url": args.base_url, "scenario_path": args.scenario_path}
+            "base_url": args.base_url, "scenario_path": args.scenario_path,
+            "reset_robot_position": args.reset_robot_position}
 
 
 def summarize(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
@@ -1314,6 +1318,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--machine", default="", help="machine name in the results (default: the host name)")
     ap.add_argument("--commit", default="", help="the workbench's commit (default: git HEAD of this checkout)")
     ap.add_argument("--no-load", action="store_true", help="the Scenario is already loaded and enabled")
+    ap.add_argument("--reset-robot-position", action="store_true",
+                    help="every Reset also resets the robots' position (Mock, Isaac)")
     ap.add_argument("--list", action="store_true", help="print the cell table and exit")
     args = ap.parse_args(argv)
     if args.scenario_path is None:
@@ -1337,7 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     meta = provenance(args)
-    wb = Workbench(args.scenario_path)
+    wb = Workbench(args.scenario_path, args.reset_robot_position)
     wb.read_start()
     driver = Driver(wb, 0.0)
     if not args.no_load:

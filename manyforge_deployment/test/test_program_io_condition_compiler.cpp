@@ -729,7 +729,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
                {"attachments", V(V::Array{})},
                {"components",
                 V(V::Array{V(Object{{"component_id", V("lite6")},
-                                    {"component_profile_id", V("ufactory.lite6_machine")},
+                                    {"component_profile_id", V("ufactory.lite6_controller")},
                                     {"lane", V("real")},
                                     {"configuration",
                                      V(Object{{"device_address_ref", V("lite6_main")}})}}),
@@ -741,7 +741,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
       {"lite6_robot", "ufactory.lite6", "lite6", "arm", "<robot name=\"lite6\"/>"});
   const auto profiles = d::detail::resolve_activation_component_profiles(
       std::filesystem::path(MANYFORGE_WORKSPACE_ROOT), intent);
-  d::detail::expand_activation_machine_members(intent, profiles);
+  d::detail::expand_activation_robot_controller_members(intent, profiles);
   const auto &rows = *intent.components.at(1)
                           .configuration.find_object_member("runtime_configuration")
                           ->find_object_member("io_signals");

@@ -154,7 +154,7 @@ describe('e-stop: an amber notice while the cell latch reports it', () => {
     stop: { code: 'estop' as const, message: 'Emergency stop reported by the robot controller', vendor_code: 'C2', since_ns: 1 },
   };
 
-  it('shows each e-stopped machine with Open Components and no Acknowledge', () => {
+  it('shows each e-stopped robot controller with Open Components and no Acknowledge', () => {
     const open = vi.fn();
     const notices = estopWarningNotices({
       latched: true,

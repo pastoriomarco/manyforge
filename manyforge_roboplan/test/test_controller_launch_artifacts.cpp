@@ -345,7 +345,7 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
                ControllerLaunchArtifactError);
 }
 
-/// The vendor contribution of a machine whose arm is deactivated (the xArm
+/// The vendor contribution of a robot controller whose arm is deactivated (the xArm
 /// family's `arm` false): the manager block only, the hardware inactive.
 [[nodiscard]] LaunchContribution armless_vendor_contribution() {
   auto contribution = vendor_contribution();
@@ -360,10 +360,10 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
   return contribution;
 }
 
-// With the arm deactivated the machine's
+// With the arm deactivated the robot controller's
 // process keeps the arm's joints in its description (the hardware needs
 // them), loads no arm controller and leaves the hardware inactive.
-TEST(LaunchArtifacts, ArmDeactivatedMachineProcessLoadsNoArmController) {
+TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) {
   TemporaryRoot root;
   const auto urdf = read_file(repository("manyforge_example_models/models/lite6/lite6.urdf"));
   ModelLaneRow row;

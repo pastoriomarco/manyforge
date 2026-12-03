@@ -106,3 +106,24 @@ export function receiptRefusal(code: string, result: unknown): StructuredError {
   });
   return parsed ?? { code, message, details: null, origin: null };
 }
+
+/**
+ * The warning title of a failed Program runtime command, named by what the
+ * operator did (`errorCommand` is its pending name): a key write, a manual
+ * result, a recovery action and a motion Stop or Resume each have their own,
+ * so the notice never sends the operator to the wrong control. A holding
+ * global rule keeps its title whatever the command was.
+ */
+export function programRuntimeErrorTitle(
+  errorCommand: string | null | undefined,
+  refusal: StructuredError | null | undefined,
+): string {
+  if (isRuleHoldsRefusal(refusal)) return 'Held by a global rule';
+  const command = errorCommand ?? '';
+  if (command.startsWith('blackboard:')) return 'Program key write failed';
+  if (command.startsWith('manual-result:')) return 'Manual result failed';
+  if (command.startsWith('recovery:')) return 'Recovery action failed';
+  if (command === 'start-motion' || command === 'motion-stop' || command === 'resume-motion')
+    return 'Motion Stop or Resume failed';
+  return 'Program Run, Stop, or Reset failed';
+}

@@ -4453,7 +4453,7 @@ TEST(ManagerDaemonProcess,
   ASSERT_NE(predecessor, nullptr);
   ASSERT_NE(candidate, nullptr);
   ASSERT_TRUE(predecessor->value().cell_graph.controllable_components.empty());
-  // The Mock Lite 6 is a machine (ARCHITECTURE.md "Machines: owners and
+  // The Mock Lite 6 is a robot controller (ARCHITECTURE.md "Robot controllers: owners and
   // members"): owner, arm member and the
   // gripper mounted on the arm are three components; `component` is the arm.
   ASSERT_EQ(candidate->value().cell_graph.controllable_components.size(), 3U);
@@ -4702,7 +4702,7 @@ TEST(ManagerDaemonProcess,
                              content_identity::canonical_json(model));
   };
   // An added component starts not prepared; the operator prepares it
-  // (ARCHITECTURE.md "Component model"). The arm is a machine member: offline with
+  // (ARCHITECTURE.md "Component model"). The arm is a robot controller member: offline with
   // `owner_unavailable` until its owner is prepared. The gripper
   // mounted on it is its own component ("Tools as components").
   const auto arm_state = read_component(component);

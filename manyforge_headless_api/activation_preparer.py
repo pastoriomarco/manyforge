@@ -75,7 +75,7 @@ _MODEL_FREE_PROFILES = {
     "pose_source_v0": "pose_source",
     "ai_model_v0": "ai_model",
 }
-# A machine (owner), a model-form I/O member model or a lane-free adapter
+# A robot controller (owner), a model-form I/O member model or a lane-free adapter
 # component model (a sensor, the assistant) (the description's
 # `component_models`): its rows carry no model source.
 _COMPONENT_MODEL = object()
@@ -477,7 +477,7 @@ def _prepare_model_closure(
                 )
             seen_components.add(component_id)
             if profile is _COMPONENT_MODEL:
-                # A machine owner, a model-form I/O member, a sensor or the
+                # A robot controller owner, a model-form I/O member, a sensor or the
                 # assistant: no model.
                 if "model_source" in component or source is not None:
                     raise HeadlessApiError(

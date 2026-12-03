@@ -473,6 +473,60 @@ TEST(StatusRateBound, TheCycleOwnerCoalescesChangesInsideTheWindow) {
   EXPECT_TRUE(Member(rig.frames.frames.back(), "cycle_generation").is_number());
 }
 
+// OC-459: every run revision change reaches a published frame (its run and
+// its runtime controls), also when two changes fall inside one window; a
+// value write fenced on the revision published before the change is stale,
+// one fenced on the revision published after it is admitted.
+TEST(StatusRateBound, EveryRunRevisionChangeReachesThePublishedFrame) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  ASSERT_NE(rig.owner.run_owner(), nullptr);
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  const auto published_revision = [&rig] {
+    const Object &frame = rig.frames.frames.back();
+    const CanonicalValue &run = Member(frame, "run_revision");
+    EXPECT_EQ(Member(Member(frame, "run").as_object(), "run_revision"), run);
+    EXPECT_EQ(Member(Member(frame, "runtime_controls").as_object(), "run_revision"), run);
+    return run;
+  };
+  const CanonicalValue before = published_revision();
+  EXPECT_EQ(before, IntegerValue(static_cast<std::int64_t>(rig.owner.run_owner()->revision())));
+  // Two hold changes of the running run (a group's Stop, then its Run), the
+  // second inside the first's window.
+  const auto scope = [&rig](const std::int64_t hold_revision, CanonicalValue::Array held) {
+    rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+                        {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(hold_revision)},
+                                                         {"held_node_indices", CanonicalValue(std::move(held))}})},
+                         {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
+    rig.engine.Settle();
+  };
+  scope(2, CanonicalValue::Array{IntegerValue(0)});
+  rig.engine.AdvanceAndSettle(10 * kMs);
+  scope(3, CanonicalValue::Array{});
+  const std::uint64_t revision = rig.owner.run_owner()->revision();
+  ASSERT_GT(revision, static_cast<std::uint64_t>(before.as_number()));
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  EXPECT_EQ(published_revision(), IntegerValue(static_cast<std::int64_t>(revision)));
+  EXPECT_FALSE(rig.engine.loop.NextDeadline().has_value());  // nothing left unpublished
+  // The fence: the earlier published revision is stale, the current one is admitted.
+  const auto write = [&rig](const std::uint64_t reply, const CanonicalValue &expected, const std::string &key) {
+    rig.Post(reply, "write_runtime_blackboard",
+             {{"program_run_id", IntegerValue(1)}, {"expected_run_revision", expected},
+              {"key", Text("not_declared")}, {"value", IntegerValue(1)}},
+             key);
+  };
+  write(2U, before, "40000000000000090000000000000002");
+  ASSERT_FALSE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.replies.refused.back().first, 2U);
+  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
+  EXPECT_FALSE(std::any_of(rig.replies.accepted.begin(), rig.replies.accepted.end(),
+                           [](const auto &reply) { return reply.first == 2U; }));
+  write(3U, IntegerValue(static_cast<std::int64_t>(revision)), "40000000000000090000000000000003");
+  EXPECT_TRUE(std::any_of(rig.replies.accepted.begin(), rig.replies.accepted.end(),
+                          [](const auto &reply) { return reply.first == 3U; }));
+}
+
 // OD-419 / R16 (cycle_journal_writer.py): memory first, one commit of
 // explicit rows per change, written behind; a stalled disk delays no change.
 class LatchedJournal final : public JournalFile {

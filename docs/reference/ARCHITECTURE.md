@@ -77,12 +77,12 @@ container, on the same machine or the LAN, and is reached over ROS 2.
 | `manyforge_collision`                     | C++20            | Planner-neutral collision-world/query implementation behind ManyForge collision ports.                                                                                                                                      |
 | `manyforge_roboplan`                      | C++ + pybind11   | The execution host: RoboPlan planning adapter and candidate worker, kernel composition, the ros2_control component adapter, the adapter registry, launch artifacts (`controller_launch_artifacts`) and the Mock, simulation and point-cloud adapter families. |
 | `manyforge_ros2_control_execution`        | C++20/ROS 2      | Controller execution backend: FollowJointTrajectory and gripper commands, feedback/settling, bounded stop/reset; the Mock lane folder (`lane/`).                                                                            |
-| `manyforge_xarm_control`                  | C++20/ROS 2      | xArm vendor adapter family (xArm 5/6/7, Lite 6, UF850): machine owner, arm and I/O members, launch contribution; vendor folder `vendor/`.                                                                                  |
+| `manyforge_xarm_control`                  | C++20/ROS 2      | xArm vendor adapter family (xArm 5/6/7, Lite 6, UF850): robot controller owner, arm and I/O members, launch contribution; vendor folder `vendor/`.                                                                                  |
 | `manyforge_isaac_adapter`                 | C++20/ROS 2      | Isaac Sim lane adapter family: lane folder `lane/`, launch contribution, topic-based ros2_control settings, gripper bridges.                                                                                               |
 | `manyforge_behavior`                      | Python           | Node catalog/environment, the Program format and its validation, and the model request contract the model receiver uses; it runs no Program and owns no robot effects.                                                      |
 | `manyforge_composer`                      | FastAPI + React  | Structural/operator shell, Draft authoring, server-side Apply/Load/New, transparent control/viewer proxies, and backend-state presentation. It owns no execution lifecycle.                                                 |
 | `manyforge_ros` / `manyforge_ros_bringup` | C++/Python       | ROS utilities (simulation control over `simulation_interfaces`, standard controller/gripper surfaces) and launch files (`ros2_control.launch.py`, pose source, point-cloud source, AI model, AI assistant host, simulated PLC, Isaac gripper). |
-| `manyforge_example_models`                | data             | Component packages (`component.yaml`, URDF/SRDF, meshes, lane rows) for the included robots and tools; machine models in `components/`.                                                                                    |
+| `manyforge_example_models`                | data             | Component packages (`component.yaml`, URDF/SRDF, meshes, lane rows) for the included robots and tools; robot controller models in `components/`.                                                                                    |
 | `manyforge_assistant_bridge`              | Python           | AI tab model loop against the Deployment's `ai_model` endpoint, strict active-mode enforcement, Draft/read callback routing, cancellation/reconciliation, conversation history, and redacted audit. It owns no runtime effects or catalog truth. |
 
 ### Layers
@@ -486,8 +486,8 @@ The same public contracts drive the Mock, Isaac and Real lanes; they differ
 only in the ros2_control hardware behind the controllers. All three run stock
 ros2_control with the stock JointTrajectoryController (FollowJointTrajectory),
 launched by `ros2_control.launch.py`. A component picks its lane with
-`components[].lane` in the Deployment; a machine member runs on its owner's
-lane.
+`components[].lane` in the Deployment; a member of a robot controller runs on
+its owner's lane.
 
 - **Mock.** ros2_control mock hardware; no simulator or robot. Mock also
   covers offline preparation.
@@ -572,11 +572,14 @@ Enable and Execute remain available when otherwise ready, so the Program's
 own nodes can play the simulation. New motion and tool commands on a component
 showing `simulation_not_playing` are refused with that reason.
 
-### Machines: owners and members
+### Robot controllers: owners and members
 
-One physical machine can be several components: an **owner** (connection,
-driver process, controller state, power) and its **members** (an arm, I/O
-banks), with ids `<owner_id>_<role>`. Members run on the owner's lane and are
+An arm with its own robot controller is several components: the robot
+controller is the **owner** (connection, driver process, controller state,
+power) and its **members** are the arm and its I/O banks, with ids
+`<owner_id>_<role>`. The UFACTORY arms (Lite 6, UF850) and the UR arms
+(UR10e, UR5e) are robot controllers on every lane they run on
+(`kind: robot_controller`, descriptors in `components/robot_controller/`). Members run on the owner's lane and are
 shown `offline` (`owner_unavailable`) while the owner isn't usable; a
 member action is refused (`owner_not_prepared`) while the owner isn't
 prepared. The owner has `prepare`, `recover` and its capabilities, no Enable.
@@ -607,7 +610,7 @@ family's folder (`vendor/` or `lane/`: `driver.yaml` with the pinned source,
 vendor-free generator (`controller_launch_artifacts`) adds instance values
 (namespace, device address from the site settings) and writes the robot
 description, controllers YAML and driver parameters that
-`ros2_control.launch.py` runs. A machine's process belongs to its owner.
+`ros2_control.launch.py` runs. A robot controller's process belongs to its owner.
 
 ### Component build spec
 

@@ -9,12 +9,12 @@ folder (absolute when the Draft has none). Tags come from the component-type
 catalog of the row's model family, for Program role compatibility; a family
 tagged ``tool`` is a tool, mounted on a robot's ``flange`` by an attachment row.
 
-Machines come from their models instead (the description's
-``component_models``): one ``kind: machine`` entry per machine model, snake_case,
-after the others, with ready owner and member rows;
-adding one posts the owner row plus one member row per member. Example rows of
-a machine (owner or member), and rows whose assembly reaches one, are not
-offered on their own.
+Robot controllers come from their models instead (the description's
+``component_models``): one ``kind: robot_controller`` entry per robot
+controller model, snake_case, after the others, with ready owner and member
+rows; adding one posts the owner row plus one member row per member. Example
+rows of a robot controller (owner or member), and rows whose assembly reaches
+one, are not offered on their own.
 
 Lane-free adapter components, sensors (``kind: sensor``, e.g. the point-cloud
 source) and the AI assistant (``kind: assistant``), also come from their models
@@ -33,7 +33,7 @@ folder's ``new_tool.tool.yaml``), edited on its component page. They have no
 lane and are mounted like every tool.
 
 Owner-less model-form I/O devices (an ``io_device`` with ``lanes`` that no
-machine names as a member, e.g. a PLC's bank) come from their models too: one
+robot controller names as a member, e.g. a PLC's bank) come from their models too: one
 ``io_device`` entry per model with a ready row under the model id's last
 segment on the Mock lane. They run on every lane (Mock and Isaac: the host's
 Mock I/O), so their profile facts' ``lanes`` are Mock, Isaac and the model's.
@@ -136,8 +136,9 @@ def _assembly(component_id: str, rows: dict[str, dict[str, Any]]) -> list[str]:
     return sorted(members)
 
 
-def _machine_rows(rows: dict[str, dict[str, Any]]) -> set[str]:
-    """The ids of a Scenario's machine rows: members (`owner`) and their owners."""
+def _robot_controller_rows(rows: dict[str, dict[str, Any]]) -> set[str]:
+    """The ids of a Scenario's robot controller rows: members (`owner`) and
+    their owners."""
 
     members = {cid for cid, row in rows.items() if "owner" in row}
     return members | {rows[cid]["owner"] for cid in members}
@@ -171,7 +172,7 @@ def _arm_row(
     model: dict[str, Any], family_row: dict[str, Any], project_root: Path | None,
     component_id: str,
 ) -> dict[str, Any]:
-    """A machine's arm member row from its model, as a new robot is added:
+    """A robot controller's arm member row from its model, as a new robot is added:
     the model's sources, an identity base pose, its default joints, TCP
     speed and controlled Stop, its measured-joints stream, all under its
     default id. Without
@@ -238,15 +239,15 @@ def _arm_row(
     return located
 
 
-def _machine_entries(
+def _robot_controller_entries(
     sources: dict[str, Any], project_root: Path | None
 ) -> list[dict[str, Any]]:
-    """`{kind: machine, model_id, title, lanes[],
+    """`{kind: robot_controller, model_id, title, lanes[],
     default_owner_id, owner_row, members: [{role, model_id, title, row}]}`.
     Rows are ready Deployment rows under the default ids (owner:
     `default_owner_id`, member: `<default_owner_id>_<role>`, inner references
     too), without `owner`, the members' `role` and the owner's `lane`; a
-    machine runs on its robot member's lanes."""
+    robot controller runs on its robot member's lanes."""
 
     models: dict[str, dict[str, Any]] = {}
     families: dict[str, dict[str, Any]] = {}
@@ -259,17 +260,17 @@ def _machine_entries(
         descriptor = _descriptor(path)
         models[descriptor["id"]] = descriptor
     entries = []
-    for model_id, machine in sorted(models.items()):
-        if machine.get("kind") != "machine":
+    for model_id, controller in sorted(models.items()):
+        if controller.get("kind") != "robot_controller":
             continue
         arm = next(
-            (member for member in machine["members"]
+            (member for member in controller["members"]
              if models.get(member["model"], {}).get("kind") == "robot"),
             None,
         )
-        owner_id = machine["default_owner_id"]
+        owner_id = controller["default_owner_id"]
         members = []
-        for member in machine["members"]:
+        for member in controller["members"]:
             model = models[member["model"]]
             member_id = f"{owner_id}_{member['role']}"
             members.append({
@@ -282,9 +283,9 @@ def _machine_entries(
                               "component_profile_id": member["model"]}),
             })
         entries.append({
-            "kind": "machine",
+            "kind": "robot_controller",
             "model_id": model_id,
-            "title": machine["title"],
+            "title": controller["title"],
             "lanes": sorted(models[arm["model"]].get("lanes") or {}) if arm else [],
             "default_owner_id": owner_id,
             "owner_row": {"component_id": owner_id, "component_profile_id": model_id,
@@ -315,13 +316,13 @@ _MOCK_IO_LANES = ("isaac", "mock")
 
 def _owner_less_io_models(sources: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """(descriptor path, descriptor) of every model-form I/O device that no
-    machine model names as a member, by id."""
+    robot controller model names as a member, by id."""
 
     descriptors = [(path, _descriptor(path)) for path in sources.get("component_models", [])]
     members = {
         member["model"]
         for _path, descriptor in descriptors
-        if descriptor.get("kind") == "machine"
+        if descriptor.get("kind") == "robot_controller"
         for member in descriptor.get("members", [])
     }
     return sorted(
@@ -700,11 +701,11 @@ def component_catalog(project_root: str | None) -> dict[str, Any]:
             )
             continue
         rows = {row["component_id"]: row for row in intent["components"]}
-        machine_rows = _machine_rows(rows)
+        controller_rows = _robot_controller_rows(rows)
         for component_id, row in rows.items():
             members = _assembly(component_id, rows)
-            # A machine is added whole, from its machine entry.
-            if machine_rows & set(members):
+            # A robot controller is added whole, from its robot controller entry.
+            if controller_rows & set(members):
                 continue
             located = _located_rows(
                 [deepcopy(rows[member]) for member in members],
@@ -751,8 +752,8 @@ def component_catalog(project_root: str | None) -> dict[str, Any]:
     ordered += _owner_less_io_entries(sources)
     ordered += _lane_free_entries(sources)
     offered = {entry["componentProfileId"] for entry in ordered}
-    # One entry per machine model (owner plus member rows).
-    ordered += _machine_entries(sources, destination)
+    # One entry per robot controller model (owner plus member rows).
+    ordered += _robot_controller_entries(sources, destination)
     return {
         "schemaVersion": "manyforge.composer_component_catalog.v1",
         "projectRoot": project_root,

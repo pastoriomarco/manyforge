@@ -82,7 +82,7 @@ import {
 import { useStructuralResource } from './state/structuralResource';
 import { deriveProgramMotionConfiguration, programBlackboardKeys } from './utils/programAuthoring';
 import { globalRuleIds } from './utils/interruptAuthoring';
-import { isRuleHoldsRefusal } from './state/commandRefusal';
+import { isRuleHoldsRefusal, programRuntimeErrorTitle } from './state/commandRefusal';
 import { CARRIED_OBJECT_LOST_SIGNAL_PREFIX } from './utils/systemSignalAuthoring';
 import {
   useOperationalErrorMirror,
@@ -628,8 +628,8 @@ export default function App() {
   // past command: like any refusal it is a warning until acknowledged.
   useOperationalErrorMirror({
     source: 'composer.program_runtime',
-    title: isRuleHoldsRefusal(programRuntime.state.errorRefusal)
-      ? 'Held by a global rule' : 'Program Run, Stop, or Reset failed',
+    title: programRuntimeErrorTitle(
+      programRuntime.state.errorCommand, programRuntime.state.errorRefusal),
     message: programRuntime.state.error,
     code: programRuntime.state.errorRefusal?.code,
     onDismiss: programRuntime.dismissError,

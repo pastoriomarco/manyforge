@@ -78,7 +78,7 @@ struct IoSignalProviderConfiguration final {
 [[nodiscard]] bool IsGenericIoProviderProfile(std::string_view profile) noexcept;
 
 /// An output whose provider acknowledges each write (`ros_set_bool` and every
-/// adapter profile but a machine's I/O bank, `component_adapter`, whose
+/// adapter profile but a robot controller's I/O bank, `component_adapter`, whose
 /// vendor family reports the write result itself); its device carries
 /// `output_source_ack_timeout_s`.
 [[nodiscard]] bool IsAcknowledgedIoOutputProfile(std::string_view profile) noexcept;
@@ -116,7 +116,7 @@ struct RetainedIoProviderDeviceConfiguration final {
   /// Required after normalization for acknowledged ROS service outputs.
   /// Mock outputs have immediate synthetic acceptance and no deadline budget.
   std::optional<core::Duration> output_source_ack_timeout_ns{};
-  /// Set on a machine's I/O member (its owner's component id
+  /// Set on a robot controller's I/O member (its owner's component id
   /// and its member role); absent otherwise.
   std::optional<std::string> owner_component_id{};
   std::optional<std::string> member_role{};
@@ -169,7 +169,7 @@ inline constexpr std::string_view kGripperCommandCapabilityId =
 [[nodiscard]] std::string
 CarriedObjectLostSignalName(std::string_view command_target_id);
 
-/// The provider profile of a machine's I/O bank on the real
+/// The provider profile of a robot controller's I/O bank on the real
 /// lane (`{bank}`; its vendor family serves it through the owner's
 /// connection). Inputs sampled periodically (sample-age freshness), outputs
 /// with read-back, one channel per signal.

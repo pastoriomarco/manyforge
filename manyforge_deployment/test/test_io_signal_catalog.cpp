@@ -1565,11 +1565,11 @@ TEST(IoSignalCatalogTest, PoseStreamIdsAreObjectLinksOrOverlays) {
             "poses/robot/viewer.measured_tcp");
 }
 
-// A machine's I/O bank on the real lane (the rows the
+// A robot controller's I/O bank on the real lane (the rows the
 // compiler writes for an I/O member): periodic inputs with a sample-age
 // budget, outputs with read-back, one channel per output, no
 // source-acknowledgement budget.
-TEST(IoSignalCatalogTest, MachineIoBankRowsReadBackWithOneChannelPerOutput) {
+TEST(IoSignalCatalogTest, RobotControllerIoBankRowsReadBackWithOneChannelPerOutput) {
   using namespace manyforge::deployment;
   auto input = input_row("CI0", "robot_controller_io.CI0");
   input["controllable_component_id"] = JsonValueDTO{std::string("device.io")};

@@ -71,7 +71,7 @@
   "components": [
     {
       "component_id": "lite6",
-      "component_profile_id": "ufactory.lite6_machine",
+      "component_profile_id": "ufactory.lite6_controller",
       "configuration": {
         "device_address_ref": "lite6_main"
       },

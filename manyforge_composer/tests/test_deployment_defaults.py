@@ -126,7 +126,7 @@ def test_lifecycle_budget_is_reported_for_every_component_with_its_own_lifecycle
         "components": [
             {
                 "component_id": "lite6",
-                "component_profile_id": "ufactory.lite6_machine",
+                "component_profile_id": "ufactory.lite6_controller",
                 "lane": "real",
                 "configuration": {"device_address_ref": "lite6_main"},
             },

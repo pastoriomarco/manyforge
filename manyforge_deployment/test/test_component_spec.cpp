@@ -458,7 +458,7 @@ TEST(ComponentSpec, ContextEditsLeaveEverySpecAndSpecEditsOnlyTheirComponent) {
           direct.insert(row.controllable_component_id.value());
         }
       }
-      // A machine owner whose arm member changed is replaced with it (its
+      // A robot controller owner whose arm member changed is replaced with it (its
       // process is launched with the arm).
       std::set<std::string> edited_components = direct;
       for (const auto &id : direct)
@@ -651,7 +651,7 @@ TEST(ComponentSpec, TypedFactsAreTheComponentsOwnHashedRows) {
         return std::all_of(rows.begin(), rows.end(),
                            [&](const auto &row) { return row.controllable_component_id == id; });
       };
-      EXPECT_TRUE(own(host.controller_profiles) && own(host.machines) && own(host.sensors) &&
+      EXPECT_TRUE(own(host.controller_profiles) && own(host.robot_controllers) && own(host.sensors) &&
                   own(host.motion_target_limits) && own(host.gripper_target_configurations) &&
                   own(host.default_fault_stop_profiles) && own(host.pose_sources) &&
                   own(host.ai_models) && own(host.component_streams));
@@ -702,7 +702,7 @@ TEST(ComponentSpec, ControllerProfilesCarryTheirLaunchValues) {
 }
 
 // The rows an arm's launch edit replaces: the arm (`launch`, and `owner` when
-// its machine owner is replaced with it), its machine owner (the
+// its robot controller owner is replaced with it), its robot controller owner (the
 // owner launches with its arm member, reason `launch`), and every member
 // of a replaced component (`owner`); every other component is retained.
 void ExpectLaunchEditReplaces(const ApplyComponentDeltaDTO &delta, const std::string &edited,
@@ -711,7 +711,7 @@ void ExpectLaunchEditReplaces(const ApplyComponentDeltaDTO &delta, const std::st
     const auto found = owners.find(id);
     return found == owners.end() ? std::string() : found->second;
   };
-  const auto machine = owner_of(edited);
+  const auto robot_controller = owner_of(edited);
   const auto has = [](const auto &row, std::string_view reason) {
     return std::find(row.replacement_reasons.begin(), row.replacement_reasons.end(),
                      std::string(reason)) != row.replacement_reasons.end();
@@ -722,12 +722,12 @@ void ExpectLaunchEditReplaces(const ApplyComponentDeltaDTO &delta, const std::st
     if (id == edited) {
       EXPECT_EQ(row.disposition, ApplyComponentDisposition::kReplace);
       auto reasons = std::vector<std::string>{std::string(kComponentSpecLaunch)};
-      if (!machine.empty()) reasons.emplace_back(kComponentSpecOwner);
+      if (!robot_controller.empty()) reasons.emplace_back(kComponentSpecOwner);
       EXPECT_EQ(row.replacement_reasons, reasons);
-    } else if (!machine.empty() && id == machine) {
+    } else if (!robot_controller.empty() && id == robot_controller) {
       EXPECT_EQ(row.disposition, ApplyComponentDisposition::kReplace) << id;
       EXPECT_TRUE(has(row, kComponentSpecLaunch)) << id;
-    } else if (!owner.empty() && (owner == edited || owner == machine)) {
+    } else if (!owner.empty() && (owner == edited || owner == robot_controller)) {
       EXPECT_EQ(row.disposition, ApplyComponentDisposition::kReplace) << id;
       EXPECT_TRUE(has(row, kComponentSpecOwner)) << id;
     } else {
@@ -738,7 +738,7 @@ void ExpectLaunchEditReplaces(const ApplyComponentDeltaDTO &delta, const std::st
 
 // A controller profile's description is a launch input of its own
 // component only (and its members', through their owner; an arm member's
-// machine owner's, which launches with it).
+// robot controller owner's, which launches with it).
 TEST(ComponentSpec, ADescriptionChangeReplacesItsComponentForLaunch) {
   bool exercised = false;
   for (const auto &example : Examples()) {
@@ -767,11 +767,11 @@ TEST(ComponentSpec, ADescriptionChangeReplacesItsComponentForLaunch) {
 }
 
 // An arm's operator Stop decelerations are a launch input of that arm
-// (and of its machine owner, which launches with it).
+// (and of its robot controller owner, which launches with it).
 // Perturbing one joint's value replaces that arm, with reason `launch`, and the host reads the new value from its spec. (A Deployment edit
 // also moves the arm's control-domain product, reason `controllers`; the
 // example compile checks that the row and the product's Stop row agree.)
-TEST(ComponentSpec, AStopDecelerationEditReplacesItsArmAndMachine) {
+TEST(ComponentSpec, AStopDecelerationEditReplacesItsArmAndRobotController) {
   bool exercised = false;
   for (const auto &example : Examples()) {
     SCOPED_TRACE(example.name);

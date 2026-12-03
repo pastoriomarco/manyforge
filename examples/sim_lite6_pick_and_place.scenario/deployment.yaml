@@ -71,7 +71,7 @@
   "components": [
     {
       "component_id": "isaac_lite6",
-      "component_profile_id": "ufactory.lite6_machine",
+      "component_profile_id": "ufactory.lite6_controller",
       "configuration": {},
       "lane": "isaac"
     },

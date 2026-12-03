@@ -574,7 +574,7 @@ def warm_builtin_node_environment() -> None:
     a CPU-second). Built lazily, it ran right after the first Apply on
     request threads, once per concurrent request (``lru_cache`` doesn't make
     concurrent first callers wait), holding the GIL for seconds while the
-    machines were prepared: the alarm-attention publisher and the
+    robot controllers were prepared: the alarm-attention publisher and the
     execution-socket clients then missed their deadlines. A build that fails
     here stays uncached, and the requests that need it report it as before.
     """
@@ -1220,9 +1220,9 @@ class HeadlessService:
         Order: `prepare` runs owners before their members, `disable`,
         `power_off` and `reboot` run members before their owner, anything
         else keeps cell order (`group_action_order`). `enable` first prepares
-        a target that isn't prepared (its machine first, when that isn't
-        prepared either) and recovers a target's machine that reports an
-        e-stop (the explicit clear), and a machine's `recover` then prepares its members
+        a target that isn't prepared (its robot controller first, when that isn't
+        prepared either) and recovers a target's robot controller that reports an
+        e-stop (the explicit clear), and a robot controller's `recover` then prepares its members
         that aren't prepared, so Enable all after an e-stop or a failed Load
         brings every component up. Each action is
         dispatched after the previous one finished (its `last_action`; the
@@ -1264,7 +1264,7 @@ class HeadlessService:
             owner = owner_of.get(component_id)
             if action == "enable" and owner is not None and owner in stopped \
                     and (owner, "recover") not in steps:
-                # Enable all is the explicit clear of a machine's latched
+                # Enable all is the explicit clear of a robot controller's latched
                 # e-stop error: its Recover first (refused typed while the
                 # e-stop stays, and then its members aren't tried).
                 steps.append((owner, "recover"))
@@ -1314,7 +1314,7 @@ class HeadlessService:
                     record_activity(self.core, component_action_record(
                         component_id, step_action, "refused",
                         {"code": "owner_not_prepared",
-                         "message": f"{component_id} wasn't tried: its machine "
+                         "message": f"{component_id} wasn't tried: its robot controller "
                          f"{owner_of[component_id]} didn't prepare or recover"},
                     ))
                     continue

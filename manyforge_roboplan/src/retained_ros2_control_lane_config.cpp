@@ -398,21 +398,21 @@ make_retained_ros2_control_measured_state_descriptor(
   return Result::Ok(std::move(descriptor));
 }
 
-std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::Machine>
-retained_ros2_control_armless_machines(
+std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RobotController>
+retained_ros2_control_armless_robot_controllers(
     const deployment::ros2_control_execution_runtime_contract::Configuration
         &configuration) {
-  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::Machine>
-      machines;
-  for (const auto &machine : configuration.machines)
+  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RobotController>
+      robot_controllers;
+  for (const auto &robot_controller : configuration.robot_controllers)
     if (std::none_of(configuration.controller_profiles.begin(),
                      configuration.controller_profiles.end(),
                      [&](const auto &profile) {
                        return profile.owner_component_id ==
-                              machine.controllable_component_id.value();
+                              robot_controller.controllable_component_id.value();
                      }))
-      machines.push_back(machine);
-  return machines;
+      robot_controllers.push_back(robot_controller);
+  return robot_controllers;
 }
 
 std::string retained_ros2_control_namespace(

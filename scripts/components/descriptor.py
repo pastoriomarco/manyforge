@@ -1,11 +1,11 @@
 """Component descriptors: one `component.yaml` per component folder.
 
 A descriptor (`api_version: manyforge.component_package.v2`, v1 still read) describes one
-robot, tool, I/O device, machine, sensor or the AI assistant as data. A machine (`kind: machine`) is an
+robot, tool, I/O device, robot controller, sensor or the AI assistant as data. A robot controller (`kind: robot_controller`) is an
 owner with member slots `{role, model}` and lane rows naming their adapter
 (`lanes.real: {adapter}`); an I/O bank is an `io_device` in model form (signals
 once, each with an optional `index`, plus `lanes.real {adapter, ...}` whose other keys
-belong to the adapter family), a machine's member or an owner-less device; a sensor (`kind: sensor`, e.g. a
+belong to the adapter family), a robot controller's member or an owner-less device; a sensor (`kind: sensor`, e.g. a
 point-cloud source) names its sensor type and its one adapter row
 (`adapter_row: {adapter}`); it has no lane. The AI assistant (`kind:
 assistant`) has only its one adapter row, like a sensor. Its field names are the planned component
@@ -22,7 +22,7 @@ What reads a descriptor today:
   Scenario's components of that robot or tool; a tool's must be mounted on a
   free robot `flange`.
 - `manyforge component register <folder>`: writes those rows from a robot or
-  tool descriptor; a machine, a model-form I/O device, a sensor or the
+  tool descriptor; a robot controller, a model-form I/O device, a sensor or the
   assistant is listed
   in the description's `component_models`.
 - `manyforge component new <kind> <id>`: a folder from the templates.
@@ -61,7 +61,7 @@ API_VERSION = "manyforge.component_package.v2"
 API_VERSIONS = ("manyforge.component_package.v1", API_VERSION)
 LIST_SCHEMA = "manyforge.component_list.v1"
 DESCRIPTOR = "component.yaml"
-KINDS = ("robot", "tool", "io_device", "simulator", "machine", "sensor", "assistant")
+KINDS = ("robot", "tool", "io_device", "simulator", "robot_controller", "sensor", "assistant")
 # Curated roots. A robot or tool sits beside its model files, under the
 # `package://` root the runtime resolves; I/O devices sit in components/<kind>/.
 ROBOT_ROOT = "manyforge_example_models/models"
@@ -87,8 +87,8 @@ _KIND_FIELDS = {
     # Provider form (a separate device, each signal names its provider) or
     # model form (an I/O bank: `lanes.real {adapter, ...}`).
     "io_device": (("signals",), ("lanes",)),
-    # A machine (owner) with its member slots and its own lane rows.
-    "machine": (("default_owner_id", "members", "lanes"), ()),
+    # A robot controller (owner) with its member slots and its own lane rows.
+    "robot_controller": (("default_owner_id", "members", "lanes"), ()),
     # A simulator is a component with its lane rows only.
     "simulator": (("lanes",), ()),
     # A sensor: its sensor type and its one adapter row (it has no lane).
@@ -113,7 +113,7 @@ IO_PROVIDER_PROFILES = {
     "output": ("mock_output", "ros2_control_gpio", "ros_set_bool"),
 }
 # The description's list of model-free component models the compiler reads
-# without a URDF: machines, model-form I/O devices, sensors and the assistant.
+# without a URDF: robot controllers, model-form I/O devices, sensors and the assistant.
 COMPONENT_MODELS = "component_models"
 _INPUT_ONLY_FIELDS = ("freshness", "transition_capability", "update_mode")
 # The lanes a model may declare (`lanes.<lane>`, a Deployment component's
@@ -539,11 +539,11 @@ def _validate_assistant(f: _Fields, data: dict[str, Any]) -> None:
             f.portable(row["adapter"], "adapter_row.adapter")
 
 
-def _validate_machine(f: _Fields, data: dict[str, Any]) -> None:
+def _validate_robot_controller(f: _Fields, data: dict[str, Any]) -> None:
     """Member slots `{role, model}` and lane rows naming their adapter; no
     row on a lane: the owner gets the host's passive adapter. Every member may
     be deactivated on every lane."""
-    _validate_machine_members(f, data)
+    _validate_robot_controller_members(f, data)
     if "lanes" in data:
         lanes = f.mapping(data["lanes"], "lanes", (), LANES)
         for lane, row in sorted((lanes or {}).items()):
@@ -554,10 +554,10 @@ def _validate_machine(f: _Fields, data: dict[str, Any]) -> None:
                 f.portable(row["adapter"], f"{path}.adapter")
 
 
-def _validate_machine_members(f: _Fields, data: dict[str, Any]) -> None:
+def _validate_robot_controller_members(f: _Fields, data: dict[str, Any]) -> None:
     """The member slots `{role, model}`, each role once."""
     roles: set[str] = set()
-    # The owner's component id when a machine is added (members:
+    # The owner's component id when a robot controller is added (members:
     # `<owner_id>_<role>`); editable in the Deployment.
     if "default_owner_id" in data:
         f.portable(data["default_owner_id"], "default_owner_id")
@@ -699,10 +699,11 @@ def is_io_model_form(data: dict[str, Any]) -> bool:
 
 def _validate_io(f: _Fields, data: dict[str, Any]) -> None:
     # Model form: an I/O bank, its provider per lane (real: the adapter
-    # family; mock and isaac: the host's Mock I/O).
+    # family, absent when the family has no adapter yet; mock and isaac: the
+    # host's Mock I/O).
     model_form = "lanes" in data
     if model_form:
-        lanes = f.mapping(data["lanes"], "lanes", ("real",))
+        lanes = f.mapping(data["lanes"], "lanes", (), ("real",))
         # `adapter` names the family; `input_maximum_age_ms` is the inputs'
         # freshness budget (sample age). The row's other keys belong to the
         # family, which checks them when the component is applied.
@@ -804,7 +805,7 @@ def validate(data: Any, report: Report, label: str) -> bool:
         for key, value in provenance.items():
             f.text(value, f"provenance.{key}")
     {"robot": _validate_robot, "tool": _validate_tool, "io_device": _validate_io,
-     "simulator": _validate_simulator, "machine": _validate_machine,
+     "simulator": _validate_simulator, "robot_controller": _validate_robot_controller,
      "sensor": _validate_sensor, "assistant": _validate_assistant}[kind](
         f, data
     )
@@ -1286,7 +1287,7 @@ def _descriptor_path(root: Path, descriptor: Descriptor) -> str | None:
 def check_component_model_registration(
     root: Path, descriptor: Descriptor, report: Report
 ) -> None:
-    """A machine, a model-form I/O device, a sensor, the assistant or a
+    """A robot controller, a model-form I/O device, a sensor, the assistant or a
     simulator is listed in the description's `component_models`, which the
     compiler reads without a URDF."""
     path = _descriptor_path(root, descriptor)
@@ -1318,7 +1319,7 @@ def _curated_models(root: Path) -> dict[str, dict[str, Any]]:
     return result
 
 
-def check_machine_members(root: Path, descriptor: Descriptor, report: Report) -> None:
+def check_robot_controller_members(root: Path, descriptor: Descriptor, report: Report) -> None:
     """Every member slot names a curated model a member can be: a robot or a
     model-form I/O device."""
     models = _curated_models(root)
@@ -1704,12 +1705,12 @@ def check(
                 check_scenario(scenario, descriptor, model, models, report)
         elif scenario is not None and models:
             check_tool_scenario(root, scenario, descriptor, model, models, report)
-    elif descriptor.kind in ("io_device", "machine", "sensor", "assistant") and scenario is not None:
+    elif descriptor.kind in ("io_device", "robot_controller", "sensor", "assistant") and scenario is not None:
         report.error("component_manifest_invalid", str(scenario),
                      "--scenario checks a robot's or a tool's components only")
-    if descriptor.kind == "machine":
-        check_machine_members(root, descriptor, report)
-    if descriptor.kind in ("machine", "sensor", "assistant", "simulator") or is_io_model_form(
+    if descriptor.kind == "robot_controller":
+        check_robot_controller_members(root, descriptor, report)
+    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator") or is_io_model_form(
             descriptor.data):
         check_component_model_registration(root, descriptor, report)
     if descriptor.kind == "io_device" and not report.errors:
@@ -1727,7 +1728,7 @@ def new_component(
     report = Report()
     if kind not in KINDS or kind in ("simulator", "sensor", "assistant"):
         report.error("component_manifest_invalid", "kind",
-                     f"must be one of robot, tool, io_device, machine, got {kind!r}")
+                     f"must be one of robot, tool, io_device, robot_controller, got {kind!r}")
     if not _ID.fullmatch(component_id):
         report.error("component_manifest_invalid", "id",
                      "must be <vendor>.<name>, each a lower-case portable id "
@@ -1816,7 +1817,7 @@ def _with_json_row(text: str, key: str, id_key: str, row: dict[str, Any]) -> str
 def _register_component_model(
     root: Path, descriptor: Descriptor, report: Report
 ) -> tuple[Report, list[str]]:
-    """List a machine's, a model-form I/O device's or a sensor's descriptor in
+    """List a robot controller's, a model-form I/O device's or a sensor's descriptor in
     the description's sorted `component_models` (after `api_version`)."""
     path = _descriptor_path(root, descriptor)
     if path is None:
@@ -1844,14 +1845,14 @@ def _register_component_model(
 
 def register(root: Path, folder: Path) -> tuple[Report, list[str]]:
     """Write a robot's or tool's model family row, naming its descriptor
-    (`component_descriptor`); list a machine, a model-form I/O device, a
+    (`component_descriptor`); list a robot controller, a model-form I/O device, a
     sensor, the assistant or a simulator in `component_models`. Lane rows stay in the descriptor, which the runtime
     reads. Writes nothing when the row already matches."""
     report = Report()
     descriptor = load_descriptor(root, folder, report)
     if descriptor is None or report.errors:
         return report, []
-    if descriptor.kind in ("machine", "sensor", "assistant", "simulator") or is_io_model_form(
+    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator") or is_io_model_form(
             descriptor.data):
         return _register_component_model(root, descriptor, report)
     if descriptor.kind not in ("robot", "tool"):
@@ -1898,11 +1899,11 @@ def _runtime(data: dict[str, Any]) -> dict[str, Any]:
     none (`lane_free`, D4), a passive tool names none (OD-336)."""
     component_id = data.get("id")
     if is_io_model_form(data):
-        # Only a machine member: its model is its profile.
+        # Only a robot controller member: its model is its profile.
         return {"componentProfileId": component_id}
     if data.get("kind") == "io_device":
         return {"componentProfileId": IO_DEVICE_PROFILE}
-    if data.get("kind") == "machine":
+    if data.get("kind") == "robot_controller":
         return {"componentProfileId": component_id}
     if data.get("kind") in ("sensor", "assistant"):
         # One adapter on every lane.
@@ -1933,8 +1934,8 @@ def component_folders(root: Path) -> list[Path]:
     return folders
 
 
-def _machine_runtime(data: dict[str, Any], models: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """A machine runs on its arm member's lanes; its members."""
+def _robot_controller_runtime(data: dict[str, Any], models: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """A robot controller runs on its arm member's lanes; its members."""
     members = [m for m in data.get("members") or [] if isinstance(m, dict)]
     arm = next((m for m in members
                 if (models.get(m.get("model")) or {}).get("kind") == "robot"), None)
@@ -1952,16 +1953,16 @@ def list_components(root: Path) -> dict[str, Any]:
     A component with errors is listed with them and is not addable. Two
     folders with the same id and version but different bytes are both in
     error; with the same bytes the second is left out. A robot is addable
-    with a Mock lane, a tool with a Mock lane or lane-free, a machine when its
+    with a Mock lane, a tool with a Mock lane or lane-free, a robot controller when its
     arm has a Mock lane, a sensor and the assistant always (no lane); a
-    machine's member model (its arm robot, a
-    model-form I/O device) only as a machine member.
+    robot controller's member model (its arm robot, a
+    model-form I/O device) only as a robot controller member.
     """
     entries: list[dict[str, Any]] = []
     seen: dict[tuple[str, str], tuple[str, dict[str, Any], str]] = {}
     models = _curated_models(root)
     member_models = {member.get("model") for model in models.values()
-                     if model.get("kind") == "machine"
+                     if model.get("kind") == "robot_controller"
                      for member in model.get("members") or [] if isinstance(member, dict)}
     for folder in component_folders(root):
         report, descriptor = check(root, folder)
@@ -1984,7 +1985,7 @@ def list_components(root: Path) -> dict[str, Any]:
             "title": data.get("title"),
             "path": path,
             "descriptor": data or None,
-            "runtime": (_machine_runtime(data, models) if data.get("kind") == "machine"
+            "runtime": (_robot_controller_runtime(data, models) if data.get("kind") == "robot_controller"
                         else _runtime(data)),
             "addable": False,
             "errors": [error.as_dict() for error in report.errors],
@@ -1994,7 +1995,7 @@ def list_components(root: Path) -> dict[str, Any]:
             entry["addable"] = (
                 (descriptor.kind == "io_device" and not is_io_model_form(data))
                 or descriptor.kind in ("simulator", "sensor", "assistant")
-                or (descriptor.kind == "machine" and "mock" in lanes)
+                or (descriptor.kind == "robot_controller" and "mock" in lanes)
                 or (descriptor.kind == "robot" and "mock" in lanes
                     and descriptor.id not in member_models)
                 or (descriptor.kind == "tool" and ("mock" in lanes or "lane_free" in lanes))

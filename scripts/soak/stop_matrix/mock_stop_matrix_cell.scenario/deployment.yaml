@@ -131,7 +131,7 @@
     },
     {
       "component_id": "lite6",
-      "component_profile_id": "ufactory.lite6_machine",
+      "component_profile_id": "ufactory.lite6_controller",
       "configuration": {},
       "lane": "mock"
     },
@@ -509,6 +509,12 @@
       "target_settings": {}
     },
     {
+      "component_id": "ur5e",
+      "component_profile_id": "universal_robots.ur5e_controller",
+      "configuration": {},
+      "lane": "mock"
+    },
+    {
       "component_id": "ur5e_robot",
       "component_profile_id": "universal_robots.ur5e",
       "configuration": {
@@ -549,7 +555,6 @@
         "runtime_kind": "ros2_control"
       },
       "frame_prefix": "",
-      "lane": "mock",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {
@@ -563,6 +568,8 @@
           "project_path": "../../../../manyforge_example_models/models/ur5e/ur5e.urdf"
         }
       },
+      "owner": "ur5e",
+      "role": "arm",
       "root_pose_in_cell": {
         "orientation_xyzw": [
           0.0,
@@ -619,6 +626,20 @@
           "maximum_tcp_linear_speed_mps": 0.25
         }
       }
+    },
+    {
+      "active": false,
+      "component_id": "ur5e_robot_controller_io",
+      "component_profile_id": "universal_robots.ur5e_controller_io",
+      "owner": "ur5e",
+      "role": "controller_io"
+    },
+    {
+      "active": false,
+      "component_id": "ur5e_robot_tool_io",
+      "component_profile_id": "universal_robots.ur5e_tool_io",
+      "owner": "ur5e",
+      "role": "tool_io"
     }
   ],
   "policies": {}

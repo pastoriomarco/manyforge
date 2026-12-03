@@ -118,13 +118,13 @@
   margin-left: calc(var(--component-depth, 0) * 1rem);
 }
 
-/* A machine: one card, no nested cards. Header: name, model
+/* A robot controller: one card, no nested cards. Header: name, model
    (ellipsised), state badge. Fields stacked with help under each. */
-.machine-card > header:first-child {
+.robot-controller-card > header:first-child {
   min-width: 0;
 }
 
-.machine-card > header:first-child > h3 {
+.robot-controller-card > header:first-child > h3 {
   flex: 0 0 auto;
   max-width: 100%;
   margin: 0;
@@ -132,7 +132,7 @@
   font-size: var(--mf-font-size-080);
 }
 
-.machine-card-model {
+.robot-controller-card-model {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
@@ -143,12 +143,12 @@
   white-space: nowrap;
 }
 
-.machine-card > header:first-child > .status-pill {
+.robot-controller-card > header:first-child > .status-pill {
   flex: 0 0 auto;
   white-space: nowrap;
 }
 
-.machine-card .deployment-focused-field > small {
+.robot-controller-card .deployment-focused-field > small {
   color: var(--mf-text-neutral-63);
   font-size: var(--mf-font-size-068);
 }
@@ -173,14 +173,14 @@
   white-space: pre-wrap;
 }
 
-.machine-members-heading {
+.robot-controller-members-heading {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem;
 }
 
-.machine-members-heading > small {
+.robot-controller-members-heading > small {
   color: var(--mf-text-neutral-57);
   font-size: var(--mf-font-size-065);
   letter-spacing: 0;
@@ -188,18 +188,18 @@
 }
 
 /* A member: switch | house row | badge; its messages and actions below. */
-.machine-member {
+.robot-controller-member {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.3rem 0.5rem;
 }
 
-.machine-member > .component-row {
+.robot-controller-member > .component-row {
   padding: 0.3rem 0.45rem;
 }
 
-.machine-member-body {
+.robot-controller-member-body {
   display: grid;
   grid-column: 2 / -1;
   gap: 0.25rem;
@@ -207,11 +207,11 @@
   padding-left: 0.45rem;
 }
 
-.machine-member-body > .inline-message {
+.robot-controller-member-body > .inline-message {
   overflow-wrap: anywhere;
 }
 
-.machine-member-actions > button {
+.robot-controller-member-actions > button {
   flex: 0 1 auto;
   min-height: 1.6rem;
   padding: 0.15rem 0.55rem;

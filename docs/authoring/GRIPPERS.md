@@ -6,8 +6,8 @@ A gripper is its own component, a tool, separate from the robot that carries
 it. In the Deployment:
 
 - The robot component uses an arm-only model (for example `lite6_robot`, the
-  `arm` member of the machine `lite6`, model `ufactory.lite6`). It has no
-  gripper row and no `gripper_feedback` stream.
+  `arm` member of the robot controller `lite6`, model `ufactory.lite6`). It
+  has no gripper row and no `gripper_feedback` stream.
 - The tool component is named after its tool family (`lite_gripper`,
   `robotiq_2f_140`, `robotiq_2f_85`) and selects the tool model by its id
   (`component_profile_id: ufactory.lite_gripper`). It carries the gripper row
@@ -45,12 +45,12 @@ The tool's `lane` selects how it runs:
 | none (pneumatic tools only) | The host's generic adapter; the valve and sensors are signals of I/O components on any lane | none |
 
 A lane-free pneumatic tool takes its signals from I/O components, so the same
-tool row serves Mock I/O devices and a Real machine's control-box outputs
-(for example `lite6_robot_controller_io` `CO0`), with any robot lane. Its
-adapter has no device of its own: Prepare, Enable, Disable and Recover succeed
-at once, and it is busy while an open or close runs. A commanded lane-free
-tool needs `pneumatic_io`; with `output_mode: none` it is display only (as in
-`examples/real_lite6_arm_observation.scenario`).
+tool row serves Mock I/O devices and a Real robot controller's control-box
+outputs (for example `lite6_robot_controller_io` `CO0`), with any robot lane.
+Its adapter has no device of its own: Prepare, Enable, Disable and Recover
+succeed at once, and it is busy while an open or close runs. A commanded
+lane-free tool needs `pneumatic_io`; with `output_mode: none` it is display
+only (as in `examples/real_lite6_arm_observation.scenario`).
 
 A Program keeps its roles: `gripper` targets the component assigned to role
 `tool`. A move chooses its TCP with the selector ([TCPs](TCPS.md)):

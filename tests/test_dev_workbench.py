@@ -623,7 +623,7 @@ def test_ros_bootstrap_captures_io_provider_scenario(monkeypatch: Any) -> None:
         allowed_roots=[REPOSITORY_ROOT / "examples"],
     )
     assert source.endswith("/examples/real_lite6_pneumatic_pick_and_place.scenario")
-    # Machine and member components carry no runtime kind.
+    # Robot controller and member components carry no runtime kind.
     assert sorted(
         component["configuration"]["runtime_kind"]
         for component in captured["deployment"]["components"]
@@ -659,9 +659,11 @@ def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
             "World__soup_can_collider_cooked.obj",
             "background__table_low_327_collider_cooked.obj",
         ))
+    # The robot controller and its members carry no runtime kind.
     assert sorted(
         component["configuration"]["runtime_kind"]
         for component in captured["deployment"]["components"]
+        if "runtime_kind" in component.get("configuration", {})
     ) == ["pose_source", "ros2_control", "ros2_control", "simulator"]
     tool = tmp_path / "preparer"
     tool.write_bytes(b"current preparer")

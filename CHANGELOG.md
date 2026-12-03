@@ -325,6 +325,30 @@ Program v4 to v5, is done only by Upgrade and load.
   `project_folders`) is now refused, naming the path and the allowed folders;
   the Manager option `--scene-asset-root` is removed. See "Scene meshes from
   any project folder" under Changed.
+- **Machines are now robot controllers (OD-462)** (file format change). The
+  component kind `machine` is `robot_controller`, and its descriptors are in
+  `components/robot_controller/`. The profile ids `ufactory.lite6_machine` and
+  `ufactory.uf850_machine` are `ufactory.lite6_controller` and
+  `ufactory.uf850_controller`. A new one is created with
+  `scripts/manyforge component new robot_controller <vendor>.<name>`. Owners
+  and members work as before: the robot controller holds the connection, the
+  driver process, the controller errors and power; the arm and the I/O banks
+  are its members, run on its lane, go offline with it, and Recover is on the
+  robot controller. A Scenario saved with 0.3.x is converted by Upgrade and
+  load: the old ids become the new ones, and a UR arm without its robot
+  controller gets the robot controller and I/O rows (see "UR arms have a
+  robot controller" under Changed). **Not converted:** a Scenario saved with
+  a 0.4.0 development build before this change (Deployment intent v3 with the
+  old ids). Load refuses it, and Upgrade and load does not offer to convert
+  it. Editing the ids by hand is not enough, because the Scenario's
+  `scenario.yaml` records the content digest of each file. Build it again: a
+  Scenario made by a script, by running the script again; otherwise with New,
+  adding the robots again under **Robots**, and copying the Program over. *Integrators:* the Composer component
+  catalog (`GET /api/deployment/component-catalog`) lists these entries with
+  kind `robot_controller` instead of `machine`; use the new kind and ids in
+  descriptors and Deployments. The error code
+  `deployment_machine_part_without_machine` is now
+  `deployment_robot_controller_part_without_robot_controller`.
 
 ### Added
 
@@ -591,6 +615,20 @@ Program v4 to v5, is done only by Upgrade and load.
   [History](docs/operations/OBSERVABILITY.md).
 
 ### Changed
+
+- **Every arm is under Robots in Add component (OD-462).** The Machine kind
+  is gone. Adding a Lite 6, UF850 or UR adds the arm with its robot
+  controller and I/O. The Components page shows the owner as the arm's robot
+  controller ("<id> · robot controller"), with its **Arm and I/O**. **Remove
+  robot from Draft** removes the robot controller, the arm and its I/O; the
+  arm or an I/O bank alone can only be deactivated. The word "machine" is no
+  longer used for it in Composer and the documentation.
+
+- **UR arms have a robot controller (OD-462).** The UR10e and UR5e are robot
+  controllers like the UFACTORY arms: `universal_robots.ur10e_controller` and
+  `universal_robots.ur5e_controller`, with the members arm, control-box I/O
+  (`..._controller_io`) and tool I/O (`..._tool_io`), on Mock and Isaac. The
+  UR examples are converted; their arm keeps its component id.
 
 - **A released Program failure hold acknowledges its alarm (OD-457).** When
   Retry, Continue, a recovery action, a manual result or Reset releases a hold,
@@ -949,6 +987,27 @@ aliases: an old name is unknown, and an old environment variable is ignored.
   the stopped run's operations stayed open until the end of the Reset. The
   Reset now closes the run on the execution host before its scene and
   position steps; each option alone was not affected.
+- **Reset robot position failing at random on a two-arm Mock cell.** About
+  one Reset in two left an arm without its trajectory controller and the
+  cycle at "Robot position unknown after a failed position reset". The
+  arm's measured-state source read as missing whenever another reader held
+  the cell's route lock at that moment (the observation of both arms
+  rebuilds on every controller switch). The source is now read from a
+  published snapshot without that lock.
+- **New or Load away from an Isaac Scenario while the simulation plays.**
+  The Manager refused it `apply_requires_inactive_component` because the
+  simulator component was enabled; only stopping the simulation got past it.
+  An Apply now leaves a simulator as it is in the Manager too, as the
+  Composer and the execution host already did (OD-427).
+- **An Apply while an Isaac pose source moves objects no longer leaves the
+  cell stuck.** A pose update that reached the execution host while it was
+  busy with an Apply step was refused before it was sent, but counted as an
+  unknown change to the scene: the scene closed, the Apply ended `unknown`
+  (`configuration_preservation_failed`), and every New and Load was refused
+  until ManyForge restarted. Such a refusal now counts as no change.
+- **A refused Program key write is titled as one.** Its warning said
+  "Program Run, Stop, or Reset failed"; key writes, manual results,
+  recovery actions and motion Stop or Resume now each have their own title.
 - **A refused node `timing` names the authored value.** The refusal of a
   timing a node kind does not accept showed the value as `''` on some
   platforms (x86); it now names it.
@@ -1197,6 +1256,11 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Known issues
 
+- **A Program key write sent as the run changes is refused.** A write names
+  the run revision the Composer last showed; when a hold changes in the same
+  instant (for example as robots start), the write is refused
+  `program_runtime_control_stale` and nothing is written. Write the value
+  again.
 - **History count rows in very fast loops.** A 5 s count window drops count
   rows (counted and logged) only when more than about 8,000 different instant
   nodes run in it.
@@ -3447,7 +3511,7 @@ safety system ([Safety](README.md#safety)).
   controller errors, power) with members (arm, controller I/O, tool I/O). A
   UFACTORY robot is always placed as a machine; members can be deactivated
   (`active: false`), not removed. See
-  [Machines](docs/reference/ARCHITECTURE.md#machines-owners-and-members).
+  [Machines](docs/reference/ARCHITECTURE.md#robot-controllers-owners-and-members).
 - **Derived cell latch.** The cell latches only when a component is in fault,
   offline or of unknown activity after a Stop, or faults while something
   executes; it clears by itself when every component is healthy and idle.

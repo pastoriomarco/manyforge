@@ -1,0 +1,22 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md): a robot controller's own
+# I/O bank in model form, used as a member of its robot controller. Mock and Isaac
+# lanes: the host's Mock I/O (outputs read back); no real row: there is no
+# Universal Robots adapter yet.
+# UR5e tool flange: TI0/TI1 and TO0/TO1 (Universal Robots names; ur_msgs
+# SetIO tool output pins 16-17). Its 2 analog inputs are omitted: a signal is
+# bool only.
+api_version: manyforge.component_package.v2
+kind: io_device
+id: universal_robots.ur5e_tool_io
+version: 1.0.0
+title: Universal Robots UR5e tool I/O
+license: BSD-3-Clause
+provenance:
+  source: https://www.universal-robots.com/articles/ur/interface-communication/connecting-internal-inputs-and-outputs-io-on-the-robots-controller/
+  notes: e-Series tool flange I/O (2 digital inputs, 2 digital outputs, 2 analog inputs); pin numbering from ur_msgs srv/SetIO.srv
+signals:
+  - {signal_name: TI0, direction: input, value_type: bool}
+  - {signal_name: TI1, direction: input, value_type: bool}
+  - {signal_name: TO0, direction: output, value_type: bool}
+  - {signal_name: TO1, direction: output, value_type: bool}
+lanes: {}

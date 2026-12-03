@@ -34,12 +34,12 @@ class IdleAdapter final : public core::IComponentAdapter {
 };
 
 /// An owner returns a handle; a member gets it back through its context.
-ComponentAdapters MakeMachine(const ComponentAdapterContext &context) {
-  if (context.machine_owner)
-    return {std::make_shared<IdleAdapter>(), std::make_shared<std::string>("machine"),
+ComponentAdapters MakeRobotController(const ComponentAdapterContext &context) {
+  if (context.robot_controller_owner)
+    return {std::make_shared<IdleAdapter>(), std::make_shared<std::string>("robot_controller"),
             std::nullopt, std::nullopt};
   if (!context.role.empty() &&
-      (!context.owner || *std::static_pointer_cast<std::string>(context.owner) != "machine"))
+      (!context.owner || *std::static_pointer_cast<std::string>(context.owner) != "robot_controller"))
     throw std::invalid_argument("a member needs its owner's handle");
   return {std::make_shared<IdleAdapter>(), nullptr, std::nullopt, std::nullopt};
 }
@@ -70,9 +70,9 @@ LaunchContribution LaneContribute(const ModelLaneRow &row, const bool arm) {
 }
 
 [[nodiscard]] ComponentAdapterRegistry Registry() {
-  return ComponentAdapterRegistry({{"vendor", &MakeMachine, &Contribute, nullptr, &VendorControllers},
+  return ComponentAdapterRegistry({{"vendor", &MakeRobotController, &Contribute, nullptr, &VendorControllers},
                                    {"refusing", &MakeRefusing, nullptr, nullptr, nullptr},
-                                   {"lane", &MakeMachine, &LaneContribute, nullptr, nullptr}});
+                                   {"lane", &MakeRobotController, &LaneContribute, nullptr, nullptr}});
 }
 
 [[nodiscard]] ComponentAdapterContext Context(const std::string &family) {
@@ -101,7 +101,7 @@ TEST(ComponentAdapterRegistry, FamilyRefusalIsInvalidAdapterData) {
 TEST(ComponentAdapterRegistry, AnOwnersHandleReachesItsMembers) {
   const auto registry = Registry();
   auto owner_context = Context("vendor");
-  owner_context.machine_owner = true;
+  owner_context.robot_controller_owner = true;
   const auto owner = registry.Make(owner_context);
   ASSERT_TRUE(owner.ok()) << owner.error().message;
   ASSERT_NE(owner.value().component, nullptr);

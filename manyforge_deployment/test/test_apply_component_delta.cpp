@@ -645,7 +645,7 @@ void MoveFirstArmBase(CanonicalValue::Object &graph) {
 }
 
 // Make the second arm a member of the first (its controller
-// profile names the owner and a role), as the compiler writes a machine's
+// profile names the owner and a role), as the compiler writes a robot controller's
 // members.
 void SecondArmMemberOfFirstAs(CanonicalValue::Object &graph, const std::string &role);
 
@@ -704,7 +704,7 @@ TEST(ApplyComponentDelta, ReplacingAnOwnerReplacesItsMembersWithTheOwnerReason) 
                 SecondArm())
                 .disposition,
             ApplyComponentDisposition::kRetain);
-  // An unchanged machine retains both.
+  // An unchanged robot controller retains both.
   const auto same = derive_apply_component_delta(*members, *members, kNoSite);
   for (const auto &row : same.components)
     EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain);
@@ -715,7 +715,7 @@ void SecondArmIsTheArmOfFirst(CanonicalValue::Object &graph) {
   SecondArmMemberOfFirstAs(graph, "arm");
 }
 
-// The same machine with a custom TCP (a runtime-editable arm field) on the
+// The same robot controller with a custom TCP (a runtime-editable arm field) on the
 // arm member's model occurrence.
 void SecondArmIsTheArmOfFirstWithACustomTcp(CanonicalValue::Object &graph) {
   SecondArmIsTheArmOfFirst(graph);
@@ -753,11 +753,11 @@ void SecondArmIsTheArmOfFirstWithACustomTcp(CanonicalValue::Object &graph) {
 
 // The owner's identity holds what its process is launched with from its arm:
 // a custom TCP on the arm is a static frame of the launched description, so
-// it replaces the machine (and, through it, the arm).
-TEST(ApplyComponentDelta, AnArmCustomTcpReplacesItsMachine) {
-  const auto machine = RosTwoArmsEdited(false, &SecondArmIsTheArmOfFirst);
+// it replaces the robot controller (and, through it, the arm).
+TEST(ApplyComponentDelta, AnArmCustomTcpReplacesItsRobotController) {
+  const auto robot_controller = RosTwoArmsEdited(false, &SecondArmIsTheArmOfFirst);
   const auto edited = RosTwoArmsEdited(false, &SecondArmIsTheArmOfFirstWithACustomTcp);
-  const auto delta = derive_apply_component_delta(*machine, *edited, kNoSite);
+  const auto delta = derive_apply_component_delta(*robot_controller, *edited, kNoSite);
   ASSERT_TRUE(delta.valid());
   const auto owner_id = FirstArm();
   const auto &owner = Row(delta, owner_id);
@@ -770,7 +770,7 @@ TEST(ApplyComponentDelta, AnArmCustomTcpReplacesItsMachine) {
   EXPECT_TRUE(HasReason(arm, kComponentSpecOwner));
 }
 
-// The same machine with the arm member's initial joint positions edited (a
+// The same robot controller with the arm member's initial joint positions edited (a
 // launch row of the arm only; the host joins every motion target's rows in
 // cell order, the second arm's after the first's).
 void SecondArmIsTheArmOfFirstWithEditedInitialPositions(CanonicalValue::Object &graph) {
@@ -806,13 +806,13 @@ void SecondArmIsTheArmOfFirstWithEditedInitialPositions(CanonicalValue::Object &
       false, nullptr, graph_edit));
 }
 
-// The host rebuilds a machine's owner with its arm member (the owner's
+// The host rebuilds a robot controller's owner with its arm member (the owner's
 // process is the arm's launch), so an arm-only launch edit replaces the owner
 // too (and the owner's members through it); other components are retained.
-TEST(ApplyComponentDelta, AnArmLaunchEditReplacesItsMachine) {
-  const auto machine = RosThreeArmsEdited(&SecondArmIsTheArmOfFirst);
+TEST(ApplyComponentDelta, AnArmLaunchEditReplacesItsRobotController) {
+  const auto robot_controller = RosThreeArmsEdited(&SecondArmIsTheArmOfFirst);
   const auto edited = RosThreeArmsEdited(&SecondArmIsTheArmOfFirstWithEditedInitialPositions);
-  const auto delta = derive_apply_component_delta(*machine, *edited, kNoSite);
+  const auto delta = derive_apply_component_delta(*robot_controller, *edited, kNoSite);
   ASSERT_TRUE(delta.valid());
   ASSERT_EQ(delta.components.size(), 3U);
   const auto owner_id = FirstArm();
@@ -829,7 +829,7 @@ TEST(ApplyComponentDelta, AnArmLaunchEditReplacesItsMachine) {
       test::lite6_controllable_fixture_detail::indexed_id(
           test::kLite6ControllableComponentId, 2U));
   EXPECT_EQ(Row(delta, other).disposition, ApplyComponentDisposition::kRetain);
-  // The arm's identity cites the owner's: no cycle, and an unchanged machine
+  // The arm's identity cites the owner's: no cycle, and an unchanged robot controller
   // retains both.
   for (const auto &row : derive_apply_component_delta(*edited, *edited, kNoSite).components)
     EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain);

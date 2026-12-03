@@ -107,7 +107,7 @@ export function ComponentActions({ state, enabled, states = [], className = 'dac
   const confirmButton = useRef<HTMLButtonElement | null>(null);
   const owner = ownerIds(states).has(id);
   const send = (action: string) => {
-    // A machine's Recover runs as a group so its unprepared members prepare after it.
+    // A robot controller's Recover runs as a group so its unprepared members prepare after it.
     void request.run([id], () => (owner && action === 'recover'
       ? api.components.groupAction('recover', [id]) : api.components.action(id, action)), {
       command: action, label: actionBusyLabel(action), name: `${actionLabel(action)} ${id}`,
@@ -189,9 +189,9 @@ export function concernedOwnerFault(state: ComponentState, states: readonly Comp
 
 /**
  * One component's state and its actions. `states` (the
- * cell's) gives the machine context: a member shows its owner's reason
+ * cell's) gives the robot controller context: a member shows its owner's reason
  * and, as a banner, an owner fault that concerns it. `embedded`: the rows
- * only, for a card that shows the state itself (the machine card's header).
+ * only, for a card that shows the state itself (the robot controller card's header).
  */
 export function ComponentStatePanel({ state, enabled, states = [], embedded = false, applicationStartId = null }: {
   state: ComponentState;
@@ -271,10 +271,10 @@ export function ComponentStatePanel({ state, enabled, states = [], embedded = fa
 
 /**
  * The cell's components in one line, as one tree (members under their
- * machine, a mounted tool under its parent), with Prepare all (every
+ * robot controller, a mounted tool under its parent), with Prepare all (every
  * `not_prepared` or `offline` component; the backend runs owners before their
  * members) and Enable all (every member and owner-less component; the
- * backend prepares an unprepared one, and its machine, first).
+ * backend prepares an unprepared one, and its robot controller, first).
  */
 export function CellComponentsCard({ states, enabled, mounts = {} }: {
   states: readonly ComponentState[] | null;

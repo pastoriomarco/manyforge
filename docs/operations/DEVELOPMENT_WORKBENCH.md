@@ -329,8 +329,9 @@ container:
   measured on hardware; physical execution is not qualified and needs
   attended sessions.
 
-A UFACTORY robot is a machine: the owner component carries the lane, and every
-member (arm, controller I/O, tool I/O) runs on its owner's lane.
+A UFACTORY or UR arm comes with its robot controller: the robot controller is
+the owner component and carries the lane, and every member (arm, controller
+I/O, tool I/O) runs on its owner's lane.
 
 ### Environment variables
 
@@ -1004,9 +1005,9 @@ exported references. Do not use Save As as an asset-collection operation.
   - Objects placed relative to a component that the Apply moves keep their
     old cell pose until a Reset with **Reload initial scene**.
 - **Prepare** and **Enable** run on one component (its page) or on all of them
-  (**Prepare all**, **Enable all** in the Components list). On a machine,
-  Prepare the owner first; Enable acts on members. On a real xArm the motors
-  switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
+  (**Prepare all**, **Enable all** in the Components list). On a robot
+  controller, Prepare the owner first; Enable acts on members. On a real xArm
+  the motors switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
 - **Execute** (Program panel) starts the Applied Program tree. Every active
   component of the Deployment must be enabled. When some are not, Execute
   offers **Activate and execute**: it prepares and enables every active
@@ -1029,10 +1030,10 @@ exported references. Do not use Save As as an asset-collection operation.
   to its `initial:` value (or empty). The confirmation lists each stored value
   it resets (current value → new value). **Reload initial scene** alone keeps
   stored values ([Blackboard keys](../authoring/BLACKBOARD_KEYS.md)).
-- **Recover** (component page) clears a component fault; for a machine, Recover
-  the owner, then Enable its arm. A component in fault blocks Execute. When a
-  component faults while something executes, or is unhealthy after a Stop,
-  the cell is latched ("N errors require attention"): runs, nodes, manual
+- **Recover** (component page) clears a component fault; for a robot
+  controller, Recover the owner, then Enable its arm. A component in fault
+  blocks Execute. When a component faults while something executes, or is
+  unhealthy after a Stop, the cell is latched ("N errors require attention"): runs, nodes, manual
   motion and manual I/O are blocked until every component is healthy and idle
   again. Component actions, Apply, New and Load still work. A fault while
   motion runs also stops every moving robot with its fault Stop profile; the
@@ -1139,21 +1140,24 @@ The center-top sections are Program, Scene, Components and Deployment.
 **Components** shows the cell. On the left, the list: every component of the
 Deployment Draft and of Manager Applied, with its kind and model, a tool's
 mount (`lite_gripper → lite6_robot.flange`) and its state, or Added in Draft /
-Removed in Draft; a machine's members sit under it. Above the list,
+Removed in Draft; a robot controller's members sit under it. Above the list,
 **Prepare all** and **Enable all**; below it, **Add component**. On the right,
 the selected component's page:
 
-- what it is: profile, machine and member role, mount or mounted tool and
-  Deployment status, with **Open in Robot Control** (jogging and gripper
+- what it is: profile, robot controller and member role, mount or mounted tool
+  and Deployment status, with **Open in Robot Control** (jogging and gripper
   commands stay in the viewer's Robot panel) and, for an unapplied change,
   **Review in Deployment Changes**;
 - its status: lifecycle (Offline, Not prepared, Prepared, Enabled, Fault),
   fault, reason, stream freshness, the last action's result, and the actions
   it offers (Prepare, Enable, Disable, Recover, plus Reset position, Power
   off, Reboot or Reset simulation where the adapter supports them). A
-  machine's card also has its **Lane**, **Address (site settings key)**,
-  **Controller status** (as the controller reports it) and its **Members**,
-  each with an **Active** box;
+  robot controller's card ("<id> · robot controller") also has its **Lane**,
+  **Address (site settings key)**, **Controller status** (as the controller
+  reports it) and its **Arm and I/O**, each with an **Active** box (select
+  one for its settings). The arm or an I/O bank can't be removed on its own,
+  only deactivated; **Remove robot from Draft** on the robot controller
+  removes the robot controller, the arm and its I/O, and Preview lists them;
 - placement: base pose, lane (a member runs on its owner's lane), a tool's
   mount and **Primary tool** box, **Remove from Draft** and Preview (Apply
   is the top bar's);
@@ -1190,9 +1194,11 @@ current state. See [Observability](OBSERVABILITY.md#workbench-console).
   retry after that action finishes.
 
 **Add component** (Components) adds components that already exist: the
-complete rows of the example Scenarios under `examples/` (machines, robots,
-tools, I/O devices, pose sources, AI models). Adding a machine adds its owner
-and every member (ids `<owner_id>_<role>`). Pick the kind and the entry, check
+complete rows of the example Scenarios under `examples/` (robots, tools, I/O
+devices, pose sources, AI models). Every arm is under **Robots**, by vendor (for example "UFACTORY Lite 6").
+Adding an arm with its own robot controller (a Lite 6, UF850 or UR) adds the
+arm with its robot controller and I/O: the robot controller is the owner, the
+arm and the I/O banks are its members (ids `<owner_id>_<role>`). Pick the kind and the entry, check
 the component id (the id a Program role is assigned to binds that role), and
 for a robot the frame prefix and base position; for a tool, pick the robot
 under **Mount on**; then **Add to Draft**. The component is only in the Draft

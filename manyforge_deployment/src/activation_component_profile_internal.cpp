@@ -160,8 +160,8 @@ runtime_kind_text(ActivationRuntimeKind kind) noexcept {
     return "pose_source";
   case ActivationRuntimeKind::kAiModel:
     return "ai_model";
-  case ActivationRuntimeKind::kMachine:
-    return "machine";
+  case ActivationRuntimeKind::kRobotController:
+    return "robot_controller";
   case ActivationRuntimeKind::kSensor:
     return "sensor";
   case ActivationRuntimeKind::kAssistant:
@@ -215,7 +215,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       parse_strict_json_model_yaml(read_description(capability_root));
   const auto &root = parsed.root();
   // `component_models`: the descriptors of models without a model family
-  // (machines and model-form I/O devices; sensors).
+  // (robot controllers and model-form I/O devices; sensors).
   if (root.find_object_member("component_models") != nullptr)
     require_fields(root, {"api_version", "component_models", "model_families"},
                    "description");
@@ -299,10 +299,10 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
                                   "component model id");
       const auto &kind = text(member(descriptor.root(), "kind", "component model"),
                               "component model kind");
-      if (kind != "machine" && kind != "io_device" && kind != "sensor" &&
+      if (kind != "robot_controller" && kind != "io_device" && kind != "sensor" &&
           kind != "assistant" && kind != "simulator")
         fail("component model " + model_id +
-             " must be a machine, an I/O device, a sensor, an assistant or a"
+             " must be a robot controller, an I/O device, a sensor, an assistant or a"
              " simulator");
       // A sensor or an assistant has no lanes: one adapter row on every lane;
       // a simulator has its lane rows.
@@ -325,12 +325,12 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       throw std::logic_error("parsed member lost its owner");
     return &*found;
   };
-  // The machine's member slot of `role`, or null.
-  const auto slot = [&](const CanonicalValue &machine,
+  // The robot controller's member slot of `role`, or null.
+  const auto slot = [&](const CanonicalValue &robot_controller,
                         std::string_view role) -> const CanonicalValue * {
-    for (const auto &row : array(member(machine, "members", "machine model"),
-                                 "machine model members"))
-      if (text(member(row, "role", "machine member"), "machine member role") == role)
+    for (const auto &row : array(member(robot_controller, "members", "robot controller model"),
+                                 "robot controller model members"))
+      if (text(member(row, "role", "robot controller member"), "robot controller member role") == role)
         return &row;
     return nullptr;
   };
@@ -342,18 +342,18 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
                                   const std::string &owner,
                                   const std::string &role) {
       const auto *owner_row = component_of(owner);
-      const auto machine = models.find(owner_row->component_profile_id);
-      if (machine == models.end() || model_kind(machine->second.descriptor) != "machine")
-        fail("component " + owner + " is an owner but selects no machine model");
-      const auto *selected = slot(machine->second.descriptor, role);
+      const auto robot_controller = models.find(owner_row->component_profile_id);
+      if (robot_controller == models.end() || model_kind(robot_controller->second.descriptor) != "robot_controller")
+        fail("component " + owner + " is an owner but selects no robot controller model");
+      const auto *selected = slot(robot_controller->second.descriptor, role);
       if (selected == nullptr ||
-          text(member(*selected, "model", "machine member"), "machine member model") !=
+          text(member(*selected, "model", "robot controller member"), "robot controller member model") !=
               profile_id)
         throw core::TypedError(
             "deployment_member_role_unknown",
             "Activation component profiles: deployment_member_role_unknown: " +
                 std::string(component_id) + " (model " + std::string(profile_id) +
-                ") isn't a " + role + " member of " +
+                ") isn't the " + role + " member of " +
                 owner_row->component_profile_id);
       if (!roles[owner].insert(role).second)
         throw core::TypedError(
@@ -368,18 +368,18 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
     for (const auto &inactive : intent.inactive_members)
       check_member(inactive.component_id, inactive.component_profile_id,
                    inactive.owner, inactive.role);
-    // A machine's members come from its model and are
+    // A robot controller's members come from its model and are
     // always all present; a member is only deactivated, never removed.
     for (const auto &component : intent.components) {
-      const auto machine = models.find(component.component_profile_id);
-      if (component.owner || machine == models.end() ||
-          model_kind(machine->second.descriptor) != "machine")
+      const auto robot_controller = models.find(component.component_profile_id);
+      if (component.owner || robot_controller == models.end() ||
+          model_kind(robot_controller->second.descriptor) != "robot_controller")
         continue;
-      for (const auto &slot_row : array(member(machine->second.descriptor, "members",
-                                               "machine model"),
-                                        "machine model members")) {
-        const auto &role = text(member(slot_row, "role", "machine member"),
-                                "machine member role");
+      for (const auto &slot_row : array(member(robot_controller->second.descriptor, "members",
+                                               "robot controller model"),
+                                        "robot controller model members")) {
+        const auto &role = text(member(slot_row, "role", "robot controller member"),
+                                "robot controller member role");
         if (!roles[component.component_id].contains(role))
           throw core::TypedError(
               "deployment_member_missing",
@@ -389,21 +389,21 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       }
     }
   }
-  // A machine's member model (its arm, an I/O bank) is placed only as
-  // a member of that machine, on every lane.
-  for (const auto &[machine_id, machine] : models) {
-    if (model_kind(machine.descriptor) != "machine") continue;
-    for (const auto &slot_row : array(member(machine.descriptor, "members", "machine model"),
-                                      "machine model members")) {
-      const auto &slot_model = text(member(slot_row, "model", "machine member"),
-                                    "machine member model");
+  // A robot controller's member model (its arm, an I/O bank) is placed only as
+  // a member of that robot controller, on every lane.
+  for (const auto &[robot_controller_id, robot_controller] : models) {
+    if (model_kind(robot_controller.descriptor) != "robot_controller") continue;
+    for (const auto &slot_row : array(member(robot_controller.descriptor, "members", "robot controller model"),
+                                      "robot controller model members")) {
+      const auto &slot_model = text(member(slot_row, "model", "robot controller member"),
+                                    "robot controller member model");
       for (const auto &component : intent.components)
         if (!component.owner && component.component_profile_id == slot_model)
           throw core::TypedError(
-              "deployment_machine_part_without_machine",
-              "Activation component profiles: deployment_machine_part_without_machine: " +
+              "deployment_robot_controller_part_without_robot_controller",
+              "Activation component profiles: deployment_robot_controller_part_without_robot_controller: " +
                   component.component_id + " (model " + slot_model + ") is a part of " +
-                  machine_id + "; place it as a member of that machine");
+                  robot_controller_id + "; place it as a member of that robot controller");
     }
   }
 
@@ -473,17 +473,17 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
           found_model->second.descriptor, std::nullopt, std::nullopt});
       continue;
     }
-    if (kind == "machine" || kind == "io_device") {
+    if (kind == "robot_controller" || kind == "io_device") {
       const auto &descriptor = found_model->second.descriptor;
       const auto *owner_row =
           component.owner ? component_of(*component.owner) : &component;
-      // A machine is never a member. A model-form I/O device is a machine's
+      // A robot controller is never a member. A model-form I/O device is a robot controller's
       // member or an owner-less device of its own (a PLC's bank, OD-327);
-      // a machine's own member model is placed only in its machine (above).
-      if (kind == "machine" && component.owner.has_value())
-        fail("component " + component.component_id + " selects machine model " +
+      // a robot controller's own member model is placed only in its robot controller (above).
+      if (kind == "robot_controller" && component.owner.has_value())
+        fail("component " + component.component_id + " selects robot controller model " +
              component.component_profile_id + " but is a member");
-      // One machine, one lane: the owner's (an owner-less device's own).
+      // One robot controller, one lane: the owner's (an owner-less device's own).
       const auto &lane = *owner_row->lane;
       std::optional<CanonicalValue> lane_row;
       if (const auto *row =
@@ -497,7 +497,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
                 component.component_profile_id);
       ActivationComponentProfile profile{
           component.component_id, component.component_profile_id, {}, {}, {},
-          kind == "machine" ? ActivationRuntimeKind::kMachine
+          kind == "robot_controller" ? ActivationRuntimeKind::kRobotController
                             : ActivationRuntimeKind::kIoProvider,
           CanonicalValue(nullptr), descriptor, lane, std::move(lane_row)};
       profile.owner_component_id = component.owner;
@@ -505,11 +505,11 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       if (const auto *ref = owner_row->configuration.find_object_member(
               "device_address_ref"))
         profile.owner_device_address_ref = *ref;
-      // On a lane where the machine has a process, a
+      // On a lane where the robot controller has a process, a
       // deactivated arm (the member with a description) still gives it its
       // lane row, description and joints.
       for (const auto &inactive : intent.inactive_members) {
-        if (kind != "machine" || !profile.lane_row ||
+        if (kind != "robot_controller" || !profile.lane_row ||
             inactive.owner != component.component_id || !inactive.description)
           continue;
         const auto arm = models.find(inactive.component_profile_id);
@@ -880,14 +880,14 @@ void expand_generated_tool_wiring(
   }
 }
 
-void expand_activation_machine_members(
+void expand_activation_robot_controller_members(
     ActivationDeploymentIntent &intent,
     const std::vector<ActivationComponentProfile> &profiles) {
   if (intent.components.size() != profiles.size())
-    throw std::logic_error("machine member expansion joins differ in size");
+    throw std::logic_error("robot controller member expansion joins differ in size");
   for (std::size_t index = 0U; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
-    // A model-form I/O device: a machine's member or an owner-less device.
+    // A model-form I/O device: a robot controller's member or an owner-less device.
     if (profile.runtime_kind != ActivationRuntimeKind::kIoProvider ||
         !profile.lane.has_value())
       continue;

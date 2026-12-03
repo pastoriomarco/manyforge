@@ -487,12 +487,12 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
     }
   }
   const bool has_execution_runtime = !execution_runtime_units.empty();
-  // A machine owner and a lane-free adapter component (a sensor, the
+  // A robot controller owner and a lane-free adapter component (a sensor, the
   // assistant) are model-free; their execution unit lists them under
-  // `machines` and `sensors`.
-  std::set<std::string> machine_owners;
+  // `robot_controllers` and `sensors`.
+  std::set<std::string> robot_controller_owners;
   for (const auto &unit : graph.runtime_units) {
-    for (const char *name : {"machines", "sensors"}) {
+    for (const char *name : {"robot_controllers", "sensors"}) {
       const auto listed = unit.configuration.find(std::string(name));
       if (listed == unit.configuration.end()) continue;
       const auto *rows = std::get_if<core::JsonValueDTO::Array>(&listed->second.value);
@@ -503,7 +503,7 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
         const auto id = object->find("controllable_component_id");
         if (id == object->end()) continue;
         if (const auto *text = std::get_if<std::string>(&id->second.value))
-          machine_owners.insert(*text);
+          robot_controller_owners.insert(*text);
       }
     }
   }
@@ -512,7 +512,7 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
   for (const auto &component : graph.controllable_components) {
     const bool model_free_provider =
         component.model_role_bindings.empty() &&
-        (machine_owners.contains(component.controllable_component_id.value()) ||
+        (robot_controller_owners.contains(component.controllable_component_id.value()) ||
          std::any_of(graph.control_domains.begin(), graph.control_domains.end(),
                      [&](const auto &domain) {
                        return domain.provider() &&

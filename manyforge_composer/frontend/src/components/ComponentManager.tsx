@@ -136,7 +136,7 @@ const CHANGE_BADGES: Record<Exclude<ComponentManagerRow['change'], 'applied'>, s
 
 /**
  * The Draft's components and Applied-only ones as one tree:
- * a machine's members under it, a mounted tool under the component it is
+ * a robot controller's members under it, a mounted tool under the component it is
  * mounted on. Each row (the house row of Scene objects and Catalog): the id
  * over its kind and model, its state as a badge at the right; depth indents
  * the whole row; a deactivated member greyed with an Off badge. A row

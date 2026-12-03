@@ -414,7 +414,7 @@ std::vector<core::CoordinatedComponent> CoordinatedComponentsOf(const Compositio
   if (cell == nullptr) return components;
   // An owner comes before its arm member (its composition
   // builds it), and every member carries its owner and role. The owner of a
-  // machine with its arm deactivated is a view of its own (its adapter is
+  // robot controller with its arm deactivated is a view of its own (its adapter is
   // the view's).
   const auto add = [&](const Composition &view) {
     if (view.owner_component) {

@@ -432,7 +432,7 @@ def create_app(
     program_runner_client: ProgramRunnerClient | None = None
     if service is None:
         assert config is not None
-        # Before serving: never on request threads while machines prepare.
+        # Before serving: never on request threads while robot controllers prepare.
         warm_builtin_node_environment()
         core = NativeHeadlessCore(config)
         # Headless's gateway core: its owner commands, HTTP attribution.

@@ -580,12 +580,12 @@ def test_uf850_mock_scenario_uses_the_split_robot_and_tool() -> None:
         {"component_id": "xarm_gripper", "interface": "mount"},
     )
     components = {row["component_id"]: row for row in deployment["components"]}
-    # The UF850 is a machine on Mock; its arm keeps the robot's id and
+    # The UF850 is a robot controller on Mock; its arm keeps the robot's id and
     # its I/O members are deactivated.
     assert set(components) == {"uf850", "uf850_robot", "uf850_robot_controller_io",
                                "uf850_robot_tool_io", "xarm_gripper"}
     assert (components["uf850"]["component_profile_id"], components["uf850"]["lane"]) == (
-        "ufactory.uf850_machine", "mock")
+        "ufactory.uf850_controller", "mock")
     assert (components["uf850_robot"]["owner"], components["uf850_robot"]["role"]) == (
         "uf850", "arm")
     assert all(components[f"uf850_robot_{role}"]["active"] is False

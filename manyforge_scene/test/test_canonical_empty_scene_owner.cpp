@@ -2012,7 +2012,17 @@ SceneRequestContext(std::string request_id, const ProjectionRevisionDTO &) {
 
 class FakePlannerSceneProjection final : public core::IPlannerSceneProjection {
 public:
-  enum class Mode { kCommit, kRollbackProven, kUncertain, kMalformed };
+  // kRefusedBeforeSend: ApplyTransaction throws the typed refusal a busy
+  // execution host gives before it sends anything (`effect: none`);
+  // kThrows: it throws a typed error without that proof.
+  enum class Mode {
+    kCommit,
+    kRollbackProven,
+    kUncertain,
+    kMalformed,
+    kRefusedBeforeSend,
+    kThrows,
+  };
 
   explicit FakePlannerSceneProjection(std::string identity)
       : FakePlannerSceneProjection(ProjectionExecutionHostBindingDTO{
@@ -2266,6 +2276,17 @@ public:
       replay_checks_.push_back(std::move(check));
     }
     ++calls_;
+    if (mode_ == Mode::kRefusedBeforeSend) {
+      throw core::TypedError(
+          "runtime_unit_launch_in_progress",
+          "the execution host is reading its component processes; retry the "
+          "call",
+          {{"effect", "none"}, {"phase", "inspecting"}});
+    }
+    if (mode_ == Mode::kThrows) {
+      throw core::TypedError("execution_host_exchange_failed",
+                             "the reply was lost after the request was sent");
+    }
     transactions_.push_back(transaction);
     ++health_.source_sequence;
     health_.native_projection_generation =
@@ -5991,6 +6012,82 @@ TEST(CanonicalEmptySceneOwner,
       EXPECT_EQ(projection->calls(), 1U);
       EXPECT_EQ(projection->retained_lease_count(), 0U);
     }
+  }
+}
+
+// A pose commit racing an Apply step met the execution host busy: the
+// projection client refused the transaction before sending it
+// (`effect: none`). That is proven rollback, not uncertainty: the Scene stays
+// open and readable and the next commit succeeds. Before the fix it closed
+// the projection gate (desynchronized) until a restart (live 2026-12-03).
+// A typed error without that proof stays uncertain.
+TEST(CanonicalEmptySceneOwner,
+     ProjectionRefusalBeforeSendIsRollbackProvenAndKeepsTheSceneOpen) {
+  TemporaryDirectory packages("scene-native-projection-refused-before-send");
+  const auto package_root = packages.path() / "packages";
+  CopyCanonicalEmptyPackage(package_root);
+  const auto admission = LoadAdmission(package_root);
+  const auto candidate = deployment::test::
+      materialize_lite6_ros2_control_motion_retained_consumer_fixture_for_cell(
+          package_root, admission.cell_id().value());
+  const auto native_bindings = ExecutionHostBindings(
+      candidate.bundle->value(), "runtime-epoch-scene-refused-before-send");
+  deployment::FilesystemVerifiedRetainedBundleSource bundle_source(package_root);
+
+  {
+    ControlledPublicationReader publication_reader;
+    auto projections = MakeFakeProjections(native_bindings);
+    FakePlannerSceneProjectionResolver projection_resolver(
+        ProjectionClients(projections));
+    TestCellAdmissionPort cell_admission;
+    LogicalSceneOwner owner(admission, publication_reader, bundle_source,
+                            projection_resolver, cell_admission);
+    const auto active = FinalizeNativeCandidate(
+        owner, publication_reader, admission, *candidate.bundle,
+        native_bindings, 109U);
+    ResetProjections(projections, active,
+                     FakePlannerSceneProjection::Mode::kRefusedBeforeSend);
+    const auto refused = owner.Commit(AddBoxRequest(
+        active, admission.cell_id(), "scene-request-refused-before-send"));
+    ASSERT_FALSE(refused.success);
+    EXPECT_EQ(refused.projection_status,
+              core::SceneProjectionCommitStatusDTO::kRejectedRollbackProven);
+    ASSERT_TRUE(refused.error.has_value());
+    EXPECT_EQ(refused.error->code, "runtime_unit_launch_in_progress");
+    EXPECT_TRUE(owner.ReadAccessStatus().scene_writes_open);
+    EXPECT_TRUE(owner.ReadAccessStatus().projection_leases_open);
+    EXPECT_FALSE(owner.VerifyIntegrity().projection_desynchronized);
+    EXPECT_NO_THROW(static_cast<void>(owner.LogicalSnapshot()));
+    EXPECT_TRUE(owner.GetSceneObjects().empty());
+
+    ResetProjections(projections, active,
+                     FakePlannerSceneProjection::Mode::kCommit);
+    const auto next = owner.Commit(AddBoxRequest(
+        active, admission.cell_id(), "scene-request-after-refusal"));
+    ASSERT_TRUE(next.success);
+    EXPECT_EQ(owner.GetSceneObjects().size(), 1U);
+  }
+
+  {
+    ControlledPublicationReader publication_reader;
+    auto projections = MakeFakeProjections(native_bindings);
+    FakePlannerSceneProjectionResolver projection_resolver(
+        ProjectionClients(projections));
+    TestCellAdmissionPort cell_admission;
+    LogicalSceneOwner owner(admission, publication_reader, bundle_source,
+                            projection_resolver, cell_admission);
+    const auto active = FinalizeNativeCandidate(
+        owner, publication_reader, admission, *candidate.bundle,
+        native_bindings, 110U);
+    ResetProjections(projections, active,
+                     FakePlannerSceneProjection::Mode::kThrows);
+    const auto failed = owner.Commit(AddBoxRequest(
+        active, admission.cell_id(), "scene-request-throws-unproven"));
+    ASSERT_FALSE(failed.success);
+    EXPECT_EQ(failed.projection_status,
+              core::SceneProjectionCommitStatusDTO::kFailedProjectionUncertain);
+    EXPECT_FALSE(owner.ReadAccessStatus().projection_leases_open);
+    EXPECT_TRUE(owner.VerifyIntegrity().projection_desynchronized);
   }
 }
 

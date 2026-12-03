@@ -137,7 +137,7 @@ and the runbook's troubleshooting table before changing anything.
   (`{"enabled": true, "max_bytes": …}`; off when absent). Export its absolute
   path as `MANYFORGE_SITE_SETTINGS` before `./manyforge run` (option 1) or as
   `MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`; it is
-  read only at start. A Real machine's card names the `device_addresses` key
+  read only at start. A Real robot controller's card names the `device_addresses` key
   (`configuration.device_address_ref`), never the address.
 - **ROS/DDS**: `ROS_DOMAIN_ID` (default 0) must match Isaac Sim and other ROS
   machines; leave `ROS_AUTOMATIC_DISCOVERY_RANGE` unset or `SUBNET` to reach
@@ -145,7 +145,8 @@ and the runbook's troubleshooting table before changing anything.
   `ROS_STATIC_PEERS` lists the hosts). A running container keeps the values it
   was started with.
 - **Deployment**: each component has a `lane` (`mock`, `isaac`, `real`); a
-  UFACTORY robot is a machine whose owner carries the lane and address, with
+  UFACTORY or UR arm comes with its robot controller (`kind:
+  robot_controller`), the owner that carries the lane and address, with
   members (`arm`, `controller_io`, `tool_io`) that can be deactivated
   (`active: false`) but not removed.
 - The full variable list is in the
@@ -163,8 +164,8 @@ and the runbook's troubleshooting table before changing anything.
   authorization and readiness.
 - Component states, the cell latch and Execute readiness: `GET /api/components`,
   `GET /api/cell/latch`, `GET /api/program/readiness` on Composer (9020; 9000 with option 1).
-  A C2 error after an e-stop is normal: Recover the machine once the e-stop is
-  released (with authorization). On Isaac, "Simulation not playing" never
+  A C2 error after an e-stop is normal: Recover the robot controller once the
+  e-stop is released (with authorization). On Isaac, "Simulation not playing" never
   blocks Execute; new motion is refused until the simulation plays.
 - Runtime/history exposes failures; Robot Control is for addressed manual commands.
   A stale/disconnected viewer is not evidence of current robot pose. Stop issuing

@@ -6,7 +6,7 @@ import type {
   ComponentModelPayload,
   ComponentProfileFacts,
   ComponentTcpTarget,
-  MachineCatalogEntry,
+  RobotControllerCatalogEntry,
 } from '../types/componentCatalog';
 import {
   allowedKeysAt,
@@ -53,8 +53,8 @@ function parseEntry(value: unknown, path: string): ComponentCatalogEntry {
   };
 }
 
-/** `{kind: "machine", model_id, title, lanes[], default_owner_id, owner_row, members[]}`. */
-function parseMachineEntry(value: unknown, path: string): MachineCatalogEntry {
+/** `{kind: "robot_controller", model_id, title, lanes[], default_owner_id, owner_row, members[]}`. */
+function parseRobotControllerEntry(value: unknown, path: string): RobotControllerCatalogEntry {
   const record = objectAt(value, path);
   exactKeysAt(record, ['kind', 'model_id', 'title', 'lanes', 'default_owner_id', 'owner_row', 'members'], path);
   return {
@@ -77,8 +77,8 @@ function parseMachineEntry(value: unknown, path: string): MachineCatalogEntry {
   };
 }
 
-function isMachineEntry(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'machine';
+function isRobotControllerEntry(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'robot_controller';
 }
 
 function parsePayload(value: unknown, path: string): ComponentModelPayload {
@@ -160,9 +160,9 @@ export function parseComponentCatalog(value: unknown): ComponentCatalog {
     schemaVersion: 'manyforge.composer_component_catalog.v1',
     projectRoot: nullableStringAt(record.projectRoot, `${path}.projectRoot`),
     entries: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
-      isMachineEntry(entry) ? [] : [parseEntry(entry, `${path}.entries[${index}]`)])),
-    machines: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
-      isMachineEntry(entry) ? [parseMachineEntry(entry, `${path}.entries[${index}]`)] : [])),
+      isRobotControllerEntry(entry) ? [] : [parseEntry(entry, `${path}.entries[${index}]`)])),
+    robotControllers: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
+      isRobotControllerEntry(entry) ? [parseRobotControllerEntry(entry, `${path}.entries[${index}]`)] : [])),
     profilesWithoutEntry: strings(record.profilesWithoutEntry, `${path}.profilesWithoutEntry`),
     componentProfiles: Object.fromEntries(
       Object.entries(objectAt(record.componentProfiles, `${path}.componentProfiles`))

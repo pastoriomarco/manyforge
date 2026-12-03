@@ -5,22 +5,29 @@ dialog then offers Upgrade and load. :func:`check_scenario_upgrade` says which
 conversions apply, :func:`upgrade_scenario` applies them. They are the
 converter scripts' own conversions, in their order:
 
-1. ``collision_rules`` (``scripts/convert_scenario_od46.py``): Program v3 to
+1. ``robot_controllers`` (:mod:`.scenario_convert_od462`): in a Deployment
+   intent v2 (0.3.x), the machine models become the robot controller models
+   (``ufactory.lite6_machine`` is ``ufactory.lite6_controller``, the UF850's
+   alike), and a UR10e or UR5e arm without an owner becomes the arm member of
+   a new UR robot controller, with its inactive control-box and tool I/O
+   members, on the arm's lane (OD-462). It reads the v2 Deployment, so it
+   runs before the conversion to v3;
+2. ``collision_rules`` (``scripts/convert_scenario_od46.py``): Program v3 to
    v4 and Deployment intent v2 to v3;
-2. ``scenario_identity``, ``program_profile`` and ``lane_labels``
+3. ``scenario_identity``, ``program_profile`` and ``lane_labels``
    (``scripts/convert_scenarios_od369.py``): the Program and Deployment lose
    their own name and description, the Program profile
    ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the lane labels
    (Program ``compatibility.lanes``, Deployment ``compatibility.lane``) are
    removed. This one reads the
-   Deployment in the current format, so it runs second;
-3. ``execution_timing`` (:mod:`.scenario_convert_od411`): Program v4 to v5
+   Deployment in the current format, so it runs after the conversion to v3;
+4. ``execution_timing`` (:mod:`.scenario_convert_od411`): Program v4 to v5
    (OD-411) with every new setting left at its default, so the Program
    behaves as before, and a motion group's ``execution_policy: independent``
    dropped (OD-426). Another policy is refused with
-   ``program_execution_policy_unsupported``. It reads the Program as the two
+   ``program_execution_policy_unsupported``. It reads the Program as the
    conversions before leave it;
-4. ``simulator_component`` (:mod:`.scenario_convert_od427`): a Scenario
+5. ``simulator_component`` (:mod:`.scenario_convert_od427`): a Scenario
    whose Program uses the ``simulation.*`` nodes and whose Deployment has no
    simulator component gains the Isaac Sim component (OD-427), through which
    those nodes reach the simulator. It reads the Scenario as the conversions
@@ -63,6 +70,7 @@ from . import scenario_convert_od46 as od46
 from . import scenario_convert_od369 as od369
 from . import scenario_convert_od411 as od411
 from . import scenario_convert_od427 as od427
+from . import scenario_convert_od462 as od462
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +84,7 @@ _OD369_ERRORS = (
 )
 _OD411_ERRORS = (OSError, StrictArtifactError, KeyError, ValueError)
 _OD427_ERRORS = (OSError, StrictArtifactError, sa.ScenarioArtifactError, KeyError, ValueError)
+_OD462_ERRORS = (od46.ConversionError, OSError, ValueError, yaml.YAMLError)
 
 
 def _conversion_failed(conversion: str, error: Exception) -> NoReturn:
@@ -109,6 +118,14 @@ def _convert(folder: Path, project: Path) -> tuple[list[dict[str, Any]], dict[st
     files = _read_files(folder, project)
     conversions: list[dict[str, Any]] = []
     changed: dict[str, bytes] = {}
+    try:
+        changes, outputs = od462.convert_scenario_files(project, files)
+    except _OD462_ERRORS as error:
+        _conversion_failed("robot_controllers", error)
+    if changes:
+        conversions.append({"conversion": "robot_controllers", "changes": changes})
+    files.update(outputs)
+    changed.update(outputs)
     try:
         result = od46.convert_scenario_files(project, files)
     except _OD46_ERRORS as error:

@@ -291,7 +291,7 @@ describe('component model v2 presentation', () => {
   });
 });
 
-describe('machines: owners and members', () => {
+describe('robot controllers: owners and members', () => {
   const owner = parseComponentState({
     component_id: 'lite6', lifecycle: 'fault',
     fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
@@ -354,7 +354,7 @@ describe('machines: owners and members', () => {
     expect(enableAllTargets([pausedSimulator, preparedRobot])).toEqual(['prepared_robot']);
   });
 
-  it('lists one tree (members under their machine, a mounted tool under its parent) and names the members an owner fault concerns', () => {
+  it('lists one tree (members under their robot controller, a mounted tool under its parent) and names the members an owner fault concerns', () => {
     const gripper = { ...plc, component_id: 'lite_gripper' };
     const tree = (states: Parameters<typeof componentStateTree>[0], mounts?: Record<string, string>) => (
       flattenComponentTree(componentStateTree(states, mounts)).map(({ item, depth }) => [item.component_id, depth]));

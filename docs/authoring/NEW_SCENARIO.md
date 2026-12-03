@@ -11,11 +11,14 @@ example from `examples/` and changing it is the other way to start.
    is open: no components, an empty Program, an empty Scene. Save is disabled
    for Untitled; you save it in step 5.
 2. **Add the components** (Components, **Add component**). Pick the kind and
-   the entry, check the component id, then **Add to Draft**. A machine (for
-   example a Lite 6) adds its owner and every member. For each component,
-   choose its **Lane** under **Placement and lane** (a member runs on its
-   owner's lane). Components of one Scenario may use different lanes, for
-   example a Mock robot next to a Real I/O bank.
+   the entry, check the component id, then **Add to Draft**. Every arm is
+   under **Robots**, by vendor. An arm with its own robot controller (a Lite
+   6, UF850 or UR, for example "UFACTORY Lite 6") adds the arm with its robot
+   controller and I/O; the robot controller is the owner, the arm and I/O
+   banks are its members. For each component, choose its **Lane** under
+   **Placement and lane** (a member runs on its owner's lane). Components of
+   one Scenario may use different lanes, for example a Mock robot next to a
+   Real I/O bank.
    - A robot comes with its controlled Stop settings filled in from its model
      (**Stop settings** on its page; see
      [Controlled Stop profiles](../operations/STOP_PROFILES.md)). Check them

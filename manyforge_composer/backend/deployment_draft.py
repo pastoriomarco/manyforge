@@ -835,7 +835,7 @@ def _replace_tool(
 def _without_orphaned_members(
     before: dict[str, Any], candidate: dict[str, Any]
 ) -> dict[str, Any]:
-    """Removing a machine's owner removes its members:
+    """Removing a robot controller's owner removes its members:
     member rows whose `owner` was a component before the edit and isn't any
     more go with it."""
 

@@ -220,6 +220,31 @@ TEST(SelectedRuntimeCompositionRpcInternal, ComponentLaunchProcessesDrainedOnlyF
   EXPECT_FALSE(ComponentLaunchProcessesDrained(arm, {local}));
 }
 
+// An Apply that replaces or removes an Active component with a live launch
+// process is refused; a simulator (OD-427) never is: an Apply leaves it as it
+// is, and its `enabled` is the simulation playing (it has no launch process).
+TEST(SelectedRuntimeCompositionRpcInternal, LeavingActiveComponentRefusesApplyExceptASimulator) {
+  const auto component = [](std::string id, std::string type) {
+    return ControllableComponentDTO{ControllableComponentId(std::move(id)),
+                                    ComponentTypeId(std::move(type)),
+                                    ComponentTypeRevision(std::string(kDigestOne)),
+                                    {}, {}, std::nullopt};
+  };
+  const auto arm = component("arm", "ufactory.lite6");
+  const auto simulator = component("isaac_sim", "manyforge.simulator.0123abcd");
+  const ManagerComponentProcessOccurrenceDTO live{
+      arm.controllable_component_id, "launch", 42, ProcessPresenceState::kPresent,
+      ControllerLaunchCleanupState::kNotRequested};
+  EXPECT_TRUE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kActive, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kDisabled, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kFaulted, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(simulator, ComponentLifecycleStateDTO::kActive, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(simulator, ComponentLifecycleStateDTO::kActive, {}));
+  // Only the derived simulator type prefix makes a simulator.
+  EXPECT_TRUE(LeavingComponentRefusesApply(component("arm", "manyforge.sensor.0123abcd"),
+                                           ComponentLifecycleStateDTO::kActive, {live}));
+}
+
 // Exact multiline identities captured from the mock controller launch producer.
 TEST(SelectedRuntimeCompositionRpcInternal, ActualMockLaunchIdentitiesRoundtripInventory) {
   const std::string launches[]{

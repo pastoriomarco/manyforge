@@ -497,7 +497,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   if (instance.arm_deactivated &&
       (instance.arm_joint_names.empty() || instance.gripper.has_value() ||
        !instance.max_deceleration_on_cancel_rad_s2.empty())) {
-    fail(component + "a machine's process with its arm deactivated has the arm's joints "
+    fail(component + "a robot controller's process with its arm deactivated has the arm's joints "
          "and no controller values");
   }
   const bool arm = !instance.arm_joint_names.empty() && !instance.arm_deactivated;

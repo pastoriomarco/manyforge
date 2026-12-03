@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-schema_revision: sha256:d64c2c161977740644788fb1962c89b00777c38d3a592020fc916c4e7600de21
+schema_revision: sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958
 schema_purpose: value
 root_definition_id: ros2_control_execution_runtime_configuration
 definitions:
@@ -254,7 +254,7 @@ definitions:
                     constraints:
                       - kind: "min_length"
                         value: 1
-        - field_id: "machines"
+        - field_id: "robot_controllers"
           presence: "optional"
           default:
             kind: "absent"
@@ -335,7 +335,7 @@ definitions:
                     constraints:
                       - kind: "string_format"
                         value: "portable_id"
-                - field_id: "machine_lane_row"
+                - field_id: "robot_controller_lane_row"
                   presence: "optional"
                   default:
                     kind: "absent"

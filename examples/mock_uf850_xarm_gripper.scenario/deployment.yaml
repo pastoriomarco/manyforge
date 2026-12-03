@@ -125,7 +125,7 @@
   "components": [
     {
       "component_id": "uf850",
-      "component_profile_id": "ufactory.uf850_machine",
+      "component_profile_id": "ufactory.uf850_controller",
       "configuration": {},
       "lane": "mock"
     },

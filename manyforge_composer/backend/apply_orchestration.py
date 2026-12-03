@@ -7,7 +7,7 @@ process had exited: the host starts it again in the Apply, and it is
 ``prepared`` like a replaced one. A component in
 ``fault`` or ``offline`` (faulted, or its process is gone) is not disabled:
 the host removes it by stopping its processes. Afterwards the affected
-components are ``prepared``, never enabled. Machines: owners are
+components are ``prepared``, never enabled. Robot controllers: owners are
 prepared before their members, and members are disabled first. Each step
 waits for the component's ``last_action`` (its adapter bounds the action; the
 wait has no limit of its own) or its owner-stall fault, which ends the step
@@ -340,7 +340,7 @@ def _simulator(state: ComponentState) -> bool:
 
 
 def _members_last(states: list[ComponentState]) -> list[ComponentState]:
-    """Cell order with every machine member (`owner_id`) after the rest."""
+    """Cell order with every robot controller member (`owner_id`) after the rest."""
 
     return sorted(states, key=lambda state: bool(state.get("owner_id")))
 
@@ -504,7 +504,7 @@ def run_apply(
                 if owner in unprepared_owners:
                     record(component_id, {
                         "code": "owner_not_prepared",
-                        "message": f"{component_id} wasn't prepared: its machine "
+                        "message": f"{component_id} wasn't prepared: its robot controller "
                         f"{owner} didn't prepare",
                     })
                     continue

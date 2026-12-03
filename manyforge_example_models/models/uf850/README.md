@@ -18,7 +18,7 @@ python3 scripts/models/cut_combined_model.py \
 
 Contents:
 - `uf850.urdf`, `uf850.srdf`
-- `component.yaml`: the component descriptor. Kind `robot` (`ufactory.uf850`), lanes `mock` and `real`. It is placed only as the arm member of its machine `ufactory.uf850_machine` (`components/machine/`), on every lane; the real lane runs the xArm vendor adapter (`manyforge_xarm_control/vendor/README.md`).
+- `component.yaml`: the component descriptor. Kind `robot` (`ufactory.uf850`), lanes `mock` and `real`. It is placed only as the arm member of its robot controller `ufactory.uf850_controller` (`components/robot_controller/`), on every lane; the real lane runs the xArm vendor adapter (`manyforge_xarm_control/vendor/README.md`).
 
 Element text, geometry, origins, limits and vendor tags are copied unchanged;
 only `<robot name>` and the mount joint's parent link differ. The cut drops the

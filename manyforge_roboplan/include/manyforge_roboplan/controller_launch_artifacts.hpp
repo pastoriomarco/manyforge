@@ -105,12 +105,12 @@ struct LaunchInstance final {
   std::filesystem::path artifacts_root;
   std::string controllable_component_id;
   /// The component's launched description (its controller profile's
-  /// compiled `description`; a deactivated arm's machine row description).
+  /// compiled `description`; a deactivated arm's robot controller row description).
   std::string_view model_urdf;
   /// Ordered arm joints (its controller profile's `joint_names`); empty for
   /// a tool.
   std::vector<std::string> arm_joint_names;
-  /// The machine's process with its arm deactivated. The arm's
+  /// The robot controller's process with its arm deactivated. The arm's
   /// joints stay in the description (the hardware needs them) but no arm
   /// controller is configured or loaded (the contribution's controllers have
   /// none); the hardware is left as the contribution starts it. Its frames
@@ -165,7 +165,7 @@ struct ControllerLaunchArtifacts final {
   std::string controllers_yaml;
   std::string runtime_namespace;
   std::string hardware_component_name;
-  /// A robot's arm controller; empty for a tool and for a machine's process
+  /// A robot's arm controller; empty for a tool and for a robot controller's process
   /// with its arm deactivated.
   std::string arm_controller_name;
   /// A tool's gripper controller.

@@ -175,7 +175,7 @@ def test_arm_only_scenario_matches_robot_descriptor(tmp_path: Path, family: str)
     assert report.errors == []
 
 
-def test_machine_arm_scenario_takes_its_owners_lane(tmp_path: Path) -> None:
+def test_robot_controller_arm_scenario_takes_its_owners_lane(tmp_path: Path) -> None:
     # A member names no lane: it runs on its owner's.
     root = _workspace(tmp_path, "lite6")
     scenario = _scenario(tmp_path, "lite6")
@@ -184,7 +184,7 @@ def test_machine_arm_scenario_takes_its_owners_lane(tmp_path: Path) -> None:
     arm = deployment["components"][0]
     del arm["lane"]
     arm.update(owner="lite6", role="arm")
-    owner = {"component_id": "lite6", "component_profile_id": "ufactory.lite6_machine",
+    owner = {"component_id": "lite6", "component_profile_id": "ufactory.lite6_controller",
              "configuration": {}, "lane": "mock"}
     deployment["components"].insert(0, owner)
     path.write_text(yaml.safe_dump(deployment), encoding="utf-8")
@@ -1175,7 +1175,7 @@ def test_curated_list() -> None:
     assert set(ROBOTS.values()) | set(TOOLS.values()) | {
         "manyforge.mock_pneumatic_gripper_io"
     } <= set(entries)
-    # A UFACTORY arm is placed only as its machine's member.
+    # A UFACTORY arm is placed only as its robot controller's member.
     lite6 = entries["ufactory.lite6"]
     assert lite6["kind"] == "robot" and not lite6["addable"] and lite6["errors"] == []
     assert lite6["path"] == "manyforge_example_models/models/lite6"
@@ -1187,7 +1187,8 @@ def test_curated_list() -> None:
     }
     uf850 = entries["ufactory.uf850"]
     assert not uf850["addable"] and uf850["errors"] == []
-    assert entries["universal_robots.ur10e"]["addable"]
+    # A UR arm likewise (OD-462).
+    assert not entries["universal_robots.ur10e"]["addable"]
     for tool_id in TOOLS.values():
         assert entries[tool_id]["kind"] == "tool"
         assert entries[tool_id]["addable"] and entries[tool_id]["errors"] == []
@@ -1324,23 +1325,23 @@ def test_component_export_writes_a_chained_tool(tmp_path: Path, capsys) -> None:
     assert (out / "tool.srdf").read_bytes() == expected.srdf
 
 
-# --- machines and model-form I/O devices (owners and members) ----------
+# --- robot controllers and model-form I/O devices (owners and members) ----------
 
 
-MACHINES = {
-    "ufactory.lite6_machine": ("ufactory.lite6", "ufactory.lite6_controller_io",
+ROBOT_CONTROLLERS = {
+    "ufactory.lite6_controller": ("ufactory.lite6", "ufactory.lite6_controller_io",
                                "ufactory.lite6_tool_io"),
-    "ufactory.uf850_machine": ("ufactory.uf850", "ufactory.uf850_controller_io",
+    "ufactory.uf850_controller": ("ufactory.uf850", "ufactory.uf850_controller_io",
                                "ufactory.uf850_tool_io"),
 }
 
 
-@pytest.mark.parametrize("machine", sorted(MACHINES))
-def test_curated_machines_and_their_io_members_pass(machine: str) -> None:
-    report, loaded = descriptor.check(ROOT, ROOT / "components/machine" / machine)
-    assert report.errors == [] and loaded is not None and loaded.kind == "machine"
+@pytest.mark.parametrize("robot_controller", sorted(ROBOT_CONTROLLERS))
+def test_curated_robot_controllers_and_their_io_members_pass(robot_controller: str) -> None:
+    report, loaded = descriptor.check(ROOT, ROOT / "components/robot_controller" / robot_controller)
+    assert report.errors == [] and loaded is not None and loaded.kind == "robot_controller"
     members = [(m["role"], m["model"]) for m in loaded.data["members"]]
-    arm, controller_io, tool_io = MACHINES[machine]
+    arm, controller_io, tool_io = ROBOT_CONTROLLERS[robot_controller]
     assert members == [("arm", arm), ("controller_io", controller_io), ("tool_io", tool_io)]
     # No member is required; no Mock or Isaac row.
     assert loaded.data["lanes"] == {"real": {"adapter": "xarm"}}
@@ -1372,6 +1373,20 @@ def test_model_form_io_device_refuses_providers_and_leaves_lane_keys_to_the_fami
     assert any("lanes.real.extra: must be a scalar" in line for line in lines)
     assert any("lanes.real.input_maximum_age_ms: must be a positive number" in line
                for line in lines)
+
+
+def test_a_model_form_io_device_may_have_no_real_row(tmp_path: Path) -> None:
+    # A family without a Real adapter yet: Mock and Isaac use the host's Mock
+    # I/O, so `lanes` may be empty; other lane keys are still refused.
+    folder = tmp_path / "io"
+    shutil.copytree(ROOT / "components/io_device/ufactory.lite6_tool_io", folder)
+    _edit(folder, _set("lanes", {}))
+    report, loaded = descriptor.check(ROOT, folder)
+    assert not any("lanes" in error.line() for error in report.errors)
+    assert loaded is not None and descriptor.is_io_model_form(loaded.data)
+    _edit(folder, _set("lanes", {"mock": {"adapter": "xarm"}}))
+    lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
+    assert any("lanes" in line and "mock" in line for line in lines)
 
 
 def test_the_shipped_io_bank_model_passes_with_an_index_per_signal() -> None:
@@ -1424,10 +1439,10 @@ def test_a_version_1_descriptor_is_still_read(tmp_path: Path) -> None:
     assert any("api_version: must be one of" in line for line in lines)
 
 
-def test_machine_members_name_curated_member_models(tmp_path: Path) -> None:
+def test_robot_controller_members_name_curated_member_models(tmp_path: Path) -> None:
     root = _workspace(tmp_path)
-    folder = root / "components/machine/acme.cell"
-    shutil.copytree(ROOT / "components/machine/ufactory.lite6_machine", folder)
+    folder = root / "components/robot_controller/acme.cell"
+    shutil.copytree(ROOT / "components/robot_controller/ufactory.lite6_controller", folder)
     _edit(folder, _set("id", "acme.cell"))
     report, _loaded = descriptor.check(root, folder)
     lines = [error.line() for error in report.errors]
@@ -1436,30 +1451,30 @@ def test_machine_members_name_curated_member_models(tmp_path: Path) -> None:
     assert any("component_not_registered" in line for line in lines)
 
 
-def test_machine_member_slots_take_only_role_and_model(tmp_path: Path) -> None:
-    folder = tmp_path / "machine"
-    shutil.copytree(ROOT / "components/machine/ufactory.lite6_machine", folder)
+def test_robot_controller_member_slots_take_only_role_and_model(tmp_path: Path) -> None:
+    folder = tmp_path / "robot_controller"
+    shutil.copytree(ROOT / "components/robot_controller/ufactory.lite6_controller", folder)
     _edit(folder, lambda data: data["members"][0].update(required=True))
     lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
     assert any("members[0]: has unknown fields required" in line for line in lines)
 
 
-def test_register_lists_a_machine_in_component_models(tmp_path: Path) -> None:
+def test_register_lists_a_robot_controller_in_component_models(tmp_path: Path) -> None:
     root = _workspace(tmp_path)
-    folder = root / "components/machine/acme.cell"
-    shutil.copytree(ROOT / "components/machine/ufactory.lite6_machine", folder)
+    folder = root / "components/robot_controller/acme.cell"
+    shutil.copytree(ROOT / "components/robot_controller/ufactory.lite6_controller", folder)
     _edit(folder, _set("id", "acme.cell"))
     report, written = descriptor.register(root, folder)
     listed = json.loads((root / descriptor.DESCRIPTION).read_text())["component_models"]
     assert report.errors == [] and written
-    assert "components/machine/acme.cell/component.yaml" in listed and listed == sorted(listed)
+    assert "components/robot_controller/acme.cell/component.yaml" in listed and listed == sorted(listed)
     assert descriptor.register(root, folder)[1] == []
 
 
-def test_curated_list_offers_machines_not_their_io_members() -> None:
+def test_curated_list_offers_robot_controllers_not_their_io_members() -> None:
     entries = {entry["id"]: entry for entry in descriptor.list_components(ROOT)["components"]}
-    lite6 = entries["ufactory.lite6_machine"]
-    assert lite6["kind"] == "machine" and lite6["addable"] and lite6["errors"] == []
+    lite6 = entries["ufactory.lite6_controller"]
+    assert lite6["kind"] == "robot_controller" and lite6["addable"] and lite6["errors"] == []
     assert lite6["runtime"]["lanes"] == ["isaac", "mock", "real"]
     assert lite6["runtime"]["members"] == [
         {"role": "arm", "modelId": "ufactory.lite6"},

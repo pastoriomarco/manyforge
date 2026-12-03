@@ -261,7 +261,7 @@ export function IoSignalConfigurationSection({
             )}
             {error !== null && <p className="deployment-field-error inline-message severity-error" role="alert">{error}</p>}
             {!canAdd && (
-              <p className="field-help">ROS-connected I/O (ROS Bool / SetBool, ros2_control GPIO) is its own I/O device: add it in I/O devices; a machine's own I/O banks are its I/O members. Signals listed here on {runtime.runtimeUnitId} can only be reviewed or removed.</p>
+              <p className="field-help">ROS-connected I/O (ROS Bool / SetBool, ros2_control GPIO) is its own I/O device: add it in I/O devices; a robot controller's own I/O banks are its I/O members. Signals listed here on {runtime.runtimeUnitId} can only be reviewed or removed.</p>
             )}
             <div className="button-row">
               {canAdd && adding === null && <button type="button" disabled={disabled}

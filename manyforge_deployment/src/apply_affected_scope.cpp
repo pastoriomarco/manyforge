@@ -145,12 +145,12 @@ constexpr std::array<std::string_view, 12> kHostComponentRowTables{
     "controller_profiles", "motion_target_limits", "default_fault_stop_profiles",
     "gripper_target_configurations", "io_signals", "io_provider_devices",
     "pose_sources", "ai_models", "component_streams",
-    "lifecycle_command_timeouts", "machines", "sensors"};
+    "lifecycle_command_timeouts", "robot_controllers", "sensors"};
 
 struct HostConfigurations final {
   core::JsonObjectDTO shared;
   std::map<core::ControllableComponentId, core::JsonObjectDTO> components;
-  // A machine owner's members (their identity includes it).
+  // A robot controller owner's members (their identity includes it).
   std::map<core::ControllableComponentId, std::set<core::ControllableComponentId>>
       members;
 };
@@ -186,7 +186,7 @@ struct HostConfigurations final {
   return result;
 }
 
-/// Marks the hosted components whose own rows differ (and a changed machine
+/// Marks the hosted components whose own rows differ (and a changed robot controller
 /// owner's members); returns whether the shared settings changed.
 [[nodiscard]] bool MarkHostConfigurationChanges(
     const core::CellGraphDTO &old_graph, const core::RuntimeUnitDTO &old_unit,

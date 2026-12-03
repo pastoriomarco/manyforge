@@ -1,15 +1,15 @@
 # Adding a component
 
 A component is a folder with one `component.yaml`, its **descriptor**: a robot,
-a tool, an I/O device, a machine, a sensor, the AI assistant or a simulator
-described as data.
+a tool, an I/O device, a robot controller, a sensor, the AI assistant or a
+simulator described as data.
 One command family creates, checks and lists component folders:
 
 | Command | What it does |
 | --- | --- |
-| `scripts/manyforge component new <robot\|tool\|io_device\|machine> <vendor>.<name> [--into <folder>]` | Creates the folder from a template |
+| `scripts/manyforge component new <robot\|tool\|io_device\|robot_controller> <vendor>.<name> [--into <folder>]` | Creates the folder from a template |
 | `scripts/manyforge component check <folder> [--scenario <scenario>]` | Checks the descriptor, its model files, its lane rows and the rows Apply reads |
-| `scripts/manyforge component register <folder>` | Writes a robot's or tool's model family row; lists a machine, a model-form I/O device, a sensor or an assistant in `component_models` |
+| `scripts/manyforge component register <folder>` | Writes a robot's or tool's model family row; lists a robot controller, a model-form I/O device, a sensor or an assistant in `component_models` |
 | `scripts/manyforge component list [--json]` | Lists the curated components, each checked |
 
 Run them in the workbench container from the repository root; ROS is never
@@ -33,11 +33,12 @@ The kinds:
   its provider (a separately connected device, Deployment profile
   `io_device_v0`); in model form it is an I/O bank (signals, each with an
   optional `index`, plus `lanes.real: {adapter, input_maximum_age_ms, ...}`):
-  a machine's own bank, or a device of its own such as a PLC's bank
+  a robot controller's own bank, or a device of its own such as a PLC's bank
   ([I/O banks](IO_BANKS.md)).
-- **Machine** (`machine`): one physical machine as an **owner** (connection,
-  driver process, controller state, power) with **members** (its arm, its I/O
-  banks). See [Add a machine](#add-a-machine).
+- **Robot controller** (`robot_controller`): an arm's own controller as an
+  **owner** (connection, driver process, controller state, power) with
+  **members** (its arm, its I/O banks). See
+  [Add a robot controller](#add-a-robot-controller).
 - **Sensor** (`sensor`, e.g. `components/sensor/manyforge.pointcloud_source`):
   a sensor type and one adapter row (`adapter_row`); no lane.
 - **AI assistant** (`assistant`, `components/assistant/manyforge.assistant`):
@@ -65,29 +66,31 @@ itself (its lane rows); a Deployment component selects a model by its `id`
 `list --json` prints each curated component with its descriptor, its errors
 (`{code, message, details}`), `addable` and `runtime`: `componentProfileId`,
 and for a robot or tool `modelFamilyId` and `lanes` (`lane_free` for a
-pneumatic or passive tool), for a machine `lanes` (its arm's) and `members`. Addable are:
-a robot with a Mock lane that is no machine's member, a tool with a Mock lane
-or lane-free, a machine whose arm has a Mock lane, a provider-form I/O device,
-a sensor, an assistant and a simulator. A machine's member models are added only with their
-machine.
+pneumatic or passive tool), for a robot controller `lanes` (its arm's) and
+`members`. Addable are: a robot with a Mock lane that is no robot controller's
+member, a tool with a Mock lane or lane-free, a robot controller whose arm has
+a Mock lane, a provider-form I/O device, a sensor, an assistant and a
+simulator. A robot controller's member models are added only with their robot
+controller. Composer's Add component lists a robot controller under
+**Robots**, by its arm.
 
 ## Where components live
 
 | Kind | Folder |
 | --- | --- |
 | Robot, tool, simulator | `manyforge_example_models/models/<name>/` (URDF/SRDF live here; package mesh URIs resolve through the maintained model source root) |
-| I/O device, machine, sensor, assistant | `components/<kind>/<vendor>.<name>/` |
+| I/O device, robot controller, sensor, assistant | `components/<kind>/<vendor>.<name>/` |
 
 The templates are in `components/templates/<kind>/` (`robot`, `tool`,
-`io_device`, `machine`). Two folders with the same `id` and `version` but
+`io_device`, `robot_controller`). Two folders with the same `id` and `version` but
 different content are both listed in error (`component_package_conflict`);
 different versions are listed side by side.
 
 ## Add a robot
 
 The worked examples are the arms in `manyforge_example_models/models/`:
-`lite6` and `uf850` (xArm, on Mock, Isaac and Real through their machines),
-`ur10e` (Mock and Isaac), `ur5e`. Copy the closest arm descriptor when that is
+`lite6` and `uf850` (xArm, on Mock, Isaac and Real), `ur10e` and `ur5e` (Mock
+and Isaac), each the arm of its robot controller. Copy the closest arm descriptor when that is
 easier than the template. A gripper is a separate tool ([Add a
 tool](#add-a-tool)).
 
@@ -193,8 +196,9 @@ TCP speed limit.
    one entry per arm joint in order), `configuration.default_fault_stop_profile`
    (`per_joint_max_deceleration_rad_s2` for every arm joint) and
    `configuration.runtime_configuration` with `initial_joint_positions_rad`
-   (one per arm joint) and `component_streams` (`measured_joints`). A robot that is a machine's arm is added through its
-   machine instead ([Add a machine](#add-a-machine)). Mount a gripper as a
+   (one per arm joint) and `component_streams` (`measured_joints`). A robot that is a robot controller's
+   arm is added through its robot controller instead
+   ([Add a robot controller](#add-a-robot-controller)). Mount a gripper as a
    separate tool on the robot's `flange` ([Add a tool](#add-a-tool)). Do not
    edit `scenario.yaml` digests; Save Scenario rewrites them. Once such a
    Scenario is under `examples/`, Composer's Add component (Components
@@ -213,59 +217,68 @@ TCP speed limit.
 **Done when** `component check <folder> --scenario <scenario>` prints only
 `ok:` lines and step 8 passes.
 
-## Add a machine
+## Add a robot controller
 
-A machine is one physical robot with its own controller: the **owner** holds
-the connection, the driver process, the controller's error state and power;
-its **members** are its parts, an arm and I/O banks. The worked examples are
-`components/machine/ufactory.lite6_machine` and `ufactory.uf850_machine`, with
-their arms (`manyforge_example_models/models/lite6`, `uf850`) and I/O banks
-(`components/io_device/ufactory.lite6_controller_io`, `ufactory.lite6_tool_io`,
-and the UF850's).
+A robot controller is an arm's own controller: the **owner** holds the
+connection, the driver process, the controller's error state and power; its
+**members** are its parts, an arm and I/O banks. The worked examples are
+`components/robot_controller/ufactory.lite6_controller`,
+`ufactory.uf850_controller`, `universal_robots.ur10e_controller` and
+`universal_robots.ur5e_controller`, with their arms
+(`manyforge_example_models/models/lite6`, `uf850`, `ur10e`, `ur5e`) and I/O
+banks (`components/io_device/ufactory.lite6_controller_io`,
+`ufactory.lite6_tool_io`, and the others' `..._controller_io` and
+`..._tool_io`).
 
 1. Describe each member model first: the arm as a robot ([Add a
    robot](#add-a-robot)) and each I/O bank as a model-form `io_device`
    ([Add an I/O device](#add-an-io-device)).
-2. `scripts/manyforge component new machine acme.r6_machine` writes
-   `components/machine/acme.r6_machine/component.yaml`. Fill in:
-   - `default_owner_id`: the owner's component id when the machine is added;
-     its members get `<owner_id>_<role>` (both editable in the Deployment);
+2. `scripts/manyforge component new robot_controller acme.r6_controller`
+   writes `components/robot_controller/acme.r6_controller/component.yaml`.
+   Fill in:
+   - `default_owner_id`: the owner's component id when the robot controller
+     is added; its members get `<owner_id>_<role>` (both editable in the
+     Deployment);
    - `members`: one `{role, model}` per slot, each role once; each model is a
      curated robot or a model-form I/O device (`arm`, `controller_io`,
-     `tool_io` on the xArm machines);
+     `tool_io` on the UFACTORY and UR robot controllers);
    - `lanes`: one row per lane with a vendor adapter (`real: {adapter: xarm}`).
      On a lane without a row (Mock, Isaac) the owner gets the host's passive
      adapter, the arm runs its own lane row and the I/O banks run on the host's
-     Mock I/O.
-3. `scripts/manyforge component check components/machine/acme.r6_machine`,
-   then `scripts/manyforge component register components/machine/acme.r6_machine`
+     Mock I/O. The UR robot controllers have no row: they run on Mock and
+     Isaac.
+3. `scripts/manyforge component check components/robot_controller/acme.r6_controller`,
+   then `scripts/manyforge component register components/robot_controller/acme.r6_controller`
    (lists it in the description's `component_models`; do the same for each
    model-form I/O bank).
 
-Composer's Add component offers the machine (kind machine): it adds the owner
-row and one row per member. In the Deployment:
+Composer's Add component offers the arm under **Robots**: it adds the owner
+row (the robot controller) and one row per member. In the Deployment:
 
-- the owner row selects the machine model and names the `lane`; on the real
-  lane its `configuration.device_address_ref` names the site settings key of
+- the owner row selects the robot controller model and names the `lane`; on
+  the real lane its `configuration.device_address_ref` names the site settings key of
   the controller's address;
 - each member row has `owner` (the owner's component id) and `role`, and runs
   on its owner's lane (it names none);
 - a member with `active: false` stays in the file and is left out of the cell.
   Every member may be deactivated, the arm included; members are never
-  removed. With the arm deactivated, the owner still runs the machine's process
-  (on xArm: the I/O stream flows, the motors are never enabled).
+  removed on their own. With the arm deactivated, the owner still runs the
+  robot controller's process (on xArm: the I/O stream flows, the motors are
+  never enabled). **Remove robot from Draft** removes the robot controller,
+  the arm and its I/O.
 
 Apply refuses a member without its owner, an unknown or repeated role
 (`deployment_member_role_unknown`, `deployment_member_role_repeated`), a
 missing member slot (`deployment_member_missing`), and a member model placed
-on its own (`deployment_machine_part_without_machine`). Program and Deployment
-references to a member's signals are `<member_id>/<signal_name>`.
+on its own (`deployment_robot_controller_part_without_robot_controller`).
+Program and Deployment references to a member's signals are
+`<member_id>/<signal_name>`.
 
 The owner offers Prepare, Recover and its capabilities (Power off, Reboot);
 it has no Enable. Its members offer Prepare, Enable, Disable and Recover,
 refused (`owner_not_prepared`) while the owner isn't prepared. While the owner
 is offline, not prepared or faulted, its members show `offline` with the
-reason `owner_unavailable`. An error of the machine's controller is the
+reason `owner_unavailable`. An error of the robot controller is the
 owner's fault; it names the members it concerns. An e-stop reported by the
 controller is the owner's stop, not a fault.
 
@@ -287,7 +300,7 @@ controller is the owner's stop, not a fault.
      still fresh). The row's other keys belong to the adapter family, which
      checks them when the Deployment is applied: the xArm family's `bank`
      (`controller` or `tool`), the `ros_io_bank` family's `rate_hz` and its
-     required `index` per signal ([I/O banks](IO_BANKS.md)). A machine's bank
+     required `index` per signal ([I/O banks](IO_BANKS.md)). A robot controller's bank
      is read and written by its vendor family through its owner's connection;
      a bank of its own (no owner) by its own family. On Mock and Isaac the
      host's Mock I/O provides it (outputs read back). Register it
@@ -314,8 +327,8 @@ silence budget: a Deployment `policies.component_streams` row
 **Inputs** stream under Component streams). Then no message on its ROS inputs
 for longer than the budget is `fault_stream_stale`, which clears when messages
 arrive again. Without a row there's no budget. Mock and `geometric_contact`
-inputs have no sender. A machine's I/O members are covered by their own I/O
-stream.
+inputs have no sender. A robot controller's I/O members are covered by their own
+I/O stream.
 
 ### Geometric-contact inputs
 
@@ -373,7 +386,7 @@ does not give is `collision_query_inconclusive`.
 
 ### Mock inputs from geometry
 
-On Mock and Isaac a machine's I/O inputs are the host's Mock inputs. An I/O
+On Mock and Isaac a robot controller's I/O inputs are the host's Mock inputs. An I/O
 member row may instead let an input follow the cell's geometry with
 `mock_inputs`, for example a holder whose sensor trips when the tube the robot
 carries is pressed into it:
@@ -927,7 +940,8 @@ and direct Scene attach/detach payload updates still run. See
 A Deployment component runs on one **lane**: `mock`, `isaac` or `real`. Every
 lane runs robots on ros2_control with the stock JointTrajectoryController;
 the lanes differ only in the hardware. The component's `lane` picks one row
-of its model's `lanes`; a machine member runs on its owner's lane.
+of its model's `lanes`; a member of a robot controller runs on its owner's
+lane.
 
 **Lane rows** (`lanes.<lane>` in `component.yaml`) name their `adapter`, and,
 except on a simulator, the `controller` (the arm's JTC or the tool's gripper
@@ -990,7 +1004,7 @@ profile: the Deployment compiler writes the model's URDF with the frames the
 cell adds (offset frames, custom TCPs, mounted tools, the fixed links of a
 mounted tool without a process of its own) and the arm's joints in controller
 order, or a tool's gripper joint;
-`manyforge_ros_bringup/launch/ros2_control.launch.py` runs them. A machine's
+`manyforge_ros_bringup/launch/ros2_control.launch.py` runs them. A robot controller's
 process belongs to its owner, built with its arm member's model.
 
 **Capabilities.** Besides the four lifecycle actions, an adapter declares
@@ -1116,7 +1130,7 @@ Common to every kind:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `api_version` | yes | `manyforge.component_package.v2` (`v1` is still read; v2 added the optional I/O signal `index` and leaves a model-form I/O device's lane keys to its family) |
-| `kind` | yes | `robot`, `tool`, `io_device`, `machine`, `sensor`, `assistant` or `simulator` |
+| `kind` | yes | `robot`, `tool`, `io_device`, `robot_controller`, `sensor`, `assistant` or `simulator` |
 | `id` | yes | `<vendor>.<name>`, each a lower-case portable id (`[a-z][a-z0-9_]*`). A Deployment component selects the model by it (`component_profile_id`); for a robot or tool `<name>` is the model family id |
 | `version` | yes | `MAJOR.MINOR.PATCH`. Bump the minor version for compatible data changes, the major version when roles or joints change |
 | `title` | yes | Human-readable name |
@@ -1179,7 +1193,7 @@ plus its fields) and, for an input, `freshness`, `transition_capability` and
 direction), and `lanes: {real: {adapter, input_maximum_age_ms, ...}}` whose
 other keys are the adapter family's.
 
-Machine: `default_owner_id` (portable id), `members` (`[{role, model}]`, each
+Robot controller: `default_owner_id` (portable id), `members` (`[{role, model}]`, each
 role once, each model a curated robot or model-form I/O device) and `lanes`
 (rows with at least `adapter`).
 
@@ -1192,7 +1206,7 @@ Simulator: `lanes` (rows with at least `adapter`).
 
 | Code | Meaning |
 | --- | --- |
-| `component_manifest_invalid` | A descriptor field is missing, unknown or malformed, the YAML is invalid, or a machine member names no curated robot or model-form I/O device (the line names the field) |
+| `component_manifest_invalid` | A descriptor field is missing, unknown or malformed, the YAML is invalid, or a robot controller member names no curated robot or model-form I/O device (the line names the field) |
 | `component_model_unreadable` | The URDF or SRDF cannot be read |
 | `component_role_unknown_link` | A frame, collision, TCP, mount or attach link is not in the URDF |
 | `component_group_unknown` | A group role names no SRDF group |
@@ -1202,7 +1216,7 @@ Simulator: `lanes` (rows with at least `adapter`).
 | `component_lane_invalid` | A robot row without `arrival_tolerance_rad` or `runtime_scale` (`supported` or `unsupported`), a tool row with either, a Mock row with neither `vendor` nor `controllers_file`, a missing `controllers_file`, a passive tool without `lanes: {}`, or a Scenario lane the model lacks |
 | `component_joint_count_mismatch` | Initial joint positions do not match the arm joints |
 | `component_limit_exceeded` | A default or Scenario TCP ceiling is above `limits.max_tcp_linear_speed_mps` |
-| `component_not_registered` | A robot's or tool's family row is missing, or a machine, model-form I/O device or sensor isn't in `component_models`; run `register` |
+| `component_not_registered` | A robot's or tool's family row is missing, or a robot controller, model-form I/O device or sensor isn't in `component_models`; run `register` |
 | `component_registration_stale` | A robot's or tool's family row differs from the descriptor; run `register` |
 | `component_generated_missing` | A model asset or component type file is missing (step 6) |
 | `component_scenario_mismatch` | A Scenario's component of this robot or tool does not match it (`--scenario`) |
@@ -1214,14 +1228,14 @@ Simulator: `lanes` (rows with at least `adapter`).
 
 | Message | Cause |
 | --- | --- |
-| `component X selects unknown model Y` | No registered model has that `id` (robot or tool step 5, machine step 3). |
+| `component X selects unknown model Y` | No registered model has that `id` (robot or tool step 5, robot controller step 3). |
 | `component_lane_unknown` | The component's `lane` (or its owner's) is not a lane of its model. |
 | `component_lane_required` | A component other than a pneumatic tool names no lane. |
 | `prepared model differs from its repository-owned profile` | A mesh URI or package root does not use the family's package prefix. |
 | `component_streams must declare exactly measured_joints [and gripper_feedback]` | Streams are derived per owning component: a robot arm declares `measured_joints`; a component owning a gripper feedback target also `gripper_feedback`. A lane-free tool declares none. |
 | `tool_lane_required` | A lane-free tool whose gripper row isn't pneumatic. |
 | `tool_pneumatic_io_required` | A lane-free pneumatic gripper row with `output_mode: commanded` has no `pneumatic_io`. |
-| `deployment_member_role_unknown`, `deployment_member_role_repeated`, `deployment_member_missing`, `deployment_machine_part_without_machine` | A machine's member rows don't match its model ([Add a machine](#add-a-machine)). |
+| `deployment_member_role_unknown`, `deployment_member_role_repeated`, `deployment_member_missing`, `deployment_robot_controller_part_without_robot_controller` | A robot controller's member rows don't match its model ([Add a robot controller](#add-a-robot-controller)). |
 | `mount_primary_tool_required` | Several tools share an interface and not exactly one is `primary: true`. |
 | `component_attachments` | An attachment row is invalid, e.g. a collision exclusion names a link its model lacks. |
 | `component_adapter_unknown` | A lane row's `adapter` names no registered adapter family. |

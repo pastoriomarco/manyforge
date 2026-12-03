@@ -236,6 +236,9 @@ interface ProgramRuntimeState {
   /** The failed run whose notice was dismissed or superseded by a command. */
   dismissedFailureKey?: string | null;
   errorRefusal: StructuredError | null;
+  /** The pending name of the command `error` reports (`blackboard:<key>`,
+   * `recovery:…`, `reset`…); null for a synthesized run-failure notice. */
+  errorCommand?: string | null;
 }
 
 /**
@@ -265,7 +268,7 @@ const INITIAL_STATE: ProgramRuntimeState = {
   selectionPending: [],
   controlPending: null,
   error: null,
-  errorRefusal: null,
+  errorRefusal: null, errorCommand: null,
 };
 
 function currentScenarioKey(value: CurrentScenarioResponse | null): string {
@@ -1022,7 +1025,7 @@ export function useProgramRuntime(
       : {
         ...current,
         error: null,
-        errorRefusal: null,
+        errorRefusal: null, errorCommand: null,
         failureNoticeKey: null,
         dismissedFailureKey: programFailureNoticeKey(current.run)
           ?? current.dismissedFailureKey,
@@ -1062,7 +1065,7 @@ export function useProgramRuntime(
       error: null,
       // A Program command (Reset, Run, ...) supersedes the failed-run notice.
       failureNoticeKey: null,
-      errorRefusal: null,
+      errorRefusal: null, errorCommand: null,
       dismissedFailureKey: programFailureNoticeKey(current.run)
         ?? current.dismissedFailureKey,
     }));
@@ -1070,7 +1073,7 @@ export function useProgramRuntime(
 
   const beginControlCommand = useCallback((pending: string) => {
     setState((current) => ({
-      ...current, controlPending: pending, error: null, errorRefusal: null, failureNoticeKey: null,
+      ...current, controlPending: pending, error: null, errorRefusal: null, errorCommand: null, failureNoticeKey: null,
     }));
   }, []);
 
@@ -1127,6 +1130,7 @@ export function useProgramRuntime(
         ].join(' '),
         failureNoticeKey: null,
         errorRefusal: commandRefusalCause(reason),
+        errorCommand: expectedPending,
       };
     });
   }, []);
@@ -1197,7 +1201,7 @@ export function useProgramRuntime(
         ? 'Program Reset was not sent because its backend permission or cycle identity changed. Controls were refreshed.'
         : 'Program Reset was not sent because the execution control connection is unavailable. Controls were refreshed.';
       if (mounted.current) {
-        setState((current) => ({ ...current, error: message, errorRefusal: null, failureNoticeKey: null }));
+        setState((current) => ({ ...current, error: message, errorRefusal: null, errorCommand: null, failureNoticeKey: null }));
       }
       await refresh();
       return { status: 'refused', message };

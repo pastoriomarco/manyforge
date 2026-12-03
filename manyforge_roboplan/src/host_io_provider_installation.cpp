@@ -553,7 +553,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
     // Compiled system signals have no I/O driver or lifecycle: the runtime
     // owns their one in-process source.
     std::vector<deployment::RetainedIoSignalConfiguration> system_rows;
-    // A machine's I/O member signals on the real lane: no
+    // A robot controller's I/O member signals on the real lane: no
     // I/O driver either; their family's I/O update sink feeds them.
     std::vector<deployment::RetainedIoSignalConfiguration> adapter_rows;
     for (const auto &row : catalog.value()) {

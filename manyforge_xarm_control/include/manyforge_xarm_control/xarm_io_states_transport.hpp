@@ -28,7 +28,7 @@
 
 namespace manyforge::xarm_control {
 
-/// The machine's two I/O subscriptions below its driver namespace, held by
+/// The robot controller's two I/O subscriptions below its driver namespace, held by
 /// its owner: `xarm_io_states` (`xarm_msgs/IOStates`, the fork's port-30000
 /// stream), stamped at receipt and handed to the owner, which
 /// hands each I/O member its half; and `xarm_cgpio_states`

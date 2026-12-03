@@ -19,7 +19,7 @@ JSON route bodies are returned as text with `isError` for HTTP failures; viewer 
 
 The MCP library would turn NaN, Infinity or a number too large to hold (such as `1e999`) into an empty value, so a tool call holding a repeated member or such a number is refused as an invalid request (HTTP 400, JSON-RPC `-32600`) and nothing is carried out. A Stop holding such a number is not refused: a `manyforge_kernel` `stop` or `stop_all` whose body holds one is sent on with an empty body and becomes Stop all; a Stop command sent with `manyforge_cycle_control` whose payload holds one is sent on with an empty payload and becomes Stop all (a Halt stays a Halt).
 
-**Real robot.** `manyforge_components` reads component states (the machine's controller mode, state, error and motors in `details`), faults, the cell latch and readiness, and runs component actions. A failed Apply or Load names its cause (e.g. `site_settings_unavailable`). Ask the operator for the site settings file, a workbench restart, robot power and network, the e-stop and an attended session. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
+**Real robot.** `manyforge_components` reads component states (the robot controller's mode, state, error and motors in `details`), faults, the cell latch and readiness, and runs component actions. A failed Apply or Load names its cause (e.g. `site_settings_unavailable`). Ask the operator for the site settings file, a workbench restart, robot power and network, the e-stop and an attended session. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
 
 ## manyforge_scene_state
 

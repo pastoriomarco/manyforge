@@ -57,7 +57,7 @@ public:
                 (!sources.empty() || !system_rows.empty() || !adapter_rows.empty() ||
                  compiled_blackboard_key_capacity > 0U),
             "I/O installation has no compiled source/time authority");
-    // A machine's I/O member signals (profile
+    // A robot controller's I/O member signals (profile
     // `component_adapter`): one in-process source per signal
     // (`<member>.<signal>`), fed by the family's I/O update sink; no driver.
     // Mock outputs (`mock_output`) are in-process sources too: each accepted

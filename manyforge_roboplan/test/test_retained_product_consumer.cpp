@@ -3387,7 +3387,7 @@ void select_geometric_contact_station(
   std::erase_if(rows, [](const auto &row) {
     const auto *id = row.find_object_member("component_id");
     const auto *owner = row.find_object_member("owner");
-    // The robot's machine stays whole: its owner and every member.
+    // The robot's robot controller stays whole: its owner and every member.
     return id == nullptr || (id->as_string() != "lite6" && owner == nullptr &&
                              id->as_string() != "lite_gripper" &&
                              id->as_string() != "station_io");

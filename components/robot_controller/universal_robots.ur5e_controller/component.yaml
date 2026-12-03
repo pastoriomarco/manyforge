@@ -1,0 +1,22 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md): the robot controller
+# (owner) and its member slots (plan, "Robot controllers: owners and members"). The
+# owner holds the connection, the driver process, the controller error
+# register and power; its members are the arm and the I/O banks. One robot controller,
+# one lane: every member runs on the owner's lane.
+api_version: manyforge.component_package.v2
+kind: robot_controller
+id: universal_robots.ur5e_controller
+version: 1.0.0
+title: Universal Robots UR5e (control box, arm, control-box I/O, tool I/O)
+license: BSD-3-Clause
+provenance:
+  source: https://www.universal-robots.com/articles/ur/interface-communication/connecting-internal-inputs-and-outputs-io-on-the-robots-controller/
+  notes: e-Series control box and tool flange I/O (Universal Robots support article)
+default_owner_id: ur5e             # the owner's id when added; members <owner_id>_<role>
+members:
+  - {role: arm, model: universal_robots.ur5e}
+  - {role: controller_io, model: universal_robots.ur5e_controller_io}
+  - {role: tool_io, model: universal_robots.ur5e_tool_io}
+lanes: {}                         # no mock/isaac row: the host's passive owner there;
+                                  # no real row: there is no Universal Robots adapter yet.
+                                  # Every member may be deactivated, the arm included.

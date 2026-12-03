@@ -108,7 +108,7 @@ XArmFaultScope xarm_fault_scope(const int code) noexcept {
   case 31:
   case 35:
   case 60: return XArmFaultScope::kArm;
-  default: return XArmFaultScope::kMachine;
+  default: return XArmFaultScope::kRobotController;
   }
 }
 
@@ -117,7 +117,7 @@ core::Fault xarm_external_control_fault(const int mode, const int state,
   const auto vendor = "mode=" + std::to_string(mode) + " state=" + std::to_string(state);
   return core::Fault{FaultCode::kExternalControl,
                      "the robot was taken over outside ManyForge (" + vendor +
-                         "): Recover the machine, then Enable the arm",
+                         "): Recover the robot controller, then Enable the arm",
                      true,
                      FaultOperatorAction::kRecover,
                      vendor,

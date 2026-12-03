@@ -175,10 +175,10 @@ def test_stopped_prepared_owner_is_not_projected_as_healthy() -> None:
     facts = _facts()
     stop = {"code": "estop", "message": "E-stop (C2)", "since_ns": 1, "vendor_code": "C2"}
     facts["component_model"] = _model(
-        _component("machine", "prepared", stop=stop),
-        _component("robot", "prepared", owner_id="machine"),
+        _component("controller", "prepared", stop=stop),
+        _component("robot", "prepared", owner_id="controller"),
     )
-    tile = _by_id(build_component_overview(**facts))["component:machine"]
+    tile = _by_id(build_component_overview(**facts))["component:controller"]
     assert tile["status"] == "waiting"
     assert tile["reason_code"] == "estop"
     assert tile["detail"] == "E-stop (C2)"

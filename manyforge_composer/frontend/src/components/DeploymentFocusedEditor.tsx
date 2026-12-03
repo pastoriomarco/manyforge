@@ -2722,7 +2722,7 @@ function IoDeviceSection({ controller, document, geometricContactRobots, sceneRe
             <button type="button" disabled={disabled} onClick={() => setAdding(true)}>Add I/O device</button>
           </div>
         ))}
-        <p className="field-help">An I/O device is a model-free component whose connection to its I/O (subscription or service client) is its own control domain: own Enable/Disable, time limit and re-sync recovery. Sources: Mock, generic ROS Bool / SetBool and ros2_control GPIO. A machine's own I/O banks are not declared here: they are its I/O members. It has no model, pose, frames or Stop settings and is not drawn in the 3D scene.</p>
+        <p className="field-help">An I/O device is a model-free component whose connection to its I/O (subscription or service client) is its own control domain: own Enable/Disable, time limit and re-sync recovery. Sources: Mock, generic ROS Bool / SetBool and ros2_control GPIO. A robot controller's own I/O banks are not declared here: they are its I/O members. It has no model, pose, frames or Stop settings and is not drawn in the 3D scene.</p>
       </div>
     </details>
   );

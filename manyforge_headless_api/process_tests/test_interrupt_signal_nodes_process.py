@@ -225,7 +225,7 @@ def _load(
         assert loaded["end"]["outcome"] == "succeeded", loaded
         if activate_components:
             component_ids = _activate_loaded_components(stack)
-            # The Lite 6 machine owner `lite6` is a component too;
+            # The Lite 6 robot controller owner `lite6` is a component too;
             # its inactive I/O members never reach the compiled cell.
             assert set(component_ids) == {
                 "lite6", "lite6_robot", "lite_gripper", "station_io"

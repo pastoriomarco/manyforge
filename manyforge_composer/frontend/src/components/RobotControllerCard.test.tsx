@@ -5,17 +5,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import { reactPropsHost } from '../test/reactPropsHost';
 import type { JsonValue } from '../types/api';
-import type { MachineCatalogEntry } from '../types/componentCatalog';
+import type { RobotControllerCatalogEntry } from '../types/componentCatalog';
 import type { ComponentState } from '../types/components';
 import { componentManagerRows } from '../utils/componentManager';
 import { ComponentPlacementEditor } from './ComponentPlacementEditor';
-import { MachineCard } from './MachineCard';
+import { RobotControllerCard } from './RobotControllerCard';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
-const machine: MachineCatalogEntry = {
-  modelId: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
-  defaultOwnerId: 'lite6', ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', configuration: {} },
+const robotController: RobotControllerCatalogEntry = {
+  modelId: 'ufactory.lite6_controller', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
+  defaultOwnerId: 'lite6', ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', configuration: {} },
   members: [
     { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm', row: { component_id: 'lite6_arm', component_profile_id: 'ufactory.lite6' } },
     { role: 'controller_io', modelId: 'ufactory.lite6_controller_io', title: 'Controller I/O',
@@ -31,7 +31,7 @@ function draft(): Record<string, JsonValue> {
     components: [
       { component_id: 'gripper_io', component_profile_id: 'io_device_v0',
         configuration: { runtime_kind: 'io_provider' } },
-      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', lane: 'real',
+      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', lane: 'real',
         configuration: { device_address_ref: 'lite6_main' } },
       { component_id: 'lite6_robot', component_profile_id: 'ufactory.lite6', owner: 'lite6', role: 'arm',
         model_source: { urdf: { project_path: 'lite6.urdf' } } },
@@ -75,18 +75,18 @@ function card(document = draft()) {
   const onRemoved = vi.fn();
   const onSelect = vi.fn();
   const element = (
-    <MachineCard owner={rows.find((row) => row.componentId === 'lite6')!}
-      members={rows.filter((row) => row.owner === 'lite6')} machine={machine} profiles={{}}
+    <RobotControllerCard owner={rows.find((row) => row.componentId === 'lite6')!}
+      members={rows.filter((row) => row.owner === 'lite6')} robotController={robotController} profiles={{}}
       controller={controller} states={states} enabled selectedId="lite6" onSelect={onSelect} onRemoved={onRemoved} />
   );
   return { controller, element, onRemoved, onSelect };
 }
 
-describe('MachineCard', () => {
-  it('shows the owner with lane, address and machine actions, and its members inside', () => {
+describe('RobotControllerCard', () => {
+  it('shows the owner with lane, address and robot controller actions, and its members inside', () => {
     const html = renderToStaticMarkup(card().element);
-    // Header: name, model, the machine-wide state as a badge.
-    expect(html).toContain('id="machine-card-title">lite6</h3><small class="machine-card-model">UFactory Lite 6 · ufactory.lite6_machine</small>'
+    // Header: name as the robot controller, model, its state as a badge.
+    expect(html).toContain('id="robot-controller-card-title">lite6 · robot controller</h3><small class="robot-controller-card-model">UFactory Lite 6 · ufactory.lite6_controller</small>'
       + '<span class="status-pill status-pill-error">Fault</span>');
     // Fields stacked with their help; no nested cards (the owner's state is rows of this card).
     expect(html).toContain('class="deployment-focused-field stacked"');
@@ -134,7 +134,7 @@ describe('MachineCard', () => {
     expect(arm).toContain('<span class="status-pill status-pill-danger">Offline</span>');
     expect(arm).toContain('<p class="inline-message severity-warning">through lite6: Robot stopped itself</p>');
     for (const label of ['Prepare', 'Enable', 'Disable', 'Recover']) expect(arm).toContain(`>${label}</button>`);
-    expect(arm).toContain('class="dactions machine-member-actions"');
+    expect(arm).toContain('class="dactions robot-controller-member-actions"');
   });
 
   it('selects a member\'s settings from its row', async () => {
@@ -173,7 +173,7 @@ describe('MachineCard', () => {
 
   it('greys a deactivated member; every member may be deactivated and none removed', () => {
     const html = renderToStaticMarkup(card().element);
-    expect(html).toMatch(/class="machine-member component-inactive" role="group" aria-label="lite6_robot_tool_io member"/);
+    expect(html).toMatch(/class="robot-controller-member component-inactive" role="group" aria-label="lite6_robot_tool_io member"/);
     const tool = html.slice(html.indexOf('aria-label="lite6_robot_tool_io member"'));
     expect(tool).toContain('<span class="status-pill status-pill-off">Off</span>');
     expect(tool).toContain('Deactivated: left out of the cell at the next Apply.');
@@ -213,14 +213,14 @@ describe('MachineCard', () => {
     } finally { await act(() => root.unmount()); }
   });
 
-  it('removes the machine with its members and their attachments', async () => {
+  it('removes the robot: robot controller, arm and I/O with their attachments', async () => {
     const { controller, element, onRemoved } = card();
     const { host, find } = reactPropsHost();
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(host as unknown as Element);
     await act(() => root.render(element));
     try {
-      await act(() => find((props) => props.type === 'button' && props.children === 'Remove machine from Draft').onClick?.());
+      await act(() => find((props) => props.type === 'button' && props.children === 'Remove robot from Draft').onClick?.());
       await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
       expect(controller.mutate).toHaveBeenNthCalledWith(1, ['attachments'], 'set', []);
       expect(controller.mutate).toHaveBeenNthCalledWith(2, ['components'], 'set',

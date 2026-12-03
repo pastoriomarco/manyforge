@@ -191,7 +191,7 @@ describe('Components section', () => {
         catalog: {
           catalog: {
             schemaVersion: 'manyforge.composer_component_catalog.v1', projectRoot: null,
-            entries: [], machines: [], profilesWithoutEntry: [],
+            entries: [], robotControllers: [], profilesWithoutEntry: [],
             componentProfiles: {
               robot_native_v1: { tags: ['articulated-arm'], attachmentInterfaces: ['flange'], tcpTargets: [] },
               hand_v0: { tags: ['tool'], attachmentInterfaces: [], tcpTargets: [], ...facts },
@@ -262,7 +262,7 @@ describe('Components section', () => {
       catalog: {
         catalog: {
           schemaVersion: 'manyforge.composer_component_catalog.v1', projectRoot: null,
-          entries: [], machines: [], profilesWithoutEntry: [],
+          entries: [], robotControllers: [], profilesWithoutEntry: [],
           componentProfiles: {
             robot_native_v1: { tags: ['articulated-arm'], attachmentInterfaces: ['flange'], tcpTargets: [] },
             bracket_v0: { tags: ['tool'], attachmentInterfaces: [], tcpTargets },
@@ -313,7 +313,7 @@ describe('Components section', () => {
       catalog: {
         catalog: {
           schemaVersion: 'manyforge.composer_component_catalog.v1', projectRoot: null,
-          entries: [], machines: [], profilesWithoutEntry: [],
+          entries: [], robotControllers: [], profilesWithoutEntry: [],
           componentProfiles: {
             robot_native_v1: { tags: ['articulated-arm'], attachmentInterfaces: ['flange'], tcpTargets: [],
               lanes: ['isaac', 'mock', 'real'] },

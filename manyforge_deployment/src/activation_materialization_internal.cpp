@@ -1167,11 +1167,11 @@ PreparedActivationMaterialization materialize_prepared_activation(
   for (auto &prepared : prepare_activation_ai_model_types(
            intent, component_profiles, catalog.capabilities))
     io_types.push_back(std::move(prepared));
-  // Machine owners: a derived type without targets.
+  // Robot controller owners: a derived type without targets.
   for (auto &prepared :
-       prepare_activation_machine_types(intent, component_profiles))
+       prepare_activation_robot_controller_types(intent, component_profiles))
     io_types.push_back(std::move(prepared));
-  // Sensors: a derived type without targets, as a machine owner.
+  // Sensors: a derived type without targets, as a robot controller owner.
   for (auto &prepared :
        prepare_activation_sensor_types(intent, component_profiles))
     io_types.push_back(std::move(prepared));

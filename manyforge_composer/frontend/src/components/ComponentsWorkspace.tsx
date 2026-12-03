@@ -34,7 +34,7 @@ import { ComponentTcpChoices } from './ComponentTcpChoices';
 import { ComponentTcpsCard } from './ComponentTcpsCard';
 import { CHANGE_LABELS, ComponentList } from './ComponentManager';
 import { ComponentDetailsCard } from './ComponentDetailsCard';
-import { MachineCard } from './MachineCard';
+import { RobotControllerCard } from './RobotControllerCard';
 import {
   AddIoDeviceForm,
   DeploymentFocusedEditor,
@@ -106,9 +106,9 @@ export function ComponentsWorkspace({
   const [selected, setSelected] = useState<string | null>(null);
   const row = rows.find((candidate) => candidate.componentId === selected) ?? rows[0] ?? null;
   const selectedId = row?.componentId ?? null;
-  // A machine is one card: selecting its owner or a member shows it.
-  const owner = row === null ? null : row.kind === 'machine' ? row
-    : rows.find((candidate) => candidate.componentId === row.owner && candidate.kind === 'machine') ?? null;
+  // A robot controller is one card: selecting its owner or a member shows it.
+  const owner = row === null ? null : row.kind === 'robot_controller' ? row
+    : rows.find((candidate) => candidate.componentId === row.owner && candidate.kind === 'robot_controller') ?? null;
   const members = owner === null ? [] : rows.filter((candidate) => candidate.owner === owner.componentId);
   const pageProps = (pageRow: ComponentManagerRow) => ({
     row: pageRow,
@@ -171,10 +171,10 @@ export function ComponentsWorkspace({
             <p className="panel-state">Add a component, or open a Scenario, to see its page.</p>
           ) : owner !== null ? (
             <>
-              <MachineCard
+              <RobotControllerCard
                 owner={owner}
                 members={members}
-                machine={catalog.catalog?.machines.find((machine) => machine.modelId === owner.profileId)}
+                robotController={catalog.catalog?.robotControllers.find((model) => model.modelId === owner.profileId)}
                 profiles={catalog.catalog?.componentProfiles ?? NO_PROFILES}
                 controller={controller}
                 states={cellState.components}
@@ -197,7 +197,7 @@ export function ComponentsWorkspace({
 
 /**
  * One component: what it is, its live status, frames, I/O and settings. A
- * machine member's page follows its machine card, which shows its status.
+ * robot controller member's page follows its robot controller card, which shows its status.
  */
 function ComponentPage({
   row, enabled, applicationStartId, controller, state, states, statesKnown, sourceModel, profileFacts, profiles, motionDescriptors,
@@ -256,7 +256,7 @@ function ComponentPage({
         </header>
         <dl>
           <div><dt>Profile</dt><dd>{row.profileId ?? 'not in the Draft'}</dd></div>
-          {row.owner !== null && <div><dt>Machine</dt><dd>{row.owner} · {row.role ?? 'member'}{row.active ? '' : ' · deactivated'}</dd></div>}
+          {row.owner !== null && <div><dt>Robot controller</dt><dd>{row.owner} · {row.role ?? 'member'}{row.active ? '' : ' · deactivated'}</dd></div>}
           {row.mount !== null && <div><dt>Mounted on</dt><dd>{row.mount}</dd></div>}
           {mountedTool !== null && <div><dt>Tool on its flange</dt><dd>{mountedTool}</dd></div>}
           <div><dt>Deployment</dt><dd>{CHANGE_LABELS[row.change]}</dd></div>

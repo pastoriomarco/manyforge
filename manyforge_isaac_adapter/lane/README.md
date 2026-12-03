@@ -32,8 +32,8 @@ joint commands on ROS topics.
   template (`controllers.template.yaml`). The generic generator writes the run
   files, seeding the hardware with the Deployment's initial joints (the robot
   starts there), and `ros2_control.launch.py` runs them.
-  A UFactory arm is placed as the arm member of its machine (e.g.
-  `ufactory.lite6_machine`) here too; the machine model has no Isaac row, so
+  A UFactory arm is placed as the arm member of its robot controller (e.g.
+  `ufactory.lite6_controller`) here too; the robot controller model has no Isaac row, so
   its owner is the host's passive owner and its I/O members are Mock I/O.
 - **Reset position** (`reset_position`): an Isaac robot declares it,
   with the Mock lane's stock writer (a `ForwardCommandController` loaded

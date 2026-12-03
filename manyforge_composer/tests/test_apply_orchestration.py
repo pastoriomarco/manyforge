@@ -452,20 +452,20 @@ def test_a_restarted_component_whose_exit_is_shown_again_is_not_prepared() -> No
 def test_members_of_an_owner_whose_prepare_failed_are_not_attempted() -> None:
     cell = _FakeCell(
         {},
-        _impact(machine="add", arm="add", io="add", camera="add"),
+        _impact(controller="add", arm="add", io="add", camera="add"),
         after_apply={
-            "machine": "not_prepared", "arm": "not_prepared",
+            "controller": "not_prepared", "arm": "not_prepared",
             "io": "not_prepared", "camera": "not_prepared",
         },
-        owners={"arm": "machine", "io": "machine"},
-        fail={("machine", "prepare"): "fault_communication"},
+        owners={"arm": "controller", "io": "controller"},
+        fail={("controller", "prepare"): "fault_communication"},
     )
     result = run_apply(cell)
     assert cell.calls == [
-        ("preview",), ("apply",), ("prepare", "machine"), ("prepare", "camera"),
+        ("preview",), ("apply",), ("prepare", "controller"), ("prepare", "camera"),
     ]
     rows = {row["component_id"]: row for row in result["components"]}
-    assert rows["machine"]["error"]["code"] == "fault_communication"
+    assert rows["controller"]["error"]["code"] == "fault_communication"
     assert rows["arm"]["error"]["code"] == "owner_not_prepared"
     assert rows["io"]["error"]["code"] == "owner_not_prepared"
     assert "error" not in rows["camera"]
@@ -622,10 +622,10 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
     # Cell order puts the members (lite6_robot*) after their owner (lite6)
     # only by chance of the ids; here the members sort first.
     cell = _FakeCell(
-        {"arm": "enabled", "io": "enabled", "machine": "prepared"},
-        _impact(arm="replace", io="replace", machine="replace"),
-        after_apply={"arm": "not_prepared", "io": "not_prepared", "machine": "not_prepared"},
-        owners={"arm": "machine", "io": "machine"},
+        {"arm": "enabled", "io": "enabled", "controller": "prepared"},
+        _impact(arm="replace", io="replace", controller="replace"),
+        after_apply={"arm": "not_prepared", "io": "not_prepared", "controller": "not_prepared"},
+        owners={"arm": "controller", "io": "controller"},
     )
     run_apply(cell)
     assert cell.calls == [
@@ -633,7 +633,7 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
         ("disable", "io"),  # members first, reverse cell order; the owner has no disable
         ("disable", "arm"),
         ("apply",),
-        ("prepare", "machine"),  # the owner before its members
+        ("prepare", "controller"),  # the owner before its members
         ("prepare", "arm"),
         ("prepare", "io"),
     ]
@@ -641,7 +641,7 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
 
 def test_an_arm_launch_edit_prepares_the_rebuilt_owner_then_its_members() -> None:
     # An arm-only edit (e.g. its initial joint positions): the host rebuilds
-    # the machine with its arm, so the delta replaces the owner and, through
+    # the robot controller with its arm, so the delta replaces the owner and, through
     # it, every member; an unrelated component is retained and left alone.
     cell = _FakeCell(
         {"lite6": "prepared", "lite6_robot": "enabled", "lite6_controller_io": "enabled",

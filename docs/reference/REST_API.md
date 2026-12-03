@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-11-30 13:47:10 UTC
+  Last regenerated: 2026-12-02 17:14:22 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -11,7 +11,7 @@
 
 This is the structural, authoring, and thin runtime-client Composer surface. Catalog reads, sandboxed artifact browsing, structural URDF assets, health, and the strict revision-fenced Program Draft/Saved workflow remain available. When Headless and the independent Program runner are configured, Composer also forwards scenario, Applied, Program Run, status, Stops, component actions and the server-run Apply/Load/New requests without owning their state. Generic `/api/control/state` and `/api/control/commands` expose the same state-conditioned ingress used by the versioned `/ws/control` session; callers submit once and observe backend-owned lifecycle state. Complete product launch and remaining provider-specific capabilities remain unavailable. Build-owned skills are discovered and expanded into ordinary Program trees through `/api/skills`; expansion does not edit Draft or execute a command. The catch-all `/api/{unavailable_path}` operations return the typed runtime-unavailable response for former product routes.
 
-**Real robot.** A real robot's address is a site fact (`device_addresses` in the `manyforge.site.v2` site settings file); a Scenario names only its key (`configuration.device_address_ref` of the machine owner). Component states, faults, the cell latch and readiness are readable here; the site file, robot power, network and e-stop are the operator's. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
+**Real robot.** A real robot's address is a site fact (`device_addresses` in the `manyforge.site.v2` site settings file); a Scenario names only its key (`configuration.device_address_ref` of the robot controller owner). Component states, faults, the cell latch and readiness are readable here; the site file, robot power, network and e-stop are the operator's. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
 
 The live schema is available at `/openapi.json` and `/docs` while the API process is running.
 

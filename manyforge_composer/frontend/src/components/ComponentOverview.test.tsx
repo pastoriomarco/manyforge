@@ -36,7 +36,7 @@ describe('component overview', () => {
     expect(html).toContain('<span class="status-pill status-pill-error">Fault</span>');
   });
 
-  it('lists the components as one tree: machine, arm, the tool mounted on the arm', () => {
+  it('lists the components as one tree: robot controller, arm, the tool mounted on the arm', () => {
     const state = (component_id: string, patch: Partial<ComponentState> = {}): ComponentState => ({
       component_id, lifecycle: 'prepared', activity: 'idle', streams: [], capabilities: [], observed_at_ns: 1, ...patch,
     });

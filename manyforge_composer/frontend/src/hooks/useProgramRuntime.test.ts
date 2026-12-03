@@ -345,6 +345,31 @@ describe('Program command settlement', () => {
     }).run).toBe(advanced);
   });
 
+  it('applies a run-revision-only change with its controls (OC-459 write fence)', () => {
+    const run = {
+      runRevision: 123,
+      nodeStatusRevision: 8,
+      capture: { programRunId: 3 },
+      nodeStatuses: { first: 'running' },
+    } as unknown as ProgramRunStatus;
+    const controls = {
+      programRunId: 3,
+      runRevision: 123,
+      runtimeControls: { runtimeControlRevision: 9 },
+    } as ProgramRuntimeControlProjection;
+    // Only the run revision moved (a hold change); node statuses and the
+    // runtime control revision are unchanged.
+    const newerRun = { ...run, runRevision: 124 } as ProgramRunStatus;
+    const newerControls = { ...controls, runRevision: 124 } as ProgramRuntimeControlProjection;
+    const projected = programRuntimeAfterSnapshot(run, controls, {
+      programRunId: 3,
+      run: newerRun,
+      runtimeControls: newerControls,
+    } as Parameters<typeof programRuntimeAfterSnapshot>[2]);
+    expect(projected.run).toBe(newerRun);
+    expect(projected.controls).toBe(newerControls);
+  });
+
   it('never lets an older shared snapshot undo a newer command response', () => {
     const currentRun = {
       runRevision: 5,

@@ -144,7 +144,7 @@ using Ids = std::vector<std::string>;
 // Prepare and Recover leave the motors off: the lane's action (no
 // hardware switch), the hardware off, a fresh report; no driver call (the
 // owner clears errors), never the hardware on (the plugin's motion_enable).
-TEST(XArmArmAdapter, PrepareAndRecoverKeepTheMotorsOffAndPowerIsTheMachines) {
+TEST(XArmArmAdapter, PrepareAndRecoverKeepTheMotorsOffAndPowerIsTheRobotControllers) {
   World world;
   // Connected, error cleared, motors off (state 4).
   world.status->Set(report(world.clock.now(), 0, 0, 4, 0));

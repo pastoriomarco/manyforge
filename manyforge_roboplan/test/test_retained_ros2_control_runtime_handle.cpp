@@ -1970,7 +1970,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   EXPECT_FALSE(kept->age_ns.has_value());
 }
 
-// A machine owner's own launch (arm deactivated) is
+// A robot controller owner's own launch (arm deactivated) is
 // settling until its spawners finished, its process exited or its bound
 // passed; the owner's Prepare awaits the driver's first report meanwhile.
 TEST(RetainedRos2ControlRuntimeHandle, ClosedEmptyHandleRefusesLaterBind) {
@@ -2101,7 +2101,7 @@ struct DriverRestartWorld final {
 
 using LaneActions = std::vector<core::ComponentAction>;
 
-// Decided (OD-211 a), as an xArm machine's driver: Prepare with an exited
+// Decided (OD-211 a), as an xArm robot controller's driver: Prepare with an exited
 // launch restarts it, then runs Prepare on the new launch.
 TEST(Ros2ControlDriverRestartAdapterTest, PrepareRestartsAnExitedLaunchThenPrepares) {
   DriverRestartWorld world;
@@ -2178,7 +2178,7 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverStopsAtAFailedPrepareOnTheNewLa
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWithoutAnArm) {
-  // A machine's process with its arm deactivated. The owner's
+  // A robot controller's process with its arm deactivated. The owner's
   // lifecycle comes from the process: the controller manager present (not
   // offline), its exit a fault; there is no controller to load.
   auto clock = std::make_shared<core::FakeClock>();

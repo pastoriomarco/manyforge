@@ -14,7 +14,7 @@
 
 // The xArm adapter family `xarm`: one library, registered in the ament resource index
 // `manyforge_component_adapters`. One factory call per component, by role:
-// - the machine's owner (`machine_owner`): the owner adapter with the driver
+// - the robot controller's owner (`robot_controller_owner`): the owner adapter with the driver
 //   services, the controller's report and the I/O subscriptions; its handle
 //   (`owner_handle`) goes to its members' calls;
 // - the arm member (`arm`): the arm adapter on the owner's report, with the
@@ -22,7 +22,7 @@
 //   driver's own `joint_states`, `JointSampleUse`);
 // - the I/O members (`controller_io`, `tool_io`): one I/O adapter each, with
 //   the signals of its row.
-// An xArm arm is always a machine's member.
+// An xArm arm is always a robot controller's member.
 // Members register with their owner, which names them in its faults'
 // `concerns` (the core disables them before the owner's power actions). The family also exports
 // the launch contribution and takes the host's measured joints,
@@ -96,12 +96,12 @@ std::string xarm_controllers(const ModelLaneRow &row) {
   return value_or_throw(xarm::make_xarm_controllers(row, vendor_dir(), driver_share()));
 }
 
-/// The machine: the owner adapter and everything it runs on (the clock,
+/// The robot controller: the owner adapter and everything it runs on (the clock,
 /// the transports, the driver services); members keep it alive.
-struct Machine final : manyforge::roboplan_backend::AdapterTransportConsumer {
+struct RobotController final : manyforge::roboplan_backend::AdapterTransportConsumer {
   std::shared_ptr<core::IClock> clock;
   xarm::XArmVendorSettings settings;
-  xarm::XArmMachine parts;
+  xarm::XArmRobotController parts;
   std::string driver_namespace;
   std::string controller_manager;
   std::weak_ptr<Owner> transport_owner;
@@ -176,17 +176,17 @@ struct Machine final : manyforge::roboplan_backend::AdapterTransportConsumer {
   }
 };
 
-/// One member adapter and the machine it runs on.
+/// One member adapter and the robot controller it runs on.
 template <typename Adapter> struct Member final {
-  std::shared_ptr<Machine> machine;
+  std::shared_ptr<RobotController> robot_controller;
   std::shared_ptr<Adapter> adapter;
 };
 
 /// The returned adapter shares its member's lifetime.
 template <typename Adapter>
-std::shared_ptr<Adapter> member_of(std::shared_ptr<Machine> machine,
+std::shared_ptr<Adapter> member_of(std::shared_ptr<RobotController> robot_controller,
                                    std::shared_ptr<Adapter> adapter) {
-  auto member = std::make_shared<Member<Adapter>>(Member<Adapter>{std::move(machine), adapter});
+  auto member = std::make_shared<Member<Adapter>>(Member<Adapter>{std::move(robot_controller), adapter});
   return std::shared_ptr<Adapter>(member, adapter.get());
 }
 
@@ -194,17 +194,17 @@ std::shared_ptr<Adapter> member_of(std::shared_ptr<Machine> machine,
   return manyforge::content_identity::canonical_json(context.lane_row);
 }
 
-std::shared_ptr<Machine> make_machine(const ComponentAdapterContext &context) {
+std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterContext &context) {
   if (!context.node || !context.clock || !context.lane_adapter || !context.restart_driver)
-    throw std::invalid_argument("an xArm machine runs on its ros2_control lane");
-  auto machine = std::make_shared<Machine>();
-  machine->clock = context.clock;
-  machine->transport_owner = context.ros_entity_owner;
-  machine->driver_namespace = context.ros_namespace + "/xarm";
-  machine->controller_manager =
+    throw std::invalid_argument("an xArm robot controller runs on its ros2_control lane");
+  auto robot_controller = std::make_shared<RobotController>();
+  robot_controller->clock = context.clock;
+  robot_controller->transport_owner = context.ros_entity_owner;
+  robot_controller->driver_namespace = context.ros_namespace + "/xarm";
+  robot_controller->controller_manager =
       context.ros_namespace + "/" +
       std::string(manyforge::roboplan_backend::kControllerManagerNodeName);
-  machine->settings = value_or_throw(xarm::load_xarm_vendor_settings(vendor_dir()));
+  robot_controller->settings = value_or_throw(xarm::load_xarm_vendor_settings(vendor_dir()));
   // The callbacks are used only while constructing the family entities. The
   // retirement handle does not retain the transport owner.
   xarm::XArmRosOwner ros_owner;
@@ -225,9 +225,9 @@ std::shared_ptr<Machine> make_machine(const ComponentAdapterContext &context) {
       return context.ros_entity_owner->retain_entity(std::move(entity), std::move(group));
     };
   }
-  machine->parts = xarm::make_xarm_machine(
+  robot_controller->parts = xarm::make_xarm_robot_controller(
       *context.node, *context.clock,
-      xarm::XArmMachineInputs{machine->driver_namespace, context.address, machine->settings,
+      xarm::XArmRobotControllerInputs{robot_controller->driver_namespace, context.address, robot_controller->settings,
                               context.lane_adapter, context.restart_driver, context.io_updates,
                               context.lifecycle_command_timeout,
                               context.ros2_control
@@ -237,14 +237,14 @@ std::shared_ptr<Machine> make_machine(const ComponentAdapterContext &context) {
                                           return locked && locked->ControllerLaunchSettling();
                                         })
                                   : std::function<bool()>{},
-                              machine->controller_manager},
+                              robot_controller->controller_manager},
       context.ros_entity_owner ? &ros_owner : nullptr);
-  return machine;
+  return robot_controller;
 }
 
-/// The arm adapter on its machine's report and driver services.
+/// The arm adapter on its robot controller's report and driver services.
 std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &context,
-                                               const Machine &machine) {
+                                               const RobotController &robot_controller) {
   if (!context.clock || !context.lane_adapter || !context.ros2_control || !context.measured_joints)
     throw std::invalid_argument("an xArm arm runs on its ros2_control lane");
   // The model row's `lanes.<lane>` object is the xArm part of its row.
@@ -254,7 +254,7 @@ std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &co
       xarm::XArmArmAdapterConfig{row.dof, row.joint_agreement_tolerance_rad,
                                  context.lifecycle_command_timeout},
       xarm::XArmArmAdapterPorts{
-          machine.parts.robot_states, machine.parts.driver, context.lane_adapter,
+          robot_controller.parts.robot_states, robot_controller.parts.driver, context.lane_adapter,
           [handle = context.ros2_control](
               const bool active,
               const std::optional<std::chrono::steady_clock::time_point> step_deadline,
@@ -266,7 +266,7 @@ std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &co
           [handle = context.ros2_control] { return handle->arm_activity().hardware_active; },
           // The poll of the waits after a re-arm and a TCP offset send.
           [] { std::this_thread::sleep_for(kXArmPollInterval); }, context.measured_joints,
-          machine.clock.get(),
+          robot_controller.clock.get(),
           [handle = context.ros2_control] { return handle->arm_activity().broadcaster_active; },
           [handle = context.ros2_control] {
             const auto activity = handle->arm_activity();
@@ -280,7 +280,7 @@ std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &co
           },
           // The trajectory controller and the joint state broadcaster, as
           // the vendor plugin switched them off.
-          [plugin = machine.parts.plugin_controllers,
+          [plugin = robot_controller.parts.plugin_controllers,
            controllers = std::vector<std::string>{
                context.row.controller,
                std::string(manyforge::roboplan_backend::kJointStateBroadcasterControllerName)}](
@@ -334,48 +334,48 @@ ComponentAdapters with_arm_hooks(std::shared_ptr<core::IComponentAdapter> compon
 
 ComponentAdapters make_xarm(const ComponentAdapterContext &context) {
   const auto &id = context.component_id.value();
-  if (context.machine_owner) {
-    auto machine = make_machine(context);
-    const std::shared_ptr<core::IComponentAdapter> owner(machine, machine->parts.owner.get());
-    return {owner, machine, std::nullopt, std::nullopt,
-            context.ros_entity_owner ? machine : nullptr};
+  if (context.robot_controller_owner) {
+    auto robot_controller = make_robot_controller(context);
+    const std::shared_ptr<core::IComponentAdapter> owner(robot_controller, robot_controller->parts.owner.get());
+    return {owner, robot_controller, std::nullopt, std::nullopt,
+            context.ros_entity_owner ? robot_controller : nullptr};
   }
   if (!context.owner)
-    throw std::invalid_argument("an xArm member needs its machine's owner");
-  auto machine = std::static_pointer_cast<Machine>(context.owner);
-  auto &owner = *machine->parts.owner;
+    throw std::invalid_argument("an xArm member needs its robot controller's owner");
+  auto robot_controller = std::static_pointer_cast<RobotController>(context.owner);
+  auto &owner = *robot_controller->parts.owner;
   if (context.role == xarm::kXArmArmRole) {
-    const auto arm = member_of(machine, make_arm(context, *machine));
+    const auto arm = member_of(robot_controller, make_arm(context, *robot_controller));
     owner.AddMember({context.role, id, arm, {}, arm});
     // Each `robot_states` report goes to the arm's readiness rule.
-    machine->parts.robot_states->SetReportListener(
+    robot_controller->parts.robot_states->SetReportListener(
         [weak = std::weak_ptr(arm)](const xarm::XArmObservedState &report) {
           if (const auto adapter = weak.lock()) adapter->OnReport(report);
         });
     auto result = with_arm_hooks(arm, context, arm);
-    if (context.ros_entity_owner) result.ros_transport_consumer = machine;
+    if (context.ros_entity_owner) result.ros_transport_consumer = robot_controller;
     return result;
   }
   if (context.role == xarm::kXArmControllerIoRole || context.role == xarm::kXArmToolIoRole) {
     if (!context.clock) throw std::invalid_argument("an xArm I/O member needs the host clock");
     auto row = value_or_throw(xarm::parse_xarm_io_row(row_json(context)));
     const auto io = member_of(
-        machine,
+        robot_controller,
         std::make_shared<xarm::XArmIoComponent>(
             xarm::XArmIoComponentConfig{id, row.bank, std::move(row.signals),
-                                        machine->settings.io, context.lifecycle_command_timeout,
+                                        robot_controller->settings.io, context.lifecycle_command_timeout,
                                         [] { std::this_thread::sleep_for(kXArmPollInterval); }},
-            machine->parts.driver,
-            [owner = machine->parts.owner](const std::int64_t now_ns) {
+            robot_controller->parts.driver,
+            [owner = robot_controller->parts.owner](const std::int64_t now_ns) {
               return owner->Usable(now_ns);
             },
-            *machine->clock,
-            [owner = machine->parts.owner] { return owner->Arming(); }));
+            *robot_controller->clock,
+            [owner = robot_controller->parts.owner] { return owner->Arming(); }));
     owner.AddMember({context.role, id, io, io, {}});
     return {io, nullptr, std::nullopt, std::nullopt,
-            context.ros_entity_owner ? machine : nullptr};
+            context.ros_entity_owner ? robot_controller : nullptr};
   }
-  throw std::invalid_argument("an xArm machine has no member role '" + context.role + "'");
+  throw std::invalid_argument("an xArm robot controller has no member role '" + context.role + "'");
 }
 
 constexpr ComponentAdapterFamily kFamily{xarm::kXArmAdapterFamily, &make_xarm,

@@ -574,9 +574,9 @@ def _validate_simulator_component(component: dict[str, Any], label: str) -> dict
     }
 
 
-def _is_machine_owner(component: dict[str, Any]) -> bool:
-    """A machine's owner row: no owner, no model source and no
-    runtime kind; it holds the machine's lane and address reference. An
+def _is_robot_controller_owner(component: dict[str, Any]) -> bool:
+    """A robot controller's owner row: no owner, no model source and no
+    runtime kind; it holds the robot controller's lane and address reference. An
     owner-less model-form I/O device (a PLC's bank) has the same row."""
     configuration = component.get("configuration")
     return (
@@ -596,7 +596,7 @@ def _validate_active(component: dict[str, Any], label: str) -> dict[str, Any]:
     return {} if component["active"] else {"active": False}
 
 
-def _validate_machine_owner(component: dict[str, Any], label: str) -> dict[str, Any]:
+def _validate_robot_controller_owner(component: dict[str, Any], label: str) -> dict[str, Any]:
     _require_exact_fields(
         component,
         required={"component_id", "component_profile_id", "lane", "configuration"},
@@ -625,7 +625,7 @@ def _validate_machine_owner(component: dict[str, Any], label: str) -> dict[str, 
 
 
 def _validate_io_member(component: dict[str, Any], label: str) -> dict[str, Any]:
-    """A machine's I/O member: its signals come from its model. Its optional
+    """A robot controller's I/O member: its signals come from its model. Its optional
     `mock_inputs` (OD-356) give inputs a geometric Mock behaviour; Apply
     checks them against the model and the cell."""
     _require_exact_fields(
@@ -774,7 +774,7 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
         model_free = _is_model_free_component(component)
         lane_free = _is_lane_free_component(component)
         simulator = _is_simulator_component(component)
-        if model_free or lane_free or simulator or _is_machine_owner(component) or (
+        if model_free or lane_free or simulator or _is_robot_controller_owner(component) or (
             "owner" in component and "model_source" not in component
         ):
             if simulator:
@@ -786,14 +786,14 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             elif "owner" in component:
                 normalized = _validate_io_member(component, label)
             else:
-                normalized = _validate_machine_owner(component, label)
+                normalized = _validate_robot_controller_owner(component, label)
             if normalized["component_id"] in component_ids:
                 _fail(f"{source}: duplicate component_id {normalized['component_id']!r}")
             component_ids.add(normalized["component_id"])
             normalized_components.append(normalized)
             continue
         is_mounted = component.get("component_id") in mounted
-        # A machine's arm member: no lane of its own (it runs on its owner's).
+        # A robot controller's arm member: no lane of its own (it runs on its owner's).
         member = "owner" in component
         _require_exact_fields(
             component,

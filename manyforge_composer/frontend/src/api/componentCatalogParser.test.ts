@@ -32,14 +32,14 @@ const catalog = {
 
 describe('component catalog parser', () => {
   it('reads the closed catalog shape', () => {
-    expect(parseComponentCatalog(catalog)).toEqual({ ...catalog, machines: [] });
+    expect(parseComponentCatalog(catalog)).toEqual({ ...catalog, robotControllers: [] });
   });
 
-  it('reads a machine entry (owner + member slots) apart from the component entries', () => {
-    const machine = {
-      kind: 'machine', model_id: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
+  it('reads a robot controller entry (owner + member slots) apart from the component entries', () => {
+    const robotController = {
+      kind: 'robot_controller', model_id: 'ufactory.lite6_controller', title: 'UFACTORY Lite 6', lanes: ['mock', 'real'],
       default_owner_id: 'lite6',
-      owner_row: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', configuration: {} },
+      owner_row: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', configuration: {} },
       members: [
         { role: 'arm', model_id: 'ufactory.lite6', title: 'Arm',
           row: { component_id: 'lite6_arm', component_profile_id: 'ufactory.lite6',
@@ -48,25 +48,25 @@ describe('component catalog parser', () => {
           row: { component_id: 'lite6_controller_io', component_profile_id: 'ufactory.lite6_controller_io' } },
       ],
     };
-    const parsed = parseComponentCatalog({ ...catalog, entries: [machine, entry] });
+    const parsed = parseComponentCatalog({ ...catalog, entries: [robotController, entry] });
     expect(parsed.entries).toEqual([entry]);
-    expect(parsed.machines).toEqual([{
-      modelId: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
-      defaultOwnerId: 'lite6', ownerRow: machine.owner_row,
+    expect(parsed.robotControllers).toEqual([{
+      modelId: 'ufactory.lite6_controller', title: 'UFACTORY Lite 6', lanes: ['mock', 'real'],
+      defaultOwnerId: 'lite6', ownerRow: robotController.owner_row,
       members: [
-        { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm', row: machine.members[0].row },
+        { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm', row: robotController.members[0].row },
         { role: 'controller_io', modelId: 'ufactory.lite6_controller_io', title: 'Controller I/O',
-          row: machine.members[1].row },
+          row: robotController.members[1].row },
       ],
     }]);
-    const withoutDefault = Object.fromEntries(Object.entries(machine).filter(([key]) => key !== 'default_owner_id'));
+    const withoutDefault = Object.fromEntries(Object.entries(robotController).filter(([key]) => key !== 'default_owner_id'));
     expect(() => parseComponentCatalog({ ...catalog, entries: [withoutDefault] })).toThrow('entries[0]');
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine, members: [{ role: 'arm' }] }] }))
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController, members: [{ role: 'arm' }] }] }))
       .toThrow('members[0]');
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine, extra: 1 }] })).toThrow('entries[0]');
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController, extra: 1 }] })).toThrow('entries[0]');
     // No member is required; a `required_on_lanes` key is refused.
-    const [arm, io] = machine.members;
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine,
+    const [arm, io] = robotController.members;
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController,
       members: [{ ...arm, required_on_lanes: ['real'] }, io] }] })).toThrow('members[0]');
   });
 

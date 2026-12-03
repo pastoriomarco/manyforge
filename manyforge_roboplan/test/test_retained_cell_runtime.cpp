@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1046,6 +1047,122 @@ TEST(RetainedCellRuntimeTest,
               physical.motion_takeover_planning_budget_s);
     EXPECT_EQ(resolved.value().binding.value(), binding.value());
   }
+}
+
+}  // namespace
+
+// Installs prepared measured sources the way the route publication path does:
+// under the cell root's route mutex, then republished for lock-free readers.
+class RetainedExecutionHostTestAccess {
+public:
+  static std::mutex &RouteMutex(RetainedExecutionHost &root) {
+    return root.route_publication_mutex_;
+  }
+  static void InstallPreparedSources(
+      RetainedExecutionHost &runtime, RetainedExecutionHost &root,
+      std::shared_ptr<const RetainedPreparedRobotMeasuredSources> sources) {
+    std::lock_guard lock(root.route_publication_mutex_);
+    runtime.prepared_measured_sources_ = std::move(sources);
+    runtime.PublishMotionMeasuredSourceLocked();
+  }
+};
+
+namespace {
+
+class UnreadMeasuredSource final : public core::IObservedStateProvider {
+public:
+  core::Result<core::ObservedStateSnapshotDTO>
+  current_state(const core::ObservedStateQueryContextDTO &,
+                std::int64_t) const override {
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        {"unexpected_read", "", {}});
+  }
+  core::Result<core::ObservedStatePublicationDTO>
+  publication(const core::ControlBindingId &,
+              const core::ControlBindingRevision &) const override {
+    return core::Result<core::ObservedStatePublicationDTO>::Err(
+        {"unexpected_read", "", {}});
+  }
+};
+
+std::shared_ptr<const RetainedPreparedRobotMeasuredSources>
+PreparedMotionSource(const core::RuntimeParticipantBinding &binding) {
+  auto query = core::make_observed_state_query_context(binding, 100);
+  if (!query.ok()) throw std::runtime_error(query.error().message);
+  query.value().state_authority_class = core::StateAuthorityClass::kMeasured;
+  query.value().state_authority_id = core::StateAuthorityId("cell.test.measured");
+  std::vector<std::string> transport_names;
+  for (const auto &resource : binding.value().resources)
+    transport_names.push_back(resource.source_joint_name.value_or(""));
+  std::vector<core::RequiredRobotMeasuredStateSource> sources;
+  sources.push_back(
+      {{{query.value(),
+         {{core::ObservedRobotStateSourceKind::kJointState,
+           "cell.test.feed." + query.value().control_binding_id.value(),
+           core::ObservedRobotStateAuthorityProfile::kMeasured, 100,
+           "cell.test.measured"}},
+         3,
+         256},
+        std::move(transport_names)},
+       std::make_shared<UnreadMeasuredSource>()});
+  return std::make_shared<const RetainedPreparedRobotMeasuredSources>(
+      RetainedPreparedRobotMeasuredSources{
+          core::RobotMeasuredStateSourceView{
+              binding.value().controllable_component_id, std::move(sources)},
+          [] {}});
+}
+
+// A Mock Program Reset reads each arm's prepared measured source while the
+// observation projection, readiness or route work of the same cell holds the
+// cell root's route mutex. A busy mutex must never read as a missing source.
+TEST(RetainedCellRuntimeTest,
+     MotionMeasuredSourceReadDoesNotDependOnTheRouteMutex) {
+  const auto binding = qualification_fixture::make_binding();
+  auto root = std::make_shared<RetainedExecutionHost>(binding);
+  auto peer = std::make_shared<RetainedExecutionHost>(
+      DistinctCellBinding(binding, "measured-peer"));
+  root->cell_runtime_root = root.get();
+  root->participant_peers = {peer};
+  peer->cell_runtime_root = root.get();
+  EXPECT_FALSE(peer->TryReadMotionMeasuredSource().has_value());
+
+  RetainedExecutionHostTestAccess::InstallPreparedSources(
+      *root, *root, PreparedMotionSource(root->motion_binding));
+  RetainedExecutionHostTestAccess::InstallPreparedSources(
+      *peer, *root, PreparedMotionSource(peer->motion_binding));
+
+  const auto expect_own_source = [](const RetainedExecutionHost &runtime,
+                                    const std::optional<
+                                        core::RequiredRobotMeasuredStateSource>
+                                        &source) {
+    ASSERT_TRUE(source.has_value());
+    ASSERT_TRUE(source->reader);
+    const auto &query = source->descriptor.publication.query_context;
+    EXPECT_EQ(query.controllable_component_id,
+              runtime.motion_binding.value().controllable_component_id);
+    EXPECT_EQ(query.command_target_id,
+              runtime.motion_binding.value().command_target_id);
+  };
+  expect_own_source(*root, root->TryReadMotionMeasuredSource());
+  expect_own_source(*peer, peer->TryReadMotionMeasuredSource());
+
+  std::optional<core::RequiredRobotMeasuredStateSource> root_read;
+  std::optional<core::RequiredRobotMeasuredStateSource> peer_read;
+  {
+    std::unique_lock held(RetainedExecutionHostTestAccess::RouteMutex(*root));
+    std::thread reader([&] {
+      root_read = root->TryReadMotionMeasuredSource();
+      peer_read = peer->TryReadMotionMeasuredSource();
+    });
+    reader.join();
+  }
+  expect_own_source(*root, root_read);
+  expect_own_source(*peer, peer_read);
+
+  // A republished empty preparation is seen as empty, never as the old source.
+  RetainedExecutionHostTestAccess::InstallPreparedSources(*peer, *root, nullptr);
+  EXPECT_FALSE(peer->TryReadMotionMeasuredSource().has_value());
+  expect_own_source(*root, root->TryReadMotionMeasuredSource());
 }
 
 }  // namespace

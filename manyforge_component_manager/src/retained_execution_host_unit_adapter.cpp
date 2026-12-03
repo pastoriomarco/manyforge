@@ -1639,7 +1639,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if (!binding.valid()) {
       Fail("native projection request binding is invalid");
     }
-    ThrowIfBusyLocked(binding.runtime_unit_id.value());
+    // Refused before anything is sent (`effect: none`): the Scene owner then
+    // knows the native projection is unchanged.
+    if (auto busy = BusyLocked(binding.runtime_unit_id.value())) {
+      busy->details.emplace("effect", "none");
+      throw manyforge::core::TypedError(std::move(*busy), "component_manager");
+    }
     const auto found = children.find(binding.runtime_unit_id.value());
     if (found == children.end()) {
       Fail("native projection client no longer names the current child epoch");

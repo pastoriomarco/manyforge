@@ -104,7 +104,7 @@ export function ComponentOverview({
               {cellState.components === null ? (
                 <p className="muted">{COMPONENT_STATES_UNAVAILABLE}</p>
               ) : flattenComponentTree(componentStateTree(cellState.components, mounts)).map(({ item, depth }) => (
-                // One tree: members under their machine, a mounted tool under its parent.
+                // One tree: members under their robot controller, a mounted tool under its parent.
                 <OverviewComponent key={item.component_id} component={item} states={cellState.components!} depth={depth} />
               ))}
             </div>

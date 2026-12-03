@@ -370,7 +370,8 @@ public:
     // replaced or removed component that is still Active with a live process
     // is disabled first (the server-side orchestration does that); one whose
     // launch processes are gone, or that is faulted, is removed or replaced
-    // without a clean Disable, in any Apply.
+    // without a clean Disable, in any Apply. A simulator is left as it is
+    // (OD-427): an enabled one is the simulation playing.
     const auto delta =
         deployment::derive_apply_component_delta(predecessor, candidate, site_facts);
     for (const auto &change : delta.components) {
@@ -386,9 +387,13 @@ public:
           });
       RequireInstalledState(fact != inventory.value().component_lifecycles.end(),
                             "changed component lifecycle is unavailable");
-      if (fact->state == core::ComponentLifecycleStateDTO::kActive &&
-          !ComponentLaunchProcessesDrained(change.controllable_component_id,
-                                           inventory.value().process_occurrences))
+      const auto &leaving = predecessor.value().cell_graph.controllable_components;
+      const auto row = std::find_if(leaving.begin(), leaving.end(), [&](const auto &component) {
+        return component.controllable_component_id == change.controllable_component_id;
+      });
+      Require(row != leaving.end(), "changed component is not in the predecessor");
+      if (LeavingComponentRefusesApply(*row, fact->state,
+                                       inventory.value().process_occurrences))
         throw ActiveComponentApplyRefusal(
             "configuration Apply cannot replace or remove Active component " +
             change.controllable_component_id.value() + "; deactivate it first");

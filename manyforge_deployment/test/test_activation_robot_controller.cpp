@@ -13,10 +13,10 @@
 #include "activation_deployment_intent_internal.hpp"
 #include "activation_io_provider_internal.hpp"
 
-// A machine is an owner row with member rows.
+// A robot controller is an owner row with member rows.
 // The intent parse drops deactivated members; the profile resolution checks
 // the slots and gives members the owner's lane; I/O members become ordinary
-// I/O device rows; the owner compiles to its `machines` row.
+// I/O device rows; the owner compiles to its `robot_controllers` row.
 namespace {
 namespace d = manyforge::deployment;
 namespace c = manyforge::core;
@@ -30,7 +30,7 @@ Value Owner(std::string lane = "real", bool active = true) {
   if (lane == "real")
     configuration.emplace_back("device_address_ref", Value("lite6_main"));
   Object row{{"component_id", Value("lite6")},
-             {"component_profile_id", Value("ufactory.lite6_machine")},
+             {"component_profile_id", Value("ufactory.lite6_controller")},
              {"lane", Value(std::move(lane))},
              {"configuration", Value(std::move(configuration))}};
   if (!active) row.emplace_back("active", Value(false));
@@ -87,7 +87,7 @@ detail::ActivationDeploymentComponent Arm(std::string model = "ufactory.lite6") 
   return row;
 }
 
-detail::ActivationDeploymentIntent Machine(std::string lane, bool with_arm = true) {
+detail::ActivationDeploymentIntent RobotController(std::string lane, bool with_arm = true) {
   auto intent = detail::parse_activation_deployment_intent(
       Intent(Array{Owner(lane),
                    IoMember("lite6_robot_controller_io",
@@ -118,8 +118,8 @@ template <class Call> std::string Code(Call call) {
   return {};
 }
 
-TEST(ActivationMachine, ParseKeepsOwnerAndActiveMembersAndDropsInactiveOnes) {
-  const auto intent = Machine("real", false);
+TEST(ActivationRobotController, ParseKeepsOwnerAndActiveMembersAndDropsInactiveOnes) {
+  const auto intent = RobotController("real", false);
   ASSERT_EQ(intent.components.size(), 2U);
   const auto &owner = intent.components[0];
   EXPECT_EQ(owner.component_id, "lite6");
@@ -136,7 +136,7 @@ TEST(ActivationMachine, ParseKeepsOwnerAndActiveMembersAndDropsInactiveOnes) {
   EXPECT_EQ(intent.inactive_members.front().role, "tool_io");
 }
 
-TEST(ActivationMachine, ParseRefusesMissingOrInactiveOwnersAndInactiveSignals) {
+TEST(ActivationRobotController, ParseRefusesMissingOrInactiveOwnersAndInactiveSignals) {
   EXPECT_EQ(Code([] {
               (void)detail::parse_activation_deployment_intent(
                   Intent(Array{IoMember("io", "ufactory.lite6_controller_io",
@@ -173,12 +173,12 @@ TEST(ActivationMachine, ParseRefusesMissingOrInactiveOwnersAndInactiveSignals) {
             "deployment_signal_member_inactive");
 }
 
-TEST(ActivationMachine, MembersTakeTheOwnersLaneAndAddress) {
-  const auto intent = Machine("real");
+TEST(ActivationRobotController, MembersTakeTheOwnersLaneAndAddress) {
+  const auto intent = RobotController("real");
   const auto profiles = Resolve(intent);
   ASSERT_EQ(profiles.size(), 3U);
   const auto &owner = profiles[0];
-  EXPECT_EQ(owner.runtime_kind, detail::ActivationRuntimeKind::kMachine);
+  EXPECT_EQ(owner.runtime_kind, detail::ActivationRuntimeKind::kRobotController);
   ASSERT_TRUE(owner.lane_row.has_value());
   EXPECT_EQ(owner.lane_row->find_object_member("adapter")->as_string(), "xarm");
   const auto &arm = profiles[1];
@@ -191,22 +191,22 @@ TEST(ActivationMachine, MembersTakeTheOwnersLaneAndAddress) {
   const auto &io = profiles[2];
   EXPECT_EQ(io.runtime_kind, detail::ActivationRuntimeKind::kIoProvider);
   EXPECT_EQ(io.lane_row->find_object_member("bank")->as_string(), "controller");
-  // On Mock the machine model has no row: the host's passive owner.
-  const auto mock = Resolve(Machine("mock"));
+  // On Mock the robot controller model has no row: the host's passive owner.
+  const auto mock = Resolve(RobotController("mock"));
   EXPECT_FALSE(mock[0].lane_row.has_value());
   EXPECT_EQ(mock[1].lane, std::optional<std::string>("mock"));
   EXPECT_FALSE(mock[1].owner_device_address_ref.has_value());
 }
 
-TEST(ActivationMachine, SlotChecksRefuseUnknownAndRepeatedRoles) {
-  auto unknown = Machine("mock");
+TEST(ActivationRobotController, SlotChecksRefuseUnknownAndRepeatedRoles) {
+  auto unknown = RobotController("mock");
   unknown.components[2].role = "camera";
   EXPECT_EQ(Code([&] { (void)Resolve(unknown); }), "deployment_member_role_unknown");
-  auto wrong_model = Machine("mock");
+  auto wrong_model = RobotController("mock");
   wrong_model.components[1] = Arm("ufactory.uf850");
   EXPECT_EQ(Code([&] { (void)Resolve(wrong_model); }),
             "deployment_member_role_unknown");
-  auto repeated = Machine("mock");
+  auto repeated = RobotController("mock");
   repeated.inactive_members.push_back(
       {"other_io", "ufactory.lite6_controller_io", "lite6", "controller_io"});
   EXPECT_EQ(Code([&] { (void)Resolve(repeated); }),
@@ -215,31 +215,31 @@ TEST(ActivationMachine, SlotChecksRefuseUnknownAndRepeatedRoles) {
 
 // Any member may be deactivated on every lane, the arm
 // included; a member slot without a member (removed) is refused.
-TEST(ActivationMachine, AnyMemberMayBeDeactivatedButNoneRemoved) {
+TEST(ActivationRobotController, AnyMemberMayBeDeactivatedButNoneRemoved) {
   for (const std::string lane : {"real", "mock", "isaac"}) {
-    const auto armless = Resolve(Machine(lane, false));
+    const auto armless = Resolve(RobotController(lane, false));
     ASSERT_EQ(armless.size(), 2U) << lane;
     EXPECT_EQ(armless[1].member_role, std::optional<std::string>("controller_io"));
-    auto absent_io = Machine(lane);
+    auto absent_io = RobotController(lane);
     absent_io.inactive_members.clear();  // the tool I/O member removed
     EXPECT_EQ(Code([&] { (void)Resolve(absent_io); }), "deployment_member_missing")
         << lane;
   }
 }
 
-// With its arm deactivated, the owner runs the machine's
-// process itself where the machine has one (real): its row carries the arm's
-// lane row, description and joints. On Mock and Isaac (no machine row) the
+// With its arm deactivated, the owner runs the robot controller's
+// process itself where the robot controller has one (real): its row carries the arm's
+// lane row, description and joints. On Mock and Isaac (no robot controller row) the
 // owner is passive and carries none.
-TEST(ActivationMachine, AnOwnerWithItsArmDeactivatedCarriesTheArmForItsProcess) {
+TEST(ActivationRobotController, AnOwnerWithItsArmDeactivatedCarriesTheArmForItsProcess) {
   for (const std::string lane : {"real", "mock", "isaac"}) {
-    auto intent = Machine(lane, false);
+    auto intent = RobotController(lane, false);
     const auto profiles = Resolve(intent);
-    detail::expand_activation_machine_members(intent, profiles);
-    const auto machines = detail::prepare_activation_machine_types(intent, profiles);
-    ASSERT_EQ(machines.size(), 1U) << lane;
+    detail::expand_activation_robot_controller_members(intent, profiles);
+    const auto robot_controllers = detail::prepare_activation_robot_controller_types(intent, profiles);
+    ASSERT_EQ(robot_controllers.size(), 1U) << lane;
     const auto &row =
-        machines.front().normalized_configuration.find_object_member("machines")
+        robot_controllers.front().normalized_configuration.find_object_member("robot_controllers")
             ->as_array()
             .front();
     if (lane != "real") {
@@ -265,12 +265,12 @@ TEST(ActivationMachine, AnOwnerWithItsArmDeactivatedCarriesTheArmForItsProcess) 
               std::string::npos);
   }
   // With the arm active, its own composition runs the process.
-  EXPECT_FALSE(Resolve(Machine("real"))[0].deactivated_arm.has_value());
+  EXPECT_FALSE(Resolve(RobotController("real"))[0].deactivated_arm.has_value());
 }
 
-// A machine's member model is never placed without its machine, on
+// A robot controller's member model is never placed without its robot controller, on
 // any lane.
-TEST(ActivationMachine, AMachinePartWithoutItsMachineIsRefused) {
+TEST(ActivationRobotController, ARobotControllerPartWithoutItsRobotControllerIsRefused) {
   for (const std::string lane : {"real", "mock", "isaac"}) {
     detail::ActivationDeploymentIntent intent{};
     auto arm = Arm();
@@ -279,16 +279,16 @@ TEST(ActivationMachine, AMachinePartWithoutItsMachineIsRefused) {
     arm.lane = lane;
     intent.components.push_back(std::move(arm));
     EXPECT_EQ(Code([&] { (void)Resolve(intent); }),
-              "deployment_machine_part_without_machine")
+              "deployment_robot_controller_part_without_robot_controller")
         << lane;
   }
 }
 
-TEST(ActivationMachine, IoMembersExpandToOrdinaryIoDeviceRowsPerLane) {
+TEST(ActivationRobotController, IoMembersExpandToOrdinaryIoDeviceRowsPerLane) {
   for (const std::string lane : {"real", "mock", "isaac"}) {
-    auto intent = Machine(lane);
+    auto intent = RobotController(lane);
     const auto profiles = Resolve(intent);
-    detail::expand_activation_machine_members(intent, profiles);
+    detail::expand_activation_robot_controller_members(intent, profiles);
     const auto &configuration = intent.components[2].configuration;
     EXPECT_EQ(configuration.find_object_member("runtime_kind")->as_string(),
               "io_provider");
@@ -325,23 +325,23 @@ TEST(ActivationMachine, IoMembersExpandToOrdinaryIoDeviceRowsPerLane) {
       }
     }
     // The owner's compiled row.
-    const auto machines = detail::prepare_activation_machine_types(intent, profiles);
-    ASSERT_EQ(machines.size(), 1U);
+    const auto robot_controllers = detail::prepare_activation_robot_controller_types(intent, profiles);
+    ASSERT_EQ(robot_controllers.size(), 1U);
     const auto &row =
-        machines.front().normalized_configuration.find_object_member("machines")
+        robot_controllers.front().normalized_configuration.find_object_member("robot_controllers")
             ->as_array()
             .front();
     EXPECT_EQ(row.find_object_member("controllable_component_id")->as_string(), "lite6");
     EXPECT_EQ(row.find_object_member("lane")->as_string(), lane);
-    EXPECT_EQ(row.find_object_member("machine_lane_row") != nullptr, lane == "real");
+    EXPECT_EQ(row.find_object_member("robot_controller_lane_row") != nullptr, lane == "real");
     EXPECT_EQ(row.find_object_member("device_address_ref") != nullptr, lane == "real");
-    EXPECT_TRUE(machines.front().type.value().command_targets.empty());
+    EXPECT_TRUE(robot_controllers.front().type.value().command_targets.empty());
   }
 }
 
 // OD-356: an I/O member row may carry `mock_inputs`; the parse keeps them
 // for the member's signal expansion.
-TEST(ActivationMachine, AnIoMemberRowKeepsItsMockInputs) {
+TEST(ActivationRobotController, AnIoMemberRowKeepsItsMockInputs) {
   auto member = IoMember("lite6_robot_controller_io", "ufactory.lite6_controller_io",
                          "controller_io");
   auto row = member.as_object();
@@ -354,7 +354,7 @@ TEST(ActivationMachine, AnIoMemberRowKeepsItsMockInputs) {
 
 // OD-356: an I/O member's input follows geometry on Mock and Isaac (a
 // geometric-contact provider); on Real the physical input is read.
-TEST(ActivationMachine, AMockInputFromGeometryBecomesAGeometricContactInput) {
+TEST(ActivationRobotController, AMockInputFromGeometryBecomesAGeometricContactInput) {
   const auto selection = [](const char *kind, const char *key, const char *id) {
     return Value(Object{{"kind", Value(kind)}, {key, Value(id)}});
   };
@@ -367,10 +367,10 @@ TEST(ActivationMachine, AMockInputFromGeometryBecomesAGeometricContactInput) {
                     {"trip_depth_m", Value(0.004)},
                     {"release_depth_m", Value(0.003)}})}})});
   for (const std::string lane : {"real", "mock", "isaac"}) {
-    auto intent = Machine(lane);
+    auto intent = RobotController(lane);
     intent.components[2].configuration = Value(Object{{"mock_inputs", behaviour}});
     const auto profiles = Resolve(intent);
-    detail::expand_activation_machine_members(intent, profiles);
+    detail::expand_activation_robot_controller_members(intent, profiles);
     const auto &signals = intent.components[2]
                               .configuration.find_object_member("runtime_configuration")
                               ->find_object_member("io_signals")
@@ -408,10 +408,10 @@ TEST(ActivationMachine, AMockInputFromGeometryBecomesAGeometricContactInput) {
                               {"signal_name", Value("CI1")},
                               {"geometric_contact",
                                Value(Object{{"robot_component_id", Value("lite6_robot")}})}})})}) {
-    auto intent = Machine("mock");
+    auto intent = RobotController("mock");
     intent.components[2].configuration = Value(Object{{"mock_inputs", bad}});
     const auto profiles = Resolve(intent);
-    EXPECT_EQ(Code([&] { detail::expand_activation_machine_members(intent, profiles); }),
+    EXPECT_EQ(Code([&] { detail::expand_activation_robot_controller_members(intent, profiles); }),
               "io_mock_input_invalid");
   }
 }
@@ -420,7 +420,7 @@ TEST(ActivationMachine, AMockInputFromGeometryBecomesAGeometricContactInput) {
 // the geometric-contact provider: the slider body and the objects it carries
 // against `b`, on the robot the tool is mounted on, with the slider's trip
 // and release depths.
-TEST(ActivationMachine, AMockInputFollowsASpringSlider) {
+TEST(ActivationRobotController, AMockInputFollowsASpringSlider) {
   const auto mounted = [](detail::ActivationDeploymentIntent &intent,
                           std::vector<detail::ActivationComponentProfile> &profiles) {
     detail::ActivationDeploymentComponent tool{};
@@ -459,12 +459,12 @@ TEST(ActivationMachine, AMockInputFollowsASpringSlider) {
         {"maximum_sample_age_ms", Value(500.0)}});
   };
 
-  auto intent = Machine("mock");
+  auto intent = RobotController("mock");
   intent.components[2].configuration =
       Value(Object{{"mock_inputs", Value(Array{row("tube_holder", "holder_rod")})}});
   auto profiles = Resolve(intent);
   mounted(intent, profiles);
-  detail::expand_activation_machine_members(intent, profiles);
+  detail::expand_activation_robot_controller_members(intent, profiles);
   const auto &signals = intent.components[2]
                             .configuration.find_object_member("runtime_configuration")
                             ->find_object_member("io_signals")
@@ -498,14 +498,14 @@ TEST(ActivationMachine, AMockInputFollowsASpringSlider) {
         std::tuple{"lite6_robot", "holder_rod", "tool_not_generated", true},
         std::tuple{"tube_holder", "body", "element_not_spring_slider", true},
         std::tuple{"tube_holder", "holder_rod", "tool_not_mounted", false}}) {
-    auto refused = Machine("mock");
+    auto refused = RobotController("mock");
     refused.components[2].configuration =
         Value(Object{{"mock_inputs", Value(Array{row(tool, element)})}});
     auto refused_profiles = Resolve(refused);
     mounted(refused, refused_profiles);
     if (!mount) refused.attachments = Value(Array{});
     try {
-      detail::expand_activation_machine_members(refused, refused_profiles);
+      detail::expand_activation_robot_controller_members(refused, refused_profiles);
       ADD_FAILURE() << reason;
     } catch (const c::TypedError &error) {
       EXPECT_EQ(error.code(), "io_mock_input_invalid");
@@ -518,19 +518,19 @@ TEST(ActivationMachine, AMockInputFollowsASpringSlider) {
   // Exactly one form per row.
   auto both = row("tube_holder", "holder_rod").as_object();
   both.emplace_back("geometric_contact", Value(Object{}));
-  auto refused = Machine("mock");
+  auto refused = RobotController("mock");
   refused.components[2].configuration =
       Value(Object{{"mock_inputs", Value(Array{Value(std::move(both))})}});
   auto refused_profiles = Resolve(refused);
   mounted(refused, refused_profiles);
-  EXPECT_EQ(Code([&] { detail::expand_activation_machine_members(refused, refused_profiles); }),
+  EXPECT_EQ(Code([&] { detail::expand_activation_robot_controller_members(refused, refused_profiles); }),
             "io_mock_input_invalid");
 }
 
 // An owner-less model-form I/O device (OD-327): a row of its own with its
 // lane, no owner or role; real signals carry its family's lane keys and each
 // signal's index; Mock and Isaac get the host's Mock I/O.
-TEST(ActivationMachine, AnOwnerLessIoBankExpandsWithItsFamilysKeysAndIndexes) {
+TEST(ActivationRobotController, AnOwnerLessIoBankExpandsWithItsFamilysKeysAndIndexes) {
   for (const std::string lane : {"real", "mock", "isaac"}) {
     auto intent = detail::parse_activation_deployment_intent(
         Intent(Array{Value(Object{{"component_id", Value("plc_io")},
@@ -541,7 +541,7 @@ TEST(ActivationMachine, AnOwnerLessIoBankExpandsWithItsFamilysKeysAndIndexes) {
     const auto profiles = Resolve(intent);
     ASSERT_EQ(profiles.size(), 1U);
     EXPECT_FALSE(profiles.front().owner_component_id.has_value());
-    detail::expand_activation_machine_members(intent, profiles);
+    detail::expand_activation_robot_controller_members(intent, profiles);
     const auto &runtime =
         *intent.components.front().configuration.find_object_member("runtime_configuration");
     const auto &devices = runtime.find_object_member("io_provider_devices")->as_array();
@@ -574,14 +574,14 @@ TEST(ActivationMachine, AnOwnerLessIoBankExpandsWithItsFamilysKeysAndIndexes) {
   }
 }
 
-TEST(ActivationMachine, AMachinesIoBankIsNotAnOwnerLessDevice) {
+TEST(ActivationRobotController, ARobotControllersIoBankIsNotAnOwnerLessDevice) {
   auto intent = detail::parse_activation_deployment_intent(
       Intent(Array{Value(Object{{"component_id", Value("io")},
                                 {"component_profile_id", Value("ufactory.lite6_controller_io")},
                                 {"lane", Value("mock")},
                                 {"configuration", Value(Object{})}})}),
       {});
-  EXPECT_EQ(Code([&] { (void)Resolve(intent); }), "deployment_machine_part_without_machine");
+  EXPECT_EQ(Code([&] { (void)Resolve(intent); }), "deployment_robot_controller_part_without_robot_controller");
 }
 
 } // namespace

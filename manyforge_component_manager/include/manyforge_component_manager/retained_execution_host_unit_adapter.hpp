@@ -37,7 +37,8 @@ public:
 /// its component processes are being read or while a projection is being
 /// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details: `phase`
 /// (`launching`, `preparing`, `inspecting` or `rebuilding`) and
-/// `runtime_unit_id`. The caller retries by its own action.
+/// `runtime_unit_id`; on a native projection call also `effect: none` (it was
+/// refused before it was sent). The caller retries by its own action.
 inline constexpr std::string_view kRuntimeUnitLaunchInProgressCode =
     "runtime_unit_launch_in_progress";
 

@@ -253,7 +253,7 @@ def _disable_for_reload(stack: ProcessStack, component_id: str) -> None:
 def _wait_components_reached_requested_target(
     stack: ProcessStack, component_ids: list[str], timeout_seconds: float = 60.0
 ) -> None:
-    """Every activated component is enabled; a machine owner has no Enable
+    """Every activated component is enabled; a robot controller owner has no Enable
     and is ready when prepared."""
     with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
         owners = owner_ids(headless.components())
@@ -951,7 +951,7 @@ def _write_mixed_variants(
         candidate["name"] = GROUPED_SCENARIO
         components = candidate["deployment_draft"]["components"]
         if kind in ("single", "solo", "solo_cartesian"):
-            # The Lite 6 machine: its owner, arm and (deactivated) I/O members,
+            # The Lite 6 robot controller: its owner, arm and (deactivated) I/O members,
             # plus the gripper mounted on its arm (tools are components; an
             # attachment may not name a removed component).
             mounted = {row["child"]["component_id"]
@@ -1355,8 +1355,8 @@ def test_mixed_apply_preserves_survivor_and_observations_during_publication() ->
     # empty, so the Lite 6 rows are rebuilt (new source epochs and sequences).
     # Every observation stays well-formed and each settled inventory is exact.
     # Owners and mounted grippers are components too (ARCHITECTURE.md
-    # "Machines: owners and members").
-    peer = {"ur5e_robot", "robotiq_2f_85"}
+    # "Robot controllers: owners and members").
+    peer = {"ur5e", "ur5e_robot", "robotiq_2f_85"}
     with _dual_robot_stack() as stack:
         _load_scenario(stack, GROUPED_SCENARIO)
         paths = _write_mixed_variants(stack, ("single", "replace"))
@@ -2144,8 +2144,9 @@ def _strict_authoring_mock_apply(stack: ProcessStack, *, single: bool) -> None:
             states = _component_states(headless)
             for component in component_ids:
                 assert states[component]["lifecycle"] == "prepared", states[component]
-            # Every Applied component has a target row: machine owners and
-            # mounted grippers are components too (ARCHITECTURE.md "Machines", CHANGELOG
+            # Every Applied component has a target row: robot controller owners
+            # and mounted grippers are components too (ARCHITECTURE.md "Robot
+            # controllers: owners and members", CHANGELOG
             # 0.2.0 "Tools as components").
             applied_ids = {row["component_id"] for row in headless.components()}
             assert set(component_ids) <= applied_ids, applied_ids

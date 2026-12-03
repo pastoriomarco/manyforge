@@ -442,7 +442,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       throw core::TypedError(
           "deployment_member_owner_missing",
           "Deployment intent deployment_member_owner_missing: " + component_id +
-              " names owner " + owner + ", which isn't a machine of this "
+              " names owner " + owner + ", which isn't a robot controller of this "
               "Deployment");
     const bool member_active = active(component, label);
     if (member_active && !found->second)

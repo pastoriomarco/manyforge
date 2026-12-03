@@ -6,12 +6,12 @@
   },
   "description": "Mock UR5e and Lite6 on a wall-separated bench: two independent joint trajectories in separate control groups.",
   "members": {
-    "deployment.yaml": "sha256:c1d6c8da77814c58080f8f4c1d46067149f2aba859e338b5f63fb2040fee31f3",
+    "deployment.yaml": "sha256:032b5043ee8995cd5d8d38705f5c1f4b6694c37e9e42acd7c8af583d1bec001c",
     "program.yaml": "sha256:196681e006f042f242793db033a309c84a790b9df83e72fc748ee52b9f0d2700"
   },
   "name": "mock_dual_arm_separate_groups",
   "saved_status": {
-    "checked_content_digest": "sha256:48ef5a5a110bb1f3126e61d3bc60516038961c792bf71373b36f3d08697c88a1",
+    "checked_content_digest": "sha256:72c27e5fa7989a2dc76da09e7ab7ab405dbf301faea0b19fba321351837140c3",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.0"
   },
