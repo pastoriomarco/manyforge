@@ -96,6 +96,22 @@ derive_component_runtime_identity(
     const RetainedBundle &bundle, const SiteFacts &site_facts,
     const core::ControllableComponentId &controllable_component_id);
 
+/// The id prefix of a simulator's component type: the deployment compiler
+/// derives it as `manyforge.<tag>.<shape digest>` with tag `simulator`
+/// (OD-427).
+inline constexpr std::string_view kSimulatorComponentTypePrefix =
+    "manyforge.simulator.";
+
+/// Whether `component` is a simulator (OD-427). An Apply leaves a simulator
+/// as it is (`enabled` is the simulation playing), so it never refuses to
+/// replace or remove an enabled one; the host's `sim_reset` check is the same
+/// rule.
+[[nodiscard]] inline bool
+is_simulator_component(const core::ControllableComponentDTO &component) noexcept {
+  return component.component_type_id.value().starts_with(
+      kSimulatorComponentTypePrefix);
+}
+
 /// Every added, removed or replaced component that owns a control domain is
 /// inside the Apply's fence scope. Retained components need not be: their
 /// runtime and command readiness do not change.

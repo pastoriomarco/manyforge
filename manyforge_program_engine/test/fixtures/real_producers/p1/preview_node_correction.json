@@ -1,0 +1,22 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "preview_node_correction",
+  "request": {
+    "body": {
+      "node_attempt_id": 2,
+      "node_instance_id": "move_a",
+      "program_binding_id": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "program_revision": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "program_run_id": 7,
+      "proposed_inputs": [
+        {
+          "path": "speed_scale",
+          "value": 0.25
+        }
+      ],
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "schema_version": "manyforge.program_node_correction_preview_request.v2"
+    },
+    "program_run_id": 7
+  }
+}

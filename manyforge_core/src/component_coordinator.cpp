@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <manyforge_core/component_coordinator.hpp>
 #include <pthread.h>
 
@@ -65,6 +66,38 @@ ComponentState without_ages(ComponentState state) {
   state.observed_at_ns = 0;
   for (auto& stream : state.streams) stream.age_ns.reset();
   return state;
+}
+
+/// The UTC clock, read next to the coordinator's clock (memory only).
+std::int64_t utc_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+/// Stamps the UTC time of a fault's and a stop's `since_ns`: kept from
+/// `previous` (the published state) while it shows the same condition (code
+/// and `since_ns`); otherwise the UTC clock read with `now`, back by the
+/// condition's age.
+void stamp_since_utc(ComponentState& state, const ComponentState* previous, const TimePoint now,
+                     const std::int64_t utc_now) {
+  const auto utc_of = [&](const std::int64_t since_ns) {
+    return std::max<std::int64_t>(utc_now - (now - since_ns), 0);
+  };
+  if (state.fault) {
+    const Fault* before = previous && previous->fault ? &*previous->fault : nullptr;
+    state.fault->since_utc_ns =
+        before && before->code == state.fault->code && before->since_ns == state.fault->since_ns
+            ? before->since_utc_ns
+            : utc_of(state.fault->since_ns);
+  }
+  if (state.stop) {
+    const ComponentStop* before = previous && previous->stop ? &*previous->stop : nullptr;
+    state.stop->since_utc_ns =
+        before && before->code == state.stop->code && before->since_ns == state.stop->since_ns
+            ? before->since_utc_ns
+            : utc_of(state.stop->since_ns);
+  }
 }
 
 bool same_states(const std::vector<ComponentState>& left, const std::vector<ComponentState>& right) {
@@ -150,7 +183,7 @@ std::vector<std::jthread> ComponentCoordinator::SetComponents(
         const bool reserved = prior != entries_.end() && prior->composite_reserved;
         next.push_back(Entry{std::move(component.component_id), std::move(component.adapter),
                              std::move(component.owner_id), std::move(component.role),
-                             component.owner, std::nullopt, std::nullopt, false, {}, reserved});
+                             component.owner, std::nullopt, std::nullopt, false, false, {}, reserved});
       }
     }
     for (auto& entry : entries_) removed.push_back(std::move(entry.worker));
@@ -225,14 +258,16 @@ Result<ComponentRecoveryPreflight> ComponentCoordinator::RecoveryPreflight(
         return row.component_id == *entry->owner_id;
       });
       if (found == entries_.end())
-        return Reply::Err(action_error("owner_not_prepared", "The component's machine is not in the cell",
+        return Reply::Err(action_error("owner_not_prepared", "The component's robot controller is not in the cell",
                                        component_id, ComponentAction::kEnable));
       owner = copy(*found);
     }
   }
   const auto now = clock_.now();
+  const auto utc_now = utc_now_ns();
   const auto read = [&](const Row& row) {
     auto state = row.adapter->State(now);
+    stamp_since_utc(state, nullptr, now, utc_now);
     state.component_id = row.component_id;
     state.owner_id = row.owner_id;
     state.role = row.role;
@@ -270,7 +305,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
       return action_error("component_not_found", "The component is not in the cell",
                           component_id, ComponentAction::kEnable);
     if (entry->owner)
-      return action_error("component_action_unsupported", "A machine has no Enable action",
+      return action_error("component_action_unsupported", "A robot controller has no Enable action",
                           component_id, ComponentAction::kEnable);
     if (entry->action || entry->composite_reserved)
       return action_error("component_action_in_progress", "Another component action is running",
@@ -281,16 +316,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
         return row.component_id == *entry->owner_id;
       });
       if (owner == entries_.end())
-        return action_error("owner_not_prepared", "The machine is not in the cell",
+        return action_error("owner_not_prepared", "The robot controller is not in the cell",
                             component_id, ComponentAction::kEnable);
       if (owner->action || owner->composite_reserved)
-        return action_error("component_action_in_progress", "Another machine action is running",
+        return action_error("component_action_in_progress", "Another robot controller action is running",
                             component_id, ComponentAction::kEnable);
       const auto busy_member = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
         return row.owner_id == entry->owner_id && (row.action || row.composite_reserved);
       });
       if (busy_member != entries_.end())
-        return action_error("component_action_in_progress", "Another machine member action is running",
+        return action_error("component_action_in_progress", "Another robot controller member action is running",
                             component_id, ComponentAction::kEnable);
     }
     return std::nullopt;
@@ -529,16 +564,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
       if (owner_id) {
         if (owner_entry != entries_.end() && owner_entry->composite_reserved)
           return Reply::Err(action_error("component_action_in_progress",
-                                         "The machine has a recovery action in progress",
+                                         "The robot controller has a recovery action in progress",
                                          component_id, action));
         // An owner's stop (an e-stop and its latched error) is normal: it gates
         // motion (Enable, Reset position), never its members' Prepare, Disable
-        // or Recover. Its explicit clear is the machine's Recover (Recover and
+        // or Recover. Its explicit clear is the robot controller's Recover (Recover and
         // enable, or Enable all).
         if (owner_state && owner_state->lifecycle == ComponentLifecycle::kPrepared &&
             !owner_state->fault && owner_state->stop && motion_action && !prepared_recovery) {
           auto refused = action_error("owner_estop_active",
-                                      "The machine " + *owner_id +
+                                      "The robot controller " + *owner_id +
                                           " reports an e-stop; Recover it once the e-stop is released",
                                       component_id, action);
           refused.details.emplace("owner_id", *owner_id);
@@ -549,7 +584,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
                                  !owner_state->fault;
         if (owner_entry == entries_.end() || (!owner_ready && !prepared_recovery)) {
           auto refused = action_error("owner_not_prepared",
-                                      "The machine " + *owner_id + " isn't prepared",
+                                      "The robot controller " + *owner_id + " isn't prepared",
                                       component_id, action);
           refused.details.emplace("owner_id", *owner_id);
           return Reply::Err(std::move(refused));
@@ -824,6 +859,8 @@ void ComponentCoordinator::Refresh() {
     std::optional<ActionResult> last_action;
     std::shared_ptr<IComponentAdapter> adapter;
     std::vector<Capability> last_published_capabilities;
+    /// OD-452: set before this Refresh reads the adapter.
+    bool forward{};
   };
   std::vector<Snapshot> snapshots;
   {
@@ -835,10 +872,12 @@ void ComponentCoordinator::Refresh() {
       snapshots.push_back({entry.component_id, entry.owner_id, entry.role, entry.action,
                            entry.last_action, entry.adapter,
                            previous == published_.end() ? std::vector<Capability>{}
-                                                        : previous->capabilities});
+                                                        : previous->capabilities,
+                           entry.forward_next});
     }
   }
   const auto now = clock_.now();
+  const auto utc_now = utc_now_ns();
   std::vector<ComponentState> states;
   states.reserve(snapshots.size());
   for (auto& snapshot : snapshots) {
@@ -875,8 +914,26 @@ void ComponentCoordinator::Refresh() {
   }
   {
     std::lock_guard lock(mutex_);
-    if (closing_ || same_states(states, published_)) return;
+    if (closing_) return;
+    for (auto& state : states) {
+      const auto previous = std::find_if(published_.begin(), published_.end(),
+          [&](const auto& row) { return row.component_id == state.component_id; });
+      stamp_since_utc(state, previous == published_.end() ? nullptr : &*previous, now, utc_now);
+    }
+    // OD-452: a component marked to forward is published even unchanged;
+    // only the marks read before this Refresh's adapter reads are cleared
+    // (a later mark waits for a read after it).
+    const bool forward = std::any_of(snapshots.begin(), snapshots.end(),
+                                     [](const Snapshot& snapshot) { return snapshot.forward; });
+    if (!forward && same_states(states, published_)) return;
     published_ = states;
+    for (std::size_t index = 0; forward && index < snapshots.size(); ++index) {
+      if (!snapshots[index].forward) continue;
+      const auto entry = std::find_if(entries_.begin(), entries_.end(), [&](const auto& row) {
+        return row.component_id == states[index].component_id;
+      });
+      if (entry != entries_.end()) entry->forward_next = false;
+    }
   }
   publish_(states);
 }

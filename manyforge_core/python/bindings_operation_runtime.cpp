@@ -68,13 +68,13 @@ void register_operation_runtime_bindings(py::module_& module) {
       .value("kProgramEnd", StopKind::kProgramEnd)
       .value("kInternalFault", StopKind::kInternalFault)
       .value("kTakeover", StopKind::kTakeover)
-      .value("kPartialDispatch", StopKind::kPartialDispatch)
       .value("kRuntimeCollision", StopKind::kRuntimeCollision)
       .value("kHoldTimeout", StopKind::kHoldTimeout)
       .value("kOperationReset", StopKind::kOperationReset)
       .value("kPreparedDispatchInvalid", StopKind::kPreparedDispatchInvalid)
       .value("kPlannedStop", StopKind::kPlannedStop)
-      .value("kStopFailedHalt", StopKind::kStopFailedHalt);
+      .value("kStopFailedHalt", StopKind::kStopFailedHalt)
+      .value("kComponentFault", StopKind::kComponentFault);
 
   py::enum_<StopWidenReason>(module, "StopWidenReason")
       .value("kNone", StopWidenReason::kNone)

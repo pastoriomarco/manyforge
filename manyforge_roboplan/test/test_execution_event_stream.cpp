@@ -142,7 +142,7 @@ protected:
     EXPECT_EQ(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
     const auto request = canonical_json(CanonicalValue(CanonicalValue::Object{
         {"after_cursor", CanonicalValue(static_cast<double>(after))},
-        {"api_version", CanonicalValue("manyforge.execution_command.v4")},
+        {"api_version", CanonicalValue("manyforge.execution_command.v5")},
         {"command", CanonicalValue("subscribe_events")}}));
     EXPECT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(request.size()));
@@ -265,7 +265,7 @@ TEST_F(StreamFixture, StateIsSentBeforeTheRowsOfItsRoundAndNotBehindASlowPageRea
   ASSERT_EQ(Type(state), "state");
   EXPECT_EQ(state.find_object_member("state")->find_object_member("carried")->as_string(), "lost");
   EXPECT_EQ(state.find_object_member("api_version")->as_string(),
-            "manyforge.execution_event_stream.v4");
+            "manyforge.execution_event_stream.v5");
   EXPECT_FALSE(Receive(client, 200ms).has_value());  // The row waits on the page read.
   open_gate();
   EXPECT_EQ(Sequence(Next(client)), 1.0);
@@ -390,7 +390,7 @@ TEST_F(StreamFixture, NinthSubscriberIsRefusedAsFullAndTheEightKeepTheirStreams)
   ASSERT_TRUE(error.has_value());
   EXPECT_EQ(Type(*error), "error");
   EXPECT_EQ(error->find_object_member("api_version")->as_string(),
-            "manyforge.execution_event_stream.v4");
+            "manyforge.execution_event_stream.v5");
   EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
             "execution_event_subscribers_full");
   EXPECT_FALSE(Receive(ninth, 500ms).has_value());  // Closed after the error.

@@ -34,7 +34,7 @@ constexpr std::size_t kMaximumPackageRows = 256U;
 constexpr std::size_t kMaximumSourceRows = 65536U;
 constexpr std::string_view kManifestApiVersion =
     "manyforge.node_environment_manifest.v1";
-constexpr std::string_view kCatalogApiVersion = "manyforge.node_catalog.v3";
+constexpr std::string_view kCatalogApiVersion = "manyforge.node_catalog.v4";
 
 [[noreturn]] void Fail(const std::string &detail) {
   throw NodeEnvironmentProjectionError("node environment projection: " +
@@ -195,11 +195,18 @@ struct CatalogIdentity final {
   std::set<std::string> owner_neutral_node_ids;
 };
 
+/// Owner APIs with no separate semantic owner: the Program runner executes
+/// them itself, so their owner health is the runner's. The pure ones, and
+/// the Program run owner's own operator question and motion-group Stop
+/// (OD-342). The same set as the Python resolver's adapters without an owner
+/// port (`executable_node_resolver.py`; test_owner_portless_apis.py checks it).
 bool IsOwnerNeutralOwnerApi(const std::string_view owner_api) noexcept {
   return owner_api == "geometry.compare" ||
          owner_api == "orchestration.blackboard" ||
          owner_api == "orchestration.clock" ||
-         owner_api == "orchestration.control_flow";
+         owner_api == "orchestration.control_flow" ||
+         owner_api == "orchestration.operator" ||
+         owner_api == "orchestration.selection_stop";
 }
 
 CatalogIdentity VerifyCatalog(const CanonicalValue &catalog) {
@@ -360,16 +367,6 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
   return {environment_digest, std::move(catalog_identity), std::move(registry)};
 }
 
-CanonicalValue
-StringArray(const std::initializer_list<std::string_view> values) {
-  CanonicalValue::Array result;
-  result.reserve(values.size());
-  for (const auto value : values) {
-    result.emplace_back(CanonicalValue(std::string(value)));
-  }
-  return CanonicalValue(std::move(result));
-}
-
 CanonicalValue StringArray(std::vector<std::string> values) {
   std::sort(values.begin(), values.end());
   values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -411,8 +408,6 @@ CanonicalValue CapabilityOffers(const manyforge::core::RetainedBundleDTO &bundle
 struct DeferredAdapter final {
   std::string_view node_id;
   std::string_view reason_code;
-  std::string_view milestone;
-  std::string_view gate;
 };
 
 constexpr std::array<DeferredAdapter, 0U> kDeferredAdapters{};
@@ -442,10 +437,8 @@ CanonicalValue Availability(const std::vector<RegistryRow> &registry,
     if (!owner_health_available) {
       reason_codes.emplace_back("program_runtime_owner_unavailable");
     }
-    CanonicalValue restoration_gates(CanonicalValue::Array{});
     if (deferred != nullptr) {
       reason_codes.emplace_back(deferred->reason_code);
-      restoration_gates = StringArray({deferred->milestone, deferred->gate});
     }
     implementations.emplace_back(CanonicalValue(CanonicalValue::Object{
         {"adapter_build_qualified", CanonicalValue(deferred == nullptr)},
@@ -459,7 +452,6 @@ CanonicalValue Availability(const std::vector<RegistryRow> &registry,
         {"node_id", CanonicalValue(row.node_id)},
         {"owner_health_available", CanonicalValue(owner_health_available)},
         {"reason_codes", StringArray(std::move(reason_codes))},
-        {"restoration_gates", std::move(restoration_gates)},
     }));
   }
   CanonicalValue::Array reason_codes;
@@ -476,7 +468,6 @@ CanonicalValue Availability(const std::vector<RegistryRow> &registry,
       {"manager_runtime_converged", CanonicalValue(manager_runtime_converged)},
       {"portable_authoring_available", CanonicalValue(true)},
       {"reason_codes", CanonicalValue(std::move(reason_codes))},
-      {"restoration_gates", StringArray({"I6", "N"})},
   });
 }
 
@@ -549,6 +540,11 @@ ActiveNodeEnvironmentProjection::ActiveNodeEnvironmentProjection(
                                          std::move(node_environment_manifest_path))) {}
 
 ActiveNodeEnvironmentProjection::~ActiveNodeEnvironmentProjection() = default;
+
+const std::string &
+ActiveNodeEnvironmentProjection::InstalledEnvironmentDigest() const noexcept {
+  return storage_->current_identity.environment_digest;
+}
 
 CanonicalValue ActiveNodeEnvironmentProjection::Project(
     const manyforge::deployment::RetainedBundle &active_bundle,

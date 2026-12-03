@@ -1,10 +1,11 @@
 # Development workbench
 
-Status: current development-only entrypoint. This is not an installed product
-launcher and does not authorize physical execution.
+Status: current entrypoint, for running the prebuilt ManyForge image and for
+development from source. It does not authorize physical execution.
 
-The workbench starts the current frontend with Vite hot reload and an empty
-ROS execution host. It may activate one exact Scenario project folder.
+The workbench starts an empty ROS execution host with the current frontend:
+with Vite hot reload from a source checkout, or the built GUI of the prebuilt
+image. It may activate one exact Scenario project folder.
 One command owns file placement, ports, process order, readiness checks,
 optional project activation, diagnostics, and cleanup.
 Browser mount, reload, and disconnect are read-only reconstruction events.
@@ -12,48 +13,126 @@ Browser mount, reload, and disconnect are read-only reconstruction events.
 ## Prerequisites
 
 This public runbook is sufficient for operation; no private documentation
-checkout is needed. This is a source-based workbench, not a packaged
-production installer.
+checkout is needed.
 
 - **Host**: Linux with Docker host networking, x86_64 (amd64) or arm64.
   Ubuntu 24.04 is the reference; Jetson AGX Thor and Orin run JetPack 7.2.1.
   Docker Desktop on macOS or Windows is not supported.
-- **Software**: Docker Engine, Git and Python 3. Building the image
-  ([option 2](#option-2-build-the-image-from-source)) also needs the Compose
-  v2 plugin and BuildKit.
-- **Network**: to pull or build the image, and at the first start, which
-  downloads the frontend's npm packages.
-- **Memory**: 16 GB for the C++ build at the first start; lower
-  `MANYFORGE_DEV_BUILD_JOBS` if compilation runs out of memory.
-- **Disk**: the image is about 4.1 GB; build caches and runtime state grow
-  under `.manyforge-dev/` in the checkout. `start` refuses to run with less
-  than 10 GB free ([Disk limits](#disk-limits)).
+- **Software**: Docker Engine and Python 3 (the launcher's helpers). Options 2
+  and 3 also need Git; building the ROS image
+  ([option 3](#option-3-build-the-ros-image-from-source)) also needs the
+  Compose v2 plugin and BuildKit.
+- **Network**: to pull or build an image; with options 2 and 3 also at the
+  first start, which downloads the frontend's npm packages.
+- **Memory**: options 2 and 3 compile ManyForge at the first start and need
+  16 GB; lower `MANYFORGE_DEV_BUILD_JOBS` if compilation runs out of memory.
+- **Disk**: the ROS image is about 4.1 GB, the ManyForge image somewhat more;
+  caches and runtime state grow in the folder the launcher runs from, under
+  `.manyforge/` (option 1) or `.manyforge-dev/` (options 2 and 3). `start` and `run` refuse to run with less than 10 GB free
+  ([Disk limits](#disk-limits)).
 
 <a id="install-one-build-one-start"></a>
 
 ## Install
 
-Get the source. `main` holds the latest release (`dev` is the integration
-branch). Run every command in this guide from the repository root:
+| Option | For | You need | Commands |
+| --- | --- | --- | --- |
+| **1. Run the prebuilt ManyForge image** (default) | Using ManyForge: nothing compiles, no checkout. | Docker, Python 3, your Scenario folders | `./manyforge run` from the launcher folder ([option 1](#option-1-run-the-prebuilt-manyforge-image)) |
+| **2. Pull the ROS image, build ManyForge from the checkout** | Developing ManyForge: the GUI with hot reload, programs built from your source. | A release checkout (`main` or a `vX.Y.Z` tag) | `./scripts/compose-dev.sh pull`, then `./scripts/compose-dev.sh start` |
+| **3. Build the ROS image from source** | You changed `Dockerfile.ros-lyrical-full` or what it installs, your checkout is not a release, or the host cannot reach `ghcr.io`. About an hour. | Any checkout | `./scripts/compose-dev.sh build`, then `./scripts/compose-dev.sh start` |
+| **4. Operator launcher** (advanced) | A digest-checked package with Composer served on the LAN at port 9000, or a remote Docker host next to Isaac Sim. | The image from option 2 or 3, plus the package preparation | `manyforge-operator start …` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)) |
+
+Options 2 and 3 run the same source workbench and differ only in where its
+ROS image, tagged locally `manyforge-ros-lyrical-full`, comes from. Get the
+source for them (`main` holds the latest release, `dev` is the integration
+branch) and run every command in this guide from the repository root:
 
 ```bash
 git clone https://github.com/pastoriomarco/manyforge.git
 cd manyforge
 ```
 
-ManyForge runs in one container image, tagged locally
-`manyforge-ros-lyrical-full`. Options 1 and 2 differ only in where that image
-comes from; both then use the same `start`.
+### Option 1: run the prebuilt ManyForge image
 
-| Option | Use it when | Commands | Before the first start |
-| --- | --- | --- | --- |
-| **1. Pull the published image** (default) | You want to run ManyForge on amd64 or arm64 (Jetson AGX Thor and Orin included). | `./scripts/compose-dev.sh pull`, then `./scripts/compose-dev.sh start` | The download (the image is about 4.1 GB). |
-| **2. Build the image from source** | You changed `Dockerfile.ros-lyrical-full` or what it installs, your checkout is not a release (for example `dev` after such a change), or the host cannot reach `ghcr.io`. | `./scripts/compose-dev.sh build`, then `./scripts/compose-dev.sh start` | About an hour of building. |
-| **3. Operator launcher** (advanced) | The stack must run from a digest-checked package with Composer served on the LAN at port 9000, or on a remote Docker host next to Isaac Sim. | `manyforge-operator start …` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)) | The image from option 1 or 2, plus the package preparation in the runbook. |
+GitHub builds the complete application with each release, for linux/amd64
+and linux/arm64 (Jetson AGX Thor and Orin, JetPack 7.2.1), on that release's
+ROS image (option 2), and publishes it as
+`ghcr.io/pastoriomarco/manyforge:<VERSION>`. It holds ManyForge's programs,
+Python modules and built GUI, so nothing compiles at start. Its programs carry
+no debug information, which keeps the download small; for a crash backtrace
+with source lines, see
+[Debug information for a crash](TROUBLESHOOTING.md#debug-information-for-a-crash). Pulling needs
+network access to `ghcr.io`; no login. Copy the launcher kit out of the image
+into an empty folder (the first command pulls the image), then run it from
+there:
 
-### Option 1: pull the published image
+```bash
+mkdir -p ~/manyforge && cd ~/manyforge
+docker run --rm --entrypoint tar ghcr.io/pastoriomarco/manyforge:<VERSION> \
+  -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
+  manyforge_operator/run_session.py manyforge_headless_api/history_export.py \
+  | tar -x
+./manyforge run --project examples/mock_lite6_pick_and_place.scenario
+```
 
-GitHub builds the reference image from this repository with each release,
+Replace `<VERSION>` with the release, for example the version in the
+[CHANGELOG](../../CHANGELOG.md). The kit is the `./manyforge` command and the
+launcher it uses (`scripts/compose-dev.sh` with its helpers):
+
+```text
+./manyforge run [--project <folder>] [<image reference> | sha256:<digest>]
+./manyforge status
+./manyforge logs [<docker logs option>...]
+./manyforge stop
+./manyforge collect [--start <application start id> | --last] [--out <file.tar.gz>] [--max-bytes <bytes>]
+./manyforge collect --list
+```
+
+`run` starts the image of the folder's `VERSION` (pulling it when absent);
+`run <reference>` or `run sha256:<digest>` starts one exact image instead. It
+runs like the operator mode: Composer serves the GUI and its API at
+**http://localhost:9000** on all interfaces, without Vite. `--project` loads
+one Scenario project at start through the ordinary Load, as `start --project`
+does: a bundled `examples/<name>.scenario`, or the absolute host path of a
+project inside one of the [project folders](#project-folders). Without it the
+workspace starts empty. The bundled `examples/` are read-only in the image:
+your Scenarios live, and are saved, in the host folders listed under
+`project_folders` in the [site settings](#site-settings) file. `status` prints
+the JSON of every owner (with `--project`, also the Scenario), `logs` passes
+its options to `docker logs` (for example `--tail 200` or `--follow`),
+`stop` keeps the evidence as for the other options, and `collect` writes one
+bounded bug-report bundle of one run (see
+[Capturing a bug report](OBSERVABILITY.md#capturing-a-bug-report)).
+`collect --list` writes nothing: it prints one line per run kept under the
+runtime state root, oldest first, with its session id, application start id,
+`started_at_wall`, shutdown, container id and console captures under
+`evidence/` (`-` where unknown). The container is named
+`manyforge`; Composer settings and runtime state stay under `.manyforge/` in
+the launcher folder. ManyForge and the development workbench of options 2 and
+3 never run at the same time, whatever their container names: `run` refuses
+while a development workbench is running, and `start` while ManyForge is.
+
+`./manyforge` reads these variables, each the product name of the
+[launcher variable](#environment-variables) in the second column; it ignores
+the `MANYFORGE_DEV_*` names:
+
+| Variable | Launcher variable | Effect |
+| --- | --- | --- |
+| `MANYFORGE_SITE_SETTINGS` | `MANYFORGE_DEV_SITE_SETTINGS` | Absolute host path of the [site settings](#site-settings) file. |
+| `MANYFORGE_DATA_DIR` | `MANYFORGE_DEV_CACHE_BASE` | Where state, runtime and evidence are kept (default `.manyforge/` in the launcher folder). |
+| `MANYFORGE_RUNTIME_STATE_ROOT` | `MANYFORGE_DEV_RUNTIME_STATE_ROOT` | Absolute host path of the runtime state root. |
+| `MANYFORGE_CONTAINER_NAME` | `MANYFORGE_DEV_CONTAINER_NAME` | Container name (default `manyforge`). |
+| `MANYFORGE_START_TIMEOUT_SECONDS` | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | How long `run` waits for readiness (default 900). |
+
+The ROS/DDS variables, `MANYFORGE_AI_*` and `MANYFORGE_MOTION_TRACE_DIR`
+keep their names.
+
+To update: `./manyforge stop`, copy the launcher kit out of the new version's
+image into the same folder as above, then `./manyforge run`.
+
+### Option 2: pull the ROS image, build ManyForge from the checkout
+
+GitHub builds the reference ROS image from this repository with each release,
 for linux/amd64 and linux/arm64 (Jetson AGX Thor and Orin, JetPack 7.2.1),
 and publishes it as `ghcr.io/pastoriomarco/manyforge-ros:<VERSION>`. Pulling
 needs Docker and network access to `ghcr.io`; no login.
@@ -64,7 +143,7 @@ needs Docker and network access to `ghcr.io`; no login.
 ```
 
 `pull` fetches the tag named by the checkout's `VERSION` file (for example
-`ghcr.io/pastoriomarco/manyforge-ros:0.3.1`) and tags it as
+`ghcr.io/pastoriomarco/manyforge-ros:0.4.0`) and tags it as
 `manyforge-ros-lyrical-full`, the image `start` runs. To pin one exact image,
 pass its reference or its digest:
 
@@ -77,7 +156,7 @@ docker image inspect --format '{{index .RepoDigests 0}}' manyforge-ros-lyrical-f
 The first command prints the digest of the image a `pull` fetched; the other
 two (equivalent) fetch exactly that image again, on this or another machine.
 
-### Option 2: build the image from source
+### Option 3: build the ROS image from source
 
 ```bash
 ./scripts/compose-dev.sh build
@@ -109,12 +188,21 @@ Building the default image by hand (BuildKit required):
 docker build -f Dockerfile.ros-lyrical-full -t manyforge-ros-lyrical-full .
 ```
 
-### Option 3: operator launcher (advanced)
+The ManyForge image of option 1 builds from a checkout on top of a ROS image
+named by digest (`Dockerfile.manyforge`, BuildKit required):
+
+```bash
+docker build -f Dockerfile.manyforge -t manyforge \
+  --build-arg MANYFORGE_ROS_IMAGE=ghcr.io/pastoriomarco/manyforge-ros@sha256:<digest> .
+./manyforge run manyforge
+```
+
+### Option 4: operator launcher (advanced)
 
 `manyforge-operator` starts the same application from a digest-checked
 package and serves the built Composer on the network at port 9000, without
 Vite. Use it only for the cases in the table above; it needs the image from
-option 1 or 2 on its runtime host (`isaac` profile) or a host ROS install
+option 2 or 3 on its runtime host (`isaac` profile) or a host ROS install
 (`standard` profile), and it cannot configure real-robot addresses. Follow
 the [operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md).
 
@@ -125,7 +213,7 @@ the [operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md).
 ./scripts/compose-dev.sh status
 ```
 
-Omit `--project` for an empty authoring workspace. The image holds no
+Omit `--project` for an empty authoring workspace. The ROS image holds no
 ManyForge program: before it starts the workbench, `start` compiles
 ManyForge's C++ programs and Python modules from the checkout into the
 image-keyed cache under `.manyforge-dev/images/<image id>/`, and the first
@@ -145,6 +233,11 @@ Check that it works:
 1. `docker image inspect --format '{{.Id}}' manyforge-ros-lyrical-full`
    names the image in use.
 
+With option 1, `./manyforge run --project
+examples/mock_lite6_pick_and_place.scenario` ends with the JSON of every
+owner and the Scenario (`"ready": true`), then `ManyForge:
+http://localhost:9000`; open that page, press **Execute**, then **Run**.
+
 Starting the workbench runs no tests and authorizes no robot motion. Stop it
 with `./scripts/compose-dev.sh stop`. The
 [fresh-checkout checklist](FRESH_CHECKOUT_CHECKLIST.md) is a recorded
@@ -155,35 +248,39 @@ version of these checks.
 ```bash
 ./scripts/compose-dev.sh stop
 git pull
-./scripts/compose-dev.sh pull     # option 2: ./scripts/compose-dev.sh build
+./scripts/compose-dev.sh pull     # option 3: ./scripts/compose-dev.sh build
 ./scripts/compose-dev.sh start
 ```
 
 `git pull` on `main` moves to the latest release; `pull` then fetches that
-version's image. With option 2, `build` is needed only when the Dockerfile
+version's image. With option 3, `build` is needed only when the Dockerfile
 or what it installs changed. A new image has a new ID, so the first start
 on it compiles ManyForge's programs again into its own cache folder; the
 previous image's folder stays in `.manyforge-dev/images/` and can be deleted
 while the workbench is stopped. Saved Scenarios are kept, and so are the
-Composer settings and runtime state under `.manyforge-dev/`.
+Composer settings and runtime state under `.manyforge-dev/`. Option 1 updates
+as described [there](#option-1-run-the-prebuilt-manyforge-image).
 
 ### Fall back
 
+- **`run` cannot pull the ManyForge image** (no network, or none published
+  for that version): use option 2 or 3 from a checkout.
 - **`pull` fails** (no network, `ghcr.io` unreachable, or no image published
-  for the checkout's `VERSION`): use option 2. `pull` and `build` write the
+  for the checkout's `VERSION`): use option 3. `pull` and `build` write the
   same tag, so the one run last is the image `start` uses.
 - **`start` fails after an image change**: read the start output first
   ([troubleshooting table](#operation-and-troubleshooting)). To return to
-  the image you had, pull it again by its digest (option 1), or check out the
+  the image you had, pull it again by its digest (option 2), or check out the
   previous source and `build`. Each image keeps its own build cache, so going
   back reuses it.
 - **To return to an earlier release**: stop the workbench, check out its tag
   (`git checkout vX.Y.Z`) and follow the guide in that checkout. Releases
-  before 0.3.1 have no published image and are built with option 2.
+  before 0.3.1 have no published image and are built with option 3;
+  releases before 0.4.0 have no ManyForge image (option 1).
 
-### What the image holds
+### What the images hold
 
-The one image serves every lane. It holds Ubuntu 24.04, ROS 2 Lyrical built
+The ROS image serves every lane. It holds Ubuntu 24.04, ROS 2 Lyrical built
 from source with ros2_control and the stock joint_trajectory_controller
 6.10.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
 RoboPlan with its dependencies, the Python environment, and Node.js with
@@ -192,6 +289,18 @@ from the mounted checkout. The owners' licence files are in the image under
 `/usr/share/licenses/manyforge-image/`, and
 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) lists every component
 it redistributes.
+
+The ManyForge image (option 1) is that ROS image, named by digest, plus the
+application built by the same build step `start` runs: the native programs
+and Python modules under `/runner/build`, the source files the application
+reads at run time (Python packages, catalogs, component and model resources,
+examples) and the built GUI under `/workspace`, and the launcher. Its labels
+name the source commit (`org.opencontainers.image.revision`) and the ROS image
+(`org.opencontainers.image.base.name`), and GitHub attests its build
+provenance. The licence files of the frontend's npm packages are added under
+`/usr/share/licenses/manyforge-image/frontend/`;
+[THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md](../../THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md)
+describes what the image adds to the ROS image.
 
 The xArm driver comes from the fork
 `https://github.com/pastoriomarco/xarm_ros2`, branch `lyrical-no-gazebo`
@@ -220,13 +329,17 @@ container:
   measured on hardware; physical execution is not qualified and needs
   attended sessions.
 
-A UFACTORY robot is a machine: the owner component carries the lane, and every
-member (arm, controller I/O, tool I/O) runs on its owner's lane.
+A UFACTORY or UR arm comes with its robot controller: the robot controller is
+the owner component and carries the lane, and every member (arm, controller
+I/O, tool I/O) runs on its owner's lane.
 
 ### Environment variables
 
 Export them in the shell that runs `./scripts/compose-dev.sh`; `start` reads
-them once, when it creates the container.
+them once, when it creates the container. `./manyforge` (option 1) reads the
+product names listed [there](#option-1-run-the-prebuilt-manyforge-image)
+instead of the `MANYFORGE_DEV_*` names, with its own defaults for the
+container name and the data folder.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -248,7 +361,8 @@ them once, when it creates the container.
 
 Machine facts live in one JSON file, `manyforge.site.v2`, never in a
 Scenario: robot addresses (`device_addresses`), the host project folders
-shown in Composer (`project_folders`) and the [disk limits](#disk-limits).
+shown in Composer (`project_folders`), the [disk limits](#disk-limits) and
+whether processes may write core dumps (`core_dumps`).
 For example:
 
 ```json
@@ -265,13 +379,15 @@ accepted:
 | `disk_max_percent` | `10` | The largest share of the disk ManyForge's own files may take, in percent; an integer from 1 to 100. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
 | `disk_machine_minimum_bytes` | `0` | The space the machine itself needs besides ManyForge, in bytes, added to the free space a start needs; not determined yet. Same range. |
+| `core_dumps` | off | `{"enabled": true, "max_bytes": 1073741824}` lets every ManyForge process write a core dump of at most `max_bytes` (an integer from 1 to 9007199254740991; capped at the host's hard limit); both members are required, and `"enabled": false` keeps them off. Where a core goes and how long it is kept are decided by the host's `kernel.core_pattern` and its crash handler, not by ManyForge ([Crash output](OBSERVABILITY.md#crash-output)). |
 
 A missing member takes its default, so a file only needs the members it
 changes; without a file every default applies. A `manyforge.site.v1` file is
-still accepted and uses the default disk limits; a file with a disk member
-must say `manyforge.site.v2`. A Scenario names a `device_addresses` key (for
+still accepted and uses the default disk limits with core dumps off; a file
+with a disk member or `core_dumps` must say `manyforge.site.v2`. A Scenario names a `device_addresses` key (for
 example `lite6_main`), never the address. Set `MANYFORGE_DEV_SITE_SETTINGS`
-to the file's absolute host path before `start`. The file is read when the
+to the file's absolute host path before `start` (`MANYFORGE_SITE_SETTINGS`
+before `./manyforge run`). The file is read when the
 workbench starts: after editing it, `stop` and `start` again. `start` refuses
 a relative path, a missing file and an invalid file (see
 [Site file errors](TROUBLESHOOTING.md#site-file-errors)). Example:
@@ -328,14 +444,50 @@ the picker.
 When entering a path in the picker, use the displayed container path or a path
 relative to the current folder. Pasting a host path is not supported. The
 site-file `project_folders` setting shows which host folders are available.
-`start --project` still accepts only projects under the repository's `examples/`
-directory.
+`start --project` (and `run --project`) accepts a project under `examples/`
+(relative to the repository root, or to `/workspace` in the prebuilt image) or
+the absolute host path of a project inside one of these folders, for example
+`--project /home/USER/Projects/cell.scenario`.
 
 After changing `project_folders`, stop the workbench and start it again. Calling
 `start` while it is already running does not update the folder mounts.
 
+#### Paths inside a project
+
+One rule covers every path in a Scenario that names a file or folder: a
+Program scene mesh's `mesh_resource_uri`, a Deployment `model_source`
+(`urdf`, `srdf` and its `package_roots`, as `project_path` or
+`external_path`) and a generated tool's mesh paths (inline parameters; a
+parameter file's mesh paths take the file's folder as their base). The base
+is the Scenario project folder itself (the
+`.scenario` folder), so a project that keeps its meshes beside its Scenarios
+writes `../meshes/part.stl`, and a model next to it `../models/arm.urdf`.
+
+A path is either relative to the project folder or absolute, and it must end
+inside an allowed folder: `examples/`, each site `project_folders` entry
+(`/projects/<folder name>`), the workbench folder (`/workspace`, in the
+workbench and the image) and, for a native operator install, its
+`manyforge_example_models` folder (the examples' model files), its package and
+its Program workspace. `..` may go
+up only while the path stays inside an allowed folder, and no symlink may sit
+between the allowed folder and the file. A URI scheme in a mesh path
+(`file://`, `package://`) is refused, nothing is looked up relative to the
+current directory, and a refusal names the path and the allowed folders. The
+viewer, Load, Apply (Program Apply, Revert) and Export apply the same rule.
+
+Apply reads each scene mesh once and stores a copy in the activation, named by
+its content; the Program keeps its paths. The collision checks and the planner
+read only that copy, so an absolute path and a relative one behave the same. A
+later edit of the file takes effect at the next Apply. An object added later
+through a Scene call (for example from Composer's Scene workspace or the API)
+has its mesh read and stored when it is added, with the same rule, relative to
+the active Scenario's project folder. Export copies every scene mesh into the
+exported project (`assets/scene/`) and rewrites its path there. Save as into
+another folder rewrites the relative model-source and scene-mesh paths so they
+name the same files from the new project; absolute paths stay.
+
 The workbench owns one stable internal runtime identity, independent of which
-Scenario is selected. Portable `manyforge.deployment_intent.v2` documents do not
+Scenario is selected. Portable `manyforge.deployment_intent.v3` documents do not
 contain `cell_id`. Starting empty and starting with a project both establish
 the same command-closed ROS host before ordinary Load/Apply. Loading another
 Scenario changes its equipment, Scene and Program, not the runtime identity.
@@ -477,7 +629,8 @@ the launcher atomically moves the previous `current/` into
 their WAL/SHM companions together. Archived files lose write permissions and
 are never passed to runtime owners. History stays in `history/` at the stable
 state root; installation settings and persistent Program keys also retain
-their existing separate storage. A state root that still holds
+their existing separate storage. The Scene is held in memory by the Manager
+and has no file: every start begins with an empty Scene. A state root that still holds
 `previous-sessions/` from an earlier build, or any other entry the launcher
 does not know, is refused and left unchanged; move that entry out of the
 state root, then start again.
@@ -519,6 +672,9 @@ By default, `start` keeps motion-trace snapshots for debug exports in
 the export then carries the trace inline, newest goals first, bounded by the execution socket's send buffer (twice
 `net.core.wmem_max`, about 416 KiB at the Linux default). The directory survives Workbench restarts;
 files are limited to 5 MiB each and 64 MiB in total, with oldest-first eviction.
+With a store set, a failed or interrupted motion operation, or an escalated
+Stop, also writes a trace there automatically, and History names it
+(`motion_trace_captured`).
 These are snapshots of the bounded volatile window (16 goals and the last 2,340
 controller samples: about 15 s at 150 Hz for one arm, about 8 s for two), with
 explicit coverage and omission counts, not complete Run journals.
@@ -555,11 +711,17 @@ active tuple.
 
 Every removal path (plain stop, failed developer start, exited-container
 replacement and operator stop) first stops the container and confirms it is
-stopped. It preserves the last 10,000,000 bytes of Docker console output plus
-a small image/mount/exit summary in the actual persistent root's
+stopped. It preserves the last 10,000,000 bytes of Docker console output, each
+line prefixed with the UTC time Docker received it (`docker logs
+--timestamps`), plus a small image/mount/exit summary in the actual persistent root's
 `evidence/<UTC timestamp>/`. Runtime state stays in its bind mount; it is not
 copied into that folder. `stop --keep-evidence` remains accepted and uses this
-same policy. The summary excludes container environment variables.
+same policy. The summary excludes container environment variables. When a
+start finds that the previous run's container was removed some other way
+(for example `docker rm`) without such a capture, it warns `previous
+container <id> was removed without console evidence` and continues: that
+console output is gone. A start whose container exits or does not become
+ready prints its last 200 console lines, also with Docker's times.
 
 Mounted capture reuses one `.mounted-<container-id>.partial/` folder with an
 exact matching receipt. It writes the current stopped-container summary first,
@@ -609,6 +771,12 @@ free-space floor uses the actual filesystem. Docker's existing `50m` × 3
 console rotation is independent; this is not machine-wide accounting or
 discovery of custom roots.
 
+Each pass also keeps at most 10 completed console captures of the root under
+`evidence/`, whatever the disk use: it first deletes the oldest ones beyond 10,
+within the pass's eight deletion attempts below. Partial captures and
+captures of unknown ownership are neither counted nor deleted, and the newest
+capture is never deleted.
+
 For space-pressure cleanup, only older completed console captures, superseded generated controller-launch
 artifact epochs, and older owned host ROS log sessions are eligible. ROS host
 logs use `current/execution-run/ros/<sequence>-<session-start-ns>`, stamped once before
@@ -626,9 +794,10 @@ reclamation of independently qualified older sessions. The stable runtime-wide
 and epochs and is never rotated. Controller child logs retain their existing
 per-artifact `ros` directory. The ROS 2 launch framework's `launch.log` is
 stored there and counted with its artifact epoch by pressure-based retention.
-External-library file logging is disabled for the simulated PLC, Program
-Runner rclpy node and managed-host rclcpp context; console output and `/rosout`
-remain enabled. Running a ROS host outside the supported workbench
+External-library file logging is disabled for every ROS node ManyForge
+launches and for the managed-host rclcpp context; only the launch
+framework's `launch.log` is written, and console output and `/rosout` remain
+enabled. Running a ROS host outside the supported workbench
 requires explicit owned `ROS_HOME` and `ROS_LOG_DIR` environment paths; the host
 provides no fallback path policy. Console chronology comes from
 the generated UTC capture name; artifact chronology comes from the write time
@@ -745,9 +914,12 @@ An unreadable settings file is never overwritten silently: Composer uses the
 defaults, keeps settings read-only and offers a reset that keeps the file as a
 `settings.json.bak-<time>` backup.
 
-The current fixed ports are frontend `3000`, Headless API `9010`, Program
-runner `9011`, and internal Composer API `9020`. If one is occupied, startup
-fails with a direct diagnostic rather than taking over the process.
+The current fixed ports are frontend `3000`, Headless API `9010` and internal
+Composer API `9020` (the Program runner has no port: Headless reaches it over
+private sockets); `./manyforge run` (option 1) has no
+frontend port and serves the GUI and Composer's API on `9000`. If one is
+occupied, startup fails with a direct diagnostic rather than taking over the
+process.
 
 ## Operation and troubleshooting
 
@@ -764,7 +936,12 @@ directory to load those parts together. Program parameters always take their
 Program defaults: a former project with `overrides.yaml` (or a
 `manyforge.scenario.project.v1` manifest) is refused, not read; move any
 needed value into the Program default and recreate the project. Older Scenario
-projects using assignments must be re-authored with direct references. Save updates
+projects using assignments must be re-authored with direct references. Save
+writes the applied Program and Deployment, never edits that are not applied, so
+every saved Scenario loads again. With unapplied Draft edits, Save and Save As
+ask once (over the API: `confirmUnappliedExcluded: true`, else
+`scenario_save_unapplied_edits`) and write the applied state; the Drafts keep
+the edits. Apply first to save them. Save updates
 authored intent and source references; Save As creates another project without
 copying referenced external sources. Missing/invalid sources block
 preparation, while changed compatible sources are reported for review rather
@@ -778,23 +955,41 @@ exported references. Do not use Save As as an asset-collection operation.
   Scenario (empty Program, Scene and Deployment). A finished or stopped Program
   run is Reset first, every component of the current cell is disabled and its
   processes are stopped, and the Scene is initialized. New is the one way to
-  empty the cell; it is refused only while motion runs. Save is disabled for
+  empty the cell; it is refused only while motion runs. If objects can't be
+  removed from the Scene, New ends failed with *Scene clear failed*, *Scene
+  partly cleared* or *Scene clear outcome unknown*, and a Load stops there;
+  repeat New or Load. Save is disabled for
   Untitled; Save Scenario as writes it to a project folder and continues
   there. Unsaved Untitled changes are not recovered after a Composer restart.
+  Step by step: [Build a Scenario from scratch](../authoring/NEW_SCENARIO.md).
 - **Load Scenario** is New, then Apply of the chosen project. Its components
   come up **prepared**, never enabled. When the cell is not empty, New and
   Load ask once, listing what they stop; they also warn about unsaved Draft
   changes.
+- A Scenario saved by an earlier version in an older file format is refused
+  by Load, and the Load dialog offers **Upgrade and load**. Its confirmation
+  lists what the upgrade converts; confirmed, the project folder is converted
+  in place, the original is kept next to it as
+  `<name>.scenario.before-<version>-<UTC date and time>`, and the upgraded
+  Scenario is loaded. If a part cannot be converted, nothing is changed and
+  the dialog names that part. To go back, delete the upgraded folder and
+  rename the backup to `<name>.scenario`; an older version opens it. A
+  Scenario already in the current format is never offered an upgrade; other
+  refusals show their reason and what to do.
 - **Apply** (Deployment) makes the Draft the running configuration. Replaced
   and removed components are disabled and stopped first; affected components
   come back prepared. Apply is refused while a Program run is in progress.
+- **Revert** is offered while the Saved Scenario differs from the Applied
+  one. After New, the empty Program has nothing to revert until you edit it;
+  then Revert is offered and does the same as Discard (both return to the
+  empty Program).
 - **Apply** and **Revert**, of the Program or the Deployment, keep the live
   Scene: objects stay where they are; only Load and New initialize it. The
   confirmation offers **Reload initial scene** (off by default) on every
   Deployment Apply and Revert, and on a Program Apply or Revert when the
   Program's initial scene changes. Once the Apply or Revert is Applied, a
   Reset with **Reload initial scene** follows, which puts every object back
-  to its start pose and returns persistent keys to their initial values.
+  to its start pose; stored values are kept.
   While it waits for the cycle to be Idle, the notice **Initial scene reload
   pending** is shown. If a run or another command starts first, the Reset is
   not sent and **Initial scene not reloaded** stays until acknowledged. If
@@ -810,9 +1005,9 @@ exported references. Do not use Save As as an asset-collection operation.
   - Objects placed relative to a component that the Apply moves keep their
     old cell pose until a Reset with **Reload initial scene**.
 - **Prepare** and **Enable** run on one component (its page) or on all of them
-  (**Prepare all**, **Enable all** in the Components list). On a machine,
-  Prepare the owner first; Enable acts on members. On a real xArm the motors
-  switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
+  (**Prepare all**, **Enable all** in the Components list). On a robot
+  controller, Prepare the owner first; Enable acts on members. On a real xArm
+  the motors switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
 - **Execute** (Program panel) starts the Applied Program tree. Every active
   component of the Deployment must be enabled. When some are not, Execute
   offers **Activate and execute**: it prepares and enables every active
@@ -830,12 +1025,20 @@ exported references. Do not use Save As as an asset-collection operation.
   controller is switched back on to hold them. On Isaac it is refused with
   **Simulation not playing** while the simulation isn't playing; play it, then
   reset.
-- **Recover** (component page) clears a component fault; for a machine, Recover
-  the owner, then Enable its arm. A component in fault blocks Execute. When a
-  component faults while something executes, or is unhealthy after a Stop,
-  the cell is latched ("N errors require attention"): runs, nodes, manual
+- **Reset stored values to their initial values** (a Reset option, off by
+  default, independent of the others) returns every persistent blackboard key
+  to its `initial:` value (or empty). The confirmation lists each stored value
+  it resets (current value → new value). **Reload initial scene** alone keeps
+  stored values ([Blackboard keys](../authoring/BLACKBOARD_KEYS.md)).
+- **Recover** (component page) clears a component fault; for a robot
+  controller, Recover the owner, then Enable its arm. A component in fault
+  blocks Execute. When a component faults while something executes, or is
+  unhealthy after a Stop, the cell is latched ("N errors require attention"): runs, nodes, manual
   motion and manual I/O are blocked until every component is healthy and idle
-  again. Component actions, Apply, New and Load still work.
+  again. Component actions, Apply, New and Load still work. A fault while
+  motion runs also stops every moving robot with its fault Stop profile; the
+  stopped move shows **A component fault stopped motion** and its node fails,
+  or holds for the operator when its recovery policy allows intervention.
 
 A component that is deactivated in the Deployment (its **Active** box off) is
 not part of the running cell: it is never prepared or enabled and blocks
@@ -887,7 +1090,7 @@ says so (*Nothing is moving*, *Nothing is running*). While the live status feed
 is not connected and current, both stay enabled, since what the panel shows
 may be out of date.
 
-Output writes (**Set output** and a pneumatic gripper's valve writes), Scene
+Output writes (**Set output**, **Set outputs** and a pneumatic gripper's valve writes), Scene
 nodes and **Set TCP** are atomic: a Stop never cuts them off. The node waits
 for its answer while the Program tree keeps ticking. If a Stop that holds the
 node, or a Halt, comes before the request was sent, it is not sent: the node
@@ -937,23 +1140,27 @@ The center-top sections are Program, Scene, Components and Deployment.
 **Components** shows the cell. On the left, the list: every component of the
 Deployment Draft and of Manager Applied, with its kind and model, a tool's
 mount (`lite_gripper → lite6_robot.flange`) and its state, or Added in Draft /
-Removed in Draft; a machine's members sit under it. Above the list,
+Removed in Draft; a robot controller's members sit under it. Above the list,
 **Prepare all** and **Enable all**; below it, **Add component**. On the right,
 the selected component's page:
 
-- what it is: profile, machine and member role, mount or mounted tool and
-  Deployment status, with **Open in Robot Control** (jogging and gripper
+- what it is: profile, robot controller and member role, mount or mounted tool
+  and Deployment status, with **Open in Robot Control** (jogging and gripper
   commands stay in the viewer's Robot panel) and, for an unapplied change,
   **Review in Deployment Changes**;
 - its status: lifecycle (Offline, Not prepared, Prepared, Enabled, Fault),
   fault, reason, stream freshness, the last action's result, and the actions
   it offers (Prepare, Enable, Disable, Recover, plus Reset position, Power
   off, Reboot or Reset simulation where the adapter supports them). A
-  machine's card also has its **Lane**, **Address (site settings key)**,
-  **Controller status** (as the controller reports it) and its **Members**,
-  each with an **Active** box;
+  robot controller's card ("<id> · robot controller") also has its **Lane**,
+  **Address (site settings key)**, **Controller status** (as the controller
+  reports it) and its **Arm and I/O**, each with an **Active** box (select
+  one for its settings). The arm or an I/O bank can't be removed on its own,
+  only deactivated; **Remove robot from Draft** on the robot controller
+  removes the robot controller, the arm and its I/O, and Preview lists them;
 - placement: base pose, lane (a member runs on its owner's lane), a tool's
-  mount and **Primary tool** box, **Remove from Draft**, Preview and Apply;
+  mount and **Primary tool** box, **Remove from Draft** and Preview (Apply
+  is the top bar's);
 - its TCPs and frames (see [TCPs](#tcps)), a tool's payload (read-only, from
   its model), its I/O signals (live values stay in the viewer's Tool & I/O
   panel), and its settings in the Deployment Draft: model and target limits,
@@ -987,9 +1194,11 @@ current state. See [Observability](OBSERVABILITY.md#workbench-console).
   retry after that action finishes.
 
 **Add component** (Components) adds components that already exist: the
-complete rows of the example Scenarios under `examples/` (machines, robots,
-tools, I/O devices, pose sources, AI models). Adding a machine adds its owner
-and every member (ids `<owner_id>_<role>`). Pick the kind and the entry, check
+complete rows of the example Scenarios under `examples/` (robots, tools, I/O
+devices, pose sources, AI models). Every arm is under **Robots**, by vendor (for example "UFACTORY Lite 6").
+Adding an arm with its own robot controller (a Lite 6, UF850 or UR) adds the
+arm with its robot controller and I/O: the robot controller is the owner, the
+arm and the I/O banks are its members (ids `<owner_id>_<role>`). Pick the kind and the entry, check
 the component id (the id a Program role is assigned to binds that role), and
 for a robot the frame prefix and base position; for a tool, pick the robot
 under **Mount on**; then **Add to Draft**. The component is only in the Draft
@@ -1018,7 +1227,8 @@ one edit (action `add_components`); `POST /api/deployment/draft/mutations`
 changes or removes existing rows (action `mutate`); `POST
 /api/deployment/preview` returns the diff and `POST /api/deployment/apply`
 applies it. `POST /api/scenario/load` and `POST /api/scenario/new` are Load and
-New (MCP `manyforge_scenario`). Apply, Load and New answer when they are
+New, and `POST /api/scenario-documents/save` saves the whole Scenario (MCP
+`manyforge_scenario` actions `load`, `new` and `save`). Apply, Load and New answer when they are
 accepted; their outcome is the row with their `request_key` in `apply_commands`
 of `GET /api/deployment/workspace`. `GET /api/components` and `POST
 /api/components/{component_id}/actions` read states and run actions (MCP
@@ -1032,7 +1242,8 @@ docker logs --tail 200 manyforge-development-workbench
 docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' manyforge-development-workbench
 ```
 
-Use the selected `MANYFORGE_DEV_CONTAINER_NAME` if overridden. Child-process
+With option 1 the container is `manyforge`. Use the selected
+`MANYFORGE_DEV_CONTAINER_NAME` (`MANYFORGE_CONTAINER_NAME`) if overridden. Child-process
 output is inherited by the container log. Stop keeps durable runtime state
 and captures the bounded console tail before removal. Capture any additional
 logs/status needed for investigation explicitly. Failed developer startup uses
@@ -1097,16 +1308,19 @@ procedure for physical equipment.
 | Symptom | Action |
 | --- | --- |
 | `start` says `Development image is unavailable: manyforge-ros-lyrical-full` (exit 69) | No local image yet: run `./scripts/compose-dev.sh pull` or `build` ([Install](#install)). |
+| `./manyforge run` fails to pull `ghcr.io/pastoriomarco/manyforge:<VERSION>` | No ManyForge image is published for the launcher folder's `VERSION`, or `ghcr.io` is unreachable. Copy the launcher kit out of a published version's image ([option 1](#option-1-run-the-prebuilt-manyforge-image)), or use option 2 or 3. |
 | `pull` fails (`manifest unknown`, `denied`, or a network error) | No image is published for the version in `VERSION` (a checkout that is not a release), or `ghcr.io` is unreachable. Check `cat VERSION` and the network, or use `./scripts/compose-dev.sh build` ([Fall back](#fall-back)). |
 | The first start on a new image compiles everything again | Expected: each image has its own build cache under `.manyforge-dev/images/<image id>/` ([Update](#update-to-a-new-version)). |
 | Start fails with `command failed with exit …: npm ci` | The first start on an image downloads the frontend's npm packages: check the network, then start again. |
 | Operator-mode start refused with `built Composer frontend is not a regular file: …/index.html` | The frontend build is missing: run the build step (`./scripts/compose-dev.sh build-native` in operator mode, which the operator launcher runs itself), or pass a built frontend with `--composer-static-dir` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)). |
 | Site settings refused at start | See [Site file errors](TROUBLESHOOTING.md#site-file-errors). |
 | Project source missing, invalid or changed | Preserve the diagnostic, inspect the named project/source path, and review changes before retrying. Do not bypass identity checks or delete caches blindly. |
-| Port occupied | Identify the listener on 3000/9010/9011/9020; do not kill an unrelated process. |
+| Port occupied | Identify the listener on 3000/9010/9020; do not kill an unrelated process. |
+| `run` refuses with `A development workbench is running (container …)`, or `start` with `ManyForge is running (container …)` (exit 69) | ManyForge (option 1) and the development workbench never run at the same time. Stop the named one (`./scripts/compose-dev.sh stop` or `./manyforge stop`, with its container name variable if it was overridden), then start the other. |
 | Different or unhealthy workbench already running | Read status/logs first. Stop only with authorization before switching scenarios; do not spawn another stack to hide the failure. |
 | Slow first start | Inspect build output. Lower `MANYFORGE_DEV_BUILD_JOBS` if compilation exhausts memory; avoid repeated startup attempts. |
 | `status` says stopped after a failed start | The launcher removed the container it created, with its logs. Read the start output you kept (`tee`), or start again with its output captured. |
+| `start` says `development_workbench_session_marker_outdated: previous session marker … is manyforge.workbench_session.v<N> (an older build) and …` (exit 69) | After an upgrade, `start` archives the previous session of an older build by itself (it prints `ManyForge archived the previous session … to <state root>/previous-runs/<id>`) once its container is stopped or removed and no container of that session runs; its shutdown is then unknown, and the previous-session alarm says it came from an older build and names the same archive. This refusal means that session may still be running: stop it with the build that started it, then start again. |
 | `Scenario project is outside allowed roots` (exit 69) | Pass a project folder inside `examples/`, the only root startup accepts; a scratch folder such as `.manyforge-dev/` is refused. |
 | Start refuses with `… node environment manifest is stale` | A generated source is out of date after a catalog or covered source change. Run `python3 scripts/regen.py --update` in the workbench image, review the diff, then `python3 scripts/regen.py --check` ([Identities and pins](../reference/IDENTITY_AND_PINNING.md)). |
 | Error-looking `Execution event pump unavailable` lines during start | Expected before the ROS host is up; see the everyday workflow. Investigate only if they continue after the start reports ready. |

@@ -37,7 +37,7 @@ function CatalogEntryDetails({ entry }: { entry: CatalogEntry }) {
         <div>
           <dt>Execution declaration</dt>
           <dd>
-            {entry.execution.blocking ? 'blocking' : 'non-blocking'} · {' '}
+            {entry.execution.awaitsResult ? 'blocking' : 'non-blocking'} · {' '}
             {entry.execution.cancellable ? 'cancellable' : 'not cancellable'}
           </dd>
         </div>

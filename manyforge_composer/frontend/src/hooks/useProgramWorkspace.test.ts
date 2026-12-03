@@ -137,13 +137,11 @@ function workspace(
   programRevision = `sha256:${String(draftRevision).padStart(64, '0')}`,
 ): ProgramWorkspaceResponse {
   const program = {
-    api_version: 'manyforge.program.v3' as const,
-    program_id: 'program-1',
+    api_version: 'manyforge.program.v5' as const,
     program_revision: programRevision,
-    program_profile: 'composable-cell-v1' as const,
-    name: 'Fixture',
+    program_profile: 'manyforge-cell-v1' as const,
     catalog: {
-      api_version: 'manyforge.node_catalog.v3' as const,
+      api_version: 'manyforge.node_catalog.v4' as const,
       content_version: 'fixture',
     },
     tree: {
@@ -167,9 +165,7 @@ function workspace(
       authoring: {
         schema_version: 'manyforge.composer_authoring_forest.v2',
         api_version: program.api_version,
-        program_id: program.program_id,
         program_profile: program.program_profile,
-        name: program.name,
         catalog: program.catalog,
         forest: [program.tree],
         positions: {},
@@ -388,7 +384,7 @@ function authoringSnapshot(
       executionControlRevision: 1,
       causalRequestKey: null,
       causalDisplay: null,
-      currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] },
+      currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failureReleases: [],
       failure: null,
       resetPhase: null, resetOptions: null,
       resetRobotPosition: { available: false, reason: 'unsupported' },
@@ -751,8 +747,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
       schema_version: 'manyforge.current_scenario.v1', ready: true, unavailable_reasons: [],
       current_scenario: {
         scenario_id: 'mock_lite6_motion_preemption', source_document_digest: digest,
-        deployment_artifact_id: 'mock_lite6_motion_preemption', deployment_revision: digest,
-        retained_bundle_id: digest, graph_revision: digest, program_id: 'program',
+        deployment_revision: digest,
+        retained_bundle_id: digest, graph_revision: digest,
         program_revision: digest, program_binding_id: digest,
       },
     }) }));
@@ -789,10 +785,13 @@ describe('useProgramWorkspace Draft policy interaction', () => {
       details,
     } });
     let refusal: string | null = null;
+    const codes: Array<string | null | undefined> = [];
     const load = async (error: ApiError) => {
       apiMock.cellApply.load.mockRejectedValueOnce(error);
       await act(async () => {
-        await latest?.loadScenarioDocument('/workspace/cell', (message) => { refusal = message; });
+        await latest?.loadScenarioDocument('/workspace/cell', (message, _failed, code) => {
+          refusal = message; codes.push(code);
+        });
       });
       return refusal;
     };
@@ -812,6 +811,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     expect(await load(incomplete({
       member: 'program.yaml', cause_code: 'unlisted_cause', path: 'forest', diagnostic_count: 1,
     }))).toBe('Scenario Load refused: Scenario document is incomplete (program.yaml, forest: unlisted_cause).');
+    // The dialog also gets the typed code (its guidance, Upgrade and load).
+    expect(new Set(codes)).toEqual(new Set(['scenario_activation_incomplete']));
     expect(scenarioOpened).not.toHaveBeenCalled();
   });
 
@@ -910,17 +911,21 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     // A Load whose preparation refused it ends its row refused (OD-214): it
     // is shown as a refusal, as its HTTP refusal was.
     const refusals: string[] = [];
+    const refusalCodes: Array<string | null | undefined> = [];
     apiMock.cellApply.load.mockResolvedValueOnce({
       kind: 'scenario_load', requestKey: 'e'.repeat(32), step: 'previewing', stepSource: null,
       acceptedAtNs: '1', end: { outcome: 'refused', code: 'activation_preparation_failed',
         details: null, finishedAtNs: '2' },
     } satisfies ApplyCommandRow);
     await act(async () => {
-      await latest?.loadScenarioDocument('/workspace/cell', (message) => { refusals.push(message); });
+      await latest?.loadScenarioDocument('/workspace/cell', (message, _failed, code) => {
+        refusals.push(message); refusalCodes.push(code);
+      });
     });
     expect(refusals).toEqual([
       `Scenario Load refused: ${codedErrorText({ code: 'activation_preparation_failed', message: '' })}`,
     ]);
+    expect(refusalCodes).toEqual(['activation_preparation_failed']);
     expect(scenarioOpened).toHaveBeenCalledTimes(1);
   });
 

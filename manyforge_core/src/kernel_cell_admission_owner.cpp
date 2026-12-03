@@ -109,6 +109,13 @@ KernelCellAdmissionOwner::KernelCellAdmissionOwner(
   membership_.reserve(capacity_);
 }
 
+void KernelCellAdmissionOwner::NextGenerationLocked() noexcept {
+  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  // F8 (`admission_generation`, `authoring_allowed`) and O20: posted after
+  // this thread's outermost Kernel unlock (OD-456).
+  mutex_.owe_change_signal();
+}
+
 Result<KernelCellAdmissionOwner::ProgramBlackboardAdmissionGuard>
 KernelCellAdmissionOwner::AcquireProgramBlackboardAdmission() const {
   std::unique_lock lock(mutex_);
@@ -329,7 +336,7 @@ Result<void> KernelCellAdmissionOwner::AdvanceGenerationLocked() {
                                       "cell-authoring admission is not ready",
                                       {{"reason", "admission_generation_exhausted"}}});
   }
-  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  NextGenerationLocked();
   return Result<void>::Ok();
 }
 
@@ -343,6 +350,7 @@ Result<void> KernelCellAdmissionOwner::SetRouteRecoveryPending(bool pending) {
   std::lock_guard transition_lock(liveness_transition_mutex_);
   std::lock_guard lock(mutex_);
   if (route_recovery_pending_ == pending) return Result<void>::Ok();
+  mutex_.owe_change_signal();  // F8 `authoring_allowed`
   // A failed journal write must never reopen admission during attachment.
   route_recovery_pending_ = true;
   auto advanced = AdvanceGenerationLocked();
@@ -386,6 +394,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
       !ValidateProgramCycleStatus(*snapshot.program_cycle_status).ok()) {
     return Reject<AuthoringAdmissionDTO>("invalid_request", "readiness_snapshot_invalid");
   }
+  // F8 and O20 (S1.7 (b)): a readiness change advances the generation.
   std::lock_guard transition_lock(liveness_transition_mutex_);
   std::lock_guard lock(mutex_);
   if (snapshot.program_runner_loss &&
@@ -399,7 +408,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
                                                       "admission_generation_exhausted");
     }
     readiness_ = snapshot;
-    generation_ = AdmissionGeneration(generation_.value() + 1U);
+    NextGenerationLocked();
   }
   return Result<AuthoringAdmissionDTO>::Ok(AdmissionLocked());
 }
@@ -448,6 +457,7 @@ Result<void> KernelCellAdmissionOwner::Publish(
       found->generation_pending_current = next_current;
       if (!next_current) {
         --manager_liveness_current_unfenced_count_;
+        mutex_.owe_change_signal();  // F8 `authoring_allowed`
         found->current_unfenced = false;
       }
     } else if (found->generation_advance_pending) {
@@ -469,7 +479,7 @@ Result<void> KernelCellAdmissionOwner::Publish(
     if (!invalidated.ok()) return invalidated;
     return Reject<void>("authoring_not_ready", "admission_generation_exhausted");
   }
-  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  NextGenerationLocked();
   const auto current = std::lower_bound(
       manager_liveness_rows_.begin(), manager_liveness_rows_.end(), status.receiver_runtime_unit_id,
       [](const ManagerLivenessRow& row, const RuntimeUnitId& id) {
@@ -852,7 +862,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   membership_.push_back(std::move(prepared_member));
   ++held_claim_count_;
   next_claim_generation_ = CellAdmissionClaimGeneration(next_claim_generation_.value() + 1U);
-  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  NextGenerationLocked();
   // The claim holds from here; its record follows, posted outside both locks.
   JournalRecord record{JournalCellClaimAcquired{claim}, "cell_claim_acquired", std::nullopt, false,
                        false};
@@ -922,7 +932,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseCellAdmissionClai
   }
   entry->release = release;
   --held_claim_count_;
-  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  NextGenerationLocked();
   auto admission = AdmissionLocked();
   JournalRecord record{JournalCellClaimReleased{entry->claim, release, clock_.now()},
                        "cell_claim_released", std::nullopt, false, false};
@@ -980,7 +990,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseTerminalApplyClai
         JournalCellClaimReleased{std::move(claim), std::move(release), released_at_ns},
         "cell_claim_released", std::nullopt, false, false);
   }
-  generation_ = AdmissionGeneration(generation_.value() + 1U);
+  NextGenerationLocked();
   auto admission = AdmissionLocked();
   lock.unlock();
   transition_lock.unlock();

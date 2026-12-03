@@ -31,16 +31,19 @@ from pydantic import (
 )
 
 
-CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v4"
+CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v6"
 EXECUTION_COMMAND_SCHEMA = "manyforge.execution_command.v2"
 EXECUTION_COMMAND_RECEIPT_SCHEMA = "manyforge.execution_command_receipt.v3"
-EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v2"
+EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v3"
 
 # One product profile, deliberately not runtime-tunable.
 CONTROL_HEARTBEAT_PERIOD_NS = 250_000_000
 CONTROL_HEARTBEAT_DELAYED_NS = 500_000_000
 CONTROL_HEARTBEAT_STALE_NS = 1_000_000_000
 CONTROL_FRESHNESS_VALID_FOR_NS = 750_000_000
+# Composer's receipt time of a forwarded command, on the monotonic clock it
+# shares with Headless (same host): the freshness age is measured there.
+CONTROL_RECEIVED_MONOTONIC_NS_HEADER = "X-ManyForge-Received-Monotonic-Ns"
 CONTROL_NODE_PROGRESS_PERIOD_NS = 50_000_000
 CONTROL_COLD_COMBINE_NS = 50_000_000
 CONTROL_MAXIMUM_CLIENTS = 16
@@ -71,7 +74,6 @@ ExecutionCommandKind = Literal[
     "operation_start",
     "operation_stop",
     "operation_reset",
-    "operation_acknowledge_completed",
     "stop_all",
     "halt",
     "execution_recovery",
@@ -90,7 +92,6 @@ ProgramCycleState = Literal[
     "running",
     "resetting",
     "terminal_awaiting_reset",
-    "recovery_required",
 ]
 ControlSemanticStatus = Literal["current", "synchronizing", "unavailable"]
 ControlClientIncidentKind = Literal[
@@ -275,9 +276,9 @@ class ExecutionCommandReceiptDTO(_StrictDTO):
 
 
 class ControlClientHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["client_hello"]
-    supported_versions: tuple[Literal["manyforge.execution_control.v4"]]
+    supported_versions: tuple[Literal["manyforge.execution_control.v6"]]
     client_incarnation: str
     source_label: str
 
@@ -301,7 +302,7 @@ class ControlClientHelloDTO(_StrictDTO):
 
 
 class ControlHeartbeatEchoDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_echo"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -316,7 +317,7 @@ class ControlHeartbeatEchoDTO(_StrictDTO):
 class ControlStateAppliedDTO(_StrictDTO):
     """Browser credit for one consumed replaceable state value."""
 
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["state_applied"]
     control_session_number: ControlSessionNumber
     state_sequence: str
@@ -330,7 +331,7 @@ class ControlStateAppliedDTO(_StrictDTO):
 class ControlClientIncidentDTO(_StrictDTO):
     """Strict non-authoritative browser-only incident transition."""
 
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["client_incident"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -362,7 +363,7 @@ class ControlClientIncidentDTO(_StrictDTO):
 
 
 class ExecutionControlCommandDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -385,7 +386,7 @@ class ExecutionControlCommandDTO(_StrictDTO):
 
 
 class ControlServerHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["server_hello"]
     application_start_id: str
     control_session_number: ControlSessionNumber
@@ -397,7 +398,7 @@ class ControlServerHelloDTO(_StrictDTO):
 
 
 class ControlHeartbeatChallengeDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_challenge"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -424,7 +425,7 @@ class ControlHeartbeatChallengeDTO(_StrictDTO):
 
 
 class ExecutionControlSnapshotDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["snapshot"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -436,7 +437,7 @@ class ExecutionControlSnapshotDTO(_StrictDTO):
 
 
 class ExecutionControlDeltaDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["delta"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -483,7 +484,7 @@ class ExecutionControlDeltaDTO(_StrictDTO):
 
 
 class ExecutionCommandReceiptMessageDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v4"]
+    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command_receipt"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -529,7 +530,7 @@ class AllowedExecutionCommandDTO(_StrictDTO):
 
 
 class ExecutionControlProjectionDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control_projection.v2"]
+    schema_version: Literal["manyforge.execution_control_projection.v3"]
     application_start_id: str
     execution_control_revision: Annotated[int, Field(ge=1, le=MAXIMUM_SAFE_INTEGER)]
     cycle_state: ProgramCycleState
@@ -541,7 +542,6 @@ class ExecutionControlProjectionDTO(_StrictDTO):
     causal_display: str | None
     current_rejection: dict[str, Any] | None
     current_failure: dict[str, Any] | None
-    recovery_required: bool
     freshness: ControlFreshnessContextDTO
 
     @field_validator("application_start_id")
@@ -584,10 +584,24 @@ class ExecutionIngressResult:
     command: Mapping[str, Any] | None = None
 
 
+def _json_integer(value: int) -> int | str:
+    """A JSON integer within the exactly representable range, else text."""
+
+    return value if abs(value) <= MAXIMUM_SAFE_INTEGER else str(value)
+
+
 class ControlProtocolError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+    """A typed refusal; ``details`` are its typed facts (JSON-ready)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        details: Mapping[str, int | str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.details: dict[str, int | str] = dict(details or {})
 
 
 class ControlFreshnessAuthority:
@@ -673,8 +687,15 @@ class ControlFreshnessAuthority:
         context: ControlFreshnessContextDTO,
         *,
         current_control_revision: int,
+        received_at_ns: int,
     ) -> int:
-        now_ns = self._clock_ns()
+        """Admit a context no older than its lifetime when the command arrived.
+
+        ``received_at_ns`` is the moment the backend received the command, on
+        this authority's clock: time the backend spends before validating
+        never ages the context (OD-240).
+        """
+
         try:
             sequence = int(context.issued_server_sequence)
             token = base64.urlsafe_b64decode(context.context_id + "===")
@@ -704,12 +725,24 @@ class ControlFreshnessAuthority:
             raise ControlProtocolError(
                 "control_projection_stale",
                 "control revision changed",
+                {
+                    "expected_execution_control_revision": _json_integer(
+                        context.execution_control_revision
+                    ),
+                    "current_execution_control_revision": _json_integer(
+                        current_control_revision
+                    ),
+                },
             )
-        elapsed = now_ns - issued_at_ns
+        elapsed = received_at_ns - issued_at_ns
         if elapsed < 0 or elapsed > context.valid_for_ns:
             raise ControlProtocolError(
                 "control_freshness_expired",
-                "freshness context expired before command admission",
+                "freshness context had expired when the command was received",
+                {
+                    "elapsed_ns": _json_integer(elapsed),
+                    "valid_for_ns": _json_integer(context.valid_for_ns),
+                },
             )
         return issued_at_ns + context.valid_for_ns
 
@@ -731,6 +764,7 @@ __all__ = [
     "CONTROL_MAXIMUM_SNAPSHOT_BYTES",
     "CONTROL_NODE_PROGRESS_PERIOD_NS",
     "CONTROL_PROTOCOL_VERSION",
+    "CONTROL_RECEIVED_MONOTONIC_NS_HEADER",
     "ControlClientHelloDTO",
     "ControlClientIncidentDTO",
     "ControlClientIncidentKind",

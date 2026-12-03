@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include <manyforge_content_identity/canonical_value.hpp>
@@ -11,7 +12,7 @@
 namespace manyforge::headless {
 
 inline constexpr std::string_view kNodeEnvironmentProjectionApiVersion =
-    "manyforge.node_environment_projection.v3";
+    "manyforge.node_environment_projection.v4";
 
 class NodeEnvironmentProjectionError final : public std::runtime_error {
 public:
@@ -44,6 +45,10 @@ public:
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   Project(const manyforge::deployment::RetainedBundle &active_bundle,
           bool manager_runtime_converged) const;
+
+  /// The environment digest of the installed catalog and manifest this
+  /// projection verified at construction (its `environment_digest`).
+  [[nodiscard]] const std::string &InstalledEnvironmentDigest() const noexcept;
 
 private:
   struct Storage;

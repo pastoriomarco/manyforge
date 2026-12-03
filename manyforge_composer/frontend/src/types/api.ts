@@ -11,13 +11,15 @@ import type {
 export type { ProgramBindingDocument } from './programBindingTransport.generated';
 
 export type ArtifactKind = 'program' | 'deployment' | 'mesh';
-/** What a folder browse lists: one artifact kind, or folders only (`scenario`). */
-export type FileBrowseKind = ArtifactKind | 'scenario';
+/**
+ * What a folder browse lists: one artifact kind, a generated tool's meshes
+ * (`tool_mesh`: .stl, .dae), or folders only (`scenario`).
+ */
+export type FileBrowseKind = ArtifactKind | 'tool_mesh' | 'scenario';
 
 export interface RuntimeAvailability {
   code: string;
   message: string;
-  restorationGates: string[];
 }
 
 export interface HealthResponse {
@@ -80,6 +82,8 @@ export interface CatalogCapabilityRequirement {
   scope: string;
   effectful: boolean;
   targetParameter?: string;
+  /** With a list target parameter, the field of each item that is a target (OD-432). */
+  targetItemField?: string;
   componentParameter?: string;
   whenParameter?: string;
   whenEquals?: unknown;
@@ -103,9 +107,12 @@ export interface CatalogEntry {
   parameters: CatalogParameter[];
   requiredCapabilities: CatalogCapabilityRequirement[];
   execution: {
-    blocking: boolean;
+    awaitsResult: boolean;
     cancellable: boolean;
     ownerApi: string;
+    /** The node `timing` values the kind accepts and its default; null accepts none. */
+    timing: { accepted: ProgramNodeTiming[]; default: ProgramNodeTiming } | null;
+    laterMotionsDepend: 'tool_or_scene' | 'end_position' | null;
   };
   runners: Record<string, string>;
   tags: string[];
@@ -123,7 +130,7 @@ export interface CatalogEntry {
 }
 
 export interface CatalogResponse {
-  apiVersion: 'manyforge.node_catalog.v3';
+  apiVersion: 'manyforge.node_catalog.v4';
   contentVersion: string;
   catalogId: string;
   entries: CatalogEntry[];
@@ -207,6 +214,13 @@ export interface ProgramViewerMetadata {
   object_axes_gizmo_size_m?: number;
   /** Execution groups the Motion panel does not show (absent: default). */
   hidden_execution_groups?: string[];
+  /** The Scenario's default 3D view (OD-355): Load and Reset camera go to it. */
+  default_view?: ProgramViewerDefaultView;
+}
+
+export interface ProgramViewerDefaultView {
+  position_m: [number, number, number];
+  target_m: [number, number, number];
 }
 
 /**
@@ -220,6 +234,14 @@ export type ProgramValueSource =
   | { kind: 'expression'; expression: string };
 
 export type ProgramOperatorStopPolicy = 'inherit' | 'hold' | 'continue';
+
+/** A node's execution timing; omitted means the kind's catalog default. */
+export type ProgramNodeTiming =
+  | 'stop_here'
+  | 'blocking'
+  | 'in_flow'
+  | 'decide_ahead'
+  | 'confirm_at_blend';
 
 /** Which motion groups stop while a run waits for the operator. */
 export type ProgramInterventionStopScope = 'all' | 'own_groups';
@@ -244,18 +266,12 @@ export interface ProgramTreeNode {
   metadata?: Record<string, JsonValue>;
   recovery_policy?: ProgramNodeRecoveryPolicy;
   operator_stop_policy?: ProgramOperatorStopPolicy;
+  timing?: ProgramNodeTiming;
   execution_groups?: 'inherit' | 'all' | string[];
 }
 
-export type ProgramExecutionPolicy =
-  | 'independent'
-  | 'common_start'
-  | 'common_start_and_finish'
-  | 'sync_offset_traj';
-
-export interface ProgramExecutionGroupDefinition {
-  execution_policy: ProgramExecutionPolicy;
-}
+/** A declared execution group; its definition carries no members. */
+export type ProgramExecutionGroupDefinition = Record<string, never>;
 
 /** Program types that accept an authored parameter default or key initial value. */
 export const PROGRAM_AUTHORED_VALUE_TYPES: ReadonlySet<string> = new Set([
@@ -312,14 +328,11 @@ export interface BlackboardKeyDeclaration {
 }
 
 export interface ProgramDocument {
-  api_version: 'manyforge.program.v3';
-  program_id: string;
+  api_version: 'manyforge.program.v5';
   program_revision: string;
-  program_profile: 'composable-cell-v1';
-  name: string;
-  description?: string;
+  program_profile: 'manyforge-cell-v1';
   catalog: {
-    api_version: 'manyforge.node_catalog.v3';
+    api_version: 'manyforge.node_catalog.v4';
     content_version: string;
   };
   compatibility?: Record<string, JsonValue>;
@@ -330,8 +343,11 @@ export interface ProgramDocument {
     namespaces: BlackboardNamespaceDeclaration[];
     keys: BlackboardKeyDeclaration[];
   };
-  contact_policies?: JsonValue[];
   execution_groups?: Record<string, ProgramExecutionGroupDefinition>;
+  /** Motions prepared ahead per robot and branch, 0..5; omitted means 2. */
+  look_ahead_motions?: number;
+  /** Shortest background cycle in seconds, 0.001..1.0; omitted means 0.01. */
+  min_background_cycle_s?: number;
   tree: ProgramTreeNode;
 }
 
@@ -444,6 +460,11 @@ export interface SaveScenarioDocumentInput {
   name: string;
   description: string;
   confirmOverwrite: boolean;
+  /**
+   * Save writes the applied state (OD-365): with unapplied Draft edits the
+   * server refuses unless the operator confirmed they are left out.
+   */
+  confirmUnappliedExcluded?: boolean;
 }
 
 /**
@@ -518,13 +539,40 @@ export interface ScenarioDocumentExportResponse {
   path: string;
 }
 
+/** One conversion of an older Scenario file format (OD-391). */
+export type ScenarioUpgradeConversionKind =
+  | 'collision_rules'
+  | 'scenario_identity'
+  | 'program_profile'
+  | 'lane_labels'
+  | 'execution_timing'
+  | 'simulator_component';
+
+export interface ScenarioUpgradeConversion {
+  conversion: ScenarioUpgradeConversionKind;
+  /** The converter's own lines, one per change. */
+  changes: string[];
+}
+
+/**
+ * `manyforge.scenario_upgrade.v1`: the check (`available` or `current`) or
+ * the upgrade (`upgraded` or `current`) of one Scenario folder.
+ */
+export interface ScenarioUpgradeResponse {
+  status: 'available' | 'current' | 'upgraded';
+  path: string;
+  conversions: ScenarioUpgradeConversion[];
+  /** Where an upgrade keeps the original: the folder name, version and UTC time. */
+  backupPattern: string;
+  /** The backup the upgrade kept; null for a check or a current Scenario. */
+  backupPath: string | null;
+}
+
 export interface DeploymentScenarioCandidate {
   scenarioId: string;
   sourceDocumentDigest: string;
-  deploymentArtifactId: string;
   deploymentRevision: string;
   retainedBundleId: string;
-  programId: string;
   programRevision: string;
   programBindingId: string;
   description: string | null;
@@ -539,7 +587,6 @@ export interface DeploymentWorkspaceResponse {
     id: string;
     revision: number;
     document: Record<string, JsonValue> | null;
-    deploymentArtifactId: string | null;
     deploymentRevision: string | null;
     graphRevision: string | null;
     differsFromSaved: boolean;
@@ -569,28 +616,54 @@ export interface DeploymentWorkspaceResponse {
   unavailableReasons: string[];
 }
 
+/**
+ * Replace tool (OD-367): the Deployment workspace after the edit, and what
+ * the rewritten references name that the new tool does not declare (null
+ * when its declarations cannot be read).
+ */
+export interface ToolReplacementResponse {
+  schemaVersion: 'manyforge.composer_tool_replacement.v1';
+  workspace: DeploymentWorkspaceResponse;
+  replacement: ToolReplacement;
+}
+
+export interface ToolReplacement {
+  componentId: string;
+  replacementComponentId: string;
+  /** How many Program places named the old tool. */
+  programReferences: number;
+  lacks: { commandTargets: string[]; frames: string[]; collisionBodies: string[] } | null;
+}
+
 export interface PreparedActivationOrigin {
   kind: 'scenario'; scenarioId: string; sourceDocumentDigest: string;
   /** The Scenario project folder; it scopes persistent values. */
   projectPath: string;
 }
 
+/** One Program scene mesh the activation captured (OD-335). */
+export interface PreparedSceneMesh {
+  byteSize: number;
+  contentDigest: string;
+  resourceUri: string;
+}
+
 export interface PreparedActivationInput {
-  schemaVersion: 'manyforge.prepared_activation_input.v7';
+  schemaVersion: 'manyforge.prepared_activation_input.v8';
   preparedActivationId: string;
   origin: PreparedActivationOrigin;
   capturedInputDigest: string;
-  deploymentArtifactId: string;
   deploymentRevision: string;
   retainedBundleId: string;
   graphRevision: string;
-  programId: string | null;
   programRevision: string | null;
   /** Null when no Program is selected or the preserved Program is non-executable in this
    * candidate; the named references are in the preview impact. */
   programBindingId: string | null;
   nodeEnvironmentDigest: string;
   assistantMode: 'required' | 'optional' | 'forbidden';
+  /** The captured Program scene meshes, sorted by URI; empty with no mesh. */
+  sceneMeshes: PreparedSceneMesh[];
 }
 
 export interface DeploymentControlledStopProfile {
@@ -631,11 +704,9 @@ export interface DeploymentControlledStopUpdate {
 export interface CurrentScenarioSelection {
   scenarioId: string;
   sourceDocumentDigest: string;
-  deploymentArtifactId: string;
   deploymentRevision: string;
   retainedBundleId: string;
   graphRevision: string;
-  programId: string;
   programRevision: string;
   programBindingId: string;
 }
@@ -653,7 +724,6 @@ export interface AppliedProgramSelection {
   /** The Applied Scenario project folder; it scopes persistent values. */
   projectPath: string;
   sourceDocumentDigest: string;
-  programId: string;
   programRevision: string;
   programBindingId: string;
   retainedBundleId: string;
@@ -727,7 +797,6 @@ export interface ProgramRunCapture {
   appliedRecordDigest: string;
   scenarioId: string;
   sourceDocumentDigest: string;
-  programId: string;
   programRevision: string;
   programBindingId: string;
   retainedBundleId: string;
@@ -750,8 +819,58 @@ export interface ProgramRunOperationFailure {
   terminalFacts: Array<{ kind: string; effect: string }>;
 }
 
+/** The value a running wait node waits on, as the runner last read it. */
+export interface ProgramNodeWaitValue {
+  kind: 'key' | 'gripper';
+  key?: string;
+  /** A JSON scalar, or text of at most 256 bytes. */
+  value?: string | number | boolean | null;
+  componentId?: string;
+  state?: string;
+  /** UTC nanoseconds as decimal text. */
+  observedAtUtcNs?: string;
+}
+
+/** Why a robot's look-ahead in one branch stops where it does. */
+export type ProgramLookAheadStopCode =
+  | 'blocking_node' | 'later_motion_depends' | 'parallel_boundary'
+  | 'reaction_scope' | 'window_full' | 'end_of_branch';
+
+/** Why a motion will stop exactly instead of blending (spec 400 §7.4.4). */
+export type ProgramBlendReasonCode =
+  | 'look_ahead_stopped' | 'tree_not_there_yet' | 'not_prepared_in_time'
+  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit';
+
+export interface ProgramBlendReason {
+  code: ProgramBlendReasonCode;
+  nodeInstanceId: string | null;
+}
+
+/** How far one robot's motions in one branch are prepared ahead, and why it stops there. */
+export interface ProgramLookAheadEntry {
+  robot: { componentId: string; commandTargetId: string };
+  /** The node instance of the branch root. */
+  branch: string;
+  stopsAt: string;
+  reason: {
+    code: ProgramLookAheadStopCode;
+    nodeKind: string | null;
+    otherTimings: ProgramNodeTiming[] | null;
+    dependsOn: 'tool_or_scene' | 'end_position' | 'value' | null;
+  };
+}
+
+/** A prepared motion's blend state; display only. */
+export interface ProgramMotionMark {
+  prepared: true;
+  blend: { status: 'ready' | 'will_stop_exactly'; reason: ProgramBlendReason } | null;
+  /** Kept until the node is entered again. */
+  lastBlendNotPossible: ProgramBlendReason | null;
+}
+
 export interface ProgramRunStatus {
-  schemaVersion: 'manyforge.program_run_status.v5';
+  /** v7 added the look-ahead and the motion marks; v8 the node status `stopping`. */
+  schemaVersion: 'manyforge.program_run_status.v8';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;
@@ -760,7 +879,7 @@ export interface ProgramRunStatus {
   nodeStatusRevision: number;
   nodeStatuses: Record<
     string,
-    'idle' | 'running' | 'held' | 'success' | 'failure' | 'interrupted'
+    'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted'
   >;
   activeOperationCount: number | null;
   operationFailures: ProgramRunOperationFailure[];
@@ -777,12 +896,21 @@ export interface ProgramRunStatus {
    * halting or halted; null otherwise. Kinds are kept as text.
    */
   halt: { kind: string; sourceLabel: string | null } | null;
+  /** When each running node started, UTC nanoseconds as decimal text; absent from older owners. */
+  nodeRunningSinceUtcNs?: Record<string, string>;
+  /** The waited value of running wait nodes the runner holds; absent from older owners. */
+  nodeWaitValues?: Record<string, ProgramNodeWaitValue>;
+  /** Where each robot's look-ahead stops, per branch. */
+  lookAhead: ProgramLookAheadEntry[];
+  /** The prepared motions by node instance. */
+  motionMarks: Record<string, ProgramMotionMark>;
 }
 
 /** The immutable selectors accepted with one Program Reset intent. */
 export interface ProgramResetSelection {
   reloadInitialScene: boolean;
   resetRobotPosition: boolean;
+  resetStoredValues: boolean;
 }
 
 export interface ProgramResetRobotPositionAvailability {
@@ -853,10 +981,19 @@ export interface ActivationPreparationRow extends CommandRow<'activation_prepara
   capturedInputDigest: string;
 }
 
+/** One failure hold an operator command released (OD-457). */
+export interface ProgramFailureRelease {
+  programRunId: number;
+  /** The held node attempt; null: a Reset released every hold of the run. */
+  nodeInstanceId: string | null;
+  nodeAttemptId: number | null;
+  requestKey: string;
+}
+
 export interface ProgramCycleStatus {
   cycleGeneration: number;
   state: 'idle_after_reset' | 'starting' | 'running'
-    | 'resetting' | 'terminal_awaiting_reset' | 'recovery_required';
+    | 'resetting' | 'terminal_awaiting_reset';
   programRunId: number | null;
   cycleClaimGeneration: number | null;
   terminalOrSettlementReference: string | null;
@@ -875,6 +1012,11 @@ export interface ProgramCycleStatus {
    */
   runnerCommands: CommandRows<RunnerCommandRowKind>;
   failure: Record<string, JsonValue> | null;
+  /**
+   * The failure holds operator commands released, newest first (OD-457):
+   * Headless acknowledges each released hold's alarm by that command's caller.
+   */
+  failureReleases: ProgramFailureRelease[];
   /** Why the cycle's last run ended (also on `run`). */
   runEnd?: ProgramRunEnd | null;
   resetPhase: string | null;
@@ -956,6 +1098,23 @@ export interface PersistentKeyValueEdit {
 }
 
 /** Stored persistent values of one Scenario, owned by the Program runner. */
+/**
+ * One declared key of a run with its current value. `omitted`: the value is
+ * beyond the display bounds (for example a long model response); `no_value`:
+ * the key has no value (or its formula cannot be evaluated now).
+ */
+export type ProgramRunKeyValue =
+  | { key: string; type: string; valueState: 'value'; value: JsonValue }
+  | { key: string; type: string; valueState: 'no_value' | 'omitted' };
+
+/** A run's declared keys with their current values (read-only). */
+export interface ProgramRunKeyValues {
+  programRunId: number;
+  runRevision: number;
+  nodeStatusRevision: number;
+  keys: ProgramRunKeyValue[];
+}
+
 export interface PersistentKeyValues {
   scenarioId: string;
   /** The Applied Scenario project folder the values belong to. */
@@ -1121,6 +1280,9 @@ export interface ProgramExecutionSelectionControls {
     runtimeScaleUnavailableReason: string | null;
     /** Exact resources the Kernel reserves to release this selection. */
     resourceIds: string[];
+    /** `'program'` while a Program node's Stop holds this group (it waits for Run). */
+    stoppedBy: 'program' | null;
+    stoppedByNodeInstanceId: string | null;
   }>;
 }
 
@@ -1140,8 +1302,31 @@ export interface ProgramRecoveryHold {
   offer: CycleRecoveryOffer;
 }
 
+export type ProgramOperatorQuestionSeverity = 'info' | 'warning' | 'fault';
+
+export interface ProgramOperatorQuestionOption {
+  optionId: string;
+  label: string;
+  result: 'success' | 'failure';
+}
+
+/** One open question a Program node asks the operator; answered as a recovery action. */
+export interface ProgramOperatorQuestion {
+  schemaVersion: 'manyforge.program_operator_question.v1';
+  offerId: string;
+  offerRevision: number;
+  programRunId: number;
+  nodeInstanceId: string;
+  nodeAttemptId: number;
+  message: string;
+  severity: ProgramOperatorQuestionSeverity;
+  options: ProgramOperatorQuestionOption[];
+  /** Groups the node stopped at its start; they wait for Run after the answer. */
+  holdMotionGroupIds: string[];
+}
+
 export interface ProgramRuntimeControlProjection {
-  schemaVersion: 'manyforge.program_runtime_control_projection.v10';
+  schemaVersion: 'manyforge.program_runtime_control_projection.v11';
   ownerId: string;
   programRunId: number;
   runRevision: number;
@@ -1150,6 +1335,8 @@ export interface ProgramRuntimeControlProjection {
   recoveryOffer: CycleRecoveryOffer | null;
   /** Every active failure hold, in arrival order. */
   recoveryHolds: ProgramRecoveryHold[];
+  /** Open operator questions, ordered by node instance ID. */
+  operatorQuestions: ProgramOperatorQuestion[];
   executionSelections: ProgramExecutionSelectionControls;
 }
 
@@ -1168,7 +1355,6 @@ export interface NodeImplementationAvailability {
   executionAvailable: boolean;
   reasons: ErrorDTO[];
   reasonCodes: string[];
-  restorationGates: string[];
 }
 
 export interface NodeEnvironmentResponse {
@@ -1177,7 +1363,6 @@ export interface NodeEnvironmentResponse {
   portableAuthoringAvailable: boolean;
   executionAvailable: boolean;
   reasonCodes: string[];
-  restorationGates: string[];
   active: {
     retainedBundleId: string;
     graphRevision: string;
@@ -1364,7 +1549,6 @@ export interface LogicalSceneObject {
   collision_shapes: LogicalSceneShape[];
   placement: LogicalScenePlacement;
   provider_evidence: Record<string, JsonValue> | null;
-  support_contacts: Array<Record<string, JsonValue>>;
   /** Present only when positive (kg). */
   mass_kg?: number;
 }
@@ -1663,7 +1847,6 @@ export type SceneTransactionOperation =
       shape: SceneShapeRequest;
       pose: ScenePoseRequest;
       frame_ref: SceneTransactionFrameRequest;
-      support_contacts: Array<Record<string, JsonValue>>;
     }
   | { kind: 'remove_object'; scene_resource_id: string }
   | {
@@ -1776,7 +1959,6 @@ export interface ScenarioDocumentFenceRequest extends LocalWorkspaceFenceRequest
 
 export interface ManagerDeploymentCandidateReceipt {
   schema_version: 'manyforge.manager_deployment_candidate_receipt.v3';
-  deployment_artifact_id: string;
   deployment_revision: string;
   prepared_activation_id: string;
   candidate_retained_bundle_id: string;
@@ -1812,10 +1994,8 @@ export interface ProgramUnresolvedReference {
 /** The Applied Program's derived status. A non-executable Program is
  * preserved as authored; the backend refuses Execute by these references. */
 export interface AppliedProgramStatus {
-  deploymentArtifactId: string;
   deploymentRevision: string;
   executable: boolean;
-  programId: string | null;
   programRevision: string | null;
   origin: PreparedActivationOrigin;
   message: string | null;
@@ -1835,7 +2015,6 @@ export interface ManagerDeploymentImpact {
   componentDeltaDigest: string;
   program: {
     executable: boolean;
-    programId: string | null;
     programRevision: string | null;
     unresolvedReferences: ProgramUnresolvedReference[];
     affectedNodes: string[];
@@ -1998,7 +2177,6 @@ export type ManagerApplyLifecyclePhase =
 
 export interface ManagerApplyPreparedActivation {
   capturedInputDigest: string;
-  deploymentArtifactId: string;
   deploymentRevision: string;
   /** Null exactly when the Apply left the preserved Program non-executable;
    * reported separately from the runtime outcome in `state`. */
@@ -2105,7 +2283,6 @@ export interface ProgramNodeCorrectionPreviewRequest {
   /** The application start the run belongs to (`A`, 16 hex). */
   application_start_id: ApplicationStartId;
   program_run_id: number;
-  program_id: string;
   program_revision: string;
   program_binding_id: string;
   node_instance_id: string;
@@ -2123,7 +2300,6 @@ export interface ProgramNodeCorrectionPreview {
   requestKey: string;
   applicationStartId: ApplicationStartId;
   programRunId: number;
-  programId: string;
   programRevision: string;
   programBindingId: string;
   nodeInstanceId: string;

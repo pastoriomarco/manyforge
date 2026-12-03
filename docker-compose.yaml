@@ -14,7 +14,8 @@ services:
       args:
         ROBOPLAN_SOURCE_MODE: ${ROBOPLAN_SOURCE_MODE:-qualified}
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     security_opt:
@@ -40,7 +41,8 @@ services:
       args:
         ROBOPLAN_SOURCE_MODE: ${ROBOPLAN_SOURCE_MODE:-qualified}
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     restart: unless-stopped
@@ -55,7 +57,7 @@ services:
     # Debug profile outside the Manager: nothing hands Composer the
     # application-start identity, so mint one per container start (16 hex,
     # contract 1.1).
-    command: ["bash", "-lc", "exec python -m manyforge_composer --host 0.0.0.0 --port 9000 --application-start-id $$(od -An -N8 -tx8 /dev/urandom | tr -d ' \\n')"]
+    command: ["bash", "-lc", "exec python -X faulthandler -m manyforge_composer --host 0.0.0.0 --port 9000 --application-start-id $$(od -An -N8 -tx8 /dev/urandom | tr -d ' \\n')"]
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/api/health >/dev/null || exit 1"]
       interval: 30s
@@ -74,7 +76,8 @@ services:
       args:
         ROBOPLAN_SOURCE_MODE: ${ROBOPLAN_SOURCE_MODE:-qualified}
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     ports:
@@ -88,14 +91,15 @@ services:
     # Debug profile outside the Manager: nothing hands Composer the
     # application-start identity, so mint one per container start (16 hex,
     # contract 1.1).
-    command: ["bash", "-lc", "exec python -m manyforge_composer --host 0.0.0.0 --port 9000 --application-start-id $$(od -An -N8 -tx8 /dev/urandom | tr -d ' \\n')"]
+    command: ["bash", "-lc", "exec python -X faulthandler -m manyforge_composer --host 0.0.0.0 --port 9000 --application-start-id $$(od -An -N8 -tx8 /dev/urandom | tr -d ' \\n')"]
     profiles:
       - dev-composer
 
   composer-ui:
     image: node:22-slim
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     ports:
@@ -113,7 +117,8 @@ services:
   ros-jazzy:
     image: ${MANYFORGE_ROS_FULL_IMAGE:-manyforge-ros-lyrical-full}
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     network_mode: host
@@ -153,7 +158,8 @@ services:
         NVIDIA_ISAAC_ROS_RELEASE_SUITE: ${NVIDIA_ISAAC_ROS_RELEASE_SUITE:-noble}
         CMAKE_BUILD_PARALLEL_LEVEL: ${CMAKE_BUILD_PARALLEL_LEVEL:-4}
     logging: *default-logging
-    # OD-59: the strict real-time profile locks memory (mlockall).
+    # Unlimited locked memory, kept for the controller manager until a start
+    # without it is verified (OD-414).
     ulimits:
       memlock: -1
     network_mode: host

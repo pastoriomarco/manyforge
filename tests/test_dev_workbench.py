@@ -20,7 +20,17 @@ SPEC = importlib.util.spec_from_file_location(
 )
 assert SPEC is not None and SPEC.loader is not None
 dev_workbench = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(dev_workbench)
+# Loading the script adds its source roots to sys.path and PYTHONPATH; keep
+# both as they were for the rest of the session.
+_SAVED_PATH, _SAVED_PYTHONPATH = list(sys.path), os.environ.get("PYTHONPATH")
+try:
+    SPEC.loader.exec_module(dev_workbench)
+finally:
+    sys.path[:] = _SAVED_PATH
+    if _SAVED_PYTHONPATH is None:
+        os.environ.pop("PYTHONPATH", None)
+    else:
+        os.environ["PYTHONPATH"] = _SAVED_PYTHONPATH
 
 
 def _built_native_fixture(
@@ -36,6 +46,12 @@ def _built_native_fixture(
     monkeypatch.setattr(dev_workbench, "_current_ros_backend", lambda _environment: runtime_targets)
     monkeypatch.setattr(dev_workbench, "_current_activation_preparer", lambda: preparer)
     monkeypatch.setattr(dev_workbench, "_current_core_bindings", lambda: extension)
+    # The Program engine beside the Manager (S2.5).
+    engine = extension.parent / "manyforge_program_engine"
+    if not engine.exists():
+        engine.write_bytes(b"current Program engine")
+        engine.chmod(0o755)
+    monkeypatch.setattr(dev_workbench, "PROGRAM_ENGINE_BINARY", engine)
 
 
 class PreparedStartup(Exception):
@@ -46,6 +62,7 @@ _PROCESS_LABELS = {
     "headless": "Headless API",
     "program_runner": "Program runner",
     "composer": "Composer backend",
+    "model": "Model receiver",
 }
 
 
@@ -81,7 +98,7 @@ def test_ros_home_is_owned_shared_and_inherited_before_service_spawn(
     monkeypatch.setenv("ROS_HOME", str(tmp_path / "inherited-home"))
     workbench = dev_workbench.Workbench(
         project_path=None, ros2_control=True,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4,
     )
     paths = workbench._paths()
     home = paths["execution_run"] / "ros-home"
@@ -131,7 +148,7 @@ def test_repository_bootstrap_uses_the_exact_source_owned_generator(
         observed.append(command)
         selected_root = Path(command[2])
         selected_root.mkdir(parents=True, exist_ok=True)
-        (selected_root / "canonical-empty-admission.c1_build_authority_cell.json").write_text("{}")
+        (selected_root / "canonical-empty-admission.canonical_empty_cell.json").write_text("{}")
 
     monkeypatch.setattr(dev_workbench, "CANONICAL_EMPTY_GENERATOR", generator)
     monkeypatch.setattr(dev_workbench, "WORKSPACE", workspace)
@@ -143,12 +160,12 @@ def test_repository_bootstrap_uses_the_exact_source_owned_generator(
 
     root = ensure()
     assert root.parent == bootstrap
-    digest = hashlib.sha256(f"{runtime}-workbench:c1_build_authority_cell\0".encode())
+    digest = hashlib.sha256(f"{runtime}-workbench:canonical_empty_cell\0".encode())
     digest.update(generator.read_bytes() + b"\0" + profile.read_bytes() + b"\0")
     assert root.name == digest.hexdigest()
     assert observed == [
         (str(generator), "--output-root", str(root),
-         "--cell-id", "c1_build_authority_cell",
+         "--cell-id", "canonical_empty_cell",
          "--ros-runtime-profile",
          str(profile)),
     ]
@@ -158,7 +175,7 @@ def test_repository_bootstrap_uses_the_exact_source_owned_generator(
     assert profile_root != root
     generator.write_text("updated generator", encoding="utf-8")
     assert ensure() != profile_root
-    assert (root / "canonical-empty-admission.c1_build_authority_cell.json").exists()
+    assert (root / "canonical-empty-admission.canonical_empty_cell.json").exists()
 
 
 def test_status_reads_the_backend_derived_scenario_without_reducing_it_again(
@@ -328,15 +345,17 @@ def test_ros_bootstrap_selection_leaves_the_composer_startup_empty() -> None:
         ])
     workbench = dev_workbench.Workbench(
         project_path=None, bootstrap_project_path=selected.bootstrap_project,
-        ros2_control=True, headless_port=1, runner_port=2,
+        ros2_control=True, headless_port=1,
         composer_port=3, frontend_port=4,
     )
     assert "--startup-scenario-document" not in workbench._composer_command("http://headless")
 
 
-def test_no_project_ros_start_selects_repository_empty_with_original_identity(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def _no_project_ros_workbench(
+    monkeypatch: Any, tmp_path: Path, **options: Any
+) -> tuple[Any, list[tuple[str, ...]]]:
+    """A no-project ROS Workbench whose native artifacts are fixtures."""
+
     monkeypatch.setenv("MANYFORGE_STATE_DIR", str(tmp_path / "installation-state"))
     for variable in ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES"):
         monkeypatch.delenv(variable, raising=False)
@@ -370,14 +389,21 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     monkeypatch.setattr(dev_workbench, "_run", generate)
     workbench = dev_workbench.Workbench(
         project_path=None,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4, **options,
     )
+    return workbench, generator_commands
+
+
+def test_no_project_ros_start_selects_repository_empty_with_original_identity(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    workbench, generator_commands = _no_project_ros_workbench(monkeypatch, tmp_path)
     commands, prepared = _prepared_start(workbench, monkeypatch)
 
     assert len(generator_commands) == 1
     generated = generator_commands[0]
     assert generated[3:] == (
-        "--cell-id", "c1_build_authority_cell", "--ros-runtime-profile",
+        "--cell-id", "canonical_empty_cell", "--ros-runtime-profile",
         str(REPOSITORY_ROOT / "manyforge_deployment/resources/maintained/catalog/"
             "runtime_profile/manyforge.ros2_control_execution_runtime.json"),
     )
@@ -385,20 +411,19 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
         command = commands[name]
         assert command[command.index("--install-root") + 1] == generated[2]
         assert command[command.index("--canonical-empty-admission-filename") + 1] == (
-            "canonical-empty-admission.c1_build_authority_cell.json")
+            "canonical-empty-admission.canonical_empty_cell.json")
     for name in ("Program runner", "Headless API"):
         command = commands[name]
-        assert command[command.index("--cell-id") + 1] == "c1_build_authority_cell"
+        assert command[command.index("--cell-id") + 1] == "canonical_empty_cell"
     installed = tmp_path / "state/current/installed-targets"
     assert {path.name for path in installed.iterdir()} == {
-        "manyforge_manager_daemon", "manyforge_roboplan_candidate_worker",
-        "manyforge_ros2_control_execution_host",
+        "manyforge_manager_daemon", "manyforge_program_engine",
+        "manyforge_roboplan_candidate_worker", "manyforge_ros2_control_execution_host",
     }
     runner = commands["Program runner"]
     assert runner[runner.index("--cycle-journal-path") + 1] == str(tmp_path / "state/current/program-cycle.sqlite3")
-    assert runner[runner.index("--snapshot-url") + 1] == (
-        "http://127.0.0.1:3/api/scene/snapshot/render"
-    )
+    assert runner[0] == str(installed / "manyforge_program_engine")
+    assert "--snapshot-url" not in runner and "--headless-url" not in runner
     headless = commands["Headless API"]
     assert headless[headless.index("--historian-directory") + 1] == str(tmp_path / "state/history")
     # The disk check's floor (10 GB plus the machine minimum 0), margin and
@@ -411,9 +436,25 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     assert headless[headless.index("--manager-run-root") + 1] == str(tmp_path / "state/current/manager-run")
     assert "--projection-root" not in headless
     assert "--projection-root" not in commands["Manager"]
+    # Every Python application process starts with the fault handler on.
+    for label, module in (("Headless API", "manyforge_headless_api"),
+                          ("Composer backend", "manyforge_composer"),
+                          ("Model receiver", "manyforge_model_receiver")):
+        assert commands[label][1:5] == ("-X", "faulthandler", "-m", module)
+    # S2.6: the model receiver's socket, the audit's History socket and the
+    # scene owner's command socket are in the Manager run root; no Headless
+    # on the run path; the snapshot image comes from Composer.
+    model = commands["Model receiver"]
+    assert model[model.index("--manager-run-root") + 1] == str(tmp_path / "state/current/manager-run")
+    assert model[model.index("--snapshot-url") + 1].endswith("/api/scene/snapshot/render")
+    assert "--headless-url" not in model
+    # The Program engine is the C++ executable installed beside the Manager;
+    # it addresses no HTTP URL (S2.5).
+    engine = commands["Program runner"]
+    assert Path(engine[0]).name == "manyforge_program_engine"
+    assert not any(argument.startswith("http") for argument in engine)
     assert not (tmp_path / "state/current/publications").exists()
     manager_command = commands["Manager"]
-    assert manager_command[manager_command.index("--logical-scene-database") + 1] == str(tmp_path / "state/current/logical-scene.sqlite3")
     assert manager_command[manager_command.index("--execution-state-root") + 1] == str(tmp_path / "state/current/execution-state")
     assert workbench.project_path is None and workbench.scenario_id is None
     assert "--startup-scenario-document" not in workbench._composer_command("http://headless")
@@ -423,23 +464,62 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
     # baseline (spec 3.3, 4.7). No launcher-composed owner ids (spec 12).
     document = prepared["document"]
     assert document["api_version"] == "manyforge.application_processes.v1"
-    # Contract 1.1: only the three roles; Vite stays the launcher's own child.
+    # Contract 1.1: only the listed roles (and the model receiver, S2.6); Vite stays the launcher's own child.
     assert set(document) == {"api_version", "processes"}
     assert all(set(row) == {"role", "argv", "environment", "start"} for row in document["processes"])
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
         ("headless", "immediate"),
-        ("program_runner", "immediate"),
+        ("program_runner", "after_baseline"),  # the engine needs the host and Manager links (start order approved 2026-11-28)
         ("composer", "after_baseline"),
+        ("model", "after_baseline"),
     ]
     assert workbench._vite_command == (
         "/usr/bin/node", str(dev_workbench.FRONTEND_ROOT / "node_modules/vite/bin/vite.js"),
         "--host", "0.0.0.0", "--port", "4")
-    assert "MANYFORGE_FS_ROOTS" in document["processes"][2]["environment"]
+    # Composer and Headless read below the same folders: the examples
+    # (Composer's default browse folder), the mounted project folders and
+    # ManyForge's own content root, the workbench folder (OD-335).
+    read_roots = document["processes"][2]["environment"]["MANYFORGE_FS_ROOTS"]
+    assert read_roots.split(",")[0] == str(dev_workbench.WORKSPACE / "examples")
+    assert read_roots.split(",")[-1] == str(dev_workbench.WORKSPACE)
+    assert document["processes"][0]["environment"] == {"MANYFORGE_FS_ROOTS": read_roots}
+    assert "--scene-asset-root" not in commands["Manager"]
     assert all("--owner-id" not in row["argv"] for row in document["processes"])
     assert prepared["manager_environment"] == {
         "MANYFORGE_COMPOSER_URL": "http://127.0.0.1:3",
         "MANYFORGE_HEADLESS_API_URL": "http://127.0.0.1:1",
     }
+
+
+def test_named_built_frontend_is_served_by_composer_without_vite(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    # The prebuilt manyforge image: no operator package, the built GUI on
+    # Composer's port and no Vite, npm or frontend port.
+    static = tmp_path / "dist"
+    static.mkdir()
+    (static / "index.html").write_text("built fixture frontend")
+    workbench, _ = _no_project_ros_workbench(
+        monkeypatch, tmp_path, composer_static_dir=static, composer_bind_host="0.0.0.0")
+    monkeypatch.setattr(dev_workbench, "_ensure_frontend_dependencies",
+                        lambda: pytest.fail("a built frontend needs no npm dependencies"))
+    checked_ports: list[int] = []
+    monkeypatch.setattr(dev_workbench, "_port_available",
+                        lambda port: checked_ports.append(port) or True)
+    commands, _ = _prepared_start(workbench, monkeypatch)
+
+    assert workbench._vite_command is None
+    assert checked_ports == [1, 3]
+    composer = commands["Composer backend"]
+    assert composer[composer.index("--static-dir") + 1] == str(static)
+    assert composer[composer.index("--host") + 1] == "0.0.0.0"
+
+
+def test_named_built_frontend_must_hold_an_index(monkeypatch: Any, tmp_path: Path) -> None:
+    workbench, _ = _no_project_ros_workbench(
+        monkeypatch, tmp_path, composer_static_dir=tmp_path / "missing")
+    with pytest.raises(dev_workbench.WorkbenchError, match="built Composer frontend"):
+        workbench.start()
 
 
 def test_process_stack_stages_only_selected_host_without_starting_services(
@@ -498,7 +578,7 @@ def test_invalid_ros_selection_is_refused_before_builds_or_runtime_start(
     workbench = dev_workbench.Workbench(
         project_path=project, bootstrap_project_path=bootstrap,
         artifact_root=REPOSITORY_ROOT / "examples", ros2_control=ros,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4,
     )
     with pytest.raises(dev_workbench.WorkbenchError, match=error):
         workbench.start()
@@ -532,16 +612,18 @@ def test_ros_start_guard_admits_model_free_components_beside_ros2_control(
              else "a ros2_control execution component")
     with pytest.raises(dev_workbench.WorkbenchError, match=error):
         dev_workbench._capture_ros_bootstrap_project(
-            "/fixture", allowed_root=REPOSITORY_ROOT / "examples")
+            "/fixture", allowed_roots=[REPOSITORY_ROOT / "examples"])
 
 
-def test_ros_bootstrap_captures_io_provider_scenario() -> None:
+def test_ros_bootstrap_captures_io_provider_scenario(monkeypatch: Any) -> None:
+    # As in the container: the workbench folder is this checkout.
+    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
     captured, source = dev_workbench._capture_ros_bootstrap_project(
         str(REPOSITORY_ROOT / "examples/real_lite6_pneumatic_pick_and_place.scenario"),
-        allowed_root=REPOSITORY_ROOT / "examples",
+        allowed_roots=[REPOSITORY_ROOT / "examples"],
     )
     assert source.endswith("/examples/real_lite6_pneumatic_pick_and_place.scenario")
-    # Machine and member components carry no runtime kind.
+    # Robot controller and member components carry no runtime kind.
     assert sorted(
         component["configuration"]["runtime_kind"]
         for component in captured["deployment"]["components"]
@@ -555,17 +637,34 @@ def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
     from manyforge_behavior.canonical_artifact import canonical_json_bytes, raw_sha256_digest
     from manyforge_headless_api import activation_preparer
 
+    # As in the container: the workbench folder is this checkout, so the
+    # example's model sources (manyforge_example_models) resolve.
+    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
     captured, source = dev_workbench._capture_ros_bootstrap_project(
         str(REPOSITORY_ROOT / "examples/sim_ur10e_pick_and_place.scenario"),
-        allowed_root=REPOSITORY_ROOT / "examples",
+        allowed_roots=[REPOSITORY_ROOT / "examples"],
     )
     assert source.endswith("/examples/sim_ur10e_pick_and_place.scenario")
-    assert captured["program"]["api_version"] == "manyforge.program.v3"
+    assert captured["program"]["api_version"] == "manyforge.program.v5"
     assert captured["model_source_closure"]["components"]
+    # The Program's scene meshes resolve against the Scenario project folder.
+    meshes = captured["scene_mesh_closure"]["meshes"]
+    assert captured["scene_mesh_closure"]["schema_version"] == (
+        "manyforge.activation_scene_mesh_closure.v1")
+    assert [row["resource_uri"] for row in meshes] == sorted(
+        f"../isaac_manipulator_scene_light/meshes/{name}" for name in (
+            "mac_n_cheese_centered_collider_cooked.obj",
+            "World__small_KLT_collider_primitives.obj",
+            "World__small_KLT_01_collider_primitives.obj",
+            "World__soup_can_collider_cooked.obj",
+            "background__table_low_327_collider_cooked.obj",
+        ))
+    # The robot controller and its members carry no runtime kind.
     assert sorted(
         component["configuration"]["runtime_kind"]
         for component in captured["deployment"]["components"]
-    ) == ["pose_source", "ros2_control", "ros2_control"]
+        if "runtime_kind" in component.get("configuration", {})
+    ) == ["pose_source", "ros2_control", "ros2_control", "simulator"]
     tool = tmp_path / "preparer"
     tool.write_bytes(b"current preparer")
     calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -620,7 +719,7 @@ def test_ros_source_change_during_frontend_preparation_never_starts_runtime(
     monkeypatch.setattr(dev_workbench, "_ensure_ros_bootstrap_package", lambda *_a, **_k: tmp_path)
     workbench = dev_workbench.Workbench(
         project_path=None, bootstrap_project_path="/project", ros2_control=True,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4,
     )
     with pytest.raises(dev_workbench.WorkbenchError, match="changed during startup preparation"):
         workbench.start()
@@ -639,18 +738,13 @@ def test_runtime_capability_selection_keeps_one_build_closure(
     monkeypatch.setattr(dev_workbench, "_ensure_current_ros_backend",
                         lambda: pytest.fail("serve checks the ROS product; it never builds it"))
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2,
+        project_path=None, headless_port=1,
         composer_port=3, frontend_port=4,
     )
 
     assert workbench.ros2_control is True
     assert workbench._runtime_targets() == ros
     assert calls == ["ros"]
-    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
-    assert workbench._simulation_control_arguments() == (
-        ("--simulation-control-config", str(REPOSITORY_ROOT /
-         "manyforge_ros_bringup/config/isaac_program_simulation_site.json"))
-    )
 
 
 @pytest.mark.parametrize("build_testing", [None, "ON"])
@@ -710,6 +804,8 @@ def test_ros_build_stages_current_products_and_imports_overlay_before_spawn(
         "--target", "manyforge_ros2_control_execution_host",
         "--target", "manyforge_roboplan_candidate_worker",
         "--target", "manyforge_manager_daemon",
+        # The Program engine, beside the Manager (S2.5).
+        "--target", "manyforge_program_engine",
         "--target", "manyforge_headless_py",
         "--target", "manyforge_core_py",
         "--cmake-arg", "-DMANYFORGE_BUILD_PYTHON_MODULES=ON",
@@ -738,7 +834,7 @@ def test_ros_build_stages_current_products_and_imports_overlay_before_spawn(
         lambda _command, **kwargs: spawned.append(kwargs["env"]) or SimpleNamespace(),
     )
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2,
+        project_path=None, headless_port=1,
         composer_port=3, frontend_port=4, ros2_control=True,
     )
     workbench._spawn_manager(("manager",), environment={})
@@ -756,7 +852,7 @@ def test_project_status_reads_only_the_bounded_manifest_identity(tmp_path: Path)
     )
 
     assert dev_workbench._project_scenario_id(
-        str(project), allowed_root=tmp_path
+        str(project), allowed_roots=[tmp_path]
     ) == "My_Cell-2"
 
 
@@ -768,21 +864,57 @@ def test_project_status_refuses_legacy_v2_project(tmp_path: Path) -> None:
         '"scenario_id":"legacy","name":"legacy"}', encoding="utf-8"
     )
     with pytest.raises(dev_workbench.WorkbenchError, match="re-author.*direct references"):
-        dev_workbench._project_scenario_id(str(project), allowed_root=tmp_path)
+        dev_workbench._project_scenario_id(str(project), allowed_roots=[tmp_path])
+
+
+def test_project_status_accepts_examples_and_mounted_project_folders(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    examples, mounted, other = (tmp_path / name for name in ("examples", "mounted", "other"))
+    for root in (examples, mounted, other):
+        project = root / "cell.scenario"
+        project.mkdir(parents=True)
+        (project / "scenario.yaml").write_text(
+            '{"api_version":"manyforge.scenario.project.v3","scenario_id":"cell","name":"cell"}',
+            encoding="utf-8")
+    monkeypatch.setenv("MANYFORGE_DEV_PROJECT_ROOTS", str(mounted))
+    roots = dev_workbench._project_roots(examples)
+    assert roots == [examples, mounted]
+    for root in (examples, mounted):
+        assert dev_workbench._project_scenario_id(str(root / "cell.scenario"), allowed_roots=roots) == "cell"
+    with pytest.raises(dev_workbench.WorkbenchError, match="outside the workbench project root"):
+        dev_workbench._project_scenario_id(str(other / "cell.scenario"), allowed_roots=roots)
+
+
+def test_host_project_paths_map_onto_their_mounted_folder(monkeypatch: Any) -> None:
+    monkeypatch.setenv("MANYFORGE_PROJECT_ROOT_MAPPINGS", json.dumps([
+        {"hostPath": "/home/user/Projects", "containerPath": "/projects/Projects"},
+        {"hostPath": "/data/Projects", "containerPath": "/projects/Projects-2"},
+    ]))
+    mapped = dev_workbench._container_project_path
+    assert mapped("/home/user/Projects/cell.scenario") == "/projects/Projects/cell.scenario"
+    assert mapped("/data/Projects/a/cell.scenario/") == "/projects/Projects-2/a/cell.scenario"
+    # Container paths and paths outside every folder stay as given; the
+    # project-root check refuses the latter.
+    for unchanged in ("examples/cell.scenario", "/projects/Projects/cell.scenario",
+                      "/home/user/Projects-old/cell.scenario"):
+        assert mapped(unchanged) == unchanged
+    monkeypatch.delenv("MANYFORGE_PROJECT_ROOT_MAPPINGS")
+    assert mapped("/home/user/Projects/cell.scenario") == "/home/user/Projects/cell.scenario"
 
 
 def test_composer_roots_include_launcher_mounted_folders(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
     examples = tmp_path / "examples"
-    monkeypatch.delenv("MANYFORGE_DEV_PROJECT_ROOTS", raising=False)
-    assert dev_workbench._composer_filesystem_roots(examples) == str(examples)
     monkeypatch.setenv(
         "MANYFORGE_DEV_PROJECT_ROOTS",
         "/projects/first,/projects/second",
     )
-    assert dev_workbench._composer_filesystem_roots(examples) == (
-        f"{examples},/projects/first,/projects/second"
+    # The examples stay the first (default browse) folder; ManyForge's own
+    # content root comes last.
+    assert dev_workbench._read_filesystem_roots(examples) == (
+        examples, Path("/projects/first"), Path("/projects/second"), dev_workbench.WORKSPACE,
     )
 
 
@@ -807,21 +939,19 @@ def test_project_status_refuses_names_outside_the_one_name_rule(
     )
 
     with pytest.raises(dev_workbench.WorkbenchError, match="<name>.scenario"):
-        dev_workbench._project_scenario_id(str(project), allowed_root=tmp_path)
+        dev_workbench._project_scenario_id(str(project), allowed_roots=[tmp_path])
 
 
 def test_workbench_selects_a_project_only_through_the_composer_loader() -> None:
     empty = dev_workbench.Workbench(
         project_path=None,
         headless_port=1,
-        runner_port=2,
         composer_port=3,
         frontend_port=4,
     )
     selected = dev_workbench.Workbench(
         project_path="/workspace/examples/mock_lite6_pick_and_place.scenario",
         headless_port=1,
-        runner_port=2,
         composer_port=3,
         frontend_port=4,
     )
@@ -872,7 +1002,7 @@ class _FakeManager:
 
 def test_close_asks_the_manager_to_end_the_application_then_waits(monkeypatch: Any) -> None:
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     )
     observed: list[str] = []
     workbench.manager = _FakeManager(observed)
@@ -894,9 +1024,10 @@ def test_close_asks_the_manager_to_end_the_application_then_waits(monkeypatch: A
         return {"ok": True}
 
     monkeypatch.setattr(dev_workbench, "request_manager_shutdown", shutdown)
-    stopped: list[bool] = []
-    workbench.session = SimpleNamespace(stopped=lambda *, verified: stopped.append(verified),
-                                        close=lambda: None)
+    stopped: list[tuple[bool, int | None]] = []
+    workbench.session = SimpleNamespace(
+        stopped=lambda *, verified, manager_returncode: stopped.append((verified, manager_returncode)),
+        close=lambda: None)
 
     workbench.close()
 
@@ -908,7 +1039,8 @@ def test_close_asks_the_manager_to_end_the_application_then_waits(monkeypatch: A
         f"wait {dev_workbench.MANAGER_STOP_POLL_SECONDS}",
         "vite terminate",
     ]
-    assert stopped == [True]
+    # The marker records the Manager's exit status.
+    assert stopped == [(True, 0)]
 
 
 def test_close_waits_without_limit_and_passes_a_second_stop_request_on(monkeypatch: Any) -> None:
@@ -916,7 +1048,7 @@ def test_close_waits_without_limit_and_passes_a_second_stop_request_on(monkeypat
     # workbench is passed on to the Manager, which forces its stop and ends
     # with its "stop incomplete" status: not a clean stop.
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     )
     workbench.stop_requested = True
     workbench.stop_requests = 1
@@ -948,7 +1080,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
     monkeypatch.delenv("MANYFORGE_DEV_COLD_SESSION_ID", raising=False)
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     )
     observed: list[str] = []
     composer_ready = iter([False, True])
@@ -979,7 +1111,8 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
                         lambda path, *, timeout_seconds: observed.append("shutdown_runtime"))
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified: observed.append(f"stopped {verified}"),
+            stopped=lambda *, verified, manager_returncode: observed.append(
+                f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 
     def start() -> None:
@@ -1001,7 +1134,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
         "wait 0.5", "report",                      # Composer not ready: no Vite yet
         "wait 0.5", "vite start True", "report",   # Composer ready: Vite started once
         "wait 0.5", "shutdown_runtime",            # Vite exited: the Manager is stopped
-        f"wait {dev_workbench.MANAGER_STOP_POLL_SECONDS}", "stopped False",
+        f"wait {dev_workbench.MANAGER_STOP_POLL_SECONDS}", "stopped False 0",
     ]
 
 
@@ -1009,12 +1142,13 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
     monkeypatch.delenv("MANYFORGE_DEV_COLD_SESSION_ID", raising=False)
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     )
     observed: list[str] = []
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified: observed.append(f"stopped {verified}"),
+            stopped=lambda *, verified, manager_returncode: observed.append(
+                f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 
     def start() -> None:
@@ -1028,7 +1162,7 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
 
     # Reporting only between waits; the exit is the Manager's (it printed
     # which process exited), and the session closes unverified.
-    assert observed == ["wait 0.5", "report", "wait 0.5", "stopped False"]
+    assert observed == ["wait 0.5", "report", "wait 0.5", "stopped False 72"]
 
 
 def test_g_static_composer_preserves_endpoint(tmp_path):
@@ -1036,7 +1170,7 @@ def test_g_static_composer_preserves_endpoint(tmp_path):
     static.mkdir()
     (static / "index.html").write_text("built fixture frontend")
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=True,
-        headless_port=9010, runner_port=9011, composer_port=9000, frontend_port=3000,
+        headless_port=9010, composer_port=9000, frontend_port=3000,
         composer_static_dir=static, composer_bind_host="0.0.0.0")
     command = workbench._composer_command("http://127.0.0.1:9010")
     assert command[command.index("--host") + 1] == "0.0.0.0"
@@ -1048,7 +1182,7 @@ def test_site_settings_forward_only_when_configured(tmp_path):
     site = tmp_path / "manyforge.site.json"
     site.write_text('{"schema":"manyforge.site.v2","device_addresses":{}}')
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=True,
-        headless_port=9010, runner_port=9011, composer_port=9020, frontend_port=3000,
+        headless_port=9010, composer_port=9020, frontend_port=3000,
         site_settings=site)
     assert workbench._site_manager_arguments() == ("--site-settings", str(site))
     site.unlink()
@@ -1076,17 +1210,54 @@ def test_g_status_uses_fresh_manager_health_without_cccl_apply_permission(tmp_pa
             return manager
         def health(self):
             return {"status": "ready", "headless_projection_ready": True}
-        def request(self, method, path):
-            assert (method, path) == ("GET", "/api/program/health")
-            return {"started": True, "closed": False}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    # The runner answers its health over its command socket.
+    monkeypatch.setattr(
+        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+    )
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     (tmp_path / "current").mkdir()
     (tmp_path / "current/workbench-startup-timing.json").write_text('{"build_elapsed_seconds":999,"readiness_elapsed_seconds":null}')
-    status = dev_workbench.query_operator_status(headless_port=9010, runner_port=9011, composer_port=9000)
+    status = dev_workbench.query_operator_status(headless_port=9010, composer_port=9000)
     assert status["ready"] is expected
     assert status["manager"] == manager
     assert status["timing"]["build_elapsed_seconds"] == 999
+
+
+@pytest.mark.parametrize("current,scenario_ready,expected", [
+    ("cell", True, True), ("cell", False, False), ("other", True, False)])
+def test_operator_status_with_a_scenario_requires_it_current_and_ready(
+    tmp_path, monkeypatch, current, scenario_ready, expected
+):
+    # The prebuilt image's `run --project`: every owner ready, and the named
+    # Scenario is the current, ready one.
+    class Client:
+        def __init__(self, url, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def manager_status(self):
+            return {"source": {"available": True, "freshness": "fresh", "known_gaps": []},
+                    "status": {"manager_ready": True}}
+        def health(self):
+            return {"status": "ready", "headless_projection_ready": True}
+        def request(self, method, path):
+            assert path == "/api/scenarios/current"
+            return {"ready": scenario_ready, "current_scenario": {"scenario_id": current}}
+    monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    monkeypatch.setattr(
+        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+    )
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    status = dev_workbench.query_operator_status(
+        headless_port=9010, composer_port=9000, scenario_id="cell")
+    assert status["ready"] is expected
+    assert status["scenario"]["current_scenario"] == (
+        {"scenario_id": current} if current == "cell" else None)
+    assert dev_workbench.query_operator_status(
+        headless_port=9010, composer_port=9000)["ready"] is True
 
 
 def test_g_package_mismatch_refuses_before_artifact_checks_or_process_start(tmp_path, monkeypatch):
@@ -1097,7 +1268,7 @@ def test_g_package_mismatch_refuses_before_artifact_checks_or_process_start(tmp_
     digest = package_aggregate_sha256(install)
     (install / "empty.json").write_text('{"changed":true}')
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=True,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4,
         operator_install_root=install, operator_cell_id="fixture_cell",
         canonical_empty_admission_filename="empty.json", package_aggregate_digest=digest)
     monkeypatch.setattr(dev_workbench, "_current_backend", lambda: pytest.fail("must refuse changed package first"))
@@ -1113,7 +1284,7 @@ def test_g_refuses_a_missing_built_frontend_before_process_start(tmp_path, monke
     (install / "empty.json").write_text("{}")
     monkeypatch.setattr(dev_workbench, "FRONTEND_DIST", tmp_path / "dist")
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=True,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        headless_port=1, composer_port=3, frontend_port=4,
         operator_install_root=install, operator_cell_id="fixture_cell",
         canonical_empty_admission_filename="empty.json",
         package_aggregate_digest=package_aggregate_sha256(install))
@@ -1155,12 +1326,11 @@ def test_g_owner_start(tmp_path, monkeypatch):
     monkeypatch.setattr(dev_workbench, "_ensure_frontend_dependencies", lambda: pytest.fail("G must not npm ci"))
     monkeypatch.setattr(dev_workbench, "_ensure_repository_bootstrap_package", lambda: pytest.fail("G must use its qualified package"))
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=True,
-        headless_port=9010, runner_port=9011, composer_port=9000, frontend_port=3000,
+        headless_port=9010, composer_port=9000, frontend_port=3000,
         operator_install_root=install, operator_cell_id="fixture_cell",
         operator_instance_id="fixture-instance", canonical_empty_admission_filename="empty.json",
         package_aggregate_digest=package_aggregate_sha256(install),
         composer_bind_host="0.0.0.0")
-    monkeypatch.setattr(workbench, "_simulation_control_arguments", lambda: ())
     launched: list[tuple[tuple[str, ...], dict[str, str]]] = []
 
     def spawn_manager(command, *, environment):
@@ -1193,6 +1363,9 @@ def test_g_owner_start(tmp_path, monkeypatch):
         def health(self):
             return {"status": "ready", "headless_projection_ready": True}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    monkeypatch.setattr(
+        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+    )
 
     workbench.start()
 
@@ -1202,7 +1375,8 @@ def test_g_owner_start(tmp_path, monkeypatch):
     document = json.loads(Path(
         manager_command[manager_command.index("--application-processes") + 1]).read_text())
     assert [(row["role"], row["start"]) for row in document["processes"]] == [
-        ("headless", "immediate"), ("program_runner", "immediate"), ("composer", "after_baseline"),
+        ("headless", "immediate"), ("program_runner", "after_baseline"), ("composer", "after_baseline"),
+        ("model", "after_baseline"),
     ]
     assert workbench._vite_command is None  # No Vite in operator mode.
     commands = {row["role"]: row["argv"] for row in document["processes"]}
@@ -1222,6 +1396,14 @@ def test_g_owner_start(tmp_path, monkeypatch):
         command = commands[name]
         assert command[command.index("--cell-id") + 1] == "fixture_cell"
         assert "--owner-id" not in command
+    # The runner serves its command and status sockets in the Manager run
+    # root; Headless reaches them there. No runner port.
+    manager_run = str(tmp_path / "state/current/manager-run")
+    runner = commands["program_runner"]
+    assert runner[runner.index("--manager-run-root") + 1] == manager_run
+    assert "--port" not in runner
+    headless = commands["headless"]
+    assert headless[headless.index("--program-runner-socket-root") + 1] == manager_run
     assert manager_command[manager_command.index("--install-root") + 1] == str(install)
     assert manager_command[manager_command.index("--canonical-empty-admission-filename") + 1] == "empty.json"
 
@@ -1238,7 +1420,7 @@ def test_direct_serve_selects_one_session_before_starting_any_owner(tmp_path, mo
     monkeypatch.delenv("MANYFORGE_DEV_COLD_SESSION_ID", raising=False)
     monkeypatch.setattr(dev_workbench.signal, "signal", lambda *_args: None)
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=False,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4)
+        headless_port=1, composer_port=3, frontend_port=4)
     started = []
 
     def start():
@@ -1264,7 +1446,7 @@ def test_preselected_session_report_is_passed_to_headless(tmp_path, monkeypatch)
     root = tmp_path / "state"
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", root)
     workbench = dev_workbench.Workbench(project_path=None, ros2_control=False,
-        headless_port=1, runner_port=2, composer_port=3, frontend_port=4)
+        headless_port=1, composer_port=3, frontend_port=4)
     assert workbench._previous_session_arguments() == ()
     previous = "a" * 32
     workbench.session = SimpleNamespace(marker={"previous_session": {"session_id": previous}})
@@ -1436,7 +1618,7 @@ def test_build_command_failure_exits_unavailable(monkeypatch: Any, capsys: Any) 
 
 
 @pytest.mark.parametrize("missing", [
-    "manager", "headless", "ros_worker", "ros_host", "ros_overlay",
+    "manager", "engine", "headless", "ros_worker", "ros_host", "ros_overlay",
     "preparer", "generator", "core",
 ])
 def test_serve_refuses_missing_native_artifacts_with_the_build_step(
@@ -1445,6 +1627,7 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
     build = tmp_path / "build"
     artifacts = {
         "manager": (build / "ros-integration/headless/manyforge_manager_daemon", True),
+        "engine": (build / "ros-integration/headless/manyforge_program_engine", True),
         "headless": (build / "ros-integration/headless/manyforge_headless_py.fixture.so", False),
         "ros_worker": (build / "ros-integration/manyforge_roboplan_candidate_worker", True),
         "ros_host": (build / "ros-integration/manyforge_ros2_control_execution_host", True),
@@ -1466,6 +1649,7 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
     monkeypatch.setattr(dev_workbench, "BUILD_ROOT", build)
     monkeypatch.setattr(dev_workbench, "HEADLESS_BUILD", build / "ros-integration/headless")
     monkeypatch.setattr(dev_workbench, "MANAGER_BINARY", artifacts["manager"][0])
+    monkeypatch.setattr(dev_workbench, "PROGRAM_ENGINE_BINARY", artifacts["engine"][0])
     monkeypatch.setattr(dev_workbench, "ACTIVATION_PREPARER", artifacts["preparer"][0])
     monkeypatch.setattr(dev_workbench, "CANONICAL_EMPTY_GENERATOR", artifacts["generator"][0])
     monkeypatch.setattr(dev_workbench, "CORE_PYTHON_BUILD", build / "ros-integration/core-python")
@@ -1474,7 +1658,7 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
     monkeypatch.setattr(dev_workbench, "_port_available", lambda _port: True)
     monkeypatch.setattr(dev_workbench, "_run", lambda *_a, **_k: pytest.fail("serve must not build"))
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     )
     with pytest.raises(dev_workbench.NativeBuildMissingError,
                        match="run the native build step first: python3 scripts/dev-workbench.py build"):
@@ -1494,7 +1678,7 @@ def test_serve_refuses_the_removed_disk_variables(
     with pytest.raises(dev_workbench.WorkbenchError, match=(
             f"{variable} is no longer read: set {member} in the site settings file")):
         dev_workbench.Workbench(
-            project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+            project_path=None, headless_port=1, composer_port=3, frontend_port=4,
         )
 
 
@@ -1505,10 +1689,34 @@ def test_serve_takes_the_disk_limits_from_the_site_file(tmp_path: Path, monkeypa
     site = tmp_path / "manyforge.site.json"
     site.write_text('{"schema":"manyforge.site.v2","disk_machine_minimum_bytes":2000000000}')
     workbench = dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
         site_settings=site,
     )
     assert workbench.disk_limits.floor_bytes == 12_000_000_000
     assert dev_workbench.Workbench(
-        project_path=None, headless_port=1, runner_port=2, composer_port=3, frontend_port=4,
+        project_path=None, headless_port=1, composer_port=3, frontend_port=4,
     ).disk_limits == dev_workbench.run_session.DiskLimits()
+
+
+def test_the_program_runner_probe_ends_within_its_second(tmp_path, monkeypatch) -> None:
+    """As the former HTTP probe (1 s): a runner that never answers is a
+    typed unavailable, not a status read that waits on."""
+
+    import time
+
+    import manyforge_headless_py as core
+
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    root = tmp_path / "current/manager-run"
+    root.mkdir(parents=True, mode=0o700)
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
+    server.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(dev_workbench.WorkbenchError, match="program_runner_unavailable"):
+            dev_workbench._program_runner_health()
+        assert 1.0 <= time.monotonic() - started < 10.0
+        assert server.next(10.0) is not None
+    finally:
+        server.close()

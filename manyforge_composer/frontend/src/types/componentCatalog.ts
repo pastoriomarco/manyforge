@@ -2,11 +2,11 @@ import type { JsonValue } from './api';
 
 /**
  * What one Add component entry adds; a tool mounts on a robot's flange; a
- * machine is an owner with its members; a sensor (e.g. the
+ * robot controller is an owner with its members (arm and I/O); a sensor (e.g. the
  * point-cloud source) is a `kind: sensor` model without a lane; so is the
  * AI assistant (`kind: assistant`, the AI tab's chat).
  */
-export type ComponentCatalogKind = 'machine' | 'robot' | 'tool' | 'io_device' | 'pose_source' | 'ai_model' | 'sensor'
+export type ComponentCatalogKind = 'robot_controller' | 'robot' | 'tool' | 'io_device' | 'pose_source' | 'ai_model' | 'sensor' | 'simulator'
   | 'assistant';
 
 /**
@@ -29,8 +29,23 @@ export interface ComponentTcpTarget {
   defaultTcpFrameRoleId: string;
 }
 
+/**
+ * One command target with collision bodies: its collision body ids, the
+ * contact bodies of each of its TCPs, and the gripper's grip body (null on a
+ * target that is not a gripper or names none).
+ */
+export interface ComponentCollisionBodyTarget {
+  commandTargetId: string;
+  collisionBodyRoleIds: string[];
+  /** Keyed by TCP frame role id. */
+  tcpContactBodyRoleIds: Record<string, string[]>;
+  gripBodyRoleId: string | null;
+}
+
 /** Component-type facts of one component profile. */
 export interface ComponentProfileFacts {
+  /** The model's readable title (`component.yaml` `title`); absent when it declares none. */
+  title?: string | null;
   tags: string[];
   /** Attachment interface ids, e.g. a robot's `flange`. */
   attachmentInterfaces: string[];
@@ -38,6 +53,8 @@ export interface ComponentProfileFacts {
   tcpTargets: ComponentTcpTarget[];
   /** Absent when target capability facts are incomplete. */
   hasMotionTarget?: boolean;
+  /** The targets with collision bodies, sorted by id; absent for a model without a component type. */
+  collisionBodyTargets?: ComponentCollisionBodyTarget[];
   /** All declared target frame roles, including frames not tagged as TCPs. */
   frameTargets?: Array<{ commandTargetId: string; frameRoleIds: string[] }>;
   /** Absent: the model defines no payload (0 kg). */
@@ -60,14 +77,15 @@ export interface ComponentCatalogEntry {
   modelFamilyId: string | null;
   /** Component-type tags, matched against Program role requirements. */
   tags: string[];
+  /** The component row's own placement lane; null for a lane-free row. */
   lane: string | null;
   description: string | null;
   sources: string[];
   components: Array<Record<string, JsonValue>>;
 }
 
-/** One member slot of a machine model. */
-export interface MachineCatalogMember {
+/** One member slot of a robot controller model. */
+export interface RobotControllerCatalogMember {
   role: string;
   modelId: string;
   title: string;
@@ -76,17 +94,17 @@ export interface MachineCatalogMember {
 }
 
 /**
- * A machine model (`kind: machine`): adding it adds the
+ * A robot controller model (`kind: robot_controller`): adding it adds the
  * owner and one member per slot, ids `<owner_id>_<role>`.
  */
-export interface MachineCatalogEntry {
+export interface RobotControllerCatalogEntry {
   modelId: string;
   title: string;
   lanes: string[];
   defaultOwnerId: string;
   /** The owner's ready Deployment row (id `default_owner_id`), without `lane`. */
   ownerRow: Record<string, JsonValue>;
-  members: MachineCatalogMember[];
+  members: RobotControllerCatalogMember[];
 }
 
 export interface ComponentCatalog {
@@ -94,8 +112,8 @@ export interface ComponentCatalog {
   /** The Draft's project folder the model paths are relative to; null = absolute paths. */
   projectRoot: string | null;
   entries: ComponentCatalogEntry[];
-  /** The machine models (the catalog's `kind: machine` entries). */
-  machines: MachineCatalogEntry[];
+  /** The robot controller models (the catalog's `kind: robot_controller` entries). */
+  robotControllers: RobotControllerCatalogEntry[];
   /** Component profiles that exist but have no curated component row yet. */
   profilesWithoutEntry: string[];
   /** Type facts of every profile with a component type (Draft rows included). */

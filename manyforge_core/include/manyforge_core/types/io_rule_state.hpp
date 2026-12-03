@@ -42,6 +42,53 @@ struct IoRuleStateChangeDTO final {
   friend bool operator==(const IoRuleStateChangeDTO&, const IoRuleStateChangeDTO&) = default;
 };
 
+/// One rule's state as the engine's fact F6 (`rule_state`) carries it:
+/// `sequence` rises at every change of the rule's state (from 1; 0 before
+/// its first change since install), `changed_at_ns` is that change's Kernel
+/// clock time. A trip and clear between two reads shows as a sequence step
+/// of two; a wait on the rule is kept at the source (RuleStateWatch, D8).
+struct IoRuleStateFactDTO final {
+  InterruptPolicyId rule_id;
+  IoGlobalRuleState state{IoGlobalRuleState::kUnknown};
+  std::uint64_t sequence{};
+  TimePoint changed_at_ns{};
+  /// The Program blackboard keys the rule's condition reads, sorted and
+  /// unique (the installed catalog's, contract F6 "the rule catalog at
+  /// install"): the engine's value-write default and `interrupt_state.*`.
+  std::vector<std::string> read_keys{};
+  friend bool operator==(const IoRuleStateFactDTO&, const IoRuleStateFactDTO&) = default;
+};
+
+/// A wait on `interrupt_state.<rule>` (contract §5.4, D8): evaluated at
+/// every change of the rule's state, kept once met until released. Level:
+/// met when the state is `expected` (the current state at registration
+/// included). Edge: met at the first change into `expected` after
+/// registration.
+struct IoRuleStateWatchRequestDTO final {
+  ProgramRunNumber program_run_id;
+  InterruptPolicyId rule_id;
+  IoGlobalRuleState expected{IoGlobalRuleState::kTripped};
+  IoWatchTrigger trigger{IoWatchTrigger::kLevel};
+  /// Wait for value's `!=` (the rule state key is a string: `==` and `!=`
+  /// only): met by a known state other than `expected`. Last field.
+  bool not_equal{};
+};
+
+/// Whether `state` meets the watch's condition (an unknown state, the key
+/// withdrawn, never does; Wait for value keeps waiting on an empty key).
+[[nodiscard]] inline bool rule_state_watch_meets(const IoRuleStateWatchRequestDTO& request,
+                                                 const IoGlobalRuleState state) noexcept {
+  if (state == IoGlobalRuleState::kUnknown) return false;
+  return request.not_equal ? state != request.expected : state == request.expected;
+}
+
+struct IoRuleStateWatchResultDTO final {
+  /// kPending, kMatched, or kReleased once released (or never registered).
+  IoWatchState state{IoWatchState::kReleased};
+  /// The rule's state change that met it (or its state at registration).
+  std::optional<IoRuleStateFactDTO> matched{};
+};
+
 /// Every rule's current state, captured from Kernel memory under one lock;
 /// neither silence nor an absent catalog can be interpreted as fabricated clear.
 struct IoRuleStateBaselineDTO final {

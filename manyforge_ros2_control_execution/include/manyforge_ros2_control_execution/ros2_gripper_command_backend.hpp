@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <control_msgs/action/parallel_gripper_command.hpp>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/ports/iexecution_state_sink.hpp>
@@ -142,6 +143,39 @@ public:
   ~Ros2GripperCommandBackend() override;
   void complete_ros_configuration();
   void set_retirement_wake(std::function<void()> wake);
+
+  /// OD-422 (1): one status change of a gripper, recorded where it happens
+  /// (each status revision), pushed to the engine as its status fact.
+  /// The status subject and its command scope's binding part (the gripper
+  /// status read's `source_*` and active control configuration), fixed for
+  /// this backend's life.
+  struct GripperStatusIdentity {
+    std::string component_id;
+    std::string source_id;
+    std::string source_revision;
+    std::string source_epoch;
+    std::string active_control_configuration_id;
+    std::uint64_t active_control_configuration_generation{};
+  };
+  struct GripperStatusChange {
+    GripperStatusIdentity identity;
+    std::string gripper_id;
+    core::GripperCommandState state{core::GripperCommandState::kIdle};
+    std::uint64_t revision{};
+    std::uint64_t command_id{};
+    std::uint64_t generation{};
+    std::optional<bool> grasp_confirmed;
+  };
+  using GripperStatusObserver = std::function<void(const std::vector<GripperStatusChange> &)>;
+  /// The host's one observer (the engine facts); memory only, never blocks.
+  /// Called after the backend's locks are released.
+  static void set_status_observer(std::shared_ptr<const GripperStatusObserver> observer);
+  /// The component and binding this backend's grippers belong to (the
+  /// status subject and the scope members). Before the first command.
+  void set_status_identity(GripperStatusIdentity identity);
+  /// OD-422 (1): every gripper's current status (the facts' baseline),
+  /// memory only: each gripper under its own mutex, one at a time.
+  [[nodiscard]] std::vector<GripperStatusChange> current_statuses() const;
   void shutdown() noexcept;
   // Only after motion and gripper projection producers have joined.
   // A false result requires the host to retain this backend and its owner.
@@ -332,6 +366,16 @@ private:
     bool externally_failed = false;
     std::string error;
     std::string reason_code;
+    /// OD-422 (1): this gripper's id and status subject, and its status
+    /// changes not yet handed to the observer (under `mutex`). Never
+    /// bounded by dropping: every thread that records drains it right after
+    /// its locks are released, so it holds what one locked section recorded.
+    /// `status_draining`: one drainer at a time, so changes reach the
+    /// observer in their recording order without a lock across the call.
+    std::string gripper_id;
+    std::shared_ptr<const GripperStatusIdentity> status_identity;
+    std::deque<GripperStatusChange> status_ring;
+    std::atomic<bool> status_draining{false};
   };
 
   struct RosEntities {
@@ -437,6 +481,35 @@ private:
   bool gripper_motion_admission_blocked_ = false; // Stop affects motion only.
   mutable std::mutex gripper_map_mutex_;
   std::unordered_map<std::string, std::shared_ptr<GripperRuntime>> grippers_;
+
+  // OD-422 (1): status changes are recorded under the runtime's mutex
+  // (`note_status_change_locked`, memory only, no second lock) and drained
+  // to the observer by the recording thread after its locks are released:
+  // `StatusFlush` at the backend's entry points (every gripper), and
+  // `RuntimeStatusFlush` in callbacks that hold only the runtime (they may
+  // outlive the backend; the runtime and the static observer are all they
+  // use). Only the outermost flush on a thread drains.
+  [[nodiscard]] static core::GripperCommandState status_state_locked(const GripperRuntime &runtime);
+  static void note_status_change_locked(GripperRuntime &runtime);
+  [[nodiscard]] static GripperStatusChange status_change_locked(const GripperRuntime &runtime);
+  static void drain_status_changes(GripperRuntime &runtime) noexcept;
+  void flush_status_changes() const noexcept;
+  struct StatusFlush {
+    explicit StatusFlush(const Ros2GripperCommandBackend &owner) noexcept;
+    ~StatusFlush();
+    StatusFlush(const StatusFlush &) = delete;
+    StatusFlush &operator=(const StatusFlush &) = delete;
+    const Ros2GripperCommandBackend &backend;
+  };
+  struct RuntimeStatusFlush {
+    explicit RuntimeStatusFlush(std::shared_ptr<GripperRuntime> owner) noexcept;
+    ~RuntimeStatusFlush();
+    RuntimeStatusFlush(const RuntimeStatusFlush &) = delete;
+    RuntimeStatusFlush &operator=(const RuntimeStatusFlush &) = delete;
+    std::shared_ptr<GripperRuntime> runtime;
+  };
+  std::shared_ptr<const GripperStatusIdentity> status_identity_{
+      std::make_shared<const GripperStatusIdentity>()};
   std::atomic<std::uint64_t> next_gripper_command_id_{1};
   std::atomic<std::uint64_t> next_gripper_generation_{1};
 };

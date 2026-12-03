@@ -28,6 +28,7 @@ namespace manyforge::roboplan_backend {
 
 class RetainedRos2ControlRuntimeHandle;
 struct Ros2ControlLaneHooks;
+class ISimulationRequests;
 
 /// I/O update sink (the host's I/O ingress): one acquisition of
 /// a component's I/O signals, stamped at receipt on the host clock.
@@ -38,7 +39,7 @@ using ComponentIoUpdateSink = std::function<void(
 /// What the execution host hands an adapter family to
 /// make the adapter of one component (an owner, a member or an owner-less
 /// component alike). `row` is the model's `lanes.<lane>` row the Deployment's
-/// lane selected (scalar keys typed; an owner's is its machine model's row);
+/// lane selected (scalar keys typed; an owner's is its robot controller model's row);
 /// `lane_row` is the whole row, for an adapter's non-scalar keys. An I/O
 /// member's row is its model's lane row plus its declared signals:
 /// `{adapter, bank, inputs: [name], outputs: [name]}`.
@@ -77,9 +78,9 @@ struct ComponentAdapterContext final {
   /// I/O update sink: where the family's I/O components hand
   /// their stream samples.
   ComponentIoUpdateSink io_updates;
-  /// Whether this call makes a machine's owner: `role` is
+  /// Whether this call makes a robot controller's owner: `role` is
   /// empty and its members get `ComponentAdapters::owner_handle`.
-  bool machine_owner{};
+  bool robot_controller_owner{};
   /// The component's compiled lifecycle command time
   /// (`lifecycle_command_timeout_ns`): the deadline of each of its prepare,
   /// enable, disable and recover actions, counted from the action's start.
@@ -122,13 +123,16 @@ struct DisplayJointSource final {
 /// opaque handle the host passes to its members' factory calls;
 /// the tool-context hook (TCP offset and payload, e.g.
 /// xArm `ApplyToolContext`) and the display joint source of an arm, which the
-/// host sets on its ros2_control connection.
+/// host sets on its ros2_control connection; a simulator's Program requests.
 struct ComponentAdapters final {
   std::shared_ptr<core::IComponentAdapter> component;
   std::shared_ptr<void> owner_handle;
   std::optional<ToolContextHook> tool_context;
   std::optional<DisplayJointSource> display_joints;
   std::shared_ptr<AdapterTransportConsumer> ros_transport_consumer{};
+  /// A simulator family's Program requests (`simulator_component_adapter.hpp`,
+  /// OD-427), which the host's simulator element serves; null otherwise.
+  std::shared_ptr<ISimulationRequests> simulation_requests{};
 };
 
 /// One adapter family as its library exports it: the

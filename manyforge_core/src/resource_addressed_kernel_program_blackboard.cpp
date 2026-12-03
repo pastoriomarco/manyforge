@@ -42,8 +42,7 @@ std::optional<IoConditionValueKind> declared_kind(const std::string& type) {
 }
 
 bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
-  if (context.program_id.empty() ||
-      context.program_revision.empty() || context.program_binding_id.empty() ||
+  if (context.program_revision.empty() || context.program_binding_id.empty() ||
       context.retained_bundle_id.empty() || context.graph_revision.empty() ||
       !context.active_publication_generation.nonzero() ||
       context.active_publication_generation.value() > kMaximumKernelJsonInteger ||
@@ -52,7 +51,6 @@ bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
     return false;
   const auto& binding = *context.program_binding;
   if (binding.program_binding_id != context.program_binding_id ||
-      binding.program_id != context.program_id ||
       binding.program_revision != context.program_revision ||
       binding.retained_bundle_id != context.retained_bundle_id ||
       binding.graph_revision != context.graph_revision)
@@ -85,7 +83,7 @@ bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
 bool same_context(const AppliedProgramBlackboardContextDTO& left,
                   const AppliedProgramBlackboardContextDTO& right) {
   return left.active_publication_generation == right.active_publication_generation &&
-         left.program_id == right.program_id && left.program_revision == right.program_revision &&
+         left.program_revision == right.program_revision &&
          left.program_binding_id == right.program_binding_id &&
          left.retained_bundle_id == right.retained_bundle_id &&
          left.graph_revision == right.graph_revision &&
@@ -220,14 +218,17 @@ bool ResourceAddressedExecutionKernel::program_blackboard_scope_current_locked(
         capture->program_run_id != *scope.program_run_id ||
         capture->claim_generation != *scope.claim_generation ||
         capture->program_binding_id != actual_binding.program_binding_id ||
-        capture->program_id != actual_binding.program_id ||
         capture->program_revision != actual_binding.program_revision ||
         capture->retained_bundle_id != actual_binding.retained_bundle_id ||
         capture->graph_revision != actual_binding.graph_revision)
       return false;
-    const bool starting_without_claim = cycle.state == ProgramCycleStateDTO::kStarting &&
-                                        cycle.program_run_id == scope.program_run_id &&
-                                        !cycle.cycle_claim_generation;
+    // K-6, as the claim admission reads it (kernel_cell_admission_owner.cpp
+    // `MatchingStartingProgramCycleLocked`): `starting` names its run only
+    // after the claim; until then the run number is the cycle generation.
+    const bool starting_without_claim =
+        cycle.state == ProgramCycleStateDTO::kStarting &&
+        cycle.program_run_id.value_or(ProgramRunNumber(cycle.cycle_generation)) == *scope.program_run_id &&
+        !cycle.cycle_claim_generation;
     return cycle_matches(scope, cycle) || idle_predecessor || starting_without_claim;
   }
   if (scope.program_run_id) {
@@ -252,7 +253,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
     ActiveBundlePublicationGeneration publication,
     const std::shared_ptr<IIoSignalService>& expected_service) {
   if (!publication.nonzero() || publication.value() > kMaximumKernelJsonInteger ||
-      candidate.program_binding_id.empty() || candidate.program_id.empty() ||
+      candidate.program_binding_id.empty() ||
       candidate.program_revision.empty() || candidate.retained_bundle_id.empty() ||
       candidate.graph_revision.empty() ||
       scope.program_run_id.has_value() != scope.claim_generation.has_value() ||
@@ -260,7 +261,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
       (scope.claim_generation && !scope.claim_generation->nonzero()))
     return Result<void>::Err(bb_error("program_bb_scope_stale"));
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // A matching pending Apply fence is an observation, never a source grant.
   // Real installation/publication still require the existing fence to clear.
   auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
@@ -289,6 +290,15 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
   return Result<void>::Ok();
 }
 
+bool ResourceAddressedExecutionKernel::program_blackboard_source_ready(
+    const std::uint64_t cycle_generation) const {
+  // The two not-ready reasons the Kernel gives (`program_bb_cycle_status_closed`,
+  // `program_bb_cycle_not_observed`) both end here; the guard is released at
+  // once and nothing is admitted.
+  const auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
+  return owner.ok() && owner.value().cycle().cycle_generation >= cycle_generation;
+}
+
 Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardContext(
     AppliedProgramBlackboardContextDTO context,
     const std::shared_ptr<IIoSignalService>& expected_service) {
@@ -296,7 +306,7 @@ Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardCo
     return Result<void>::Err(bb_error("program_bb_context_invalid", true));
   auto immutable = std::make_shared<const AppliedProgramBlackboardContextDTO>(std::move(context));
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Result<void>::Err(bb_error("program_bb_apply_fence_held"));
@@ -343,7 +353,7 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
   using Reply = Result<IoProgramBlackboardAcknowledgementDTO>;
   const auto trusted_received_at_ns = clock_.now();
   std::lock_guard submission_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Reply::Err(bb_error("program_bb_apply_fence_held"));

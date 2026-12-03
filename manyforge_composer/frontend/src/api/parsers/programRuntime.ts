@@ -6,10 +6,20 @@ import type {
   PersistentKeyValue,
   PersistentKeyValueEdit,
   PersistentKeyValues,
+  ProgramRunKeyValue,
+  ProgramRunKeyValues,
   ExpressionCheckResult,
   ExpressionDiagnostic,
   ExpressionValueType,
+  ProgramBlendReason,
+  ProgramBlendReasonCode,
   ProgramCycleStatus,
+  ProgramFailureRelease,
+  ProgramLookAheadEntry,
+  ProgramLookAheadStopCode,
+  ProgramMotionMark,
+  ProgramNodeTiming,
+  ProgramNodeWaitValue,
   ProgramRunStateName,
   ProgramRunStatus,
   FailureDetails,
@@ -19,6 +29,8 @@ import type {
   CycleRecoveryAction,
   CycleRecoveryActionId,
   CycleRecoveryOffer,
+  ProgramOperatorQuestion,
+  ProgramOperatorQuestionOption,
   ProgramRecoveryHold,
   ProgramRuntimeControlProjection,
   ProgramRuntimeControlsSnapshot,
@@ -41,6 +53,7 @@ import {
   digestAt,
   exactKeysAt,
   fail,
+  int64NumberOrTextAt,
   integerAt,
   jsonRecordAt,
   jsonValueAt,
@@ -65,11 +78,12 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
     'runtime_control_revision', 'recovery_offer', 'run', 'runtime_controls',
     'execution_control_revision',
     'causal_request_key', 'current_command_kind', 'runner_commands',
-    'failure', 'reset_phase', 'reset_options', 'reset_robot_position', 'allowed_commands',
+    'failure', 'failure_releases', 'reset_phase', 'reset_options', 'reset_robot_position',
+    'allowed_commands',
   ], ['run_end', 'causal_display'], 'programCycleStatus');
   const state = stringAt(record.state, 'programCycleStatus.state');
   if (!['idle_after_reset', 'starting', 'running',
-    'resetting', 'terminal_awaiting_reset', 'recovery_required'].includes(state)) {
+    'resetting', 'terminal_awaiting_reset'].includes(state)) {
     return fail('programCycleStatus.state', 'a supported Program cycle state');
   }
   const parsed: ProgramCycleStatus = {
@@ -131,6 +145,14 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
     failure: record.failure === null
       ? null
       : jsonRecordAt(record.failure, 'programCycleStatus.failure'),
+    failureReleases: boundedArrayAt(
+      record.failure_releases,
+      'programCycleStatus.failure_releases',
+      MAXIMUM_FAILURE_RELEASES,
+    ).map((value, index) => parseFailureRelease(
+      value,
+      `programCycleStatus.failure_releases[${index}]`,
+    )),
     ...(record.run_end === undefined ? {} : {
       runEnd: record.run_end === null
         ? null : parseProgramRunEnd(record.run_end, 'programCycleStatus.run_end'),
@@ -144,10 +166,11 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
       : (() => {
         const path = 'programCycleStatus.reset_options';
         const options = objectAt(record.reset_options, path);
-        exactKeysAt(options, ['reload_initial_scene', 'reset_robot_position'], path);
+        exactKeysAt(options, ['reload_initial_scene', 'reset_robot_position', 'reset_stored_values'], path);
         return {
           reloadInitialScene: booleanAt(options.reload_initial_scene, `${path}.reload_initial_scene`),
           resetRobotPosition: booleanAt(options.reset_robot_position, `${path}.reset_robot_position`),
+          resetStoredValues: booleanAt(options.reset_stored_values, `${path}.reset_stored_values`),
         };
       })(),
     resetRobotPosition: (() => {
@@ -187,7 +210,7 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
       : parseProgramRuntimeControlProjection(record.runtime_controls),
   };
   if (parsed.resetOptions !== null && (
-    !['resetting', 'recovery_required'].includes(parsed.state)
+    parsed.state !== 'resetting'
     || parsed.currentCommandKind !== 'program_reset'
   )) {
     return fail('programCycleStatus.reset_options', 'an accepted Reset intent');
@@ -209,10 +232,6 @@ export function parseProgramCycleStatus(value: unknown): ProgramCycleStatus {
       || !(parsed.resetOptions.reloadInitialScene || parsed.resetOptions.resetRobotPosition)
     )) {
       return fail('programCycleStatus.reset_options', 'a selected no-run Reset with no claim or terminal reference');
-    }
-    if (parsed.programRunId === null && parsed.state === 'recovery_required'
-      && parsed.failure?.failed_phase !== parsed.resetPhase) {
-      return fail('programCycleStatus.failure', 'the exact failed phase of the selected no-run Reset');
     }
   }
   if (parsed.run === null) {
@@ -553,9 +572,13 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'capture',
       'details',
       'halt',
+      'look_ahead',
       'message',
+      'motion_marks',
       'node_status_revision',
+      'node_running_since_utc_ns',
       'node_statuses',
+      'node_wait_values',
       'origin',
       'owner_id',
       'reason_code',
@@ -569,8 +592,8 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     path,
   );
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_run_status.v5') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v5');
+  if (schemaVersion !== 'manyforge.program_run_status.v8') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v8');
   }
   const state = stringAt(record.state, `${path}.state`) as ProgramRunStateName;
   if (!PROGRAM_RUN_STATES.has(state)) {
@@ -587,7 +610,6 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'node_policy_digest',
       'owner_identities',
       'program_binding_id',
-      'program_id',
       'program_revision',
       'program_run_id',
       'retained_bundle_id',
@@ -649,7 +671,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     if (
       instanceId.length === 0
       || instanceId.length > 512
-      || !['idle', 'running', 'held', 'success', 'failure', 'interrupted'].includes(status)
+      || !['idle', 'running', 'stopping', 'held', 'success', 'failure', 'interrupted'].includes(status)
     ) {
       return fail(
         `${path}.node_statuses.${instanceId}`,
@@ -700,7 +722,6 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
         capture.source_document_digest,
         `${path}.capture.source_document_digest`,
       ),
-      programId: stringAt(capture.program_id, `${path}.capture.program_id`),
       programRevision: digestAt(
         capture.program_revision,
         `${path}.capture.program_revision`,
@@ -743,7 +764,153 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     runEnd: record.run_end === undefined || record.run_end === null
       ? null : parseProgramRunEnd(record.run_end, `${path}.run_end`),
     halt,
+    nodeRunningSinceUtcNs: nodeRunningSinceAt(record.node_running_since_utc_ns, `${path}.node_running_since_utc_ns`),
+    nodeWaitValues: nodeWaitValuesAt(record.node_wait_values, `${path}.node_wait_values`),
+    lookAhead: lookAheadAt(record.look_ahead, `${path}.look_ahead`),
+    motionMarks: motionMarksAt(record.motion_marks, `${path}.motion_marks`),
   };
+}
+
+const LOOK_AHEAD_STOP_CODES = new Set<ProgramLookAheadStopCode>([
+  'blocking_node', 'later_motion_depends', 'parallel_boundary',
+  'reaction_scope', 'window_full', 'end_of_branch',
+]);
+
+const BLEND_REASON_CODES = new Set<ProgramBlendReasonCode>([
+  'look_ahead_stopped', 'tree_not_there_yet', 'not_prepared_in_time',
+  'joined_path_in_collision', 'value_changed_too_late', 'speed_changed_before_commit',
+]);
+
+const NODE_TIMINGS = new Set<ProgramNodeTiming>([
+  'stop_here', 'blocking', 'in_flow', 'decide_ahead', 'confirm_at_blend',
+]);
+
+/** Where each robot's look-ahead stops per branch; bounded by the window (at most 5 per robot and branch). */
+function lookAheadAt(value: unknown, path: string): ProgramLookAheadEntry[] {
+  return boundedArrayAt(value, path, 4096).map((item, index) => {
+    const rowPath = `${path}[${index}]`;
+    const row = objectAt(item, rowPath);
+    exactKeysAt(row, ['robot', 'branch', 'stops_at', 'reason'], rowPath);
+    const robot = objectAt(row.robot, `${rowPath}.robot`);
+    exactKeysAt(robot, ['component_id', 'command_target_id'], `${rowPath}.robot`);
+    const reason = objectAt(row.reason, `${rowPath}.reason`);
+    exactKeysAt(reason, ['code', 'node_kind', 'other_timings', 'depends_on'], `${rowPath}.reason`);
+    const code = stringAt(reason.code, `${rowPath}.reason.code`) as ProgramLookAheadStopCode;
+    if (!LOOK_AHEAD_STOP_CODES.has(code)) {
+      return fail(`${rowPath}.reason.code`, 'a supported look-ahead stop reason');
+    }
+    const otherTimings = reason.other_timings === null
+      ? null
+      : boundedArrayAt(reason.other_timings, `${rowPath}.reason.other_timings`, 5).map((timing, at) => {
+        const text = stringAt(timing, `${rowPath}.reason.other_timings[${at}]`) as ProgramNodeTiming;
+        if (!NODE_TIMINGS.has(text)) {
+          return fail(`${rowPath}.reason.other_timings[${at}]`, 'a node timing');
+        }
+        return text;
+      });
+    const dependsOn = nullableStringAt(
+      reason.depends_on,
+      `${rowPath}.reason.depends_on`,
+    ) as ProgramLookAheadEntry['reason']['dependsOn'];
+    if (dependsOn !== null && dependsOn !== 'tool_or_scene'
+      && dependsOn !== 'end_position' && dependsOn !== 'value') {
+      return fail(`${rowPath}.reason.depends_on`, 'tool_or_scene, end_position, value or null');
+    }
+    return {
+      robot: {
+        componentId: nonEmptyStringAt(robot.component_id, `${rowPath}.robot.component_id`),
+        commandTargetId: nonEmptyStringAt(robot.command_target_id, `${rowPath}.robot.command_target_id`),
+      },
+      branch: nonEmptyStringAt(row.branch, `${rowPath}.branch`),
+      stopsAt: nonEmptyStringAt(row.stops_at, `${rowPath}.stops_at`),
+      reason: {
+        code,
+        nodeKind: nullableStringAt(reason.node_kind, `${rowPath}.reason.node_kind`),
+        otherTimings,
+        dependsOn,
+      },
+    };
+  });
+}
+
+function blendReasonAt(value: unknown, path: string): ProgramBlendReason {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['code', 'node_instance_id'], path);
+  const code = stringAt(record.code, `${path}.code`) as ProgramBlendReasonCode;
+  if (!BLEND_REASON_CODES.has(code)) return fail(`${path}.code`, 'a supported blend reason');
+  return {
+    code,
+    nodeInstanceId: nullableStringAt(record.node_instance_id, `${path}.node_instance_id`),
+  };
+}
+
+/** The prepared motions by node instance. */
+function motionMarksAt(value: unknown, path: string): Record<string, ProgramMotionMark> {
+  const entries = Object.entries(objectAt(value, path));
+  if (entries.length > 100_000) return fail(path, 'at most 100000 motion marks');
+  return Object.fromEntries(entries.map(([id, item]) => {
+    const rowPath = `${path}.${id}`;
+    const row = objectAt(item, rowPath);
+    exactKeysAt(row, ['prepared', 'blend', 'last_blend_not_possible'], rowPath);
+    if (row.prepared !== true) return fail(`${rowPath}.prepared`, 'true');
+    let blend: ProgramMotionMark['blend'] = null;
+    if (row.blend !== null) {
+      const blendRecord = objectAt(row.blend, `${rowPath}.blend`);
+      exactKeysAt(blendRecord, ['status', 'reason'], `${rowPath}.blend`);
+      const status = stringAt(blendRecord.status, `${rowPath}.blend.status`);
+      if (status !== 'ready' && status !== 'will_stop_exactly') {
+        return fail(`${rowPath}.blend.status`, 'ready or will_stop_exactly');
+      }
+      blend = { status, reason: blendReasonAt(blendRecord.reason, `${rowPath}.blend.reason`) };
+    }
+    const mark: ProgramMotionMark = {
+      prepared: true,
+      blend,
+      lastBlendNotPossible: row.last_blend_not_possible === null
+        ? null
+        : blendReasonAt(row.last_blend_not_possible, `${rowPath}.last_blend_not_possible`),
+    };
+    return [id, mark];
+  }));
+}
+
+/** When each running node started (UTC nanoseconds), at most 64 nodes. */
+function nodeRunningSinceAt(value: unknown, path: string): Record<string, string> {
+  const entries = Object.entries(objectAt(value, path));
+  if (entries.length > 64) return fail(path, 'at most 64 running nodes');
+  return Object.fromEntries(entries.map(([id, since]) => [id, int64NumberOrTextAt(since, `${path}.${id}`)]));
+}
+
+/** The waited value of running wait nodes, at most 32 nodes. */
+function nodeWaitValuesAt(value: unknown, path: string): Record<string, ProgramNodeWaitValue> {
+  const entries = Object.entries(objectAt(value, path));
+  if (entries.length > 32) return fail(path, 'at most 32 wait nodes');
+  return Object.fromEntries(entries.map(([id, item]) => {
+    const rowPath = `${path}.${id}`;
+    const row = objectAt(item, rowPath);
+    const kind = stringAt(row.kind, `${rowPath}.kind`);
+    if (kind !== 'key' && kind !== 'gripper') return fail(`${rowPath}.kind`, 'key or gripper');
+    const text = (key: string) => (row[key] === undefined ? undefined : stringAt(row[key], `${rowPath}.${key}`));
+    const scalar = row.value;
+    if (!(scalar === undefined || scalar === null || typeof scalar === 'string' || typeof scalar === 'boolean'
+      || (typeof scalar === 'number' && Number.isFinite(scalar)))) {
+      return fail(`${rowPath}.value`, 'a JSON scalar');
+    }
+    const key = text('key');
+    const componentId = text('component_id');
+    const state = text('state');
+    const parsed: ProgramNodeWaitValue = {
+      kind,
+      ...(key === undefined ? {} : { key }),
+      ...(scalar === undefined ? {} : { value: scalar }),
+      ...(componentId === undefined ? {} : { componentId }),
+      ...(state === undefined ? {} : { state }),
+      ...(row.observed_at_utc_ns === undefined ? {} : {
+        observedAtUtcNs: int64NumberOrTextAt(row.observed_at_utc_ns, `${rowPath}.observed_at_utc_ns`),
+      }),
+    };
+    return [id, parsed];
+  }));
 }
 
 const RECOVERY_ACTION_IDS = new Set<CycleRecoveryActionId>([
@@ -755,6 +922,25 @@ const RECOVERY_ACTION_IDS = new Set<CycleRecoveryActionId>([
   'continue_with_failure',
   'reset_cycle',
 ]);
+
+/** The engine's bound of kept failure-hold releases (OD-457). */
+const MAXIMUM_FAILURE_RELEASES = 8;
+
+function parseFailureRelease(value: unknown, path: string): ProgramFailureRelease {
+  const release = objectAt(value, path);
+  exactKeysAt(release, ['program_run_id', 'node_instance_id', 'node_attempt_id', 'request_key'], path);
+  const nodeInstanceId = nullableStringAt(release.node_instance_id, `${path}.node_instance_id`);
+  const nodeAttemptId = nullablePositiveIntegerAt(release.node_attempt_id, `${path}.node_attempt_id`);
+  if ((nodeInstanceId === null) !== (nodeAttemptId === null)) {
+    return fail(path, 'a released node with its attempt, or neither');
+  }
+  return {
+    programRunId: positiveIntegerAt(release.program_run_id, `${path}.program_run_id`),
+    nodeInstanceId,
+    nodeAttemptId,
+    requestKey: requestKeyAt(release.request_key, `${path}.request_key`),
+  };
+}
 
 function nullablePositiveIntegerAt(value: unknown, path: string): number | null {
   return value === null ? null : positiveIntegerAt(value, path);
@@ -1147,7 +1333,8 @@ function parseExecutionSelectionControls(value: unknown, path: string): ProgramE
       'stop_allowed', 'start_allowed', 'start_unavailable_reason',
       'resume_allowed', 'resume_unavailable_reason',
       'runtime_scale_selector', 'runtime_scale_unavailable_reason',
-      'resource_ids'], ['ordinary_held_node_count'], key);
+      'resource_ids', 'stopped_by', 'stopped_by_node_instance_id'],
+    ['ordinary_held_node_count'], key);
     const groupId = stringAt(row.group_id, `${key}.group_id`);
     if (!/^[a-z][a-z0-9_.-]{0,127}$/.test(groupId) || groupId === 'inherit' || groupId <= previous) {
       return fail(key, 'canonical unique captured group IDs');
@@ -1193,6 +1380,18 @@ function parseExecutionSelectionControls(value: unknown, path: string): ProgramE
     ))) {
       return fail(`${key}.resource_ids`, 'sorted unique resource IDs');
     }
+    const stoppedBy = nullableStringAt(row.stopped_by, `${key}.stopped_by`);
+    const stoppedByNodeInstanceId = nullableStringAt(
+      row.stopped_by_node_instance_id,
+      `${key}.stopped_by_node_instance_id`,
+    );
+    if (stoppedBy !== null && stoppedBy !== 'program') {
+      return fail(`${key}.stopped_by`, 'program or null');
+    }
+    if ((stoppedBy === null) !== (stoppedByNodeInstanceId === null)
+      || stoppedByNodeInstanceId === '') {
+      return fail(key, 'a Program Stop attribution with its node, or neither');
+    }
     if (nodeCount > 100_000 || heldNodeCount < 0 || heldNodeCount > nodeCount
       || (ordinaryHeldNodeCount !== null && (ordinaryHeldNodeCount < 0 || ordinaryHeldNodeCount > heldNodeCount))
       || (state === 'running' && heldNodeCount !== 0)
@@ -1212,7 +1411,8 @@ function parseExecutionSelectionControls(value: unknown, path: string): ProgramE
       state: state as ProgramExecutionSelectionControls['groups'][number]['state'],
       stopAllowed, startAllowed, startUnavailableReason,
       resumeAllowed, resumeUnavailableReason,
-      runtimeScaleSelector, runtimeScaleUnavailableReason, resourceIds };
+      runtimeScaleSelector, runtimeScaleUnavailableReason, resourceIds,
+      stoppedBy: stoppedBy as 'program' | null, stoppedByNodeInstanceId };
   });
   if (!groups.some((group) => group.groupId === 'all')) return fail(path, 'the built-in all selection');
   return { holdRevision, motionHeld, groups };
@@ -1237,6 +1437,71 @@ function parseProgramRecoveryHold(value: unknown, path: string): ProgramRecovery
   };
 }
 
+const OPERATOR_OPTION_ID = /^[a-z][a-z0-9_.-]*$/;
+
+function parseProgramOperatorQuestionOption(
+  value: unknown,
+  path: string,
+): ProgramOperatorQuestionOption {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['option_id', 'label', 'result'], path);
+  const optionId = stringAt(record.option_id, `${path}.option_id`);
+  if (!OPERATOR_OPTION_ID.test(optionId) || optionId.length > 128) {
+    return fail(`${path}.option_id`, 'an option identifier of at most 128 bytes');
+  }
+  const result = stringAt(record.result, `${path}.result`);
+  if (result !== 'success' && result !== 'failure') {
+    return fail(`${path}.result`, 'success or failure');
+  }
+  return {
+    optionId,
+    label: nonEmptyStringAt(record.label, `${path}.label`),
+    result,
+  };
+}
+
+function parseProgramOperatorQuestion(value: unknown, path: string): ProgramOperatorQuestion {
+  const record = objectAt(value, path);
+  exactKeysAt(record, [
+    'schema_version', 'offer_id', 'offer_revision', 'program_run_id',
+    'node_instance_id', 'node_attempt_id', 'message', 'severity', 'options',
+    'hold_motion_group_ids',
+  ], path);
+  const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
+  if (schemaVersion !== 'manyforge.program_operator_question.v1') {
+    return fail(`${path}.schema_version`, 'manyforge.program_operator_question.v1');
+  }
+  const severity = stringAt(record.severity, `${path}.severity`);
+  if (severity !== 'info' && severity !== 'warning' && severity !== 'fault') {
+    return fail(`${path}.severity`, 'info, warning or fault');
+  }
+  const options = boundedArrayAt(record.options, `${path}.options`, 8)
+    .map((item, index) => parseProgramOperatorQuestionOption(item, `${path}.options[${index}]`));
+  if (options.length < 2 || new Set(options.map((option) => option.optionId)).size !== options.length) {
+    return fail(`${path}.options`, '2 to 8 options with unique identifiers');
+  }
+  const holdMotionGroupIds = boundedArrayAt(
+    record.hold_motion_group_ids,
+    `${path}.hold_motion_group_ids`,
+    4097,
+  ).map((item, index) => nonEmptyStringAt(item, `${path}.hold_motion_group_ids[${index}]`));
+  if (new Set(holdMotionGroupIds).size !== holdMotionGroupIds.length) {
+    return fail(`${path}.hold_motion_group_ids`, 'unique motion group IDs');
+  }
+  return {
+    schemaVersion,
+    offerId: digestAt(record.offer_id, `${path}.offer_id`),
+    offerRevision: positiveIntegerAt(record.offer_revision, `${path}.offer_revision`),
+    programRunId: positiveIntegerAt(record.program_run_id, `${path}.program_run_id`),
+    nodeInstanceId: nonEmptyStringAt(record.node_instance_id, `${path}.node_instance_id`),
+    nodeAttemptId: positiveIntegerAt(record.node_attempt_id, `${path}.node_attempt_id`),
+    message: nonEmptyStringAt(record.message, `${path}.message`),
+    severity,
+    options,
+    holdMotionGroupIds,
+  };
+}
+
 export function parseProgramRuntimeControlProjection(
   value: unknown,
 ): ProgramRuntimeControlProjection {
@@ -1245,13 +1510,13 @@ export function parseProgramRuntimeControlProjection(
   exactKeysAt(record, [
     'schema_version', 'owner_id', 'program_run_id',
     'run_revision', 'runtime_controls', 'recovery_offer', 'recovery_offers',
-    'execution_selections',
+    'operator_questions', 'execution_selections',
   ], path);
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_runtime_control_projection.v10') {
+  if (schemaVersion !== 'manyforge.program_runtime_control_projection.v11') {
     return fail(
       `${path}.schema_version`,
-      'manyforge.program_runtime_control_projection.v10',
+      'manyforge.program_runtime_control_projection.v11',
     );
   }
   const programRunId = positiveIntegerAt(record.program_run_id, `${path}.program_run_id`);
@@ -1264,10 +1529,13 @@ export function parseProgramRuntimeControlProjection(
     : parseCycleRecoveryOffer(record.recovery_offer, `${path}.recovery_offer`);
   const recoveryHolds = boundedArrayAt(record.recovery_offers, `${path}.recovery_offers`, 4096)
     .map((item, index) => parseProgramRecoveryHold(item, `${path}.recovery_offers[${index}]`));
+  const operatorQuestions = boundedArrayAt(record.operator_questions, `${path}.operator_questions`, 4096)
+    .map((item, index) => parseProgramOperatorQuestion(item, `${path}.operator_questions[${index}]`));
   if (
     runtimeControls.programRunId !== programRunId
     || (recoveryOffer !== null && recoveryOffer.programRunId !== programRunId)
     || recoveryHolds.some((hold) => hold.offer.programRunId !== programRunId)
+    || operatorQuestions.some((question) => question.programRunId !== programRunId)
   ) {
     return fail(path, 'one exact Program-run identity');
   }
@@ -1277,6 +1545,13 @@ export function parseProgramRuntimeControlProjection(
   ) {
     return fail(`${path}.recovery_offers`, 'one offer per held node');
   }
+  if (
+    new Set(operatorQuestions.map((question) => question.offerId)).size !== operatorQuestions.length
+    || new Set(operatorQuestions.map((question) => question.nodeInstanceId)).size
+      !== operatorQuestions.length
+  ) {
+    return fail(`${path}.operator_questions`, 'one question per node');
+  }
   return {
     schemaVersion,
     ownerId: stringAt(record.owner_id, `${path}.owner_id`),
@@ -1285,6 +1560,7 @@ export function parseProgramRuntimeControlProjection(
     runtimeControls,
     recoveryOffer,
     recoveryHolds,
+    operatorQuestions,
     executionSelections: parseExecutionSelectionControls(record.execution_selections, `${path}.execution_selections`),
   };
 }
@@ -1347,6 +1623,50 @@ function persistentKeyValueEditAt(value: unknown, path: string): PersistentKeyVa
     nodeAttemptId: nullablePositiveIntegerAt(record.node_attempt_id, `${path}.node_attempt_id`),
     reason,
     detail: nullableStringAt(record.detail, `${path}.detail`),
+  };
+}
+
+function programRunKeyValueAt(value: unknown, path: string): ProgramRunKeyValue {
+  const record = objectAt(value, path);
+  const key = nonEmptyStringAt(record.key, `${path}.key`);
+  const type = nonEmptyStringAt(record.type, `${path}.type`);
+  const valueState = stringAt(record.value_state, `${path}.value_state`);
+  if (valueState === 'value') {
+    exactKeysAt(record, ['key', 'type', 'value', 'value_state'], path);
+    return { key, type, valueState, value: jsonValueAt(record.value, `${path}.value`) };
+  }
+  if (valueState !== 'no_value' && valueState !== 'omitted') {
+    return fail(`${path}.value_state`, 'value, no_value or omitted');
+  }
+  exactKeysAt(record, ['key', 'type', 'value_state'], path);
+  return { key, type, valueState };
+}
+
+/** A run's current key values (GET /api/program/runs/{id}/blackboard-values). */
+export function parseProgramRunKeyValues(
+  value: unknown,
+  path = 'programRunKeyValues',
+): ProgramRunKeyValues {
+  const record = objectAt(value, path);
+  // Headless adds the run's start identity and display form (1.5).
+  exactKeysAt(record, [
+    'application_start_id', 'display', 'keys', 'node_status_revision', 'owner_id',
+    'program_run_id', 'run_revision', 'schema_version',
+  ], path);
+  if (record.schema_version !== 'manyforge.program_runtime_blackboard_values.v1') {
+    return fail(`${path}.schema_version`, 'manyforge.program_runtime_blackboard_values.v1');
+  }
+  if (!isApplicationStartId(record.application_start_id)) {
+    return fail(`${path}.application_start_id`, '16 lowercase hex characters');
+  }
+  nonEmptyStringAt(record.display, `${path}.display`);
+  nonEmptyStringAt(record.owner_id, `${path}.owner_id`);
+  return {
+    programRunId: positiveIntegerAt(record.program_run_id, `${path}.program_run_id`),
+    runRevision: positiveIntegerAt(record.run_revision, `${path}.run_revision`),
+    nodeStatusRevision: integerAt(record.node_status_revision, `${path}.node_status_revision`),
+    keys: arrayAt(record.keys, `${path}.keys`)
+      .map((row, index) => programRunKeyValueAt(row, `${path}.keys[${index}]`)),
   };
 }
 
@@ -1469,7 +1789,6 @@ function parseImplementationAvailability(
       'owner_health_available',
       'reasons',
       'reason_codes',
-      'restoration_gates',
     ],
     path,
   );
@@ -1495,7 +1814,6 @@ function parseImplementationAvailability(
       parseNodeAvailabilityErrorDTO(reason, `${path}.reasons[${index}]`)
     )),
     reasonCodes: stringArrayAt(record.reason_codes, `${path}.reason_codes`),
-    restorationGates: stringArrayAt(record.restoration_gates, `${path}.restoration_gates`),
   };
 }
 
@@ -1583,7 +1901,6 @@ export function parseNodeEnvironmentResponse(value: unknown): NodeEnvironmentRes
       executionAvailable: false,
       reasons: [],
       reasonCodes: ['active_node_environment_unavailable'],
-      restorationGates: [],
     };
   });
   if (record.availability === undefined) {
@@ -1593,7 +1910,6 @@ export function parseNodeEnvironmentResponse(value: unknown): NodeEnvironmentRes
       portableAuthoringAvailable: true,
       executionAvailable: false,
       reasonCodes: ['active_node_environment_unavailable'],
-      restorationGates: [],
       active: null,
     };
   }
@@ -1607,7 +1923,6 @@ export function parseNodeEnvironmentResponse(value: unknown): NodeEnvironmentRes
       'manager_runtime_converged',
       'portable_authoring_available',
       'reason_codes',
-      'restoration_gates',
     ],
     'nodeEnvironment.availability',
   );
@@ -1633,10 +1948,6 @@ export function parseNodeEnvironmentResponse(value: unknown): NodeEnvironmentRes
     reasonCodes: stringArrayAt(
       availability.reason_codes,
       'nodeEnvironment.availability.reason_codes',
-    ),
-    restorationGates: stringArrayAt(
-      availability.restoration_gates,
-      'nodeEnvironment.availability.restoration_gates',
     ),
     active: {
       retainedBundleId: stringAt(

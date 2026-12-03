@@ -23,6 +23,7 @@ import type {
   CycleRecoveryActionId,
   CycleRecoveryOffer,
   PersistentKeyValues,
+  ProgramOperatorQuestion,
   ProgramRuntimeControlProjection,
   ProgramGroupRuntimeScaleState,
   ProgramCycleStatus,
@@ -32,6 +33,7 @@ import type {
   StructuredError,
 } from '../types/api';
 import type { ComposerHeadlessState } from '../types/headless';
+import { pendingManagerApply } from '../state/viewerModelReadiness';
 import type { CellLatch, CellState, RunReadiness } from '../types/components';
 import { useActivateExecute } from './useActivateExecute';
 import {
@@ -104,7 +106,7 @@ export function programCurrentStatusSummary(
   const activeNodes = run === null
     ? []
     : Object.entries(run.nodeStatuses)
-      .filter(([, status]) => status === 'running' || status === 'held' || status === 'failure')
+      .filter(([, status]) => status === 'running' || status === 'stopping' || status === 'held' || status === 'failure')
       .slice(0, 6)
       .map(([node, status]) => `${node}=${status}`);
   const recovery = controls?.recoveryOffer ?? null;
@@ -234,6 +236,9 @@ interface ProgramRuntimeState {
   /** The failed run whose notice was dismissed or superseded by a command. */
   dismissedFailureKey?: string | null;
   errorRefusal: StructuredError | null;
+  /** The pending name of the command `error` reports (`blackboard:<key>`,
+   * `recovery:…`, `reset`…); null for a synthesized run-failure notice. */
+  errorCommand?: string | null;
 }
 
 /**
@@ -263,7 +268,7 @@ const INITIAL_STATE: ProgramRuntimeState = {
   selectionPending: [],
   controlPending: null,
   error: null,
-  errorRefusal: null,
+  errorRefusal: null, errorCommand: null,
 };
 
 function currentScenarioKey(value: CurrentScenarioResponse | null): string {
@@ -310,6 +315,9 @@ function controlsKey(value: ProgramRuntimeControlProjection | null): string {
       + (value.recoveryHolds ?? []).map((hold) => (
         `${hold.offer.offerId}@${hold.offer.offerRevision}`
       )).join(',') + ':'
+      + (value.operatorQuestions ?? []).map((question) => (
+        `${question.offerId}@${question.offerRevision}`
+      )).join(',') + ':'
       + JSON.stringify(value.executionSelections);
 }
 
@@ -323,6 +331,24 @@ function offerWithId(
   return value?.recoveryHolds.find((hold) => hold.offer.offerId === offerId)?.offer ?? null;
 }
 
+/** The open operator question with this offer ID. */
+function questionWithId(
+  value: ProgramRuntimeControlProjection | null,
+  offerId: string,
+): ProgramOperatorQuestion | null {
+  return (value?.operatorQuestions ?? []).find((question) => question.offerId === offerId) ?? null;
+}
+
+/** The current revision of a recovery offer or an operator question, by its offer ID. */
+function offerRevisionWithId(
+  value: ProgramRuntimeControlProjection | null,
+  offerId: string,
+): number | null {
+  return offerWithId(value, offerId)?.offerRevision
+    ?? questionWithId(value, offerId)?.offerRevision
+    ?? null;
+}
+
 export function controlPendingAfterProjection(
   pending: string | null,
   previous: ProgramRuntimeControlProjection | null,
@@ -333,14 +359,14 @@ export function controlPendingAfterProjection(
   if (run !== null && ['stopped', 'succeeded', 'failed'].includes(run.state)) {
     return null;
   }
-  // `recovery:<offer id>:<action id>` is pending until that offer's revision
-  // changes or the owner retires it (offer IDs are digests and contain a
-  // colon; action IDs do not).
+  // `recovery:<offer id>:<action id>` is pending until that offer's (or
+  // operator question's) revision changes or the owner retires it (offer IDs
+  // are digests and contain a colon; action and option IDs do not).
   const offerId = pending.slice('recovery:'.length, pending.lastIndexOf(':'));
-  const expected = offerWithId(previous, offerId);
-  const current = offerWithId(observed, offerId);
+  const expected = offerRevisionWithId(previous, offerId);
+  const current = offerRevisionWithId(observed, offerId);
   if (expected === null) return pending;
-  return current === null || current.offerRevision !== expected.offerRevision
+  return current === null || current !== expected
     ? null
     : pending;
 }
@@ -404,7 +430,7 @@ export function programPendingAfterProjection(
       || (origin?.cycleGeneration != null && cycle.cycleGeneration > origin.cycleGeneration)
     )) return null;
     return cycle !== null
-      && ['resetting', 'terminal_awaiting_reset', 'recovery_required']
+      && ['resetting', 'terminal_awaiting_reset']
         .includes(cycle.state)
       ? null : pending;
   }
@@ -471,6 +497,7 @@ export type ProgramResetExpectation = Pick<
 export interface ProgramResetOptions {
   reloadInitialScene?: boolean;
   resetRobotPosition?: boolean;
+  resetStoredValues?: boolean;
 }
 
 export interface ProgramResetCallOptions extends ProgramResetOptions {
@@ -494,21 +521,12 @@ export function buildProgramResetRequest(
   const allowed = cycle?.allowedCommands.some(
     (command) => command.commandKind === 'program_reset' && command.allowed,
   ) ?? false;
-  // A failed Reset (recovery_required that retains its accepted occurrence)
-  // is retried with exactly that occurrence's options, run or no run.
-  const retainedReset = cycle?.state === 'recovery_required'
-    && cycle.currentCommandKind === 'program_reset'
-    ? cycle.resetOptions : null;
   if (
     cycle === undefined
     || !allowed
-    // A recovery_required cycle whose acquire outcome is unknown announces no
-    // run; its Reset names the cycle generation alone.
-    || (cycle.programRunId === null && retainedReset === null
-      && cycle.state !== 'recovery_required' && (cycle.state !== 'idle_after_reset'
+    || (cycle.programRunId === null && (cycle.state !== 'idle_after_reset'
       || cycle.cycleClaimGeneration !== null || cycle.terminalOrSettlementReference !== null))
   ) return null;
-  const selected = retainedReset ?? options;
   return {
     source_label: 'operator_ui',
     program_run_id: cycle.programRunId,
@@ -516,8 +534,9 @@ export function buildProgramResetRequest(
     expected_claim_generation: cycle.cycleClaimGeneration,
     terminal_reference: cycle.terminalOrSettlementReference,
     settlement_evidence_digest: cycle.terminalOrSettlementReference,
-    reload_initial_scene: selected.reloadInitialScene ?? false,
-    reset_robot_position: selected.resetRobotPosition ?? false,
+    reload_initial_scene: options.reloadInitialScene ?? false,
+    reset_robot_position: options.resetRobotPosition ?? false,
+    reset_stored_values: options.resetStoredValues ?? false,
   };
 }
 
@@ -1006,7 +1025,7 @@ export function useProgramRuntime(
       : {
         ...current,
         error: null,
-        errorRefusal: null,
+        errorRefusal: null, errorCommand: null,
         failureNoticeKey: null,
         dismissedFailureKey: programFailureNoticeKey(current.run)
           ?? current.dismissedFailureKey,
@@ -1046,7 +1065,7 @@ export function useProgramRuntime(
       error: null,
       // A Program command (Reset, Run, ...) supersedes the failed-run notice.
       failureNoticeKey: null,
-      errorRefusal: null,
+      errorRefusal: null, errorCommand: null,
       dismissedFailureKey: programFailureNoticeKey(current.run)
         ?? current.dismissedFailureKey,
     }));
@@ -1054,7 +1073,7 @@ export function useProgramRuntime(
 
   const beginControlCommand = useCallback((pending: string) => {
     setState((current) => ({
-      ...current, controlPending: pending, error: null, errorRefusal: null, failureNoticeKey: null,
+      ...current, controlPending: pending, error: null, errorRefusal: null, errorCommand: null, failureNoticeKey: null,
     }));
   }, []);
 
@@ -1111,6 +1130,7 @@ export function useProgramRuntime(
         ].join(' '),
         failureNoticeKey: null,
         errorRefusal: commandRefusalCause(reason),
+        errorCommand: expectedPending,
       };
     });
   }, []);
@@ -1181,7 +1201,7 @@ export function useProgramRuntime(
         ? 'Program Reset was not sent because its backend permission or cycle identity changed. Controls were refreshed.'
         : 'Program Reset was not sent because the execution control connection is unavailable. Controls were refreshed.';
       if (mounted.current) {
-        setState((current) => ({ ...current, error: message, errorRefusal: null, failureNoticeKey: null }));
+        setState((current) => ({ ...current, error: message, errorRefusal: null, errorCommand: null, failureNoticeKey: null }));
       }
       await refresh();
       return { status: 'refused', message };
@@ -1763,6 +1783,39 @@ export function useProgramRuntime(
     );
   }, [composerRefusalReason, performRuntimeControl, state.controlPending, state.controls]);
 
+  /**
+   * Answers one open operator question with one of its options, only while
+   * that exact question revision is current. It goes as a recovery action
+   * (the option ID is the action); answering produces no motion.
+   */
+  const answerOperatorQuestion = useCallback((
+    target: Pick<ProgramOperatorQuestion, 'offerId' | 'offerRevision'>,
+    optionId: string,
+  ) => {
+    const question = questionWithId(state.controls, target.offerId);
+    if (
+      question === null || question.offerRevision !== target.offerRevision
+      || !question.options.some((option) => option.optionId === optionId)
+      || state.controlPending !== null
+      // The answer lets the Program go on: the Composer refuses it, like
+      // Retry, while Draft edits are unapplied or an assistant turn runs.
+      || composerRefusalReason !== null
+    ) return;
+    const body = {
+      source_label: 'operator_ui',
+      offer_id: question.offerId,
+      offer_revision: question.offerRevision,
+      action_id: optionId,
+      reason: 'operator answered a Program question',
+    } satisfies Record<string, JsonValue>;
+    void performRuntimeControl(
+      `recovery:${question.offerId}:${optionId}`,
+      'execution_recovery',
+      body,
+      'The answer was rejected.',
+    );
+  }, [composerRefusalReason, performRuntimeControl, state.controlPending, state.controls]);
+
   /** Resolves to null when written, otherwise to why the write was refused. */
   const writeRuntimeBlackboard = useCallback((
     key: string,
@@ -1835,6 +1888,15 @@ export function useProgramRuntime(
     };
   }, [runnerRows]);
 
+  // Read-only: a run's current key values, read under the current start.
+  const readRunKeyValues = useCallback((programRunId: number, signal?: AbortSignal) => {
+    const start = currentStart.current;
+    if (start === null) {
+      return Promise.reject(new Error('Execution owner identity is unavailable.'));
+    }
+    return api.programs.runKeyValues(programRunId, start, signal);
+  }, []);
+
   const stageManualResult = useCallback((
     outcome: 'succeeded' | 'failed',
     output: JsonValue,
@@ -1862,6 +1924,10 @@ export function useProgramRuntime(
   );
   const cycleState = snapshot?.programCycle?.state ?? null;
   const cycleFailure = snapshot?.programCycle?.failure ?? null;
+  // A Manager Apply in flight (from any client): the execution host refuses
+  // speed changes meanwhile (`apply_in_progress`).
+  const managerPayload = snapshot?.runtime.sections.manager.payload ?? null;
+  const applyInProgress = managerPayload !== null && pendingManagerApply(managerPayload) === true;
   const resetRobotPositionAvailability = snapshot?.programCycle?.resetRobotPosition ?? null;
   const runnerAllows = useCallback((commandKind: RunnerCommandKind): boolean => (
     snapshot?.programCycle.allowedCommands.some(
@@ -1892,6 +1958,7 @@ export function useProgramRuntime(
   return useMemo(() => ({
     state,
     applicationStartId,
+    applyInProgress,
     cycleState,
     cycleFailure,
     resetRobotPositionAvailability,
@@ -1917,12 +1984,16 @@ export function useProgramRuntime(
     resumeHalt,
     reset,
     applyRecoveryAction,
+    answerOperatorQuestion,
     writeRuntimeBlackboard,
     persistentValues,
+    readRunKeyValues,
     stageManualResult,
   }), [
     active,
+    answerOperatorQuestion,
     applicationStartId,
+    applyInProgress,
     applyRecoveryAction,
     dismissError,
     cycleFailure,
@@ -1935,6 +2006,7 @@ export function useProgramRuntime(
     cellLatch,
     composerRefusalReason,
     persistentValues,
+    readRunKeyValues,
     refresh,
     reset,
     run,

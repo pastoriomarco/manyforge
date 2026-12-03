@@ -25,7 +25,7 @@ const rows: ComponentManagerRow[] = [
 function workspace(revision: number) {
   return {
     draft: {
-      id: 'draft', revision, document: { api_version: 'manyforge.deployment_intent.v2' },
+      id: 'draft', revision, document: { api_version: 'manyforge.deployment_intent.v3' },
       deploymentRevision: null, differsFromSaved: true,
     },
     saved: { path: '/projects/cell.scenario', deploymentRevision: null, differsFromApplied: false },
@@ -70,7 +70,7 @@ function texts(all: ReturnType<typeof reactPropsHost>['all']): string {
 }
 
 describe('Component Manager Changes', () => {
-  it('shows the Preview\'s per-component impact; Apply opens the one confirmation', async () => {
+  it('shows the Preview\'s per-component impact; Apply is only the top bar\'s', async () => {
     const mounted = await mount();
     try {
       await mounted.click('Preview changes');
@@ -78,20 +78,16 @@ describe('Component Manager Changes', () => {
       const shown = texts(mounted.all);
       expect(shown).toContain('Restarts lite6_a; adds lite6_b; the others keep running.');
       expect(shown).toContain('description');
-      expect(mounted.button('Apply…').disabled).toBe(false);
-      await mounted.click('Apply…');
-      expect(mounted.controller.applyDraft).toHaveBeenCalledExactlyOnceWith();
+      expect(mounted.all((props) => props.children === 'Apply…')).toHaveLength(0);
     } finally { await mounted.unmount(); }
   });
 
-  it('shows the running Preview\'s busy label and names it on Apply…, until it returns', async () => {
+  it('shows the running Preview\'s busy label until it returns', async () => {
     const mounted = await mount();
     try {
       Object.assign(mounted.controller, { busy: true, busyOperation: authoringOperation('preview') });
       await mounted.render();
       expect(mounted.button('Previewing…').disabled).toBe(true);
-      expect(mounted.button('Apply…').disabled).toBe(true);
-      expect(mounted.button('Apply…').title).toBe('Preview is in progress.');
       Object.assign(mounted.controller, { busy: false, busyOperation: null });
       await mounted.render();
       expect(mounted.button('Preview changes').disabled).toBe(false);
@@ -141,16 +137,16 @@ describe('Component list', () => {
     expect(markup).toContain('aria-pressed="true"');
   });
 
-  it('shows a machine with its members, a deactivated member greyed with its badge', () => {
+  it('shows a robot controller with its members, a deactivated member greyed with its badge', () => {
     const rows: ComponentManagerRow[] = [
-      { componentId: 'lite6', profileId: 'ufactory.lite6_machine', kind: 'machine', mount: null, owner: null, role: null, active: true, change: 'applied', depth: 0 },
+      { componentId: 'lite6', profileId: 'ufactory.lite6_controller', kind: 'robot_controller', mount: null, owner: null, role: null, active: true, change: 'applied', depth: 0 },
       { componentId: 'lite6_robot_tool_io', profileId: 'ufactory.lite6_tool_io', kind: 'io_device', mount: null, owner: 'lite6', role: 'tool_io', active: false, change: 'applied', depth: 1 },
     ];
     const markup = renderToStaticMarkup(<ComponentList rows={rows}
       states={{ lite6: { component_id: 'lite6', lifecycle: 'prepared', activity: 'idle',
         streams: [], capabilities: [], observed_at_ns: 1 } }}
       selectedId={null} onSelect={vi.fn()} />);
-    expect(markup).toContain('<strong>lite6</strong><span><small>Machine · ufactory.lite6_machine</small></span>'
+    expect(markup).toContain('<strong>lite6</strong><span><small>Robot controller · ufactory.lite6_controller</small></span>'
       + '<span class="status-pill">Prepared</span>');
     expect(markup).toMatch(/class="dpick component-row component-inactive" style="--component-depth:1"/);
     // Deactivated: a dashed Off badge, its meaning in the row's title.

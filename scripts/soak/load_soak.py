@@ -89,12 +89,29 @@ def call(method: str, path: str, body: Any = None, timeout: float = 60) -> tuple
         return st, {"raw": raw[:2000].decode(errors="replace")}
 
 
+# Program run and cycle routes name the application start they act on
+# (`start_identity_required` otherwise), as the GUI's requests do.
+_START_SCOPED = ("/api/program/runs", "/api/program/cycle")
+
+
+def application_start_id() -> str:
+    st, rt = call("GET", "/api/runtime")
+    if st != 200 or not isinstance(rt, dict):
+        raise StepFailed("runtime", {"http": st, "error": err(rt)})
+    return rt["application_start_id"]
+
+
 def get(path: str, **k: Any) -> tuple[int, Any]:
+    if path.startswith(_START_SCOPED) and "application_start_id=" not in path:
+        path = f"{path}{'&' if '?' in path else '?'}application_start_id={application_start_id()}"
     return call("GET", path, **k)
 
 
 def post(path: str, body: Any = None, **k: Any) -> tuple[int, Any]:
-    return call("POST", path, {} if body is None else body, **k)
+    body = {} if body is None else body
+    if path.startswith(_START_SCOPED) and isinstance(body, dict) and "application_start_id" not in body:
+        body = {"application_start_id": application_start_id(), **body}
+    return call("POST", path, body, **k)
 
 
 def rid(prefix: str) -> str:
@@ -202,6 +219,19 @@ def do_new(step: str = "new") -> None:
         st, js = apply_command("/api/scenario/new", {"discard_unsaved": True}, timeout=300)
     LAST["new"] = time.time()
     load_outcome(step, st, js)
+    # New empties the Scene: the clear succeeded, no objects remain, and the
+    # empty cell's source model reads.
+    _, cycle = get("/api/cycle/status")
+    clear = cycle.get("scene_clear") if isinstance(cycle, dict) else None
+    _, scene = get("/api/scene")
+    logical = scene.get("logical_scene") if isinstance(scene, dict) else None
+    snapshot = ((logical or {}).get("payload") or {}).get("snapshot") or {}
+    source_status, source = get("/api/source-model")
+    if (not isinstance(clear, dict) or clear.get("state") != "succeeded"
+            or snapshot.get("objects") != [] or snapshot.get("carried_object_attachments") != []
+            or source_status != 200):
+        raise StepFailed(step, {"scene_clear": clear, "objects": snapshot.get("objects"),
+                                "source_model_http": source_status, "source_model": source})
 
 
 def do_load(scenario: str, step: str = "load") -> None:
@@ -277,6 +307,16 @@ def start_run() -> str:
 LAST: dict[str, float] = {}
 
 
+def run_status(rn: str) -> dict[str, Any]:
+    """The run's status. The route names the application start it reads
+    (`start_identity_required` otherwise); a refused read is a failed step,
+    never an ended run."""
+    st, r = get(f"/api/program/runs/{rn}")
+    if st != 200:
+        raise StepFailed("run_status", {"http": st, "error": err(r)})
+    return r
+
+
 def controls(rn: str) -> dict[str, Any] | None:
     st, cc = get(f"/api/program/runs/{rn}/runtime-controls")
     return cc if st == 200 else None
@@ -301,7 +341,7 @@ def drive_run(rn: str, scenario: str, timeout: float,
     t0 = time.time()
     r: dict[str, Any] = {}
     while time.time() - t0 < timeout:
-        st, r = get(f"/api/program/runs/{rn}")
+        r = run_status(rn)
         if r.get("state") not in ACTIVE_RUN:
             return r
         cc = controls(rn)
@@ -326,7 +366,7 @@ def drive_run(rn: str, scenario: str, timeout: float,
 
 
 def halt(rn: str) -> None:
-    st, r = get(f"/api/program/runs/{rn}")
+    r = run_status(rn)
     if r.get("state") not in ACTIVE_RUN:
         return
     # Halt names no run: every operation stops and the Program is frozen.
@@ -334,7 +374,7 @@ def halt(rn: str) -> None:
         "request_context": {"request_key": uuid.uuid4().hex, "source_label": "operator_ui"}})
     for _ in range(60):
         time.sleep(1)
-        st, r = get(f"/api/program/runs/{rn}")
+        r = run_status(rn)
         if r.get("state") not in ACTIVE_RUN:
             return
 
@@ -717,7 +757,7 @@ def projection_stale_capture(out: Path, attempt: str, container: str, activation
     and the cycle status's Scene clear, now and 30 s later."""
     d = out / f"{attempt}-s1"
     d.mkdir(parents=True, exist_ok=True)
-    script = ('for pat in manyforge_manager_daemon "manyforge_headless_api serve" "manyforge_program_runner" '
+    script = ('for pat in manyforge_manager_daemon "manyforge_headless_api serve" "manyforge_program_engine" '
               '"^manyforge_ros2_control_execution_host"; do p=$(pgrep -f "$pat" | head -1); [ -z "$p" ] && continue; '
               'echo "== $pat pid=$p"; for t in /proc/$p/task/*; do echo "$(basename $t) $(cat $t/wchan 2>/dev/null) '
               '$(cut -d" " -f3 $t/stat 2>/dev/null) $(cat $t/comm 2>/dev/null)"; done; done')

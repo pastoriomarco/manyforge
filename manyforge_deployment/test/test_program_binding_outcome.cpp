@@ -20,8 +20,7 @@ Target(std::string component, std::string target,
           "candidate target unavailable"};
 }
 ProgramNonExecutableOutcomeDTO Outcome() {
-  return {core::ProgramId("pick_and_place"),
-          core::ProgramRevision(std::string(kDigest)),
+  return {core::ProgramRevision(std::string(kDigest)),
           core::RetainedBundleId(std::string(kDigest)),
           core::GraphRevision(std::string(kDigest)),
           {Target("gripper", "jaw",
@@ -89,8 +88,7 @@ TEST(ProgramBindingOutcome, AffectedScopeUsesExactComponentAndTarget) {
          true}}},
       {core::ProgramNodeInstanceId("wait"), "logic.wait", {}}};
   table.named_selections = {
-      {"arm_only", {1U}, core::ProgramExecutionPolicy::kIndependent},
-      {"grasp", {0U, 1U}, core::ProgramExecutionPolicy::kIndependent}};
+      {"arm_only", {1U}}, {"grasp", {0U, 1U}}};
   const auto scope = program_binding_affected_scope(
       table, {{core::ControllableComponentId("gripper"),
                core::CommandTargetId("jaw")}});

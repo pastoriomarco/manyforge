@@ -2,9 +2,9 @@
   "schema_version": "manyforge.planner_portability.v1",
   "contract_revision": "2026-08-06",
   "runtime_availability": {
-    "status": "temporarily_unavailable_composable_cell_rebuild",
+    "status": "temporarily_unavailable_runtime_rebuild",
     "available_surface": "retained_planning_product_consumer_qualification_only",
-    "restoration_gate": "qualify a non-empty retained planner product and its target-scene adapter before restoring runtime launch or conformance claims"
+    "qualification_requirement": "qualify a non-empty retained planner product and its target-scene adapter before restoring runtime launch or conformance claims"
   },
   "portable_capabilities": [
     "planning.motion.joint_goal",
@@ -35,10 +35,10 @@
       "capability_disposition": "supported_and_explicit_rejection_variants"
     },
     "roboplan_0_8_0": {
-      "status": "temporarily_unavailable_composable_cell_rebuild",
+      "status": "temporarily_unavailable_runtime_rebuild",
       "package": "manyforge_roboplan",
       "available_surface": "retained_planning_product_consumer_qualification_only",
-      "restoration_gate": "non-empty retained planning product plus target-scene adapter qualification",
+      "qualification_requirement": "non-empty retained planning product plus target-scene adapter qualification",
       "source_identity": "RoboPlan 0.8.0 2a6b447e648b1a3337f10cbab995cda0c0a71d55 plus the exact patch manifest",
       "capability_disposition": {
         "planning.motion.joint_goal": "temporarily_unavailable",
@@ -154,7 +154,7 @@
     "curobo": {
       "status": "explicitly_unsupported_deferred",
       "admission_behavior": "A deployment selecting a cuRobo planning adapter is rejected because no implemented adapter capability manifest exists",
-      "implementation_changes_in_rp5_6": "none"
+      "implementation_changes": "none"
     }
   },
   "test_references": [
@@ -227,8 +227,8 @@
       "reference": "manyforge_core/test/test_cache.cpp::CanonicalModelBindingChangesIdentity"
     },
     {
-      "requirement": "contact_policy_participates_in_cache_identity",
-      "reference": "manyforge_core/test/test_cache.cpp::ContactPolicyChangesIdentity"
+      "requirement": "collision_rules_participate_in_cache_identity",
+      "reference": "manyforge_core/test/test_cache.cpp::ContactAndReleaseRulesChangeIdentity"
     },
     {
       "requirement": "cache_identity_mismatch_forces_planning",

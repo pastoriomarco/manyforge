@@ -36,25 +36,8 @@ _REFERENCE_FIELDS = frozenset(
 )
 
 
-# The Program diagnostic version this History file holds: History opens only
-# its own format version, so no earlier diagnostic is ever read here.
-_PROGRAM_DIAGNOSTIC_SCHEMAS = frozenset(("manyforge.program_diagnostic.v5",))
-
-
 def causal_references(payload: Any) -> tuple[dict[str, list[str]], bool]:
     """All applicable bounded references, never an arbitrary first sibling."""
-    # Values can legitimately be named program_run_id, operation_id, etc.
-    # Their names are data, never alternate identities for this capture.
-    # Retained v1 originals also carry the withdrawn runtime-override values.
-    if (
-        isinstance(payload, dict)
-        and payload.get("schema_version") in _PROGRAM_DIAGNOSTIC_SCHEMAS
-    ):
-        payload = {
-            key: value
-            for key, value in payload.items()
-            if key not in {"blackboard", "runtime_overrides"}
-        }
     found: dict[str, set[str]] = {}
     pending = [
         (

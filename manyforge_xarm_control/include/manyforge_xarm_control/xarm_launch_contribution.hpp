@@ -93,7 +93,7 @@ make_xarm_controllers(const roboplan_backend::ModelLaneRow &row,
 /// `make_xarm_controllers`' with the hardware starting inactive. Instance values are the
 /// generator's tokens (`${address}`, `${namespace}`, `${hardware_component}`);
 /// each joint's `goal` and `max_deceleration_on_cancel` are the generator's.
-/// `arm` false: the machine's process with its arm deactivated
+/// `arm` false: the robot controller's process with its arm deactivated
 /// (`row` is still the arm model's row, for the hardware): the same
 /// hardware, starting inactive, and driver parameters, but no arm controller
 /// (neither its block nor its type in the manager's), so nothing ever

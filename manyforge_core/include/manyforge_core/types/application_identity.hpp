@@ -71,9 +71,11 @@ enum class ApplicationRole : std::uint8_t {
   kManualOperationOwner = 14,
   kInterventionOrRecoveryOwner = 15,
   kPoseSource = 16,
+  /// The model receiver (S2.6, OD-416 D1): serves the Program's model nodes.
+  kModel = 17,
 };
 
-inline constexpr std::array<std::pair<ApplicationRole, std::string_view>, 16U>
+inline constexpr std::array<std::pair<ApplicationRole, std::string_view>, 17U>
     kApplicationRoleTexts{{
         {ApplicationRole::kManager, "manager"},
         {ApplicationRole::kLogicalScene, "logical_scene"},
@@ -92,6 +94,7 @@ inline constexpr std::array<std::pair<ApplicationRole, std::string_view>, 16U>
         {ApplicationRole::kInterventionOrRecoveryOwner,
          "intervention_or_recovery_owner"},
         {ApplicationRole::kPoseSource, "pose_source"},
+        {ApplicationRole::kModel, "model"},
     }};
 
 /// Text form, at most 32 bytes. Every enumerator has a text.

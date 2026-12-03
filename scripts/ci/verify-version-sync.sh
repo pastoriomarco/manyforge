@@ -63,6 +63,7 @@ for cmake_pkg in \
     manyforge_xarm_control \
     manyforge_isaac_adapter \
     manyforge_perception_interfaces \
+    manyforge_io_interfaces \
     manyforge_perception_provider; do
     check "${cmake_pkg} CMakeLists.txt" "$(extract_cmake_version "${REPO_ROOT}/${cmake_pkg}/CMakeLists.txt")"
 done
@@ -80,10 +81,8 @@ for pkg in \
     manyforge_composer \
     manyforge_assistant_bridge \
     manyforge_headless_api \
-    manyforge_program_runner \
     manyforge_operator \
-    manyforge_medkit_adapter \
-    manyforge_example_nodes; do
+    manyforge_medkit_adapter; do
     file="${REPO_ROOT}/${pkg}/pyproject.toml"
     if [[ ! -f "${file}" ]]; then
         printf '  ✗ %-50s pyproject.toml missing\n' "${pkg}"
@@ -104,6 +103,7 @@ for pkg in \
     manyforge_xarm_control \
     manyforge_isaac_adapter \
     manyforge_perception_interfaces \
+    manyforge_io_interfaces \
     manyforge_perception_provider; do
     check "${pkg} package.xml" "$(extract_rospkg_version "${REPO_ROOT}/${pkg}/package.xml")"
 done

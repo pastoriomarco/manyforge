@@ -37,7 +37,7 @@ export function ActivateExecuteDialog({
     failure.componentId !== null && !flow.componentIds.includes(failure.componentId) ? [failure.componentId] : []))]
     .filter((componentId) => !simulator(componentId));
   const general = failureOf(null);
-  // Needs recovery: each cause once (a machine shared by two members is listed once).
+  // Needs recovery: each cause once (a robot controller shared by two members is listed once).
   const preflights = Object.values(flow?.recovery ?? {});
   const reading = preflights.some((preflight) => preflight === null);
   const causes = [...new Map(preflights.flatMap((preflight) => preflight?.components ?? [])

@@ -511,6 +511,16 @@ make_retained_ros2_control_gripper_backend(
   auto gripper = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
       resources, sink, *clock, scheduler, true);
   declare_gripper_feedback_stream(config, binding);
+  // OD-422 (1): the subject of this backend's gripper status facts and the
+  // binding part of their command scope (as the status read reports it).
+  {
+    const auto &path = *binding.value().control_path;
+    gripper->set_status_identity(ros2_control_execution::Ros2GripperCommandBackend::GripperStatusIdentity{
+        binding.value().controllable_component_id.value(), path.control_binding_id.value(),
+        path.control_binding_revision.value(), path.provider_runtime_epoch.value(),
+        path.active_control_configuration_id.value(),
+        static_cast<std::uint64_t>(path.active_control_configuration_generation.value())});
+  }
   gripper->configure_gripper_action(binding.value().command_target_id.value(), *config.gripper,
                                     config.gripper_lifecycle_timeout_ns);
   auto* const backend = gripper.get();

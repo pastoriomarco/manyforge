@@ -88,13 +88,6 @@ describe('robots moving or stopping, for the document commands', () => {
     ['a run whose motion executes', cycle('running', { run: 'running', groups: ['running'] }), 'idle', false, MOVING],
     ['a starting cycle', cycle('starting'), 'idle', false, MOVING],
     ['a Reset', cycle('resetting'), 'idle', false, MOVING],
-    // The server always refuses New here: Reset when the Runner offers it.
-    ['a recovery-required cycle offering Reset',
-      { ...cycle('recovery_required'), allowedCommands: [{ commandKind: 'program_reset', allowed: true }] },
-      'idle', false, 'Reset the Program first.'],
-    ['a recovery-required cycle offering no Reset',
-      { ...cycle('recovery_required'), allowedCommands: [{ commandKind: 'program_reset', allowed: false }] },
-      'idle', false, 'Not available until the Program cycle is recovered.'],
     ['a group Stop', cycle('running', { run: 'running', groups: ['stopping'] }), 'idle', false, 'A Stop is in progress.'],
     ['a Halt', cycle('running', { run: 'halting' }), 'idle', false, 'A Stop is in progress.'],
     ['a manual move', cycle('idle_after_reset'), 'executing', false, MOVING],
@@ -114,9 +107,6 @@ describe('robots moving or stopping, for the document commands', () => {
     ['a manual move', cycle('idle_after_reset'), 'executing', MOVING],
     ['a run whose motion executes', cycle('running', { run: 'running', groups: ['running'] }), 'idle', MOVING],
     ['a failure pause with containment unconfirmed', cycle('running', { run: 'intervention_required', motionHeld: true }), 'idle', HELD],
-    ['a recovery-required cycle offering Reset',
-      { ...cycle('recovery_required'), allowedCommands: [{ commandKind: 'program_reset', allowed: true }] },
-      'idle', 'Reset the Program first.'],
   ])('New during a component action: %s', (_name, observed, phase, reason) => {
     expect(newMotionReason(observed, manual(phase), false, true)).toBe(reason);
   });

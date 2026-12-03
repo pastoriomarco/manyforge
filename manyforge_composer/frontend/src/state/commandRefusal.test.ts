@@ -3,10 +3,28 @@ import { describe, expect, it } from 'vitest';
 import { parseApiErrorDto } from '../api/parsers/programRuntime';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import {
-  commandRefusalText, errorCatalogRow, errorPresentation, isRuleHoldsRefusal, receiptRefusal, ruleHoldsMessage,
+  commandRefusalText, errorCatalogRow, errorPresentation, isRuleHoldsRefusal, programRuntimeErrorTitle,
+  receiptRefusal, ruleHoldsMessage,
 } from './commandRefusal';
 
 describe('command refusal text', () => {
+  it('names a late command\'s age and limit on the REST and WebSocket paths', () => {
+    const [compact, full] = ERROR_CATALOG.control_freshness_expired;
+    const expected = `${compact}: ${full} too late (Age: 2.4 s, limit 1.0 s)`;
+    const rest = parseApiErrorDto({
+      detail: {
+        code: 'control_freshness_expired', message: 'too late',
+        details: { elapsed_ns: 2_400_000_000, valid_for_ns: 1_000_000_000 },
+      },
+    })!;
+    expect(commandRefusalText(rest)).toBe(expected);
+    const receipt = receiptRefusal('control_freshness_expired', {
+      code: 'control_freshness_expired', client_sequence: '4', message: 'too late',
+      details: { elapsed_ns: '2400000000', valid_for_ns: '1000000000' },
+    });
+    expect(commandRefusalText(receipt, { withCode: true })).toBe(`control_freshness_expired: ${expected}`);
+  });
+
   it('names the Kernel admission reason of a refusal', () => {
     // POST /api/control/commands, HTTP 409.
     const error = parseApiErrorDto({
@@ -108,5 +126,21 @@ describe('command refusal text', () => {
     expect(detail).toMatch(
       /^Motion stopped: the robot's position feedback was lost during motion; this is not a detected collision\./,
     );
+  });
+});
+
+describe('program runtime error title', () => {
+  const stale = { code: 'program_runtime_control_stale', message: 'Program run changed', details: null, origin: null };
+  it('names the command the operator used', () => {
+    expect(programRuntimeErrorTitle('blackboard:p05.cycle_on', stale)).toBe('Program key write failed');
+    expect(programRuntimeErrorTitle('manual-result:succeeded', stale)).toBe('Manual result failed');
+    expect(programRuntimeErrorTitle('recovery:offer-1:retry', stale)).toBe('Recovery action failed');
+    expect(programRuntimeErrorTitle('motion-stop', null)).toBe('Motion Stop or Resume failed');
+    expect(programRuntimeErrorTitle('reset', null)).toBe('Program Run, Stop, or Reset failed');
+    expect(programRuntimeErrorTitle(null, null)).toBe('Program Run, Stop, or Reset failed');
+  });
+  it('keeps a holding rule\'s title whatever the command was', () => {
+    expect(programRuntimeErrorTitle('blackboard:k', { code: 'rule_holds', message: 'held', details: null, origin: null }))
+      .toBe('Held by a global rule');
   });
 });

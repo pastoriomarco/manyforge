@@ -147,7 +147,7 @@ function entry(id: string, parameters: CatalogEntry['parameters']): CatalogEntry
     childrenMax: 0,
     parameters,
     requiredCapabilities: [],
-    execution: { blocking: true, cancellable: true, ownerApi: 'kernel.operation' },
+    execution: { awaitsResult: true, cancellable: true, ownerApi: 'kernel.operation', timing: null, laterMotionsDepend: null },
     runners: {},
     tags: [],
     minProgramProfile: null,

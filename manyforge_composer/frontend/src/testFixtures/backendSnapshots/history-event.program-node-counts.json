@@ -1,0 +1,51 @@
+{
+  "component": "manyforge.program_runner",
+  "event_id": "event-acab1b34bfabbbaef1cbf7212503f9d9",
+  "event_type": "program_node_counts",
+  "occurred_at_ns": "105700000000",
+  "occurred_at_wall": "2026-11-18T11:08:25.700000+00:00",
+  "payload": {
+    "application_start_id": "3f9a0000000000a1",
+    "clock_owner": "program_runner:3f9a0000000000a1",
+    "message": "Program run 7 · instant nodes · 6 succeeded, 1 failed (2 kinds) · 11:08:20.000 to 11:08:25.700",
+    "nodes": [
+      {
+        "failed": 1,
+        "first_finished_ns": "100200000000",
+        "first_finished_wall": "2026-11-18T11:08:20.200000+00:00",
+        "last_finished_ns": "100700000000",
+        "last_finished_wall": "2026-11-18T11:08:20.700000+00:00",
+        "node_id": "logic.check_condition",
+        "node_instance_id": "check_ready",
+        "succeeded": 3
+      },
+      {
+        "failed": 0,
+        "first_finished_ns": "100100000000",
+        "first_finished_wall": "2026-11-18T11:08:20.100000+00:00",
+        "last_finished_ns": "100500000000",
+        "last_finished_wall": "2026-11-18T11:08:20.500000+00:00",
+        "node_id": "logic.set_value",
+        "node_instance_id": "count_up",
+        "succeeded": 3
+      }
+    ],
+    "part": 1,
+    "parts": 1,
+    "program_run_id": 7,
+    "reason": "period",
+    "schema_version": "manyforge.program_node_counts.v1",
+    "totals": {
+      "failed": 1,
+      "succeeded": 6
+    },
+    "window": {
+      "from_ns": "100000000000",
+      "from_wall": "2026-11-18T11:08:20+00:00",
+      "to_ns": "105700000000",
+      "to_wall": "2026-11-18T11:08:25.700000+00:00"
+    }
+  },
+  "schema_version": "manyforge.historian_event.v3",
+  "severity": "INFO"
+}

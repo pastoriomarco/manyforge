@@ -1,18 +1,10 @@
-api_version: manyforge.program.v3
-program_id: vision_guided_pose_pick
-program_revision: sha256:116d55f473a2e261127685ade85e9417a28935800a2d4b96ed829434ff190bfc
-program_profile: composable-cell-v1
-name: vision_guided_pose_pick
-description: Preview Program for the typed vision-guided pose dataflow. A model response supplies bounded
-  approach and grasp poses in the target base frame; motion nodes consume those fields directly. It remains
-  intentionally fail-closed when a single-image model invents unreachable metric coordinates rather than
-  grounding them in an authoritative pose source.
+api_version: manyforge.program.v5
+program_revision: sha256:97eb42e522243f589e3447d8307903a021150c15533fb22faf504f8c3c5329fc
+program_profile: manyforge-cell-v1
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 3.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.1.0
 compatibility:
-  lanes:
-  - manyforge-only
   assistant: required
   requires:
   - vision_pose_inference

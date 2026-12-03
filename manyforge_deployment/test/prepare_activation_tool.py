@@ -29,10 +29,13 @@ from manyforge_behavior.catalog import NodeCatalog
 from manyforge_behavior.model_source_capture import (
     MAX_XML_BYTES,
     capture_deployment_model_sources,
+    capture_program_scene_meshes,
     decode_model_source_artifact,
     encode_model_source_artifact,
+    program_scene_mesh_uris,
 )
 from manyforge_behavior.model_source_preparation import prepare_captured_model_source
+from manyforge_behavior.project_paths import ProjectPathRule
 from manyforge_composer.backend.authoring_forest import derive_candidate
 from manyforge_headless_api.activation_preparer import (
     _model_preparation_profiles,
@@ -55,6 +58,8 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--ros2-control", action="store_true")
     parser.add_argument("--real-measured", action="store_true")
     parser.add_argument("--tool-split", action="store_true")
+    parser.add_argument("--scene-meshes", action="store_true")
+    parser.add_argument("--export-reload", action="store_true")
     parser.add_argument("--manager-ros-apply-fixture-root", type=Path)
     parser.add_argument("--manager-isaac-apply-fixture-root", type=Path)
     return parser.parse_args()
@@ -76,7 +81,13 @@ def _request(
     program: dict[str, object],
     *,
     source_digest: str | None = None,
+    capability_root: Path | None = None,
+    allowed_roots: list[Path] | None = None,
 ) -> dict[str, object]:
+    workspace = capability_root or scenario_path.parents[1]
+    # Model sources and relative mesh URIs resolve against the Scenario
+    # project folder, inside the workspace (the project path rule).
+    paths = ProjectPathRule(allowed_roots or [workspace])
     member_digests = {
         name: raw_sha256_digest((scenario_path / name).read_bytes())
         for name in (
@@ -102,12 +113,15 @@ def _request(
         "source_document_digest": digest,
         "deployment": document["deployment_draft"],
         "model_source_closure": capture_deployment_model_sources(
-            document["deployment_draft"], project_root=scenario_path
+            document["deployment_draft"], project_root=scenario_path, paths=paths
         ),
         "program": program,
+        "scene_mesh_closure": capture_program_scene_meshes(
+            program, project_folder=scenario_path, paths=paths
+        ),
     }
     request = {
-        "schema_version": "manyforge.activation_preparation_request.v4",
+        "schema_version": "manyforge.activation_preparation_request.v5",
         "runtime_cell_id": "activation_test_runtime",
         **captured,
         "captured_input_digest": raw_sha256_digest(canonical_json_bytes(captured)),
@@ -115,7 +129,7 @@ def _request(
     request["prepared_model_closure"] = _prepare_model_closure(
         deployment=captured["deployment"],
         model_source_closure=captured["model_source_closure"],
-        profiles=_model_preparation_profiles(scenario_path.parents[1]),
+        profiles=_model_preparation_profiles(workspace),
     )
     return request
 
@@ -326,8 +340,9 @@ def _run(
         raise AssertionError("preparer changed the source-document identity")
     if value["captured_input_digest"] != request["captured_input_digest"]:
         raise AssertionError("preparer changed the captured-input identity")
-    if value.get("schema_version") != "manyforge.prepared_activation_input.v7":
-        raise AssertionError("preparer did not return the v7 prepared activation")
+    if value.get("schema_version") != "manyforge.prepared_activation_input.v8":
+        raise AssertionError("preparer did not return the v8 prepared activation")
+    _require_materialized_scene_meshes(activation_root, request, value)
     program_outcome = value.get("program_outcome")
     if (
         not isinstance(program_outcome, dict)
@@ -351,7 +366,7 @@ def _run(
     bundle = payload["retained_bundle"]
     if expected_program_outcome_kind == "no_program":
         assert program_outcome == {"kind": "no_program"}
-        assert value["program_id"] is None and value["program_revision"] is None
+        assert value["program_revision"] is None
         assert payload["program"] is None and payload["program_binding"] is None
         if not request["deployment"]["components"]:
             assert not bundle["cell_graph"]["controllable_components"]
@@ -367,6 +382,195 @@ def _run(
     if publish_canonical_empty:
         _require_canonical_empty_configuration(activation_root, bundle)
     return value
+
+
+def _require_materialized_scene_meshes(
+    activation_root: Path, request: dict[str, object], value: dict[str, object]
+) -> None:
+    """Every Program scene mesh is captured once and stored content-addressed."""
+
+    rows = value["scene_meshes"]
+    assert [row["resource_uri"] for row in rows] == program_scene_mesh_uris(
+        request["program"]
+    ), rows
+    raw_digests = {
+        row["content_digest"] for row in value["activation_payload"]["raw_artifacts"]
+    }
+    for row in rows:
+        assert set(row) == {"byte_size", "content_digest", "resource_uri"}, row
+        assert row["content_digest"] in raw_digests, row
+        blob = (
+            activation_root
+            / "raw-artifacts"
+            / "sha256"
+            / f"{row['content_digest'].removeprefix('sha256:')}.blob"
+        )
+        stored = blob.read_bytes()
+        assert len(stored) == row["byte_size"], row
+        assert raw_sha256_digest(stored) == row["content_digest"], row
+
+
+def _check_scene_meshes(
+    args: argparse.Namespace, request: dict[str, object], temporary: Path
+) -> None:
+    """Scene-mesh capture (OD-335): request v5, the exact closure, store mode."""
+
+    meshes = request["scene_mesh_closure"]["meshes"]
+    if len(meshes) < 2:
+        raise AssertionError("the scene-mesh Scenario must name at least two meshes")
+    accepted = _run(args, request, temporary / "scene-meshes")
+    assert accepted is not None and len(accepted["scene_meshes"]) == len(
+        program_scene_mesh_uris(request["program"])
+    )
+
+    previous = copy.deepcopy(request)
+    previous["schema_version"] = "manyforge.activation_preparation_request.v4"
+    del previous["scene_mesh_closure"]
+    _rehash_request(previous)
+    _run(args, previous, temporary / "scene-meshes-v4",
+         expect_error="unsupported activation preparation request version")
+
+    missing = copy.deepcopy(request)
+    dropped = missing["scene_mesh_closure"]["meshes"].pop(0)
+    _rehash_request(missing)
+    _run(args, missing, temporary / "scene-meshes-missing",
+         expect_error="does not capture the Program's scene mesh "
+         + dropped["resource_uri"])
+
+    extra = copy.deepcopy(request)
+    extra["scene_mesh_closure"]["meshes"].append({
+        "resource_uri": "~extra_unnamed_mesh.obj",
+        **encode_model_source_artifact(
+            b"v 0 0 0\n", media_type="application/octet-stream"
+        ),
+    })
+    _rehash_request(extra)
+    _run(args, extra, temporary / "scene-meshes-extra",
+         expect_error="which the Program does not name")
+
+    forged = copy.deepcopy(request)
+    forged["scene_mesh_closure"]["meshes"][0]["content_digest"] = raw_sha256_digest(
+        b"other mesh bytes"
+    )
+    _rehash_request(forged)
+    _run(args, forged, temporary / "scene-meshes-digest",
+         expect_error="does not match its content digest")
+
+    unsorted = copy.deepcopy(request)
+    unsorted["scene_mesh_closure"]["meshes"].reverse()
+    _rehash_request(unsorted)
+    _run(args, unsorted, temporary / "scene-meshes-unsorted",
+         expect_error="not uniquely sorted by resource_uri")
+
+    # Store mode: one runtime-captured mesh, stored content-addressed.
+    root = temporary / "scene-mesh-store"
+    activation_root = root / "activation"
+    activation_root.mkdir(parents=True)
+    mesh = root / "added.obj"
+    mesh.write_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    stored = subprocess.run(
+        [str(args.tool), "--store-scene-mesh", str(mesh),
+         "--activation-root", str(activation_root)],
+        check=False, capture_output=True, text=True,
+    )
+    assert stored.returncode == 0, stored.stderr
+    identity = json.loads(stored.stdout)
+    assert stored.stdout.encode("utf-8") == canonical_json_bytes(identity) + b"\n"
+    assert identity == {
+        "byte_size": len(mesh.read_bytes()),
+        "content_digest": raw_sha256_digest(mesh.read_bytes()),
+    }
+    blob = (
+        activation_root / "raw-artifacts" / "sha256"
+        / f"{identity['content_digest'].removeprefix('sha256:')}.blob"
+    )
+    assert blob.read_bytes() == mesh.read_bytes()
+    empty = root / "empty.obj"
+    empty.write_bytes(b"")
+    for command in (
+        [str(args.tool), "--store-scene-mesh", str(empty),
+         "--activation-root", str(activation_root)],
+        [str(args.tool), "--store-scene-mesh", str(mesh),
+         "--activation-root", str(activation_root),
+         "--input", str(mesh)],
+    ):
+        refused = subprocess.run(command, check=False, capture_output=True, text=True)
+        assert refused.returncode == 2 and refused.stdout == "", refused
+
+
+def _check_export_reload(
+    args: argparse.Namespace,
+    workspace: Path,
+    scenario_path: Path,
+    request: dict[str, object],
+    temporary: Path,
+) -> None:
+    """Export -> reload -> activate: an exported project activates on its own.
+
+    The Scenario's Deployment names package:// model resources and its Program
+    scene meshes; Export copies both into the project, and the reloaded export
+    prepares with the same captured content as the original."""
+
+    from manyforge_composer.backend.scenario_artifacts import (
+        export_scenario_artifact,
+        load_scenario_artifact,
+    )
+
+    roots = [str(workspace), str(temporary / "exports")]
+    (temporary / "exports").mkdir()
+    document, _ = load_scenario_artifact(str(scenario_path), allowed_roots=roots)
+    if not any(
+        component.get("model_source", {}).get("package_roots")
+        for component in document["deployment_draft"]["components"]
+    ):
+        raise AssertionError("the export Scenario must name package model resources")
+    exported = Path(export_scenario_artifact(
+        document, str(temporary / "exports" / scenario_path.name),
+        source_project_path=str(scenario_path), allowed_roots=roots,
+    ))
+    reloaded, _ = load_scenario_artifact(
+        str(exported), allowed_roots=[str(temporary / "exports")])
+    exported_request = _request(
+        exported,
+        {
+            "scenario_id": reloaded["scenario_id"],
+            "deployment_draft": reloaded["deployment_draft"],
+            "program_draft": reloaded["program_draft"],
+        },
+        _program(workspace, reloaded["program_draft"]),
+        capability_root=workspace,
+        allowed_roots=[temporary / "exports"],
+    )
+    original = _run(args, request, temporary / "original")
+    activated = _run(args, exported_request, temporary / "exported")
+    assert original is not None and activated is not None
+
+    def source_content(value: dict[str, object]) -> list[tuple[str, list[str]]]:
+        return [
+            (
+                row["component_id"],
+                sorted(
+                    [artifact["content_digest"]
+                     for artifact in row["entrypoints"].values()]
+                    + [f"{artifact['logical_uri']}={artifact['content_digest']}"
+                       for artifact in row["resources"]]
+                ),
+            )
+            for row in value["model_source_closure"]["components"]
+        ]
+
+    # The same model and mesh bytes reach the activation; only the project
+    # paths differ (assets/models/..., assets/scene/...).
+    assert any(
+        row["resources"] for row in exported_request["model_source_closure"]["components"]
+    )
+    assert source_content(exported_request) == source_content(request)
+    assert {row["content_digest"] for row in activated["scene_meshes"]} == {
+        row["content_digest"] for row in original["scene_meshes"]}
+    assert all(
+        row["resource_uri"].startswith("assets/scene/")
+        for row in activated["scene_meshes"]
+    ), activated["scene_meshes"]
 
 
 def _stored_product(
@@ -451,7 +655,7 @@ def _profile_family(workspace: Path, component: dict[str, object]) -> str:
 
 def _lane_row(workspace: Path, component: dict[str, object], lane: str | None = None) -> str:
     """The canonical JSON of the component model's `lanes.<lane>` row (a
-    machine member names none: pass its owner's lane)."""
+    robot controller member names none: pass its owner's lane)."""
     descriptor = _component_model(workspace, component["component_profile_id"])[1]
     return canonical_json_bytes(
         descriptor["lanes"][lane or component["lane"]]).decode("utf-8")
@@ -481,18 +685,29 @@ def _without_descriptions(rows: list[dict[str, object]]) -> list[dict[str, objec
     return [{key: value for key, value in row.items() if key != "description"} for row in rows]
 
 
+def _without_grip_body_links(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Compiled gripper target rows without their grip body links, after
+    checking each row carries a sorted, unique, non-empty list (the compiler
+    reads them from the component type's grip body)."""
+    for row in rows:
+        links = row["grip_body_links"]
+        assert isinstance(links, list) and links
+        assert links == sorted(set(links))
+    return [{key: value for key, value in row.items() if key != "grip_body_links"} for row in rows]
+
+
 def _row(deployment: dict[str, object], component_id: str) -> dict[str, object]:
     return next(row for row in deployment["components"] if row["component_id"] == component_id)
 
 
 def _robot(deployment: dict[str, object]) -> dict[str, object]:
-    """The first robot row: a machine's arm member or a plain robot."""
+    """The first robot row: a robot controller's arm member or a plain robot."""
     return next(row for row in deployment["components"]
                 if "arm" in row.get("target_settings", {}))
 
 
 def _lane(deployment: dict[str, object], component: dict[str, object]) -> str:
-    """A component's lane; a machine member runs on its owner's."""
+    """A component's lane; a robot controller member runs on its owner's."""
     owner = component.get("owner")
     return component["lane"] if owner is None else _row(deployment, owner)["lane"]
 
@@ -741,7 +956,7 @@ def _rehash_request(request: dict[str, object]) -> None:
 
 def _unmounted_ids(deployment: dict[str, object]) -> list[str]:
     """The components that are not a tool mounted through an
-    `attachments` row (robots and model-free components). A machine counts
+    `attachments` row (robots and model-free components). A robot controller counts
     once, as its arm member: its owner and I/O member rows are left out."""
     mounted = {row["child"]["component_id"] for row in deployment.get("attachments", [])}
     owners = {row["owner"] for row in deployment["components"] if "owner" in row}
@@ -771,8 +986,9 @@ def _require_gripper_target_semantics(
     # Each robot's tool owns its gripper row.
     pneumatic = target(request, "lite_gripper")
     position = target(request, "robotiq_2f_85")
-    assert pneumatic["actuation_kind"] == "pneumatic" and len(pneumatic) == 13
-    assert position["actuation_kind"] == "position_commanded" and len(position) == 13
+    # An authored row has 12 fields; the compiler adds `grip_body_links`.
+    assert pneumatic["actuation_kind"] == "pneumatic" and len(pneumatic) == 12
+    assert position["actuation_kind"] == "position_commanded" and len(position) == 12
 
     accepted = copy.deepcopy(request)
     _rehash_request(accepted)
@@ -784,12 +1000,12 @@ def _require_gripper_target_semantics(
     (unit,) = units
     assert unit["runtime_profile_id"] == "manyforge.ros2_control_execution_runtime"
     retained = unit["configuration"]["gripper_target_configurations"]
-    assert retained == [pneumatic, position]
+    assert _without_grip_body_links(retained) == [pneumatic, position]
 
     invalid_rows = []
     foreign_field = copy.deepcopy(request)
     target(foreign_field, "lite_gripper")["foreign_timeout_s"] = 1.0
-    invalid_rows.append(("foreign-fourteenth-field", foreign_field))
+    invalid_rows.append(("foreign-thirteenth-field", foreign_field))
     missing_base = copy.deepcopy(request)
     del target(missing_base, "lite_gripper")["description"]
     invalid_rows.append(("missing-base-field", missing_base))
@@ -809,11 +1025,13 @@ def _check_two_ros_robots(
     prepared = _run(args, request, root)
     assert prepared is not None
     graph = prepared["activation_payload"]["retained_bundle"]["cell_graph"]
-    components = sorted(
+    # Each UR10e is its robot controller's arm member; the owners are
+    # target-less components of the graph.
+    assert sorted(
         row["controllable_component_id"] for row in graph["controllable_components"]
-    )
-    assert components == [
-        "isaac_ur10e_light_robot", "isaac_ur10e_second_robot", "robotiq_2f_140"]
+    ) == ["isaac_ur10e_light", "isaac_ur10e_light_robot", "isaac_ur10e_second",
+          "isaac_ur10e_second_robot", "robotiq_2f_140"]
+    components = ["isaac_ur10e_light_robot", "isaac_ur10e_second_robot", "robotiq_2f_140"]
     robots = ["isaac_ur10e_light_robot", "isaac_ur10e_second_robot"]
     assert len(graph["runtime_units"]) == 1
     runtime = graph["runtime_units"][0]
@@ -830,8 +1048,10 @@ def _check_two_ros_robots(
     assert _without_descriptions(configuration["controller_profiles"]) == [
         {"controllable_component_id": component,
          "lane": lanes[component][0],
-         "lane_row": _lane_row(args.workspace, deployed[component]),
+         "lane_row": _lane_row(args.workspace, deployed[component], lanes[component][0]),
          "model_family_id": lanes[component][1],
+         **({"owner_component_id": deployed[component]["owner"], "member_role": "arm"}
+            if "owner" in deployed[component] else {}),
          "frame_prefix": next(row for row in request["deployment"]["components"]
                               if row["component_id"] == component).get("frame_prefix", ""),
          **_joints(args.workspace, deployed[component]),
@@ -842,6 +1062,7 @@ def _check_two_ros_robots(
     authored = [
         component["configuration"]["runtime_configuration"]
         for component in request["deployment"]["components"]
+        if "runtime_configuration" in component.get("configuration", {})
     ]
     # Each robot keeps its own initial state (component order), TCP-speed
     # maximum and fault Stop profile; no native-only field is introduced.
@@ -856,12 +1077,17 @@ def _check_two_ros_robots(
         for row in configuration["default_fault_stop_profiles"]
     ] == robots
     assert "direct_control_joint_limits" not in configuration
-    # Each component keeps its own authored gripper target rows.
-    assert configuration["gripper_target_configurations"] == sorted(
+    # Each component keeps its own authored gripper target rows; the compiler
+    # adds each row's grip body links from the component type.
+    assert _without_grip_body_links(
+        configuration["gripper_target_configurations"]
+    ) == sorted(
         (row for component in authored
          for row in component.get("gripper_target_configurations", [])),
         key=lambda row: (row["controllable_component_id"], row["command_target_id"]),
     )
+    # The Deployment's collision rules are the unit's, release rows spelled out.
+    assert configuration["collision_rules"][0] == request["deployment"]["collision_rules"][0]
     # Each component keeps its own stream defaults.
     assert configuration["component_streams"] == sorted(
         (row for component in authored for row in component["component_streams"]),
@@ -986,13 +1212,207 @@ def _check_tool_split(
             "grasp_confirmation_invalid")
 
 
+def _check_passive_tool(
+    args: argparse.Namespace,
+    workspace: Path,
+    scenario_path: Path,
+    document: dict[str, object],
+    root: Path,
+) -> None:
+    """OD-336: the generic passive tool on the robot's flange, lane-free, from
+    a project's own URDF and mesh without SRDF; and from the shipped
+    placeholder with its SRDF. No Program: the tool has no target to drive."""
+    project = root / "passive-project" / "tool"
+    (project / "meshes").mkdir(parents=True)
+    (project / "meshes" / "body.stl").write_bytes(b"solid body\nendsolid body\n")
+    (project / "body.urdf").write_text(
+        '<robot name="project_tool"><link name="passive_tool_mount"/>'
+        '<joint name="body_fix" type="fixed"><parent link="passive_tool_mount"/>'
+        '<child link="body"/><origin xyz="0 0 0" rpy="0 0 0"/></joint>'
+        '<link name="body"><inertial><origin xyz="0 0 0.05" rpy="0 0 0"/>'
+        '<mass value="0.4"/><inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/>'
+        '</inertial><visual><geometry><mesh filename="package://passive_tool/meshes/body.stl"/>'
+        '</geometry></visual><collision><geometry><mesh filename="package://passive_tool/meshes/body.stl"/>'
+        '</geometry></collision></link>'
+        '<joint name="tcp_fix" type="fixed"><parent link="body"/><child link="passive_tool_tcp"/>'
+        '<origin xyz="0 0 0.12" rpy="0 0.5 0"/></joint><link name="passive_tool_tcp"/></robot>',
+        encoding="utf-8")
+    placeholder = workspace / "manyforge_example_models/models/passive_tool"
+    for name, source in (
+        ("passive-tool-urdf-only", {
+            "urdf": {"external_path": str(project / "body.urdf")},
+            "package_roots": {"passive_tool": {"external_path": str(project)}},
+        }),
+        ("passive-tool-placeholder", {
+            "urdf": {"external_path": str(placeholder / "passive_tool.urdf")},
+            "srdf": {"external_path": str(placeholder / "passive_tool.srdf")},
+            "package_roots": {"passive_tool": {"external_path": str(placeholder)}},
+        }),
+    ):
+        variant = copy.deepcopy(document)
+        deployment = variant["deployment_draft"]
+        tool = next(row for row in deployment["components"]
+                    if row["component_id"] == "lite_gripper")
+        tool.clear()
+        tool.update({
+            "component_id": "lite_gripper",
+            "component_profile_id": "manyforge.passive_tool",
+            "frame_prefix": "",
+            "model_source": source,
+            "target_settings": {},
+            "configuration": {"runtime_kind": "ros2_control",
+                              "runtime_configuration": {"component_streams": []}},
+        })
+        # The gripper's exclusions name its own links; the passive tool has none.
+        for attachment in deployment["attachments"]:
+            attachment.pop("collision_exclusions", None)
+        request = _request(scenario_path, variant, _program(workspace, variant["program_draft"]),
+                           allowed_roots=[workspace, root])
+        request["program"] = None
+        _rehash_request(request)
+        prepared = _run(args, request, root / name, expected_program_outcome_kind="no_program")
+        assert prepared is not None
+        graph = prepared["activation_payload"]["retained_bundle"]["cell_graph"]
+        components = {row["controllable_component_id"]: row
+                      for row in graph["controllable_components"]}
+        assert components["lite_gripper"]["component_type_id"] == "passive_tool.component"
+        assert "root_pose_in_cell" not in components["lite_gripper"]
+        # Nothing to drive: no binding, no controller profile, no stream.
+        assert all(row["controllable_component_id"] != "lite_gripper"
+                   for row in graph["control_bindings"])
+        (unit,) = graph["runtime_units"]
+        configuration = unit["configuration"]
+        assert all(row["controllable_component_id"] != "lite_gripper"
+                   for row in configuration["controller_profiles"])
+        assert all(row["controllable_component_id"] != "lite_gripper"
+                   for row in configuration.get("gripper_target_configurations", []))
+
+
+def _check_generated_tool(
+    args: argparse.Namespace,
+    workspace: Path,
+    scenario_path: Path,
+    document: dict[str, object],
+    root: Path,
+) -> None:
+    """OD-352, OD-357: a Tool from its parameters (inline in the row). Its
+    component type is derived at Load, with the `tool` target and one gripper
+    target per jaw pair; the Deployment holds each pair's wiring only, and
+    Load completes its gripper row from the parameters."""
+    parameters = load_strict_json_yaml(
+        workspace / "manyforge_example_models/models/tool/dual_jaw_gripper.tool.yaml")
+
+    def wiring(pair: str, valve: str) -> dict[str, object]:
+        return {
+            "command_target_id": pair,
+            "controllable_component_id": "lite_gripper",
+            "pneumatic_io": {"inputs": {}, "outputs": [{
+                "close_value": True, "open_value": False,
+                "signal": {"controllable_component_id": "gripper_io", "signal_name": valve}}]},
+        }
+
+    variant = copy.deepcopy(document)
+    deployment = variant["deployment_draft"]
+    io = next(row for row in deployment["components"] if row["component_id"] == "gripper_io")
+    signals = io["configuration"]["runtime_configuration"]["io_signals"]
+    valve = next(row for row in signals if row["signal_name"] == "valve")
+    signals.append({**copy.deepcopy(valve), "signal_name": "inner_valve",
+                    "resource_role_id": "inner_valve", "source_id": "gripper_io.inner_valve",
+                    "provider": {**valve["provider"], "channel": "inner_valve"}})
+    tool = next(row for row in deployment["components"]
+                if row["component_id"] == "lite_gripper")
+    tool.clear()
+    tool.update({
+        "component_id": "lite_gripper",
+        "component_profile_id": "manyforge.tool",
+        "frame_prefix": "",
+        "model_source": {"parameters": parameters},
+        "target_settings": {},
+        "configuration": {
+            "runtime_kind": "ros2_control",
+            "runtime_configuration": {
+                "component_streams": [],
+                "gripper_target_configurations": [
+                    wiring("inner", "inner_valve"), wiring("outer", "valve")],
+            },
+        },
+    })
+    for attachment in deployment["attachments"]:
+        attachment.pop("collision_exclusions", None)
+    request = _request(scenario_path, variant, _program(workspace, variant["program_draft"]),
+                       allowed_roots=[workspace, root])
+    request["program"] = None
+    _rehash_request(request)
+    (captured,) = [row for row in request["model_source_closure"]["components"]
+                   if row["component_id"] == "lite_gripper"]
+    assert [row["command_target_id"]
+            for row in captured["generated_component"]["gripper_targets"]] == [
+                "outer", "inner"]
+    prepared = _run(args, request, root / "generated-tool", expected_program_outcome_kind="no_program")
+    assert prepared is not None
+    bundle = prepared["activation_payload"]["retained_bundle"]
+    graph = bundle["cell_graph"]
+    components = {row["controllable_component_id"]: row
+                  for row in graph["controllable_components"]}
+    type_id = components["lite_gripper"]["component_type_id"]
+    assert type_id.startswith("manyforge.tool."), type_id
+    assert components["lite_gripper"]["default_tcp"] == {
+        "command_target_id": "tool", "frame_role_id": "tcp"}
+    targets = ["inner", "outer"]
+    domains = sorted(row["control_domain_id"] for row in graph["control_domains"]
+                     if row["control_domain_id"].startswith("lite_gripper."))
+    assert domains == [f"lite_gripper.{target}.control" for target in targets]
+    commands = {row["command_target_id"]: row for row in graph["control_bindings"]
+                if row["controllable_component_id"] == "lite_gripper"
+                and row["capability_id"] == "tool.gripper.command"}
+    assert sorted(commands) == targets
+    for target, binding in commands.items():
+        assert binding["control_binding_id"] == (
+            f"lite_gripper.{target}.tool-gripper-command")
+        assert binding["control_domain_id"] == f"lite_gripper.{target}.control"
+        assert binding["resource_bindings"] == [{
+            "resource_role_id": "fingers",
+            "resource_id": f"lite_gripper.{target}.coordinate.000000"}]
+        assert binding["stop_evidence_policy_id"] == (
+            "manyforge.gripper_logical_cancellation")
+    (unit,) = graph["runtime_units"]
+    configuration = unit["configuration"]
+    # Lane-free: no controller profile; one complete row per jaw pair, its
+    # states, frames and motion time from the parameters.
+    assert all(row["controllable_component_id"] != "lite_gripper"
+               for row in configuration["controller_profiles"])
+    rows = {row["command_target_id"]: row for row in configuration["gripper_target_configurations"]
+            if row["controllable_component_id"] == "lite_gripper"}
+    assert sorted(rows) == targets
+    assert (rows["outer"]["open_state_ref"], rows["outer"]["closed_state_ref"]) == ("open", "closed")
+    assert rows["outer"]["attach_frame"] == "tool_outer"
+    assert rows["inner"]["tcp_frame"] == "tool_tcp_inner_tcp"
+    assert rows["outer"]["output_mode"] == "commanded"
+
+    # Load refuses a jaw pair without its wiring.
+    unwired = copy.deepcopy(variant)
+    (row,) = [row for row in unwired["deployment_draft"]["components"]
+              if row["component_id"] == "lite_gripper"]
+    row["configuration"]["runtime_configuration"]["gripper_target_configurations"] = [
+        wiring("outer", "valve")]
+    request = _request(scenario_path, unwired, _program(workspace, unwired["program_draft"]),
+                       allowed_roots=[workspace, root])
+    request["program"] = None
+    _rehash_request(request)
+    _run(args, request, root / "generated-tool-unwired", expected_program_outcome_kind="no_program",
+         expect_error="generated_tool_wiring_missing")
+
+
 def _without_pose_sources(value: dict[str, object], key: str) -> dict[str, object]:
-    """Drop the pose-source components with their object links and streams."""
+    """Drop the pose-source components with their object links and streams,
+    and the simulator (OD-427: an Isaac example's `isaac_sim`), leaving the
+    robots and their tools the variants below rearrange."""
     result = copy.deepcopy(value)
     result[key]["components"] = [
         component for component in result[key]["components"]
-        # A machine owner and an inactive member carry no runtime_kind.
-        if component.get("configuration", {}).get("runtime_kind") != "pose_source"
+        # A robot controller owner and an inactive member carry no runtime_kind.
+        if component.get("configuration", {}).get("runtime_kind")
+        not in ("pose_source", "simulator")
     ]
     policies = result[key].get("policies", {})
     policies.pop("scene_pose_sources", None)
@@ -1023,6 +1443,22 @@ def _check_pose_source_preparation(
         row["stream_id"]: row["budget_ns"]
         for row in request["deployment"]["policies"].get("component_streams", [])
     }
+    # OD-427: the Scenario's simulator is a `sensors` row whose adapter row
+    # is its model's Isaac lane row.
+    simulators = [
+        component for component in request["deployment"]["components"]
+        if component.get("configuration", {}).get("runtime_kind") == "simulator"
+    ]
+    if simulators:
+        [simulator] = [row for row in configuration["sensors"]
+                       if row["controllable_component_id"] == simulators[0]["component_id"]]
+        adapter_row = json.loads(simulator["adapter_row"])
+        assert adapter_row["adapter"] == "simulation_interfaces"
+        assert adapter_row["step_service"] == "/step_simulation"
+        assert simulator["settings"] == "{}"
+        [component] = [row for row in graph["controllable_components"]
+                       if row["controllable_component_id"] == simulators[0]["component_id"]]
+        assert component["component_type_id"].startswith("manyforge.simulator.")
     [row] = configuration["pose_sources"]
     assert row["controllable_component_id"] == "isaac_scene_objects"
     assert row["simulation_poll_period_ms"] == authored["simulation"]["poll_period_ms"]
@@ -1088,15 +1524,15 @@ def _check_ros_preparation(
     runtime = graph["runtime_units"][0]
     assert runtime["runtime_unit_id"] == runtime_id
     assert runtime["runtime_profile_id"] == "manyforge.ros2_control_execution_runtime"
-    expected_configuration = copy.deepcopy(request["deployment"]["components"][0][
+    expected_configuration = copy.deepcopy(_robot(request["deployment"])[
         "configuration"
     ]["runtime_configuration"])
-    assert request["deployment"]["components"][0]["target_settings"]["arm"][
+    assert _robot(request["deployment"])["target_settings"]["arm"][
         "maximum_tcp_linear_speed_mps"
     ] == 0.5
     # The robot's mounted tool (components[1]) adds its own
     # controller profile, gripper target rows and streams to the one unit.
-    tool_component = request["deployment"]["components"][1]
+    tool_component = _row(request["deployment"], "robotiq_2f_140")
     tool_id = tool_component["component_id"]
     assert tool_id == "robotiq_2f_140"
     assert request["deployment"]["attachments"] == [{
@@ -1118,13 +1554,17 @@ def _check_ros_preparation(
     # component's controller profile row inside the one ROS runtime unit.
     expected_configuration["controller_profiles"] = [{
         "controllable_component_id": component_id,
-        "lane": request["deployment"]["components"][0]["lane"],
-        "lane_row": _lane_row(args.workspace, request["deployment"]["components"][0]),
+        "lane": _lane(request["deployment"], _robot(request["deployment"])),
+        "lane_row": _lane_row(args.workspace, _robot(request["deployment"]),
+                              _lane(request["deployment"], _robot(request["deployment"]))),
+        # The arm is its robot controller's member.
+        "owner_component_id": _robot(request["deployment"])["owner"],
+        "member_role": "arm",
         "model_family_id": _profile_family(
-            args.workspace, request["deployment"]["components"][0]),
-        "frame_prefix": request["deployment"]["components"][0].get("frame_prefix", ""),
-        **_joints(args.workspace, request["deployment"]["components"][0]),
-        **_arm_stop_cancel(request["deployment"]["components"][0]),
+            args.workspace, _robot(request["deployment"])),
+        "frame_prefix": _robot(request["deployment"]).get("frame_prefix", ""),
+        **_joints(args.workspace, _robot(request["deployment"])),
+        **_arm_stop_cancel(_robot(request["deployment"])),
     }, {
         "controllable_component_id": tool_id,
         "lane": tool_component["lane"],
@@ -1136,12 +1576,13 @@ def _check_ros_preparation(
     expected_configuration["gripper_target_configurations"] = sorted(
         tool_configuration["gripper_target_configurations"],
         key=lambda row: (row["controllable_component_id"], row["command_target_id"]))
+    expected_configuration["collision_rules"] = request["deployment"]["collision_rules"]
     expected_configuration["component_streams"] = sorted(
         expected_configuration["component_streams"] + tool_configuration["component_streams"],
         key=lambda row: (row["controllable_component_id"], row["stream_id"]))
     # The authored fault Stop profile is carried unchanged (its joint map
     # as canonical-sorted rows) for the arm target.
-    authored_fault = copy.deepcopy(request["deployment"]["components"][0][
+    authored_fault = copy.deepcopy(_robot(request["deployment"])[
         "configuration"
     ]["default_fault_stop_profile"])
     authored_fault["per_joint_max_deceleration_rad_s2"] = [
@@ -1157,11 +1598,23 @@ def _check_ros_preparation(
     }]
     # The omitted Cartesian timing compiles to its schema default.
     expected_configuration["cartesian_timing"] = "constant_speed"
+    # The arm's robot controller owner: no lane row on Isaac (the host's
+    # passive owner), so it carries only its component and lane.
+    expected_configuration["robot_controllers"] = [{
+        "controllable_component_id": _robot(request["deployment"])["owner"],
+        "lane": _lane(request["deployment"], _robot(request["deployment"])),
+    }]
     assert {**runtime["configuration"], "controller_profiles": _without_descriptions(
-        runtime["configuration"]["controller_profiles"])} == expected_configuration
+        runtime["configuration"]["controller_profiles"]),
+        "gripper_target_configurations": _without_grip_body_links(
+            runtime["configuration"]["gripper_target_configurations"])} == expected_configuration
     # The cell-wide `mode` lane flag is deleted.
     assert "mode" not in runtime["configuration"]
-    assert [row["component_type_id"] for row in graph["controllable_components"]] == [
+    # The arm's robot controller owner is a target-less component of the graph.
+    types = {row["controllable_component_id"]: row["component_type_id"]
+             for row in graph["controllable_components"]}
+    assert set(types) == {_robot(request["deployment"])["owner"], component_id, tool_id}
+    assert [types[component_id], types[tool_id]] == [
         "ur10e.component", "robotiq_2f_140.component"]
     assert {row["control_coordinator_endpoint_role"] for row in graph["control_domains"]} == {
         "ros2_control_execution_status"
@@ -1260,12 +1713,12 @@ def _check_ros_preparation(
         assert other[field] != prepared[field], field
 
     invalid_kind = copy.deepcopy(request)
-    invalid_kind["deployment"]["components"][0]["configuration"]["runtime_kind"] = "native"
+    _robot(invalid_kind["deployment"])["configuration"]["runtime_kind"] = "native"
     _rehash_request(invalid_kind)
     _run(args, invalid_kind, root / "ros-kind-mismatch",
          expect_error="configuration.runtime_kind is unsupported: native")
     invalid_config = copy.deepcopy(request)
-    invalid_config["deployment"]["components"][0]["configuration"][
+    _robot(invalid_config["deployment"])["configuration"][
         "runtime_configuration"
     ]["motion_target_limits"] = []
     _rehash_request(invalid_config)
@@ -1273,17 +1726,19 @@ def _check_ros_preparation(
          expect_error="motion_target_limits")
     # The authored lane is one of the lanes the profile row declares.
     unknown_lane = copy.deepcopy(request)
-    unknown_lane["deployment"]["components"][0]["lane"] = "real"
+    _row(unknown_lane["deployment"], _robot(unknown_lane["deployment"])["owner"])["lane"] = "real"
     _rehash_request(unknown_lane)
     _run(args, unknown_lane, root / "ros-unknown-lane",
          expect_error="component_lane_unknown")
     missing_lane = copy.deepcopy(request)
-    del missing_lane["deployment"]["components"][0]["lane"]
+    # The mounted position-commanded tool (an owner row without its lane is
+    # refused earlier, by the intent parser).
+    del _row(missing_lane["deployment"], "robotiq_2f_140")["lane"]
     _rehash_request(missing_lane)
     _run(args, missing_lane, root / "ros-missing-lane",
          expect_error="component_lane_required")
     missing_limit = copy.deepcopy(request)
-    del missing_limit["deployment"]["components"][0]["target_settings"]["arm"][
+    del _robot(missing_limit["deployment"])["target_settings"]["arm"][
         "maximum_tcp_linear_speed_mps"
     ]
     _rehash_request(missing_limit)
@@ -1291,14 +1746,14 @@ def _check_ros_preparation(
          expect_error="requires exactly one TCP-speed maximum")
     for name, value in (("zero", 0), ("negative", -0.1), ("text", "fast")):
         invalid_limit = copy.deepcopy(request)
-        invalid_limit["deployment"]["components"][0]["target_settings"]["arm"][
+        _robot(invalid_limit["deployment"])["target_settings"]["arm"][
             "maximum_tcp_linear_speed_mps"
         ] = value
         _rehash_request(invalid_limit)
         _run(args, invalid_limit, root / f"ros-invalid-limit-{name}",
              expect_error="maximum_tcp_linear_speed_mps")
     foreign_limit = copy.deepcopy(request)
-    foreign_limit["deployment"]["components"][0]["target_settings"]["gripper"] = {
+    _robot(foreign_limit["deployment"])["target_settings"]["gripper"] = {
         "maximum_tcp_linear_speed_mps": 0.1
     }
     _rehash_request(foreign_limit)
@@ -1312,7 +1767,7 @@ def _check_ros_preparation(
                           "override_rad_s3": 40.0}],
         "preset_reference_time_s": 0.5,
     }
-    authored_jerk["deployment"]["components"][0]["target_settings"]["arm"][
+    _robot(authored_jerk["deployment"])["target_settings"]["arm"][
         "ordinary_motion_jerk"] = jerk_settings
     _rehash_request(authored_jerk)
     jerk_result = _run(args, authored_jerk, root / "ros-authored-jerk")
@@ -1349,7 +1804,7 @@ def _check_ros_preparation(
         )
         added_ids = {row["component_id"] for row in additional["deployment_draft"]["components"]}
         for added in unsupported["deployment_draft"]["components"]:
-            # A machine's owner and I/O members carry no frames.
+            # A robot controller's owner and I/O members carry no frames.
             if added["component_id"] in added_ids and "model_source" in added:
                 added["frame_prefix"] = added["component_id"] + "/"
         unsupported["deployment_draft"]["components"].sort(
@@ -1359,7 +1814,7 @@ def _check_ros_preparation(
         _run(args, combined, root / Path(scenario).stem, expect_error=expected_error)
     for index, prefix in enumerate(("second/", "Robot_2/nested/", "0/", "_/", "robot//")):
         prefixed = copy.deepcopy(request)
-        prefixed["deployment"]["components"][0]["frame_prefix"] = prefix
+        _robot(prefixed["deployment"])["frame_prefix"] = prefix
         _rehash_request(prefixed)
         prefixed_result = _run(args, prefixed, root / f"ros-explicit-prefix-{index}")
         assert prefixed_result is not None
@@ -1367,19 +1822,30 @@ def _check_ros_preparation(
     for index, prefix in enumerate(("literal prefix/", "/robot/", "/", "robot", "robot-b/", "robot.b/",
                                     "röbot/", "robot/\n", "robot\\/")):
         bad_format = copy.deepcopy(request)
-        bad_format["deployment"]["components"][0]["frame_prefix"] = prefix
+        _robot(bad_format["deployment"])["frame_prefix"] = prefix
         _rehash_request(bad_format)
         _run(args, bad_format, root / f"ros-invalid-prefix-format-{index}",
              expect_error="frame_prefix must be empty or use only ASCII letters")
     bad_prefix = copy.deepcopy(request)
-    bad_prefix["deployment"]["components"][0]["frame_prefix"] = 1
+    _robot(bad_prefix["deployment"])["frame_prefix"] = 1
     _rehash_request(bad_prefix)
     _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error="frame_prefix must be a string")
     # Any number of ROS components with catalog controller profiles is
     # accepted by the compiler (no hard-coded single-UR10e rule).
+    # The second UR10e is a second robot controller: its owner and every member.
     two_robots = copy.deepcopy(document)
-    second_robot = copy.deepcopy(two_robots["deployment_draft"]["components"][0])
-    second_robot["component_id"] = "isaac_ur10e_second_robot"
+    first_owner = _robot(two_robots["deployment_draft"])["owner"]
+    second_rows = [
+        copy.deepcopy(row) for row in two_robots["deployment_draft"]["components"]
+        if row["component_id"] == first_owner or row.get("owner") == first_owner
+    ]
+    for row in second_rows:
+        row["component_id"] = row["component_id"].replace(first_owner, "isaac_ur10e_second", 1)
+        if "owner" in row:
+            row["owner"] = "isaac_ur10e_second"
+    second_owner = _row({"components": second_rows}, "isaac_ur10e_second")
+    second_robot = _robot({"components": second_rows})
+    assert second_robot["component_id"] == "isaac_ur10e_second_robot"
     # The copy declares the same measured_joints stream row as the
     # maintained robot profile (the copy carries no tool).
     second_runtime = second_robot["configuration"]["runtime_configuration"]
@@ -1388,23 +1854,24 @@ def _check_ros_preparation(
         row["controllable_component_id"] = "isaac_ur10e_second_robot"
     second_robot["frame_prefix"] = "second/"
     second_robot["root_pose_in_cell"]["position_m"] = [1.5, 0.0, 0.0]
-    two_robots["deployment_draft"]["components"].append(second_robot)
+    two_robots["deployment_draft"]["components"].extend(second_rows)
     two_robots["deployment_draft"]["components"].sort(
         key=lambda component: component["component_id"]
     )
     colliding = copy.deepcopy(two_robots)
-    del colliding["deployment_draft"]["components"][1]["frame_prefix"]
+    del _row(colliding["deployment_draft"], "isaac_ur10e_second_robot")["frame_prefix"]
     _run(args, _request(scenario_path, colliding, request["program"]),
          root / "ros-colliding-frames", expect_error="published TF frame collision")
     colliding_custom = copy.deepcopy(two_robots)
     for component in colliding_custom["deployment_draft"]["components"]:
-        component["frame_prefix"] = "second/"
+        if "model_source" in component:  # owners and I/O members carry no frames
+            component["frame_prefix"] = "second/"
     _run(args, _request(scenario_path, colliding_custom, request["program"]),
          root / "ros-colliding-custom-prefix", expect_error="published TF frame collision")
     _run(args, _request(scenario_path, two_robots, request["program"]),
          root / "ros-exclusive-topic-collision",
          expect_error="exclusive Isaac topic collision between isaac_ur10e_light_robot and isaac_ur10e_second_robot: /isaac_joint_commands")
-    second_robot["lane"] = "mock"
+    second_owner["lane"] = "mock"  # its members run on the owner's lane
     _check_two_ros_robots(
         args, _request(scenario_path, two_robots, request["program"]),
         root / "ros-two-robots",
@@ -1416,25 +1883,26 @@ def _check_ros_preparation(
         args.workspace, "examples/sim_lite6_pick_and_place.scenario"
     )
     lite6_document = _without_pose_sources(lite6_document, "deployment_draft")
-    # The Lite 6 comes as its machine (owner, arm, deactivated I/O).
+    # The Lite 6 comes as its robot controller (owner, arm, deactivated I/O).
     lite6_robot = copy.deepcopy(_row(lite6_document["deployment_draft"], "isaac_lite6_robot"))
-    lite6_machine = [copy.deepcopy(row) for row in lite6_document["deployment_draft"]["components"]
+    lite6_robot_controller = [copy.deepcopy(row) for row in lite6_document["deployment_draft"]["components"]
                      if row["component_id"] == "isaac_lite6"
                      or row.get("owner") == "isaac_lite6" and "model_source" not in row]
     lite6_robot["frame_prefix"] = "lite6/"
     lite6_robot["configuration"]["runtime_configuration"][
         "collision_monitor_period_ms"
-    ] = document["deployment_draft"]["components"][0]["configuration"][
+    ] = _robot(document["deployment_draft"])["configuration"][
         "runtime_configuration"
     ]["collision_monitor_period_ms"]
     two_profiles = copy.deepcopy(document)
-    ur10e_mock = two_profiles["deployment_draft"]["components"][0]
-    ur10e_mock["lane"] = "mock"
+    # The UR10e moves to Mock with its owner (a member runs on its owner's lane).
+    ur10e_mock = _robot(two_profiles["deployment_draft"])
+    _row(two_profiles["deployment_draft"], ur10e_mock["owner"])["lane"] = "mock"
     # The UR10e's mounted tool moves to Mock with it.
-    tool_mock = two_profiles["deployment_draft"]["components"][1]
+    tool_mock = _row(two_profiles["deployment_draft"], "robotiq_2f_140")
     assert tool_mock["component_id"] == "robotiq_2f_140"
     tool_mock["lane"] = "mock"
-    two_profiles["deployment_draft"]["components"].extend([lite6_robot, *lite6_machine])
+    two_profiles["deployment_draft"]["components"].extend([lite6_robot, *lite6_robot_controller])
     two_profiles["deployment_draft"]["components"].sort(
         key=lambda component: component["component_id"]
     )
@@ -1456,8 +1924,9 @@ def _check_ros_preparation(
          **_joints(args.workspace, mixed_rows["isaac_lite6_robot"]),
          **_arm_stop_cancel(mixed_rows["isaac_lite6_robot"])},
         {"controllable_component_id": "isaac_ur10e_light_robot", "lane": "mock",
-         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_ur10e_light_robot"]),
+         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_ur10e_light_robot"], "mock"),
          "model_family_id": "ur10e", "frame_prefix": "",
+         "owner_component_id": "isaac_ur10e_light", "member_role": "arm",
          **_joints(args.workspace, mixed_rows["isaac_ur10e_light_robot"]),
          **_arm_stop_cancel(mixed_rows["isaac_ur10e_light_robot"])},
         {"controllable_component_id": "robotiq_2f_140", "lane": "mock",
@@ -1482,7 +1951,7 @@ def _check_ros_preparation(
         world_document = copy.deepcopy(two_profiles)
         for component in world_document["deployment_draft"]["components"]:
             if "model_source" not in component:
-                continue  # a machine's owner and I/O members carry no frames
+                continue  # a robot controller's owner and I/O members carry no frames
             component["frame_prefix"] = prefix if component["component_id"] == component_id else ""
         world_request = _request(scenario_path, world_document, request["program"])
         source = next(row for row in world_request["model_source_closure"]["components"]
@@ -1531,13 +2000,15 @@ def _check_ros_preparation(
          expect_error="disagree on execution_tick_hz")
     for separator in ("-", "."):
         invalid_namespace = copy.deepcopy(document)
-        invalid_namespace["deployment_draft"]["components"][0]["component_id"] = (
+        _robot(invalid_namespace["deployment_draft"])["component_id"] = (
             f"isaac{separator}ur10e"
         )
         # The mounted tool's attachment follows the renamed robot.
         for attachment in invalid_namespace["deployment_draft"]["attachments"]:
             if attachment["parent"]["component_id"] == component_id:
                 attachment["parent"]["component_id"] = f"isaac{separator}ur10e"
+        invalid_namespace["deployment_draft"]["components"].sort(
+            key=lambda component: component["component_id"])
         renamed = _request(scenario_path, invalid_namespace, request["program"])
         _run(args, renamed, root / f"ros-invalid-namespace-{separator}",
              expect_error="must be one ROS name token")
@@ -1563,7 +2034,7 @@ def _write_manager_ros_apply_fixture(
     # This is the real runtime cell requested by the test, not a retained ID,
     # catalog seal, generation, owner epoch, or readiness observation.
     request["runtime_cell_id"] = (
-        "c1_build_authority_cell" if isaac else "manager_ros_apply_fixture"
+        "canonical_empty_cell" if isaac else "manager_ros_apply_fixture"
     )
     requested_root = (
         args.manager_isaac_apply_fixture_root
@@ -1620,7 +2091,6 @@ def _write_manager_ros_apply_fixture(
         "candidate_retained_bundle_id": bundle["retained_bundle_id"],
         "cell_id": graph["cell_id"],
         "component_id": components[0]["component_id"],
-        "deployment_artifact_id": bundle["deployment_artifact_id"],
         "deployment_revision": bundle["deployment_revision"],
         "prepared_activation_id": prepared["prepared_activation_id"],
         "predecessor_graph_revision": empty["cell_graph"]["graph_revision"],
@@ -1683,7 +2153,7 @@ def _observe_manager_ros() -> int:
         return response
 
     # This is the actual installed compiled target, including model source name.
-    status = command({"api_version": "manyforge.execution_command.v4", "command": "targets"})
+    status = command({"api_version": "manyforge.execution_command.v5", "command": "targets"})
     components = {row["controllable_component_id"]: row for row in status["targets"]["components"]}
     if args.component not in components or args.gripper_component not in components:
         raise AssertionError("Installed target components differ from the observed ones")
@@ -1786,13 +2256,13 @@ def _observe_manager_ros() -> int:
             # One request key per request label: 16 bytes as 32 hex (contract 1.4).
             request_key = hashlib.sha256(("empty-ros-one-mock." + args.label + ".gripper").encode("utf-8")).hexdigest()[:32]
             operation = {"request_context": {"request_key": request_key, "source_label": "manager_ros_apply_fixture"},
-                         **{key: manual[key] for key in ("program_id", "program_revision", "program_binding_id")}, "program_run_id": None,
+                         **{key: manual[key] for key in ("program_revision", "program_binding_id")}, "program_run_id": None,
                          "expected_graph_revision": identity["graph_revision"], "expected_retained_bundle_id": identity["retained_bundle_id"], "expected_scene_revision": None,
                          "participants": [{"target": direct["target"], "required_capability_id": target["operation_capability_id"], "action_span": None,
                                            "payload": {"kind": "capability_command", "command_schema_id": direct["command_schema_id"], "command_schema_revision": direct["command_schema_revision"],
                                                        "command_value": {"kind": "gripper_position", "position": position, "max_effort": None}, "completion_timeout_s": 2.0,
-                                                       "caller_options": [{"option_id": "command_duration_s", "value_s": 0.5}]}}], "coordination_policy": "independent"}
-            envelope = {"api_version": "manyforge.execution_command.v4", "command": "submit", "operation": operation,
+                                                       "caller_options": [{"option_id": "command_duration_s", "value_s": 0.5}]}}]}
+            envelope = {"api_version": "manyforge.execution_command.v5", "command": "submit", "operation": operation,
                         "attribution": {"assurance": "unverified", "principal_id": None, "transport": "http"}}
             refusal = command(envelope, allow_refusal=True)
             # Existing Kernel checks route publication/readback before component eligibility.
@@ -1858,8 +2328,16 @@ def main() -> int:
         if args.ros2_control:
             _check_ros_preparation(args, request, scenario_path, document, temporary)
             return 0
+        if args.scene_meshes:
+            _check_scene_meshes(args, request, temporary)
+            return 0
+        if args.export_reload:
+            _check_export_reload(args, workspace, scenario_path, request, temporary)
+            return 0
         if args.tool_split:
             _check_tool_split(args, workspace, scenario_path, document, request, temporary)
+            _check_passive_tool(args, workspace, scenario_path, document, temporary)
+            _check_generated_tool(args, workspace, scenario_path, document, temporary)
             return 0
         if args.real_measured:
             # The maintained Real scenario mounts Mock's lane-free pneumatic
@@ -1905,7 +2383,7 @@ def main() -> int:
                 for row in bundle["capability_provider_bindings"]
                 if row["scope"] == "target_binding"
             } == {"manyforge.provider.ros2_control"}
-            # The arm is its machine's member; the owner is a
+            # The arm is its robot controller's member; the owner is a
             # target-less component of the graph.
             owner_id = scenario_row(scenario_request, robot_id)["owner"]
             assert sorted(row["controllable_component_id"]
@@ -2037,7 +2515,7 @@ def main() -> int:
                  expect_error="runtime_configuration.tool_payload moved: a tool's "
                  "payload comes from its model")
             # Lane real carries a site-settings address reference, on the
-            # machine's owner; a lane without one refuses it.
+            # robot controller's owner; a lane without one refuses it.
             no_address = copy.deepcopy(request)
             del scenario_row(no_address, owner_id)["configuration"]["device_address_ref"]
             _rehash_request(no_address)
@@ -2045,7 +2523,7 @@ def main() -> int:
                  expect_error="lane real requires a device_address_ref")
             # One robot is driven by one component: a second Real component
             # naming the same site device reference is refused at compile.
-            # The twin is a second machine (owner and every member)
+            # The twin is a second robot controller (owner and every member)
             # with the same address reference.
             twin_id = robot_id + "_twin"
             twin_owner_id = owner_id + "_twin"
@@ -2123,7 +2601,7 @@ def main() -> int:
                 expect_error="unsupported api_version",
             )
 
-            # The plain UR5e row (the Lite 6 is a machine, whose owner has no
+            # The plain UR5e row (the Lite 6 is a robot controller, whose owner has no
             # captured source); the rename keeps the rows sorted.
             source_mismatch = copy.deepcopy(request)
             _row(source_mismatch["deployment"], "ur5e_robot")["component_id"] = (
@@ -2142,7 +2620,7 @@ def main() -> int:
             duplicate_component = copy.deepcopy(request)
             components = duplicate_component["deployment"]["components"]
             # A full duplicate row: a renamed mounted row would fail on its pose
-            # first. Two adjacent rows without a model source (a machine's
+            # first. Two adjacent rows without a model source (a robot controller's
             # member rows) keep the captured source closure's count.
             index = next(
                 index for index in range(len(components) - 1)
@@ -2168,8 +2646,10 @@ def main() -> int:
                 expect_error="must be a portable identifier",
             )
 
+            # On a component that is no robot controller's member (a member's
+            # model is checked against its owner's slot first).
             unknown_profile = copy.deepcopy(request)
-            _row(unknown_profile["deployment"], "ur5e_robot")[
+            _row(unknown_profile["deployment"], "robotiq_2f_85")[
                 "component_profile_id"
             ] = "unknown_profile"
             _rehash_request(unknown_profile)
@@ -2409,7 +2889,7 @@ def main() -> int:
             raise AssertionError("negative matrix needs an authored direct target")
         program["program_revision"] = compute_content_identity(
             program, own_field="program_revision", identity_domain="program-revision",
-            api_version="manyforge.program.v3")
+            api_version="manyforge.program.v5")
         _rehash_request(foreign)
         _run(
             args,

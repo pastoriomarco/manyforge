@@ -167,22 +167,28 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
 
     assert move.kind == "leaf"
     assert move.category == "motion"
-    assert move.min_program_profile == "composable-cell-v1"
+    assert move.min_program_profile == "manyforge-cell-v1"
     assert move.execution.owner_api == "kernel.operation"
-    assert move.runner_implementation_ids == {"py_trees": "motion_move_to_pose_v1"}
+    assert move.runner_implementation_ids == {"program_engine": "motion_move_to_pose_v1"}
     assert {parameter.id for parameter in move.parameters} == {
         "acceleration_scale",
         "automatic_retries",
         "automatic_retry_delay_s",
         "base_frame",
+        "blend_zone_m",
         "cache_mode",
-        "clearance_m",
-        "contact_scene_resource_id",
-        "contact_policy_id",
+        "collision_rules",
         "execution_timeout_s",
         "goal",
         "joint_position_tol_rad",
+        "cartesian_timing",
+        "max_angular_acceleration_rad_s2",
+        "max_angular_speed_rad_s",
+        "max_linear_acceleration_mps2",
+        "max_rotation_step_rad",
         "max_tcp_linear_speed_mps",
+        "max_translation_step_m",
+        "motion_type",
         "offset_reference",
         "per_joint_dynamics_limits",
         "planner",
@@ -196,6 +202,7 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
         "tcp_endpoint",
         "translation_tol_m",
         "velocity_scale",
+        "triggers",
     }
     parameters = {parameter.id: parameter for parameter in move.parameters}
     for parameter_id, default in {
@@ -250,8 +257,8 @@ def test_effectful_requirements_are_explicit_target_commands() -> None:
 
 
 def test_profile_comparison_has_no_legacy_profile_family() -> None:
-    assert profile_satisfied("composable-cell-v1", "composable-cell-v2")
-    assert not profile_satisfied("composable-cell-v2", "composable-cell-v1")
+    assert profile_satisfied("manyforge-cell-v1", "manyforge-cell-v2")
+    assert not profile_satisfied("manyforge-cell-v2", "manyforge-cell-v1")
     assert not profile_satisfied("v0.1", "v0.2")
 
 
@@ -317,7 +324,7 @@ def test_reference_frames_preserve_exact_component_identity() -> None:
 
     set_tcp = catalog.get("motion.set_tcp")
     assert set_tcp.execution.owner_api == "kernel.operation"
-    assert set_tcp.execution.blocking and set_tcp.execution.cancellable
+    assert set_tcp.execution.awaits_result and set_tcp.execution.cancellable
     set_tcp_selector = next(row for row in set_tcp.parameters if row.id == "tcp")
     assert set_tcp_selector.schema.ref == "#/schema_types/tcp_selector"
     assert {
@@ -635,7 +642,7 @@ def test_boolean_logic_is_one_condition_check_over_typed_values() -> None:
     ]
     assert condition.parameters[0].schema.schema_type == "bool"
     assert condition.execution.owner_api == "orchestration.blackboard"
-    assert condition.runner_implementation_ids == {"py_trees": "logic_check_condition_v1"}
+    assert condition.runner_implementation_ids == {"program_engine": "logic_check_condition_v1"}
 
 
 def test_check_input_reads_one_input_like_get_input() -> None:
@@ -745,7 +752,7 @@ def test_old_catalog_apis_are_not_runtime_inputs(
 
     with pytest.raises(
         CatalogValidationError,
-        match="api_version must be 'manyforge.node_catalog.v3'",
+        match="api_version must be 'manyforge.node_catalog.v4'",
     ):
         NodeCatalog(path)
 
@@ -795,7 +802,7 @@ def test_recomputed_packet_change_cannot_reuse_frozen_content_version(
 def test_strict_loader_rejects_duplicate_keys(tmp_path: Path) -> None:
     path = tmp_path / "duplicate.yaml"
     path.write_text(
-        "api_version: manyforge.node_catalog.v3\n" "api_version: manyforge.node_catalog.v3\n",
+        "api_version: manyforge.node_catalog.v4\n" "api_version: manyforge.node_catalog.v4\n",
         encoding="utf-8",
     )
 
@@ -815,7 +822,7 @@ def test_recomputed_catalog_cannot_add_runner_import_metadata(
     tmp_path: Path,
 ) -> None:
     def mutate(data: dict[str, object]) -> None:
-        data["entries"][0]["runners"]["py_trees"]["module"] = "unsafe.module"
+        data["entries"][0]["runners"]["program_engine"]["module"] = "unsafe.module"
 
     path = _write_recomputed(tmp_path, mutate)
     with pytest.raises(CatalogValidationError, match="unknown fields.*module"):
@@ -827,9 +834,9 @@ def test_distinct_nodes_may_share_one_registered_implementation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def mutate(data: dict[str, object]) -> None:
-        data["entries"][1]["runners"]["py_trees"]["implementation_id"] = data["entries"][0][
+        data["entries"][1]["runners"]["program_engine"]["implementation_id"] = data["entries"][0][
             "runners"
-        ]["py_trees"]["implementation_id"]
+        ]["program_engine"]["implementation_id"]
 
     path = _write_recomputed(tmp_path, mutate)
     digest = json.loads(path.read_text(encoding="utf-8"))["catalog_digest"]
@@ -1078,14 +1085,48 @@ def test_nested_parameter_defaults_are_transitively_read_only(
         default["box_dimensions_m"][0] = 99.0
 
 
-def test_joint_goal_exposes_the_same_explicit_contact_inputs_as_pose_goal() -> None:
+_COLLISION_RULE_NODES = {
+    "motion.move_to_joint_target": "collision_rule",
+    "motion.move_to_pose": "collision_rule",
+    "motion.follow_cartesian_path": "collision_rule",
+    "motion.move_until_signal": "collision_rule",
+    "motion.probe_search": "collision_rule",
+    "planning.plan_pick_sequence": "sequence_collision_rule",
+    "planning.plan_place_sequence": "sequence_collision_rule",
+}
+
+
+def test_motion_and_sequence_nodes_take_optional_collision_rules() -> None:
     catalog = NodeCatalog(CATALOG_PATH)
-    joint = {row.id: row for row in catalog.get('motion.move_to_joint_target').parameters}
-    pose = {row.id: row for row in catalog.get('motion.move_to_pose').parameters}
-    for name in ('contact_policy_id', 'contact_scene_resource_id'):
-        assert joint[name].required is False
-        assert joint[name].has_default is False
-        assert joint[name].schema == pose[name].schema
+    registry = catalog.schema_registry
+    for entry in catalog.entries:
+        parameters = {row.id: row for row in entry.parameters}
+        # The replaced contact and clearance parameters are gone everywhere.
+        assert not {"clearance_m", "contact_policy_id", "contact_scene_resource_id"} & set(
+            parameters
+        )
+        assert ("collision_rules" in parameters) is (entry.id in _COLLISION_RULE_NODES)
+    for node_id, row_type in _COLLISION_RULE_NODES.items():
+        rules = {row.id: row for row in catalog.get(node_id).parameters}["collision_rules"]
+        assert rules.required is False
+        assert rules.has_default is False
+        schema = registry.resolve(rules.schema)
+        assert schema.schema_type == "array"
+        assert schema.max_items == 64
+        assert registry.resolve(schema.items) is registry.types[row_type]
+    selection = registry.types["collision_rule_selection"]
+    assert set(registry.resolve(selection.properties["kind"]).enum_values) == {
+        "component", "collision_body", "link", "attached_object", "scene_objects",
+        "scene_object", "active_tcp_contact_bodies",
+    }
+    assert registry.resolve(selection.properties["scene_resource_id"]).semantic_type == (
+        "scene_resource"
+    )
+    assert registry.resolve(selection.properties["blackboard_key"]).semantic_type == (
+        "blackboard_key"
+    )
+    assert "leg" in registry.types["sequence_collision_rule"].required
+    assert "leg" not in registry.types["collision_rule"].properties
 
 
 def test_every_entry_parameter_and_schema_type_is_documented() -> None:
@@ -1162,4 +1203,68 @@ def test_schema_default_must_satisfy_its_schema(tmp_path: Path) -> None:
 
     path = _write_recomputed(tmp_path, mutate)
     with pytest.raises(CatalogValidationError):
+        NodeCatalog(path)
+
+
+def test_set_outputs_binds_each_list_item_signal_as_target() -> None:
+    entry = NodeCatalog(CATALOG_PATH).get("io.set_outputs")
+    (requirement,) = entry.required_capabilities
+
+    assert (requirement.capability_id, requirement.scope, requirement.effectful) == (
+        "io.gpio.set_output", "target_binding", True,
+    )
+    assert (requirement.target_parameter, requirement.target_item_field) == ("outputs", "signal")
+    first = {"component_id": "bank", "signal_name": "q0"}
+    second = {"component_id": "bank", "signal_name": "q1"}
+    assert requirement.selected_targets(
+        [{"signal": first, "value": True}, {"signal": second, "value": False}]
+    ) == (first, second)
+
+
+def _set_outputs_requirement(data: dict[str, object]) -> dict[str, object]:
+    entry = next(entry for entry in data["entries"] if entry["id"] == "io.set_outputs")
+    return entry["required_capabilities"][0]
+
+
+def test_recomputed_catalog_rejects_target_item_field_on_non_list_parameter(
+    tmp_path: Path,
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        output = next(entry for entry in data["entries"] if entry["id"] == "io.set_output")
+        output["required_capabilities"][0]["target_item_field"] = "signal"
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match="list of objects"):
+        NodeCatalog(path)
+
+
+def test_recomputed_catalog_rejects_target_item_field_outside_target_binding(
+    tmp_path: Path,
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        move = next(entry for entry in data["entries"] if entry["id"] == "motion.move_to_pose")
+        collision = next(
+            requirement
+            for requirement in move["required_capabilities"]
+            if requirement["capability_id"] == "collision.query.pre_execution"
+        )
+        collision["target_item_field"] = "signal"
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match="requires target_binding"):
+        NodeCatalog(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [("value", "must select a target_role parameter"), ("missing", "required item field")],
+)
+def test_recomputed_catalog_rejects_target_item_field_that_is_not_a_target(
+    tmp_path: Path, field: str, message: str
+) -> None:
+    def mutate(data: dict[str, object]) -> None:
+        _set_outputs_requirement(data)["target_item_field"] = field
+
+    path = _write_recomputed(tmp_path, mutate)
+    with pytest.raises(CatalogValidationError, match=message):
         NodeCatalog(path)

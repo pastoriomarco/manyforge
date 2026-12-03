@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.13.0
-descriptor_digest: sha256:5d3199014adcc6b3dba1fc832cccf09e6ec195178668b51a70780a15e17e5a9e
+descriptor_digest: sha256:91ecd935863feb4c6aa72700ab88b846cfd55a07d66f29efdbfae871254b9fde
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -135,8 +135,9 @@ definitions:
       Acknowledgement never gates work: it gates no motion.
     operator_response: >-
       Review the original operation failure and recovery offer, repair the
-      cause, then use an enabled release or Reset; acknowledge the alarm to
-      move it to History.
+      cause, then use an enabled release or Reset; that release also
+      acknowledges this occurrence. Acknowledge it only when it cleared
+      without an operator release.
     scope_fields: [subject_kind, subject_id, resource_ids]
     set_authority: manyforge.program_runner.failure_condition
     clear_authority: manyforge.program_runner.failure_condition

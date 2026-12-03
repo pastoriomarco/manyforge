@@ -33,8 +33,9 @@ def test_retained_environment_manifest_is_fresh_and_build_owned() -> None:
     assert retained.environment_digest.startswith("sha256:")
     assert retained.catalog_digest == environment.catalog.catalog_digest
     assert retained.executable_registry == environment.registry.rows
-    assert len(retained.executable_registry) == 51  # + rules.set_active, io.clear_outside_change
-    assert len(retained.executable_packages) == 2
+    # + rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
+    assert len(retained.executable_registry) == 53  # OD-432 io.set_outputs
+    assert len(retained.executable_packages) == 1
     assert retained.source_coverage
     assert any(
         row.source_id == "python-project:manyforge_behavior" for row in retained.source_coverage
@@ -189,7 +190,7 @@ def test_environment_digest_changes_when_covered_source_changes(
 def test_source_package_version_comes_from_project_metadata() -> None:
     assert (
         generate_builtin_node_environment_manifest().executable_packages[0].package_version
-        == "0.3.1"
+        == "0.4.0"
     )
 
 
@@ -240,21 +241,6 @@ def test_registry_rejects_duplicate_node_engine_rows() -> None:
             (row, row),
             _token=node_registry_module._BUILD_TOKEN,  # noqa: SLF001
         )
-
-
-def test_registry_identity_remains_separate_from_closed_runtime_resolution() -> None:
-    environment = build_node_environment()
-
-    assert not hasattr(environment.registry, "instantiate")
-    assert not hasattr(node_registry_module, "NodeFactoryContext")
-    assert not hasattr(node_registry_module, "NodeRuntimeUnavailableError")
-    from manyforge_behavior.executable_node_resolver import (
-        build_executable_node_resolver,
-    )
-
-    resolver = build_executable_node_resolver(environment)
-    assert resolver.environment_digest == environment.environment_digest
-    assert len(resolver.dispositions) == len(environment.registry.rows)
 
 
 def test_caller_cannot_choose_a_catalog_path() -> None:

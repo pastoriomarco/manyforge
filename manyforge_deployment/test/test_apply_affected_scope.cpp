@@ -107,7 +107,6 @@ Bundle(core::CellGraphDTO graph, core::RetainedCompiledProductsDTO products) {
   return {
       "manyforge.retained_bundle.v1",
       core::RetainedBundleId("bundle"),
-      core::DeploymentArtifactId("deployment"),
       core::DeploymentRevision("deployment-r1"),
       std::move(graph),
       core::RetainedCatalogDTO{
@@ -144,7 +143,7 @@ Graph(std::vector<core::RuntimeUnitDTO> runtime_units,
       std::vector<core::ControlDomainDTO> domains,
       std::vector<core::ControlBindingDTO> bindings) {
   return {
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-r1"),
       core::CellId("cell"),
       std::move(runtime_units),
@@ -440,12 +439,12 @@ TEST(ApplyAffectedScope, ExecutionHostOwnerRowChangeFencesItsMembers) {
           {"controllable_component_id", core::JsonValueDTO{std::string("component-b")}},
           {"owner_component_id", core::JsonValueDTO{std::string("owner")}},
           {"member_role", core::JsonValueDTO{std::string("arm")}}}});
-  HostTable(predecessor, "machines")
+  HostTable(predecessor, "robot_controllers")
       .push_back(core::JsonValueDTO{core::JsonObjectDTO{
           {"controllable_component_id", core::JsonValueDTO{std::string("owner")}},
           {"model", core::JsonValueDTO{std::string("model-1")}}}});
   auto candidate = predecessor;
-  std::get<core::JsonObjectDTO>(HostTable(candidate, "machines").front().value)
+  std::get<core::JsonObjectDTO>(HostTable(candidate, "robot_controllers").front().value)
       .at("model") = core::JsonValueDTO{std::string("model-2")};
 
   ExpectOnlyComponentB(derive_apply_configuration_fence_scope_verified_values(

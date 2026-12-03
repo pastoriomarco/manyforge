@@ -172,6 +172,10 @@ struct RunHoldState final {
   StopEventId frozen_by{0U};
   /// The global rule whose `hold` trip held the run (latest one).
   std::optional<InterruptPolicyId> held_by_rule{};
+  /// Per captured node: 1 + the index of the Program node whose own Stop
+  /// (OD-342) raised its hold, 0 for any other hold or none; cleared by its
+  /// release. Allocated at capture.
+  std::vector<std::uint32_t> held_by_program_node{};
   /// Per captured node: participants of resident operations scoped to the
   /// node whose phase is `kStopping` / `kFailed`. Allocated at capture.
   std::vector<std::uint16_t> stopping{};
@@ -377,6 +381,8 @@ struct StopRequest final {
   std::optional<StopMode> mode{};
   /// S7: the rule that holds the run.
   const InterruptPolicyId* held_by_rule{};
+  /// S1 only: the Program node whose own Stop this is (OD-342).
+  const ProgramNodeInstanceId* held_by_program_node{};
   /// S12: this Stop is the takeover's own forced Stop of the incumbent, so
   /// E13 does not cancel that incumbent's pending and queued candidates.
   bool own_takeover_stop{};
@@ -417,6 +423,12 @@ struct StopHandoff final {
   /// Stop-lane journal records were posted under the lock: wake the journal
   /// writer after the unlock.
   bool journal_pending{};
+  /// OD-452: components whose Stop ended uncontained (F2) under the lock,
+  /// sized as `interrupt_components`; every component when the cell grew
+  /// past it. Passed to the listener after the unlock.
+  bool unconfirmed_all_components{};
+  std::vector<std::uint64_t> unconfirmed_components{};
+  bool unconfirmed{};
 };
 
 /// The component actions a Stop interrupts (PD-2), passed to the listener
@@ -435,6 +447,10 @@ class IStopListener {
  public:
   virtual ~IStopListener() = default;
   virtual void OnStopAccepted(const StopComponentInterrupts& interrupts) noexcept = 0;
+  /// OD-452: the Stops of these components ended uncontained (F2, "stop
+  /// unconfirmed"); same shape and calling rules as `OnStopAccepted`. The
+  /// host forwards each one's next state report even when unchanged.
+  virtual void OnStopUnconfirmed(const StopComponentInterrupts& /*components*/) noexcept {}
 };
 
 // ---------------------------------------------------------------------------

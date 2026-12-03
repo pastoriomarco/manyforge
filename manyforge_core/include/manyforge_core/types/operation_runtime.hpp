@@ -90,6 +90,10 @@ struct OperationParticipantStateDTO final {
   std::optional<ParticipantExecutionFact> terminal_fact{};
   std::vector<IoMotionRuleOutcomeDTO> io_rule_outcomes{};
   std::optional<ParticipantStopObservationDTO> stop{};
+  /// D27: where the motion ended (from its subordinate's final snapshot),
+  /// for the stop pose of Move until signal and Probe search. Last field;
+  /// the constructors leave it empty.
+  std::optional<ParticipantFinalStateDTO> final_state{};
 
   OperationParticipantStateDTO() = default;
 
@@ -225,7 +229,6 @@ struct OperationStateDTO final {
   ProgramBindingId program_binding_id;
   /// Absent for manual work (a manual handover has its parent instead).
   std::optional<ProgramRunNumber> program_run_id;
-  OperationCoordinationPolicy coordination_policy{OperationCoordinationPolicy::kIndependent};
   OperationStateKind state{OperationStateKind::kResolving};
   std::vector<OperationParticipantStateDTO> participants;
   std::int64_t updated_at_ns{};

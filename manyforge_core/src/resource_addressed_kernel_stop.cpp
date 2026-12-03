@@ -75,6 +75,8 @@ void hash_text(std::uint64_t& hash, const std::string_view text) noexcept {
     if (request.attribution->principal_id) hash_text(hash, *request.attribution->principal_id);
   }
   hash_u64(hash, request.mode ? static_cast<std::uint64_t>(*request.mode) + 1U : 0U);
+  if (request.held_by_program_node != nullptr)
+    hash_text(hash, request.held_by_program_node->value());
   return hash;
 }
 
@@ -382,6 +384,8 @@ StopHandoff& ResourceAddressedExecutionKernel::thread_stop_handoff() {
       (stop_component_count_.load(std::memory_order_acquire) + 63U) / 64U;
   if (handoff.interrupt_components.size() < component_words)
     handoff.interrupt_components.resize(component_words, 0U);
+  if (handoff.unconfirmed_components.size() < component_words)
+    handoff.unconfirmed_components.resize(component_words, 0U);
   return handoff;
 }
 
@@ -465,13 +469,22 @@ void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handof
     }
   }
   // (3) The event-stream change signal once.
-  if (handoff.fence_changed) execution_event_change_signal().Notify();
+  if (handoff.fence_changed) NotifyExecutionChange(kKernelFactMarks);
   // (4) The component-action listener (PD-2), no lock, no copy.
   if (handoff.accepted) {
     if (auto* listener = stop_listener_.load(std::memory_order_acquire)) {
       listener->OnStopAccepted(StopComponentInterrupts{
           handoff.interrupt_all_components,
           std::span<const std::uint64_t>(handoff.interrupt_components),
+          handoff.component_table.get()});
+    }
+  }
+  // (4b) OD-452: the components whose Stop ended uncontained, no lock, no copy.
+  if (handoff.unconfirmed) {
+    if (auto* listener = stop_listener_.load(std::memory_order_acquire)) {
+      listener->OnStopUnconfirmed(StopComponentInterrupts{
+          handoff.unconfirmed_all_components,
+          std::span<const std::uint64_t>(handoff.unconfirmed_components),
           handoff.component_table.get()});
     }
   }
@@ -484,6 +497,9 @@ void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handof
   handoff.accepted = false;
   handoff.interrupt_all_components = false;
   std::fill(handoff.interrupt_components.begin(), handoff.interrupt_components.end(), 0U);
+  handoff.unconfirmed = false;
+  handoff.unconfirmed_all_components = false;
+  std::fill(handoff.unconfirmed_components.begin(), handoff.unconfirmed_components.end(), 0U);
   handoff.component_table.reset();
   handoff.journal_pending = false;
 }
@@ -827,8 +843,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
                                                 });
                            });
       case StopSelectorKind::kProgramGroups: {
-        // S1: the run's Program operations whose node is selected (whole
-        // operations; the coordinated closure was applied by the selection).
+        // S1: the run's Program operations whose node is selected.
         if (claim == nullptr || !claim->capture || !claim->capture->table ||
             operation.state.program_run_id != claim->program_run_id)
           return false;
@@ -897,7 +912,11 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   const bool carried_object_lost = request.kind == StopKind::kOperation &&
                                    request.source_label == "manager.carried_object_lost" &&
                                    request.reason == "carried_object_lost";
-  const bool runtime_collision = applied == StopKind::kRuntimeCollision;
+  // The runtime monitor's containment and (OD-379) a component fault's Stop
+  // stop each robot with its fault Stop profile and leave the typed cause
+  // their producer stored on the participants they start.
+  const bool fault_containment =
+      applied == StopKind::kRuntimeCollision || applied == StopKind::kComponentFault;
   const bool internal_control = applied == StopKind::kOperationReset ||
                                 applied == StopKind::kHoldTimeout;
   const bool failure_halt = applied == StopKind::kStopFailedHalt;
@@ -908,7 +927,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   // an operation again (2bf4744a `resource_addressed_kernel_stop.cpp:793-972`,
   // `has_settled_proof`). The same facts, from the participants' own stop
   // states: nothing of the operation in flight (control, Stop, dispatch,
-  // recovery, coordinated cancellation, preparation borrow, deferred
+  // recovery, pre-dispatch cancellation, preparation borrow, deferred
   // settlement), not Interrupted, its revision unchanged since that Stop's
   // acceptance, no participant failed, and every motion participant (pneumatic
   // non-motion transactions and transferred rows aside) dispatched,
@@ -919,7 +938,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   const auto operation_stop_proven = [](const ActiveOperation& operation) {
     if (!operation.state.stop_event_id.has_value() || operation.pending_control.has_value() ||
         operation.stop_effect_in_flight || operation.dispatch_effect_in_flight() ||
-        operation.recovery_effect_in_flight || operation.coordinated_cancellation_in_flight ||
+        operation.recovery_effect_in_flight || operation.pre_dispatch_cancellation_in_flight ||
         operation.state.state == OperationStateKind::kInterrupted)
       return false;
     bool matched = false;
@@ -1005,7 +1024,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         if (selection != nullptr && selection->plan != nullptr) {
           mode = StopMode::kInterrupt;
           plan = selection->plan;
-        } else if (runtime_collision) {
+        } else if (fault_containment) {
           mode = StopMode::kFault;
           if (participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
               participant.fault_stop_plan != nullptr)
@@ -1037,7 +1056,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         work.prepared_execution_id = participant.preparation_id;
         work.prepared_motion_engine = participant.prepared_motion_engine;
         work.execution_engine = participant.engine;
-        work.runtime_collision_containment = runtime_collision;
+        work.runtime_collision_containment = fault_containment;
         work.carried_object_lost = carried_object_lost;
         work.internal_control_stop = internal_control;
         work.started_by_failure_halt = failure_halt;
@@ -1046,7 +1065,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         if (selection != nullptr) {
           work.current_stage_index = selection->stop_entry;
           work.selected_interrupt_suffix = true;
-        } else if (runtime_collision &&
+        } else if (fault_containment &&
                    participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
                    participant.fault_stop_plan == nullptr) {
           // Admission required this exact prepared cancel row; no profile is
@@ -1412,8 +1431,17 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
   // F2: the component is stop-unconfirmed until its controller reports
   // idle in a state arriving after now; the existing latch holds meanwhile.
   if (const auto index =
-          stop_component_index_locked(participant.binding.value().controllable_component_id))
+          stop_component_index_locked(participant.binding.value().controllable_component_id)) {
     stop_unconfirmed_.marked[*index] = 1U;
+    // OD-452: the host forwards this component's next state report, so an
+    // already-idle controller's own fresh idle report clears the mark.
+    handoff.unconfirmed = true;
+    if (!handoff.component_table) handoff.component_table = stop_component_table_;
+    if (*index / 64U < handoff.unconfirmed_components.size())
+      handoff.unconfirmed_components[*index / 64U] |= 1ULL << (*index % 64U);
+    else
+      handoff.unconfirmed_all_components = true;  // the cell grew after the sizing
+  }
   refresh_cell_latch_locked(true);
   // F1: a failed Stop raises a Halt, once per failure; a failure of an
   // attempt started by such a Halt raises none (one-level bound). Admission
@@ -1971,7 +1999,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           settlement_waits = !item.participant_settlement_complete;
         }
         if (!settlement_waits) {
-          // Terminal projection of the participant (unchanged mapping).
+          // Terminal projection of the participant.
           const auto rules_retired = retire_participant_io_rules_locked(participant);
           if (!rules_retired.ok()) item.participant_settlement_error = rules_retired.error();
           const bool io_source_failed = std::any_of(
@@ -1983,9 +2011,23 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                (item.participant_settlement_complete && !item.participant_settlement_error.has_value()));
           const bool runtime_collision_participant =
               item.runtime_collision_containment && participant.runtime_collision_error.has_value();
+          // OD-373 (A): a collision Stop that contained the participant
+          // cleanly (contained and settled, not escalated, the same test as
+          // its Stop record's `escalated`, and no I/O source lost) ends it
+          // Stopped like an ordinary Stop, keeping its typed collision cause.
+          // Any other containment, and the monitor's own lost-observation or
+          // checks-stopped Stops (their own codes), stay intervention-required.
+          const bool clean_collision_stop =
+              runtime_collision_participant &&
+              participant.runtime_collision_error->code ==
+                  to_string(ErrorCode::kExecutionAborted) &&
+              participant_settled && !io_source_failed &&
+              !(item.escalation_cause.has_value() && !item.lane_hard_stop_requested);
+          const bool stopped_cleanly =
+              participant_settled && (!runtime_collision_participant || clean_collision_stop);
           participant_state.state =
               item.participant_failure_preserved ? OperationStateKind::kFailed
-              : participant_settled && !runtime_collision_participant
+              : stopped_cleanly
                   ? (io_source_failed ? OperationStateKind::kFailed : OperationStateKind::kStopped)
                   : OperationStateKind::kInterventionRequired;
           if (item.stop_path_collision.has_value()) {
@@ -2025,36 +2067,13 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                 containing != item.retained_results.rend() ? containing->result.request.stage_index
                                                            : plan.stage_commands.size());
           }
-          const bool all_participants_terminal =
-              std::all_of(operation.state.participants.begin(), operation.state.participants.end(),
-                          [](const auto& candidate) { return terminal(candidate.state); });
-          if (all_participants_terminal) {
-            const bool has_pneumatic_transaction =
-                std::any_of(operation.participants.begin(), operation.participants.end(),
-                            [](const auto& row) { return row.finishes_current_gripper_transaction(); });
-            operation.state.state =
-                (has_pneumatic_transaction || io_source_failed)
-                    ? aggregate_participant_state(operation.state.participants)
-                : std::all_of(operation.state.participants.begin(),
-                              operation.state.participants.end(),
-                              [](const auto& candidate) {
-                                return candidate.state == OperationStateKind::kStopped;
-                              })
-                    ? OperationStateKind::kStopped
-                    : OperationStateKind::kInterventionRequired;
-          } else {
-            // Once the moving rows have settled, ordinary siblings keep their
-            // truthful aggregate state independently of Stop.
-            bool moving_settled = true;
-            for (std::size_t index = 0U; index < operation.participants.size(); ++index) {
-              if (!operation.participants[index].stop_owns_reconciliation()) continue;
-              if (index >= operation.state.participants.size() ||
-                  !terminal(operation.state.participants[index].state))
-                moving_settled = false;
-            }
-            if (moving_settled)
-              operation.state.state = aggregate_participant_state(operation.state.participants);
-          }
+          // The operation's one participant is terminal now.
+          operation.state.state =
+              (participant.finishes_current_gripper_transaction() || io_source_failed)
+                  ? aggregate_participant_state(operation.state.participants)
+              : participant_state.state == OperationStateKind::kStopped
+                  ? OperationStateKind::kStopped
+                  : OperationStateKind::kInterventionRequired;
           operation.state.updated_at_ns = now;
           // P4 (3): the participant's slots go from Stopping to Terminal and
           // stay owned (a backend terminal callback may already have done it).
@@ -2075,8 +2094,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                 participant_state.terminal_fact = ParticipantExecutionFact{
                     ParticipantExecutionFactKind::kLocalFailure,
                     ParticipantEffectKnowledge::kNoEffect, participant_state.terminal_error};
-            } else if (participant_settled && !runtime_collision_participant &&
-                       !item.participant_failure_preserved) {
+            } else if (stopped_cleanly && !item.participant_failure_preserved) {
               participant_state.terminal_fact = ParticipantExecutionFact{
                   item.cancelled_pre_dispatch
                       ? ParticipantExecutionFactKind::kCancelledBeforeDispatch
@@ -2109,6 +2127,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
         handoff.journal_pending = true;
         if (!operation_stopping) {
           operation_settled = operation_id;
+          // OD-450: a completion this Stop held back is settled now.
+          if (!operation.pending_control.has_value()) note_completed_retirement_locked(operation);
           // P4 (3): settle a pending control (unchanged).
           if (operation.pending_control.has_value() && !operation.has_pending_io_rule_response()) {
             auto& pending = *operation.pending_control;
@@ -2330,6 +2350,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           static_cast<void>(process_global_io_rule_evidence_locked(handoff));
       }
       complete_stop_handoff(handoff);
+      // OD-450: after every lock of this pass.
+      retire_completed_operations();
     }
   } catch (...) {
     // Only a defect throws here. A half-made pass changes the lane's state

@@ -28,7 +28,7 @@ inline bool is_settled_execution_failure(const ParticipantExecutionFact& fact) {
 
 /// Exact process-local handoff after the addressed owner has proved either
 /// physical containment for one dispatched participant or effect-free
-/// cancellation behind the coordinated dispatch barrier. `stop_event_id` is
+/// cancellation behind the dispatch barrier. `stop_event_id` is
 /// the Stop event that started the participant's current stop attempt
 /// (`ParticipantStopState::started_by`); the participant records only this
 /// identity and MUST NOT issue another Stop.

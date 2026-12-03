@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
 import pytest
 import yaml
@@ -15,21 +14,15 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TEST_ALL = _REPO_ROOT / "scripts" / "test-all.sh"
-_BENCHMARK = _REPO_ROOT / "tests" / "test_benchmark.py"
 _COLLISION_MAPPER_PERF = _REPO_ROOT / "scripts" / "run-collision-mapper-perf.sh"
 _UNAVAILABLE_MESSAGE = (
-    "composable_cell_runtime_unavailable: this legacy aggregate entrypoint has "
+    "runtime_unavailable: this legacy aggregate entrypoint has "
     "no single qualified current replacement; use the Component Manager, "
     "Headless, Program runner, and Composer entrypoints for maintained "
     "ManyForge-only runtime functions."
 )
-_BENCHMARK_UNAVAILABLE_MESSAGE = (
-    "composable_cell_runtime_unavailable: the addressed native benchmark "
-    "requires the build-qualified process fixture; run its RoboPlan process "
-    "test in Docker."
-)
 _COLLISION_LOOKUP_DOCKER_MESSAGE = (
-    "composable_cell_collision_lookup_probe_requires_docker: rerun with "
+    "collision_lookup_probe_requires_docker: rerun with "
     "--in-container and MANYFORGE_BUILD_DIR set to an already qualified "
     "RoboPlan build"
 )
@@ -91,45 +84,11 @@ def test_reduced_aggregate_has_an_explicit_retained_selector() -> None:
     assert "run_composer_frontend_build" in retained_body
     assert "run_composer_frontend_tests" in retained_body
     assert "manyforge_headless_api/process_tests/" in source
-    assert "manyforge_program_runner/tests/" in source
     assert "-p no:cacheprovider" in source
     assert "tests/test_public_contract_entrypoint_reconciliation.py" in source
     assert "tests/test_source_identity.py" in source
     assert "tests/test_grouped_gtest_runner.py" in source
     assert retained_body.count("run_roboplan_tests") == 1
-
-
-def test_direct_benchmark_entrypoint_fails_before_product_import(
-    tmp_path: Path,
-) -> None:
-    source = _BENCHMARK.read_text(encoding="utf-8")
-    marker = tmp_path / "product-imported"
-    poison_root = tmp_path / "poison"
-    package = poison_root / "manyforge_behavior"
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text(
-        (
-            "from pathlib import Path\n"
-            f"Path({str(marker)!r}).write_text('imported', encoding='utf-8')\n"
-            "raise AssertionError('direct benchmark imported product code')\n"
-        ),
-        encoding="utf-8",
-    )
-
-    completed = subprocess.run(
-        [sys.executable, str(_BENCHMARK)],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(poison_root)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert source.index('if __name__ == "__main__":') < source.index("from manyforge_behavior")
-    assert completed.returncode == 78
-    assert completed.stdout == ""
-    assert completed.stderr.strip() == _BENCHMARK_UNAVAILABLE_MESSAGE
-    assert not marker.exists()
 
 
 def test_collision_lookup_perf_successor_is_docker_only_and_executable() -> None:
@@ -257,7 +216,7 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "aa9f9ef9525a60f8becea322537dd1d6d1bf9123\n")
     for relative in (
         "scripts/test-all.sh", "scripts/ros/build-ros2-control-runtime.sh",
-        "scripts/lib/composable-cell-runtime-availability.sh",
+        "scripts/lib/runtime-availability.sh",
     ):
         source = (_REPO_ROOT / relative).read_text()
         source = source.replace('"/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"', str(setup))
@@ -344,7 +303,8 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         ("colcon", 'printf "ros-overlay-build\\n" >> "$FAKE_LOG"\n'
                    'while [ "$1" != "--install-base" ]; do shift; done\n'
                    'mkdir -p "$2"\n'
-                   'printf \'printf "ros-overlay-source\\n" >> "$FAKE_LOG"\\n\' > "$2/setup.bash"\n'),
+                   'printf \'printf "ros-overlay-source\\n" >> "$FAKE_LOG"\\n\' > "$2/setup.bash"\n'
+                   'printf \'printf "ros-overlay-local-source\\n" >> "$FAKE_LOG"\\n\' > "$2/local_setup.bash"\n'),
     ):
         (fake_bin / name).write_text("#!/bin/sh\nset -eu\n" + body)
         (fake_bin / name).chmod(0o755)
@@ -412,8 +372,16 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
     assert completed.returncode == 0, completed.stdout + completed.stderr
     events = marker.read_text(encoding="utf-8").splitlines()
     assert events.index("producer-configure") < events.index("producer-build")
-    assert events.index("producer-build") < events.index("ros-overlay-build")
-    assert events.index("ros-overlay-build") < events.index("ros-overlay-source")
+    # The I/O bank messages first (the producer links them), then the overlay.
+    overlay_builds = [index for index, event in enumerate(events) if event == "ros-overlay-build"]
+    assert len(overlay_builds) == 2
+    assert overlay_builds[0] < events.index("producer-configure")
+    # The producer is configured in the overlay's environment: its tests and
+    # the host they start find the I/O bank message libraries.
+    assert overlay_builds[0] < events.index("ros-overlay-local-source")
+    assert events.index("ros-overlay-local-source") < events.index("producer-configure")
+    assert events.index("producer-build") < overlay_builds[1]
+    assert overlay_builds[1] < events.index("ros-overlay-source")
     assert events.index("ros-overlay-source") < events.index("headless-configure")
     assert events.index("producer-build") < events.index("headless-configure")
     assert events.index("headless-configure") < events.index("headless-build")
@@ -550,17 +518,34 @@ def test_current_build_lanes_use_fresh_container_local_products() -> None:
     assert 'cache_volume="manyforge-local-ci-build-' not in local_ci
 
 
-
-def test_ros_image_workflow_is_manual_and_hashes_existing_inputs() -> None:
+def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() -> None:
     script = _REPO_ROOT / "scripts" / "ci" / "ros-image-inputs.sh"
     paths = subprocess.run(["bash", str(script), "--paths"], check=True,
         capture_output=True, text=True).stdout.split()
     workflow = yaml.safe_load(
         (_REPO_ROOT / ".github/workflows/ros-image.yml").read_text(encoding="utf-8"))
-    # PyYAML reads the `on:` key as True. Manual only until the package is
-    # public (OD-315); a returning push trigger needs a paths filter equal to
-    # `--paths`.
-    assert set(workflow[True]) == {"workflow_dispatch"}
+    # PyYAML reads the `on:` key as True. A release tag push runs it (with
+    # unchanged inputs it only adds the version tag), and it can run by hand.
+    assert workflow[True] == {"push": {"tags": ["v*"]}, "workflow_dispatch": None}
+    # On a tag ref, as in manyforge-image.yml: the tag must be vVERSION and
+    # name exactly the commit built; branch runs are not checked.
+    key = next(step for step in workflow["jobs"]["inputs"]["steps"] if step.get("id") == "key")
+    assert key["env"] == {"TAG": "${{ github.ref_name }}", "SHA": "${{ github.sha }}"}
+    guard = key["run"]
+    assert 'if [[ "$GITHUB_REF" == refs/tags/* ]]; then' in guard
+    for line in ('[[ "$TAG" != "v$version" ]]',
+                 '! git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"',
+                 '[[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]',
+                 'echo "Run this workflow on the release tag v$version; $TAG is not that tag at $SHA." >&2'):
+        assert line in guard, line
+        assert line in (_REPO_ROOT / ".github/workflows/manyforge-image.yml").read_text(encoding="utf-8"), line
+    assert guard.index("refs/tags/*") < guard.index("exit 1") < guard.index("ros-image-inputs.sh")
+    publish = next(step for step in workflow["jobs"]["merge"]["steps"] if step.get("id") == "publish")
+    assert 'if [[ "$GITHUB_REF" == refs/tags/v* ]]' in publish["run"]
+    assert 'docker buildx imagetools create "${release[@]}" "$IMAGE:$KEY"' in publish["run"]
+    assert "'skipped'" in workflow["jobs"]["merge"]["if"]
+    # The ManyForge image's own notices are not a ROS image input.
+    assert "THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md" not in paths
     for path in paths:
         assert (_REPO_ROOT / path).exists(), path
     # Every repository file the image COPYs is hashed (bind mounts come from
@@ -572,6 +557,86 @@ def test_ros_image_workflow_is_manual_and_hashes_existing_inputs() -> None:
     assert "manyforge_composer" not in dockerfile and "/opt/manyforge-frontend" not in dockerfile
     integration = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
     assert "scripts/ci/ros-image-inputs.sh" in integration
+
+def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
+    dockerfile = (_REPO_ROOT / "Dockerfile.manyforge").read_text(encoding="utf-8")
+    # Both stages are the ROS image named by the one build argument, which the
+    # build stage refuses unless it is pinned by digest.
+    assert re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE) == [
+        "${MANYFORGE_ROS_IMAGE}", "${MANYFORGE_ROS_IMAGE}"]
+    assert "*@sha256:*) ;;" in dockerfile
+    # The same build step as the workbench, then only run-time files.
+    assert "scripts/dev-workbench.py build --frontend" in dockerfile
+    for label in ("source", "revision", "version", "base.name"):
+        assert f"org.opencontainers.image.{label}=" in dockerfile
+    final = dockerfile[dockerfile.rindex("\nFROM "):]
+    assert "/usr/share/licenses/manyforge-image/frontend" in final
+    assert ("COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md \\\n"
+            "    /usr/share/licenses/manyforge-image/manyforge/") in final
+    assert "RUN apt" not in dockerfile and "apt-get" not in dockerfile
+    # The shipped binaries carry symbols but no debug information.
+    assert "strip --strip-debug" in dockerfile
+    # The context carries no version-control data, local build trees or
+    # installed npm packages.
+    ignored = (_REPO_ROOT / "Dockerfile.manyforge.dockerignore").read_text(encoding="utf-8").split()
+    for entry in (".git", "**/.git", ".manyforge", ".manyforge-dev", ".docker", "**/node_modules", "**/build", "**/dist"):
+        assert entry in ignored, entry
+    # Every staged source path exists, and the launcher kit (./manyforge and
+    # the compose-dev.sh `run` it calls) is among them.
+    staged = re.search(r"cp -a --parents -t \"\$stage\" \\\n(.*?);", dockerfile, re.DOTALL).group(1)
+    paths = staged.replace("\\", " ").split()
+    # The built frontend is the build stage's output, not part of a checkout.
+    for path in paths:
+        if path != "manyforge_composer/frontend/dist":
+            assert (_REPO_ROOT / path).exists(), path
+    # manyforge_headless_api holds the kit's History reader (history_export.py).
+    for path in ("VERSION", "manyforge", "scripts/compose-dev.sh", "scripts/lib", "manyforge_operator",
+                 "manyforge_headless_api", "manyforge_composer/frontend/dist"):
+        assert path in paths, path
+
+
+def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> None:
+    text = (_REPO_ROOT / ".github/workflows/manyforge-image.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(text)
+    # Started by a successful ros-image run on a release tag, or by hand.
+    assert workflow[True] == {
+        "workflow_run": {"workflows": ["ros-image"], "types": ["completed"]},
+        "workflow_dispatch": None,
+    }
+    assert set(workflow["jobs"]) == {"inputs", "build", "merge"}
+    inputs = workflow["jobs"]["inputs"]
+    assert "github.event.workflow_run.conclusion == 'success'" in inputs["if"]
+    assert "startsWith(github.event.workflow_run.head_branch, 'v')" in inputs["if"]
+    assert "github.event.workflow_run.head_branch" in workflow["concurrency"]["group"]
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    # Exactly the tagged commit: the tag vVERSION must name the commit checked
+    # out, and every job builds and labels that commit.
+    sha = "${{ github.event.workflow_run.head_sha || github.sha }}"
+    assert inputs["steps"][0]["with"]["ref"] == sha
+    key = next(step for step in inputs["steps"] if step.get("id") == "key")
+    assert key["env"] == {"TAG": "${{ github.event.workflow_run.head_branch || github.ref_name }}",
+                          "SHA": sha}
+    assert '[[ "$TAG" != "v$version" ]]' in key["run"]
+    assert '[[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]' in key["run"]
+    checkout = next(step for step in workflow["jobs"]["build"]["steps"]
+                    if step.get("uses", "").startswith("actions/checkout"))
+    assert checkout["with"]["ref"] == "${{ needs.inputs.outputs.sha }}"
+    assert "github.sha" not in text.replace(sha, "")
+    assert "GITHUB_SHA" not in text
+    runners = {row["runner"] for row in workflow["jobs"]["build"]["strategy"]["matrix"]["include"]}
+    assert runners == {"ubuntu-24.04", "ubuntu-24.04-arm"}
+    # FROM the same version's ROS image, resolved to its digest.
+    assert "manyforge-ros" in text and "imagetools inspect" in text
+    build = next(step for step in workflow["jobs"]["build"]["steps"]
+                 if step.get("uses", "").startswith("docker/build-push-action"))
+    assert build["with"]["file"] == "Dockerfile.manyforge"
+    assert "MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}" in build["with"]["build-args"]
+    assert "push-by-digest=true" in build["with"]["outputs"]
+    assert "MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}" in build["with"]["build-args"]
+    # Only the release version is published; both digests and the index are attested.
+    assert '--tag "$IMAGE:$VERSION"' in text
+    assert text.count("actions/attest-build-provenance") == 2
+
 
 def test_hermes_gateway_matrix_cannot_activate_the_deleted_bridge() -> None:
     matrix_path = _REPO_ROOT / "scripts" / "hermes" / "managed-tool-gateway-matrix.json"
@@ -600,8 +665,8 @@ def test_ros_runtime_wrappers_share_one_explicit_unavailable_boundary(
 ) -> None:
     path = _REPO_ROOT / relative
     source = path.read_text(encoding="utf-8")
-    assert "composable-cell-runtime-availability.sh" in source
-    assert "manyforge_fail_composable_cell_runtime_unavailable" in source
+    assert "runtime-availability.sh" in source
+    assert "manyforge_fail_runtime_unavailable" in source
     assert "manyforge_roboplan_py" not in source
 
     completed = subprocess.run(
@@ -619,7 +684,7 @@ def test_ros_runtime_wrappers_share_one_explicit_unavailable_boundary(
 def test_ros2_control_builder_selects_only_current_runtime_products() -> None:
     source = (_REPO_ROOT / "scripts/ros/build-ros2-control-runtime.sh").read_text(encoding="utf-8")
 
-    assert "manyforge_fail_composable_cell_runtime_unavailable" not in source
+    assert "manyforge_fail_runtime_unavailable" not in source
     assert "MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME=ON" in source
     assert "manyforge_ros2_control_execution_host" in source
     assert "manyforge_roboplan_candidate_worker" in source
@@ -633,7 +698,6 @@ def test_ros2_control_builder_selects_only_current_runtime_products() -> None:
         "docker ",
     ):
         assert forbidden not in source
-
 
 
 @pytest.mark.parametrize("name", ("Dockerfile.ros-jazzy", "Dockerfile.ros-jazzy-full", "Dockerfile.ros-lyrical-full"))
@@ -682,7 +746,6 @@ def test_isaac_upstream_source_marker_is_required_before_selection(
     assert completed.returncode == (0 if selected == "correct" else 2)
     if selected != "correct":
         assert "missing or has the wrong source pin" in completed.stderr
-
 
 
 @pytest.mark.parametrize("relative", ("scripts/ros/build-ros2-control-runtime.sh",))
@@ -785,7 +848,7 @@ def test_ros_selector_builds_and_tests_the_ros_integration_graph() -> None:
     source = _TEST_ALL.read_text(encoding="utf-8")
     body = source.split("run_ros_tests() {", 1)[1].split("\n}\n", 1)[0]
 
-    assert "manyforge_fail_composable_cell_runtime_unavailable" not in body
+    assert "manyforge_fail_runtime_unavailable" not in body
     assert '"$WORKSPACE/scripts/ros/build-ros2-control-runtime.sh"' in body
     assert '--source-dir "$WORKSPACE/scripts/ros/ros-integration" --target all' in body
     assert '--topic-install "$ROS_INTEGRATION_TOPIC_INSTALL"' in body
@@ -821,7 +884,7 @@ def test_bindings_selector_routes_to_the_real_core_bindings_builder() -> None:
     assert '"$WORKSPACE/scripts/ci/run-core-bindings.sh"' in body
     assert '--build-root "$BUILD_DIR"' in body
     assert "arguments+=(--prepare-only)" in body
-    assert "manyforge_fail_composable_cell_runtime_unavailable" not in body
+    assert "manyforge_fail_runtime_unavailable" not in body
 
 
 def test_retained_bridge_suite_qualifies_protocol_without_live_bridge() -> None:
@@ -830,13 +893,13 @@ def test_retained_bridge_suite_qualifies_protocol_without_live_bridge() -> None:
 
     assert "manyforge_assistant_bridge/tests/" in body
     assert "pytest" in body
-    assert "manyforge_fail_composable_cell_runtime_unavailable" not in body
+    assert "manyforge_fail_runtime_unavailable" not in body
 
 
 def test_deployment_package_participates_in_repository_version_guard() -> None:
     source = (_REPO_ROOT / "scripts/ci/verify-version-sync.sh").read_text(encoding="utf-8")
     assert 'check "manyforge_deployment CMakeLists.txt"' in source
-    assert "manyforge_program_runner" in source
+    assert "manyforge_program_runner" not in source
 
 
 def test_ros_services_share_the_official_full_lyrical_image() -> None:

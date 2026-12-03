@@ -18,6 +18,14 @@ namespace manyforge::deployment {
     const std::string& record_digest, const std::string& binding_id,
     const std::string& program_revision, const std::string& bundle_id,
     const std::string& graph_revision);
+/// The same capture from the parts of a map the scene owner verified and
+/// carried (RetainedFrameFactsMap, the Program engine's).
+[[nodiscard]] CanonicalValue CaptureProgramFrameFacts(
+    const core::ProgramBindingContractDTO& contract,
+    const RetainedFrameFactsMap& model_map,
+    const std::string& record_digest, const std::string& binding_id,
+    const std::string& program_revision, const std::string& bundle_id,
+    const std::string& graph_revision);
 
 /// Original Program references only, before derived target or TCP expansion.
 [[nodiscard]] std::set<core::ControllableComponentId> referenced_program_components(

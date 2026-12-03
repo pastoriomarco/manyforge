@@ -50,7 +50,7 @@ namespace {
 using content_identity::CanonicalValue;
 using namespace std::chrono_literals;
 
-constexpr std::string_view kCellId = "c1_build_authority_cell";
+constexpr std::string_view kCellId = "canonical_empty_cell";
 
 TEST(HeadlessTypedErrors, ExistingRuntimeErrorsKeepTheirCodesAndMessages) {
   const EventHistorianError historian("historian_error", "history unavailable");
@@ -152,10 +152,17 @@ Config(const TemporaryDirectory &directory, std::string application_start_id,
       directory.history_directory(),
       std::string(kCellId),
       "headless-api.cell",
-      std::move(application_start_id),
+      application_start_id,
       RuntimeSnapshotFreshnessPolicy{10'000'000'000LL},
       32U,
       1000U,
+      {},
+      // S1.10b: the core's History is the Manager's; these tests give it a
+      // store of their own in its place.
+      [history = directory.history_directory(), start = application_start_id] {
+        return std::shared_ptr<IRetainedHistoryStore>(
+            std::make_shared<SqliteEventHistoryStore>(history, start, 1000U));
+      },
   };
 }
 
@@ -338,7 +345,7 @@ CanonicalValue OperationJournalPayload(
                                       })
                                     : CanonicalValue(nullptr);
   return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.operation_journal_record.v10")},
+      {"api_version", CanonicalValue("manyforge.operation_journal_record.v11")},
       {"intent", CanonicalValue(CanonicalValue::Object{})},
       {"operation_state",
        CanonicalValue(CanonicalValue::Object{
@@ -565,7 +572,7 @@ CanonicalValue CapturedOperation(const std::string &resource,
                                          error, std::nullopt, resource);
   return JournalField(JournalField(payload, "operation_state",
                               CapturedState(Member(payload, "operation_state"))), "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
 }
 // The operation's state row the Kernel writes after a Stop event row
 // (`state_observed`, intent.transition_reason `stop_accepted`,
@@ -936,7 +943,7 @@ TEST(HeadlessApiCore, ComponentFrameLookupUsesVerifiedRetainedPaths) {
           {"kind", CanonicalValue("named_apply")}, {"apply_id", CanonicalValue(1.0)},
           {"apply_generation", CanonicalValue(1.0)}})}}));
   const CanonicalValue prepared(CanonicalValue::Object{
-      {"schema_version", CanonicalValue("manyforge.prepared_activation_input.v7")},
+      {"schema_version", CanonicalValue("manyforge.prepared_activation_input.v8")},
       {"retained_bundle_id", Member(active, "retained_bundle_id")},
       {"graph_revision", Member(active, "graph_revision")}});
   payload = JournalField(payload, "active", active);
@@ -1031,7 +1038,6 @@ TEST(HeadlessApiCore,
   const auto no_program = CanonicalValue(CanonicalValue::Object{
       {"program_outcome", CanonicalValue(CanonicalValue::Object{
                               {"kind", CanonicalValue("no_program")}})},
-      {"program_id", CanonicalValue(nullptr)},
       {"program_revision", CanonicalValue(nullptr)}});
   const auto absent =
       deployment::parse_prepared_activation_program_outcome(no_program);
@@ -1055,7 +1061,7 @@ TEST(HeadlessApiCore,
             "headless source is missing field program_outcome");
   const auto inconsistent =
       deployment::parse_prepared_activation_program_outcome(
-          JournalField(no_program, "program_id", CanonicalValue("unexpected")));
+          JournalField(no_program, "program_revision", CanonicalValue("unexpected")));
   ASSERT_FALSE(inconsistent.ok());
   EXPECT_EQ(inconsistent.error().code, "program_applied_selection_invalid");
   EXPECT_EQ(inconsistent.error().message, "inconsistent no_program outcome");
@@ -1084,7 +1090,7 @@ TEST(HeadlessApiCore,
             {"incomplete", CanonicalValue(false)},
             {"prepared_activation", CanonicalValue(CanonicalValue::Object{
                 {"schema_version",
-                 CanonicalValue("manyforge.prepared_activation_input.v7")},
+                 CanonicalValue("manyforge.prepared_activation_input.v8")},
                 {"retained_bundle_id", CanonicalValue(Digest('f'))},
                 {"graph_revision", Member(active, "graph_revision")},
                 {"program_outcome", CanonicalValue(CanonicalValue::Object{
@@ -1125,7 +1131,7 @@ TEST(HeadlessApiCore, NoProgramIsPublishedNormallyButHasNoExecutableSelection) {
   }));
   const CanonicalValue prepared(CanonicalValue::Object{
       {"schema_version",
-       CanonicalValue("manyforge.prepared_activation_input.v7")},
+       CanonicalValue("manyforge.prepared_activation_input.v8")},
       {"prepared_activation_id", CanonicalValue(Digest('a'))},
       {"retained_bundle_id", Member(active, "retained_bundle_id")},
       {"graph_revision", Member(active, "graph_revision")},
@@ -1136,9 +1142,7 @@ TEST(HeadlessApiCore, NoProgramIsPublishedNormallyButHasNoExecutableSelection) {
            {"project_path", CanonicalValue("/fixtures/new_scenario.scenario")},
            {"source_document_digest", CanonicalValue(Digest('b'))},
        })},
-      {"deployment_artifact_id", CanonicalValue("new_deployment")},
       {"deployment_revision", CanonicalValue(Digest('c'))},
-      {"program_id", CanonicalValue(nullptr)},
       {"program_revision", CanonicalValue(nullptr)},
       {"program_outcome", CanonicalValue(CanonicalValue::Object{
                               {"kind", CanonicalValue("no_program")},
@@ -1179,7 +1183,7 @@ TEST(HeadlessApiCore, NoProgramIsPublishedNormallyButHasNoExecutableSelection) {
     EXPECT_EQ(error.code(), "component_frame_lookup_invalid");
   }
   const auto status = core.AppliedProgramStatus();
-  EXPECT_TRUE(Member(status, "program_id").is_null());
+  EXPECT_TRUE(Member(status, "program_revision").is_null());
   EXPECT_TRUE(Member(status, "program_binding_id").is_null());
   EXPECT_TRUE(Member(status, "non_executable").is_null());
   EXPECT_FALSE(std::get<bool>(Member(status, "executable").storage()));
@@ -1207,7 +1211,6 @@ TEST(HeadlessApiCore, ActiveApplyFromTheRemovedOverrideVersionIsRefused) {
       {"schema_version", CanonicalValue("manyforge.prepared_activation_input.v4")},
       {"retained_bundle_id", Member(active, "retained_bundle_id")},
       {"graph_revision", Member(active, "graph_revision")},
-      {"program_id", CanonicalValue(nullptr)},
       {"program_revision", CanonicalValue(nullptr)},
       {"program_outcome", CanonicalValue(CanonicalValue::Object{
           {"kind", CanonicalValue("no_program")},
@@ -1264,7 +1267,7 @@ CanonicalValue CommittedApplyRecord(const double apply_id,
       record, "prepared_activation",
       CanonicalValue(CanonicalValue::Object{
           {"schema_version",
-           CanonicalValue("manyforge.prepared_activation_input.v7")},
+           CanonicalValue("manyforge.prepared_activation_input.v8")},
           {"retained_bundle_id", Member(active, "retained_bundle_id")},
           {"graph_revision", Member(active, "graph_revision")},
           {"origin",
@@ -1275,7 +1278,6 @@ CanonicalValue CommittedApplyRecord(const double apply_id,
                 CanonicalValue("/fixtures/" + scenario_id + ".scenario")},
                {"source_document_digest", CanonicalValue(Digest('b'))},
            })},
-          {"program_id", CanonicalValue(nullptr)},
           {"program_revision", CanonicalValue(nullptr)},
           {"program_outcome", CanonicalValue(CanonicalValue::Object{
                                   {"kind", CanonicalValue("no_program")},
@@ -2044,6 +2046,40 @@ TEST(HeadlessApiCore, ManagerStatusSilenceIsNotAnsweringUntilANewTick) {
   ExpectManagerNotAnswering(core.RuntimeSnapshot());
 }
 
+// OD-400: a usable `scene_changes` section comes back from the frame's
+// application for History's recorder; any other frame returns null.
+TEST(HeadlessApiCore, ManagerStatusFrameReturnsUsableSceneChanges) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  ApplyStatusSubscription(core, 1U, 7U);
+  const auto record = CanonicalValue(CanonicalValue::Object{
+      {"duration_ms", CanonicalValue(1.5)},
+      {"error", CanonicalValue(nullptr)},
+      {"operation_kind", CanonicalValue("add_object")},
+      {"outcome", CanonicalValue("succeeded")},
+      {"principal_id", CanonicalValue(nullptr)},
+      {"request_id", CanonicalValue("req-1")},
+      {"scene_resource_id", CanonicalValue("box_1")},
+      {"scene_revision_id", CanonicalValue(2.0)},
+      {"sequence", CanonicalValue(1.0)},
+      {"source_label", CanonicalValue("composer_ui")},
+      {"transport", CanonicalValue("http")}});
+  const auto applied = core.ApplyManagerStatusFrame(test::StatusSectionFrame(
+      "scene_changes", 1U,
+      CanonicalValue(CanonicalValue::Object{
+          {"records", CanonicalValue(CanonicalValue::Array{record})}}),
+      1U));
+  const auto &changes = Member(applied, "scene_changes");
+  ASSERT_TRUE(changes.is_object());
+  EXPECT_EQ(Text(changes, "application_start_id"), test::kStatusFrameStart);
+  EXPECT_EQ(Array(changes, "records"), (CanonicalValue::Array{record}));
+  EXPECT_FALSE(std::get<bool>(Member(applied, "control_changed").storage()));
+  EXPECT_TRUE(Member(core.ApplyManagerStatusFrame(test::StatusKeepaliveFrame(2U)),
+                     "scene_changes")
+                  .is_null());
+  ExpectStatusSectionsFresh(core.RuntimeSnapshot(), 7U);
+}
+
 TEST(HeadlessApiCore, ManagerStatusErrorAndInvalidFramesThrowTheirCodes) {
   TemporaryDirectory directory;
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
@@ -2055,7 +2091,7 @@ TEST(HeadlessApiCore, ManagerStatusErrorAndInvalidFramesThrowTheirCodes) {
     }
     return "accepted";
   };
-  EXPECT_EQ(code(R"({"api_version":"manyforge.manager_status_stream.v1",)"
+  EXPECT_EQ(code(R"({"api_version":"manyforge.manager_status_stream.v2",)"
                  R"("error":{"code":"manager_status_subscribers_full",)"
                  R"("details":{},"message":"full"},"type":"error"})"),
             "manager_status_subscribers_full");
@@ -2261,6 +2297,12 @@ TEST(
   TemporaryDirectory directory;
   auto config = Config(directory, "api.epoch.1");
   config.historian_record_retention = 4U;
+  // S1.10b: the store (the Manager's in the product) keeps the retention.
+  config.history_store_for_test = [history = directory.history_directory(),
+                                   start = config.application_start_id] {
+    return std::shared_ptr<IRetainedHistoryStore>(
+        std::make_shared<SqliteEventHistoryStore>(history, start, 4U));
+  };
   HeadlessApiCore core(config, Clocks());
   ManagerStatusFeed manager_status(core);
   std::string old_condition;
@@ -2299,10 +2341,11 @@ TEST(
   const auto &retention = Member(page, "retention");
   EXPECT_EQ(Text(retention, "partition_row_limit"), "4");
   const auto &partitions = Array(retention, "partitions");
-  ASSERT_EQ(partitions.size(), 2U);
-  for (const auto &partition : partitions) {
-    EXPECT_LE(std::stoull(Text(partition, "retained_count")), 4U);
-    EXPECT_GT(std::stoull(Text(partition, "pruned_count")), 0U);
+  ASSERT_EQ(partitions.size(), 3U);
+  // Routine and important; this test writes no node attempt.
+  for (std::size_t index = 0U; index < 2U; ++index) {
+    EXPECT_LE(std::stoull(Text(partitions[index], "retained_count")), 4U);
+    EXPECT_GT(std::stoull(Text(partitions[index], "pruned_count")), 0U);
   }
   EXPECT_LE(Array(page, "events").size(), 8U);
 }
@@ -2588,7 +2631,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   };
   const auto action = [&](const std::string &outcome, CanonicalValue failure) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v1")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("component_action")},
         {"subject", CanonicalValue("lite6_arm")},
         {"action", CanonicalValue("enable")},
@@ -2608,7 +2651,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
           .storage()));
   EXPECT_TRUE(std::get<bool>(
       Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
-                 {"schema_version", CanonicalValue("manyforge.activity_event.v1")},
+                 {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
                  {"kind", CanonicalValue("apply")},
                  {"subject", CanonicalValue("scenario_load")},
                  {"action", CanonicalValue(nullptr)},
@@ -2647,6 +2690,13 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
     const auto &event = Member(stored, "event");
+    if (Text(event, "event_type") == "program_node_attempt_finished") {
+      // Stamped at the attempt's end on the Runner's clocks.
+      EXPECT_EQ(Text(event, "occurred_at_ns"), "5000000000");
+      EXPECT_EQ(Text(event, "occurred_at_wall"), "2026-11-24T10:00:01.365+00:00");
+      EXPECT_EQ(Text(Member(event, "payload"), "clock_owner"),
+                "program_runner:api.epoch.1");
+    }
     severities[Text(event, "component") + "/" +
                Text(Member(event, "payload"), "outcome")] =
         Text(event, "severity");
@@ -2665,6 +2715,7 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
     return CanonicalValue(CanonicalValue::Object{
         {"reload_initial_scene", CanonicalValue(true)},
         {"reset_robot_position", CanonicalValue(false)},
+        {"reset_stored_values", CanonicalValue(true)},
         {"program_run_id", CanonicalValue(7.0)},
         {"program_revision", CanonicalValue(Digest('1'))},
         {"applied_record_digest", CanonicalValue(Digest('2'))},
@@ -2675,7 +2726,7 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
   const auto reset = [](const std::string &outcome, CanonicalValue failure,
                         CanonicalValue reset_facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v1")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
         {"kind", CanonicalValue("program_reset")},
         {"subject", CanonicalValue("program_reset")},
         {"action", CanonicalValue(nullptr)},
@@ -2700,14 +2751,24 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
                        facts(CanonicalValue(nullptr), CanonicalValue(nullptr)))),
              "recorded")
           .storage()));
-  // A reset record needs its facts, complete scene revisions, its typed
-  // error on a failure, and only the Reset outcomes.
+  // A reset record needs its facts, all three options as booleans, complete
+  // scene revisions, its typed error on a failure, and only the Reset
+  // outcomes.
   auto missing = reset("succeeded", CanonicalValue(nullptr),
                        facts(CanonicalValue(nullptr), CanonicalValue(nullptr)))
                      .as_object();
   std::erase_if(missing, [](const auto &member) { return member.first == "reset"; });
+  const auto stored_values = [&](std::optional<CanonicalValue> value) {
+    auto changed = facts(CanonicalValue(nullptr), CanonicalValue(nullptr)).as_object();
+    std::erase_if(changed, [](const auto &member) {
+      return member.first == "reset_stored_values";
+    });
+    if (value) changed.emplace_back("reset_stored_values", std::move(*value));
+    return reset("succeeded", CanonicalValue(nullptr), CanonicalValue(std::move(changed)));
+  };
   for (auto invalid :
-       {CanonicalValue(std::move(missing)),
+       {CanonicalValue(std::move(missing)), stored_values(std::nullopt),
+        stored_values(CanonicalValue("true")),
         reset("succeeded", CanonicalValue(nullptr),
               facts(CanonicalValue(10.0), CanonicalValue(nullptr))),
         reset("succeeded", CanonicalValue(nullptr),
@@ -2737,7 +2798,17 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
     const auto &event = Member(stored, "event");
+    if (Text(event, "event_type") == "program_node_attempt_finished") {
+      // Stamped at the attempt's end on the Runner's clocks.
+      EXPECT_EQ(Text(event, "occurred_at_ns"), "5000000000");
+      EXPECT_EQ(Text(event, "occurred_at_wall"), "2026-11-24T10:00:01.365+00:00");
+      EXPECT_EQ(Text(Member(event, "payload"), "clock_owner"),
+                "program_runner:api.epoch.1");
+    }
     EXPECT_EQ(Text(event, "component"), "manyforge.program_runner");
+    EXPECT_TRUE(std::get<bool>(
+        Member(Member(Member(event, "payload"), "reset"), "reset_stored_values")
+            .storage()));
     severities[Text(Member(event, "payload"), "outcome")] =
         Text(event, "severity");
   }
@@ -2745,314 +2816,444 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
                             {"refused", "WARN"}, {"succeeded", "INFO"}}));
 }
 
-TEST(HeadlessApiCore,
-     ProgramHeldDiagnosticIsInformationalAndRetainsExactValues) {
+TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   TemporaryDirectory directory;
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
-  CanonicalValue record(CanonicalValue::Object{
-      {"schema_version", CanonicalValue("manyforge.program_diagnostic.v5")},
-      {"program_run_id", CanonicalValue(7.0)},
-      {"application_start_id", CanonicalValue("3f9a0000000000a1")},
-      {"program_revision", CanonicalValue(Digest('1'))},
-      {"program_binding_id", CanonicalValue(Digest('2'))},
-      {"retained_bundle_id", CanonicalValue(Digest('3'))},
-      {"graph_revision", CanonicalValue(Digest('4'))},
-      {"state", CanonicalValue("held")},
-      {"reason_code", CanonicalValue("operation_stopped")},
-      {"message", CanonicalValue("Program motion stopped and held")},
-      {"occurred_at_ns", CanonicalValue("9007199254740993")},
-      {"occurred_at_wall", CanonicalValue("2026-09-08T00:00:00Z")},
-      {"blackboard", CanonicalValue(CanonicalValue::Object{
-                         {"ready", CanonicalValue(false)},
-                         {"program_run_id", CanonicalValue("foreign.run")}})},
-      {"omitted_blackboard_count", CanonicalValue(2.0)},
-      {"delivery_loss_count", CanonicalValue(3.0)},
-      {"details", CanonicalValue(nullptr)},
-      {"origin", CanonicalValue(nullptr)},
-  });
-  const auto result = core.RecordProgramDiagnostic(record);
-  EXPECT_TRUE(std::get<bool>(Member(result, "recorded").storage()));
+  const auto error = CanonicalValue(CanonicalValue::Object{
+      {"code", CanonicalValue("motion_plan_failed")},
+      {"message", CanonicalValue("No path")},
+      {"details", CanonicalValue(CanonicalValue::Object{
+                      {"input_problem", CanonicalValue("invalid")}})}});
+  const auto attempt_facts = [](CanonicalValue started_at_wall,
+                                CanonicalValue duration_ms) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"program_run_id", CanonicalValue(3.0)},
+        {"node_instance_id", CanonicalValue("add_box")},
+        {"node_attempt_id", CanonicalValue(12.0)},
+        {"started_at_wall", std::move(started_at_wall)},
+        {"finished_at_ns", CanonicalValue("5000000000")},
+        {"finished_at_wall", CanonicalValue("2026-11-24T10:00:01.365+00:00")},
+        {"duration_ms", std::move(duration_ms)},
+        {"scene_operation", CanonicalValue("add_object")},
+        {"scene_resource_id", CanonicalValue("box_1")},
+        // activity_event v3 (S1.10b).
+        {"caused_by", CanonicalValue(nullptr)},
+        {"ended_by", CanonicalValue(nullptr)},
+        {"triggers", CanonicalValue(nullptr)}});
+  };
+  const auto attempt = [](const std::string &outcome, CanonicalValue failure,
+                          CanonicalValue facts) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"kind", CanonicalValue("program_node_attempt")},
+        {"subject", CanonicalValue("scene.add_object")},
+        {"action", CanonicalValue(nullptr)},
+        {"outcome", CanonicalValue(outcome)},
+        {"error", std::move(failure)},
+        {"components", CanonicalValue(CanonicalValue::Array{})},
+        {"message", CanonicalValue("Node add_box (scene.add_object) " + outcome)},
+        {"attempt", std::move(facts)}});
+  };
+  // OD-400: the Manager start and the change's sequence in it, both null
+  // or both set.
+  const auto change_facts = [](CanonicalValue scene_revision_id,
+                               CanonicalValue manager_start_id =
+                                   CanonicalValue(nullptr),
+                               CanonicalValue sequence = CanonicalValue(nullptr)) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"scene_resource_id", CanonicalValue("box_1")},
+        {"source_label", CanonicalValue("composer_ui")},
+        {"principal_id", CanonicalValue(nullptr)},
+        {"duration_ms", CanonicalValue(12.5)},
+        {"scene_revision_id", std::move(scene_revision_id)},
+        {"manager_start_id", std::move(manager_start_id)},
+        {"sequence", std::move(sequence)}});
+  };
+  const auto change = [](const std::string &subject, const std::string &outcome,
+                         CanonicalValue failure, CanonicalValue facts) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"kind", CanonicalValue("scene_change")},
+        {"subject", CanonicalValue(subject)},
+        {"action", CanonicalValue(nullptr)},
+        {"outcome", CanonicalValue(outcome)},
+        {"error", std::move(failure)},
+        {"components", CanonicalValue(CanonicalValue::Array{})},
+        {"message", CanonicalValue("Scene add object box_1 " + outcome)},
+        {"scene_change", std::move(facts)}});
+  };
+  const auto wall = CanonicalValue("2026-11-24T10:00:00.125+00:00");
+  for (auto valid :
+       {attempt("failed", error, attempt_facts(wall, CanonicalValue(1240.0))),
+        attempt("stopped", CanonicalValue(nullptr),
+                attempt_facts(wall, CanonicalValue(0.0))),
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0))),
+        change("add_object", "refused", error,
+               change_facts(CanonicalValue(nullptr))),
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(5.0),
+                            CanonicalValue("0123456789abcdef"),
+                            CanonicalValue(3.0)))}) {
+    EXPECT_TRUE(std::get<bool>(
+        Member(core.RecordActivity(std::move(valid)), "recorded").storage()));
+  }
+  // Exact facts, a parseable start, a non-negative duration, the error only
+  // on a failed or interrupted attempt, and only known scene operations.
+  auto missing = attempt("succeeded", CanonicalValue(nullptr),
+                         attempt_facts(wall, CanonicalValue(1.0)))
+                     .as_object();
+  std::erase_if(missing,
+                [](const auto &member) { return member.first == "attempt"; });
+  for (auto invalid :
+       {CanonicalValue(std::move(missing)),
+        attempt("succeeded", CanonicalValue(nullptr),
+                attempt_facts(CanonicalValue("yesterday"), CanonicalValue(1.0))),
+        attempt("succeeded", CanonicalValue(nullptr),
+                attempt_facts(wall, CanonicalValue(-1.0))),
+        attempt("failed", CanonicalValue(nullptr),
+                attempt_facts(wall, CanonicalValue(1.0))),
+        attempt("stopped", error, attempt_facts(wall, CanonicalValue(1.0))),
+        attempt("refused", error, attempt_facts(wall, CanonicalValue(1.0))),
+        change("rename_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0))),
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(0.0))),
+        change("add_object", "unknown", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(nullptr))),
+        // Only one of the Manager start and the sequence, or no sequence.
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0),
+                            CanonicalValue("0123456789abcdef"))),
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0), CanonicalValue(nullptr),
+                            CanonicalValue(3.0))),
+        change("add_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0),
+                            CanonicalValue("0123456789abcdef"),
+                            CanonicalValue(0.0)))}) {
+    try {
+      static_cast<void>(core.RecordActivity(std::move(invalid)));
+      FAIL() << "an invalid node attempt or scene change record was accepted";
+    } catch (const OperatorAlarmError &failure) {
+      EXPECT_EQ(failure.code(), "activity_record_invalid");
+    }
+  }
+
   HistorianQuery query;
-  query.components.insert("manyforge.program_runner");
-  query.correlations.emplace("program_run_id", "7");
+  query.event_types = {"program_node_attempt_finished", "scene_change_finished"};
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   CanonicalValue page;
   do {
     page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 1U)
-      break;
+    if (Array(page, "events").size() == 5U) break;
     std::this_thread::yield();
   } while (std::chrono::steady_clock::now() < deadline);
-  ASSERT_EQ(Array(page, "events").size(), 1U);
-  const auto &stored = Array(page, "events").front();
-  const auto &event = Member(stored, "event");
-  EXPECT_EQ(Text(event, "occurred_at_ns"), "9007199254740993");
-  EXPECT_EQ(Text(event, "event_type"), "program_held");
-  EXPECT_EQ(Text(event, "severity"), "INFO");
-  EXPECT_EQ(content_identity::canonical_json(
-                Member(Member(event, "payload"), "blackboard")),
-            "{\"program_run_id\":\"foreign.run\",\"ready\":false}");
-  EXPECT_EQ(Text(Member(event, "payload"), "clock_owner"),
-            "program_runner:3f9a0000000000a1");
-  query.correlations["program_run_id"] = "foreign.run";
-  EXPECT_TRUE(Array(core.HistoryPage(query), "events").empty());
-  auto near_limit = record.as_object();
-  CanonicalValue::Object near_values;
-  for (std::size_t index = 0U; index < 8U; ++index) {
-    std::string key("a");
-    key += std::to_string(index);
-    near_values.emplace_back(
-        std::move(key),
-        CanonicalValue(std::string(index == 7U ? 1761U : 2040U, 'x')));
-  }
-  near_values.emplace_back(
-      "z", CanonicalValue(CanonicalValue::Array(100, CanonicalValue(0.0))));
-  for (auto &[name, value] : near_limit) {
-    if (name == "blackboard")
-      value = CanonicalValue(near_values);
-  }
-  EXPECT_TRUE(std::get<bool>(
-      Member(core.RecordProgramDiagnostic(CanonicalValue(near_limit)),
-             "recorded")
-          .storage()));
-  for (const auto &oversized :
-       {CanonicalValue(std::string(3000, 'x')),
-        CanonicalValue(CanonicalValue::Array(513, CanonicalValue(0.0)))}) {
-    auto invalid_values = record.as_object();
-    for (auto &[name, value] : invalid_values) {
-      if (name == "blackboard")
-        value =
-            CanonicalValue(CanonicalValue::Object{{"oversized", oversized}});
+  ASSERT_EQ(Array(page, "events").size(), 5U);
+  std::map<std::string, std::string> severities;
+  for (const auto &stored : Array(page, "events")) {
+    const auto &event = Member(stored, "event");
+    if (Text(event, "event_type") == "program_node_attempt_finished") {
+      // Stamped at the attempt's end on the Runner's clocks.
+      EXPECT_EQ(Text(event, "occurred_at_ns"), "5000000000");
+      EXPECT_EQ(Text(event, "occurred_at_wall"), "2026-11-24T10:00:01.365+00:00");
+      EXPECT_EQ(Text(Member(event, "payload"), "clock_owner"),
+                "program_runner:api.epoch.1");
     }
-    EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-                     CanonicalValue(invalid_values))),
-                 OperatorAlarmError);
+    severities[Text(event, "component") + "/" + Text(event, "event_type") +
+               "/" + Text(Member(event, "payload"), "outcome")] =
+        Text(event, "severity");
   }
-  auto invalid = record.as_object();
-  invalid.emplace_back("accepted", CanonicalValue(true));
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-                   CanonicalValue(std::move(invalid)))),
-               OperatorAlarmError);
-  // Ingest accepts only the current shape; v2 also carried the withdrawn
-  // runtime-override section, which v3 removed.
-  for (const auto *const retired :
-       {"manyforge.program_diagnostic.v1", "manyforge.program_diagnostic.v2",
-        "manyforge.program_diagnostic.v3", "manyforge.program_diagnostic.v4"}) {
-    auto previous_version = record.as_object();
-    for (auto &[name, value] : previous_version) {
-      if (name == "schema_version")
-        value = CanonicalValue(retired);
-    }
-    previous_version.emplace_back("runtime_overrides",
-                                  CanonicalValue(CanonicalValue::Object{}));
-    previous_version.emplace_back("omitted_override_count", CanonicalValue(0.0));
-    EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-                     CanonicalValue(std::move(previous_version)))),
-                 OperatorAlarmError);
-  }
+  // A failed node attempt is WARN, never ERROR (ordinary control flow).
+  EXPECT_EQ(severities,
+            (std::map<std::string, std::string>{
+                {"manyforge.program_runner/program_node_attempt_finished/failed",
+                 "WARN"},
+                {"manyforge.program_runner/program_node_attempt_finished/stopped",
+                 "INFO"},
+                {"manyforge.scene/scene_change_finished/refused", "WARN"},
+                {"manyforge.scene/scene_change_finished/succeeded", "INFO"}}));
 }
 
-TEST(HeadlessApiCore,
-     ProgramFailureDiagnosticCarriesBoundedDetailsAndOriginUnchanged) {
+TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
   TemporaryDirectory directory;
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
-  const CanonicalValue details(CanonicalValue::Object{
-      {"reason", CanonicalValue("target_not_ready")},
-      {"reference_id", CanonicalValue(std::string(256U, 'r'))},
-      {"retryable", CanonicalValue(false)},
-      {"rule_id", CanonicalValue(nullptr)},
-      {"path", CanonicalValue(2.5)},
-  });
-  const CanonicalValue origin(CanonicalValue::Object{
-      {"kind", CanonicalValue("owner")},
-      {"node_instance_id", CanonicalValue("node.move")},
-      {"owner_api", CanonicalValue("kernel.operation")},
-  });
-  const auto with = [](CanonicalValue::Object fields, std::string_view field,
-                       CanonicalValue replacement) {
-    for (auto &[name, value] : fields) {
-      if (name == field)
-        value = replacement;
-    }
+  using Object = CanonicalValue::Object;
+  const auto error = CanonicalValue(Object{
+      {"code", CanonicalValue("control_freshness_expired")},
+      {"message", CanonicalValue("Control is not fresh")}});
+  const auto caller = [](const std::string &transport) {
+    return CanonicalValue(Object{{"request_key", CanonicalValue("key.1")},
+                                 {"source_label", CanonicalValue("composer_ui")},
+                                 {"transport", CanonicalValue(transport)}});
+  };
+  const auto record = [](const std::string &kind, const std::string &subject,
+                         const std::string &outcome, CanonicalValue failure,
+                         const std::string &facts_name, Object facts,
+                         std::optional<CanonicalValue> who = std::nullopt) {
+    Object fields{
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"kind", CanonicalValue(kind)},
+        {"subject", CanonicalValue(subject)},
+        {"action", CanonicalValue(nullptr)},
+        {"outcome", CanonicalValue(outcome)},
+        {"error", std::move(failure)},
+        {"components", CanonicalValue(CanonicalValue::Array{})},
+        {"message", CanonicalValue(subject + " " + outcome)},
+        {facts_name, CanonicalValue(std::move(facts))}};
+    if (who) fields.emplace_back("caller", std::move(*who));
     return CanonicalValue(std::move(fields));
   };
-  const CanonicalValue::Object record{
-      {"schema_version", CanonicalValue("manyforge.program_diagnostic.v5")},
-      {"program_run_id", CanonicalValue(8.0)},
-      {"application_start_id", CanonicalValue("3f9a0000000000a1")},
-      {"program_revision", CanonicalValue(Digest('1'))},
-      {"program_binding_id", CanonicalValue(Digest('2'))},
-      {"retained_bundle_id", CanonicalValue(Digest('3'))},
-      {"graph_revision", CanonicalValue(Digest('4'))},
-      {"state", CanonicalValue("failed")},
-      {"reason_code", CanonicalValue("owner_refused")},
-      {"message", CanonicalValue("Kernel refused node.move: target not ready")},
-      {"occurred_at_ns", CanonicalValue("10")},
-      {"occurred_at_wall", CanonicalValue("2026-09-08T00:00:00Z")},
-      {"blackboard", CanonicalValue(CanonicalValue::Object{})},
-      {"omitted_blackboard_count", CanonicalValue(0.0)},
-      {"delivery_loss_count", CanonicalValue(0.0)},
-      {"details", details},
-      {"origin", origin},
+  const auto command = [&](const std::string &outcome, CanonicalValue failure,
+                           Object facts, std::optional<CanonicalValue> who) {
+    return record("command_finished", "execute", outcome, std::move(failure),
+                  "command", std::move(facts), std::move(who));
   };
-  EXPECT_TRUE(std::get<bool>(
-      Member(core.RecordProgramDiagnostic(CanonicalValue(record)), "recorded")
-          .storage()));
+  const auto output = [&](const std::string &outcome, CanonicalValue failure) {
+    return record("io_output_written", "gripper/DO3", outcome, std::move(failure),
+                  "io_output",
+                  Object{{"value", CanonicalValue(true)},
+                         {"duration_ms", CanonicalValue(2.5)},
+                         {"origin", CanonicalValue(nullptr)}},
+                  caller("http"));
+  };
+  const auto run_facts = [](CanonicalValue run, double revision) {
+    return Object{{"program_run_id", std::move(run)},
+                  {"occurred_at_ns", CanonicalValue("5000000000")},
+                  {"occurred_at_wall", CanonicalValue("2026-11-24T10:00:01.365+00:00")},
+                  {"program_revision", CanonicalValue(revision)}};
+  };
+  const auto run = [&](const std::string &subject, const std::string &outcome,
+                       CanonicalValue failure, double revision) {
+    return record("program_run_event", subject, outcome, std::move(failure),
+                  "run_event", run_facts(CanonicalValue(3.0), revision));
+  };
+  // Any kind may name its caller.
+  auto component = CanonicalValue(Object{
+      {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+      {"kind", CanonicalValue("component_action")},
+      {"subject", CanonicalValue("lite6_arm")},
+      {"action", CanonicalValue("enable")},
+      {"outcome", CanonicalValue("succeeded")},
+      {"error", CanonicalValue(nullptr)},
+      {"components", CanonicalValue(CanonicalValue::Array{})},
+      {"message", CanonicalValue("Enable lite6_arm succeeded")},
+      {"caller", caller("mcp")}});
+  for (auto valid :
+       {command("refused", error,
+                Object{{"repeat_count", CanonicalValue(3.0)},
+                       {"code", CanonicalValue("control_freshness_expired")}},
+                caller("ws")),
+        command("accepted", CanonicalValue(nullptr),
+                Object{{"repeat_count", CanonicalValue(1.0)}}, std::nullopt),
+        output("succeeded", CanonicalValue(nullptr)), output("failed", error),
+        run("program_run_started", "started", CanonicalValue(nullptr), 1.0),
+        run("program_run_finished", "failed", error, 2.0),
+        run("program_run_finished", "halted", CanonicalValue(nullptr), 3.0),
+        std::move(component)}) {
+    EXPECT_TRUE(std::get<bool>(
+        Member(core.RecordActivity(std::move(valid)), "recorded").storage()));
+  }
+  // A known transport, scalar facts, the required facts, a closed caller,
+  // the error only on a failed run event, and only the kind's outcomes.
+  auto no_run_id = run_facts(CanonicalValue(3.0), 1.0);
+  no_run_id.front() = {"node_instance_id", CanonicalValue("move")};
+  for (auto invalid :
+       {command("refused", error, Object{{"repeat_count", CanonicalValue(1.0)}},
+                caller("grpc")),
+        command("refused", error, Object{{"repeat_count", CanonicalValue(1.0)}},
+                CanonicalValue(Object{})),
+        command("refused", error, Object{{"repeat_count", CanonicalValue(1.0)}},
+                CanonicalValue(Object{{"user", CanonicalValue("x")}})),
+        command("refused", error,
+                Object{{"repeat_count", CanonicalValue(1.0)},
+                       {"details", CanonicalValue(Object{
+                                       {"reason", CanonicalValue("x")}})}},
+                std::nullopt),
+        command("refused", error, Object{{"code", CanonicalValue("x")}},
+                std::nullopt),
+        command("refused", error, Object{{"repeat_count", CanonicalValue(0.0)}},
+                std::nullopt),
+        record("command_finished", "Execute", "accepted", CanonicalValue(nullptr),
+               "command", Object{{"repeat_count", CanonicalValue(1.0)}}),
+        output("accepted", CanonicalValue(nullptr)),
+        record("program_run_event", "program_run_started", "started",
+               CanonicalValue(nullptr), "run_event", std::move(no_run_id)),
+        run("program_run_finished", "failed", CanonicalValue(nullptr), 1.0),
+        run("program_run_finished", "halted", error, 1.0),
+        run("program_run_finished", "Halted", CanonicalValue(nullptr), 1.0)}) {
+    try {
+      static_cast<void>(core.RecordActivity(std::move(invalid)));
+      FAIL() << "an invalid activity record was accepted";
+    } catch (const OperatorAlarmError &failure) {
+      EXPECT_EQ(failure.code(), "activity_record_invalid");
+    }
+  }
+
   HistorianQuery query;
-  query.correlations.emplace("program_run_id", "8");
+  query.event_types = {"command_finished", "io_output_written",
+                       "program_run_started", "program_run_finished",
+                       "component_action_finished"};
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   CanonicalValue page;
   do {
     page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 1U)
-      break;
+    if (Array(page, "events").size() == 8U) break;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  ASSERT_EQ(Array(page, "events").size(), 8U);
+  std::map<std::string, std::string> severities;
+  for (const auto &stored : Array(page, "events")) {
+    const auto &event = Member(stored, "event");
+    const auto &payload = Member(event, "payload");
+    if (Text(event, "component") == "manyforge.program_runner") {
+      // Stamped at production on the Runner's clocks.
+      EXPECT_EQ(Text(event, "occurred_at_ns"), "5000000000");
+      EXPECT_EQ(Text(event, "occurred_at_wall"), "2026-11-24T10:00:01.365+00:00");
+      EXPECT_EQ(Text(payload, "clock_owner"), "program_runner:api.epoch.1");
+    } else {
+      EXPECT_EQ(Text(payload, "clock_owner"), "headless:api.epoch.1");
+    }
+    if (Text(event, "event_type") == "io_output_written") {
+      EXPECT_EQ(Text(Member(payload, "caller"), "transport"), "http");
+    }
+    severities[Text(event, "component") + "/" + Text(event, "event_type") +
+               "/" + Text(payload, "outcome")] = Text(event, "severity");
+  }
+  // None of the three kinds is ERROR: no failure capture starts.
+  EXPECT_EQ(severities,
+            (std::map<std::string, std::string>{
+                {"lite6_arm/component_action_finished/succeeded", "INFO"},
+                {"manyforge.headless/command_finished/accepted", "INFO"},
+                {"manyforge.headless/command_finished/refused", "WARN"},
+                {"manyforge.io/io_output_written/failed", "WARN"},
+                {"manyforge.io/io_output_written/succeeded", "INFO"},
+                {"manyforge.program_runner/program_run_finished/failed", "WARN"},
+                {"manyforge.program_runner/program_run_finished/halted", "WARN"},
+                {"manyforge.program_runner/program_run_started/started", "INFO"}}));
+}
+
+TEST(HeadlessApiCore, LostRecordsAndCapturedMotionTracesAreRecordedAsWarnOrInfo) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  using Object = CanonicalValue::Object;
+  const auto error = CanonicalValue(Object{
+      {"code", CanonicalValue("motion_trace_write_failed")},
+      {"message", CanonicalValue("The trace could not be written")}});
+  const auto record = [](const std::string &kind, const std::string &subject,
+                         const std::string &outcome, CanonicalValue failure,
+                         const std::string &facts_name, Object facts) {
+    return CanonicalValue(Object{
+        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"kind", CanonicalValue(kind)},
+        {"subject", CanonicalValue(subject)},
+        {"action", CanonicalValue(nullptr)},
+        {"outcome", CanonicalValue(outcome)},
+        {"error", std::move(failure)},
+        {"components", CanonicalValue(CanonicalValue::Array{})},
+        {"message", CanonicalValue(subject + " " + outcome)},
+        {facts_name, CanonicalValue(std::move(facts))}});
+  };
+  const auto lost = [&](const std::string &subject, Object facts,
+                        const std::string &outcome = "lost",
+                        CanonicalValue failure = CanonicalValue(nullptr)) {
+    return record("records_lost", subject, outcome, std::move(failure),
+                  "records_lost", std::move(facts));
+  };
+  const auto trace = [&](const std::string &outcome, CanonicalValue failure) {
+    return record("motion_trace_captured", "lite6_arm", outcome, std::move(failure),
+                  "motion_trace",
+                  Object{{"file", CanonicalValue("trace-7.json")},
+                         {"cause", CanonicalValue("operation_failed")},
+                         {"operation_id", CanonicalValue(7.0)},
+                         {"bytes", CanonicalValue(4096.0)}});
+  };
+  const Object count{{"lost_count", CanonicalValue(3.0)},
+                     {"cause", CanonicalValue("queue_full")},
+                     {"first_lost_wall", CanonicalValue("2026-11-24T10:00:01Z")},
+                     {"last_lost_wall", CanonicalValue("2026-11-24T10:00:02Z")}};
+  for (auto valid : {lost("program_runner.node_attempts", count),
+                     lost("headless.activity", Object{{"lost_count", CanonicalValue(1.0)}}),
+                     trace("succeeded", CanonicalValue(nullptr)), trace("failed", error)}) {
+    EXPECT_TRUE(std::get<bool>(
+        Member(core.RecordActivity(std::move(valid)), "recorded").storage()));
+  }
+  Object nine = count;
+  for (const auto *name : {"a", "b", "c", "d", "e"}) nine.emplace_back(name, CanonicalValue(1.0));
+  for (auto invalid :
+       {lost("Program_Runner", count), lost(std::string(65U, 'a'), count),
+        lost("headless", Object{{"cause", CanonicalValue("queue_full")}}),
+        lost("headless", Object{{"lost_count", CanonicalValue(0.0)}}),
+        lost("headless", std::move(nine)), lost("headless", count, "failed", error),
+        lost("headless", count, "lost", error),
+        lost("headless", Object{{"lost_count", CanonicalValue(1.0)},
+                                {"details", CanonicalValue(Object{})}}),
+        trace("failed", CanonicalValue(nullptr)), trace("succeeded", error),
+        trace("lost", CanonicalValue(nullptr)),
+        record("motion_trace_captured", std::string(257U, 'a'), "succeeded",
+               CanonicalValue(nullptr), "motion_trace",
+               Object{{"file", CanonicalValue("trace.json")}})}) {
+    try {
+      static_cast<void>(core.RecordActivity(std::move(invalid)));
+      FAIL() << "an invalid activity record was accepted";
+    } catch (const OperatorAlarmError &failure) {
+      EXPECT_EQ(failure.code(), "activity_record_invalid");
+    }
+  }
+  HistorianQuery query;
+  query.event_types = {"historian_records_lost", "motion_trace_captured"};
+  query.components = {"manyforge.program_runner", "manyforge.headless", "manyforge.motion"};
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  CanonicalValue page;
+  do {
+    page = core.HistoryPage(query);
+    if (Array(page, "events").size() == 4U) break;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  ASSERT_EQ(Array(page, "events").size(), 4U);
+  std::map<std::string, std::string> severities;
+  for (const auto &stored : Array(page, "events")) {
+    const auto &event = Member(stored, "event");
+    EXPECT_EQ(Text(Member(event, "payload"), "clock_owner"), "headless:api.epoch.1");
+    severities[Text(event, "component") + "/" + Text(event, "event_type") + "/" +
+               Text(Member(event, "payload"), "outcome")] = Text(event, "severity");
+  }
+  // Never ERROR: no failure capture starts.
+  EXPECT_EQ(severities,
+            (std::map<std::string, std::string>{
+                {"manyforge.headless/historian_records_lost/lost", "WARN"},
+                {"manyforge.motion/motion_trace_captured/failed", "WARN"},
+                {"manyforge.motion/motion_trace_captured/succeeded", "INFO"},
+                {"manyforge.program_runner/historian_records_lost/lost", "WARN"}}));
+}
+
+TEST(HeadlessApiCore, EachStartRecordsOneClockAnchor) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  HistorianQuery query;
+  query.event_types = {"clock_anchor"};
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  CanonicalValue page;
+  do {
+    page = core.HistoryPage(query);
+    if (!Array(page, "events").empty()) break;
     std::this_thread::yield();
   } while (std::chrono::steady_clock::now() < deadline);
   ASSERT_EQ(Array(page, "events").size(), 1U);
-  const auto &payload =
-      Member(Member(Array(page, "events").front(), "event"), "payload");
-  EXPECT_EQ(Member(payload, "details"), details);
-  EXPECT_EQ(Member(payload, "origin"), origin);
-
-  for (const auto &[kind, node, owner_api] :
-       std::vector<std::tuple<std::string, CanonicalValue, CanonicalValue>>{
-           {"program_node", CanonicalValue("node.wait"),
-            CanonicalValue(nullptr)},
-           {"owner", CanonicalValue("node.move"), CanonicalValue(nullptr)},
-           {"program_runner", CanonicalValue(nullptr), CanonicalValue(nullptr)},
-           {"program_runner", CanonicalValue("node.move"),
-            CanonicalValue(nullptr)},
-       }) {
-    EXPECT_NO_THROW(static_cast<void>(
-        core.RecordProgramDiagnostic(with(record, "origin",
-                                          CanonicalValue(CanonicalValue::Object{
-                                              {"kind", CanonicalValue(kind)},
-                                              {"node_instance_id", node},
-                                              {"owner_api", owner_api},
-                                          })))));
-  }
-  EXPECT_NO_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", CanonicalValue(nullptr)))));
-
-  CanonicalValue::Object registered;
-  for (const auto key :
-       {"component_id", "input_problem", "path", "reason", "reference_id",
-        "reference_type", "required_action", "retryable", "rule_id",
-        "source_kind", "source_reference"}) {
-    registered.emplace_back(key, CanonicalValue(true));
-  }
-  EXPECT_NO_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", CanonicalValue(registered)))));
-  const auto reference_details = [](std::string kind, std::string member,
-                                    std::string component, std::string identity) {
-    return CanonicalValue(CanonicalValue::Object{
-        {"reference_type", CanonicalValue(std::move(kind))},
-        {"reference", CanonicalValue(CanonicalValue::Object{
-            {"component_id", CanonicalValue(std::move(component))},
-            {std::move(member), CanonicalValue(std::move(identity))}})}});
-  };
-  for (const auto &[kind, member] :
-       std::vector<std::pair<std::string, std::string>>{
-           {"target", "command_target_id"}, {"frame", "frame_id"},
-           {"collision_body", "collision_body_id"}, {"signal", "signal_name"}}) {
-    const auto identity = kind == "signal" ? std::string(512U, 's') : "Feature.1";
-    EXPECT_NO_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-        with(record, "details", reference_details(kind, member, "component.1", identity)))));
-    EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-        with(record, "details", reference_details(kind, member, "Bad Component", identity)))),
-        OperatorAlarmError);
-  }
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", reference_details("target", "frame_id", "component", "f")))),
-      OperatorAlarmError);
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", reference_details("signal", "signal_name", "component", std::string(513U, 's'))))),
-      OperatorAlarmError);
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", reference_details("frame", "frame_id", "component", std::string(129U, 'f'))))),
-      OperatorAlarmError);
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", CanonicalValue(CanonicalValue::Object{
-          {"reference", CanonicalValue(CanonicalValue::Object{})}})))),
-      OperatorAlarmError);
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", reference_details("signal", "signal_name", "component", std::string("a\0b", 3))))),
-      OperatorAlarmError);
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-      with(record, "details", CanonicalValue(CanonicalValue::Object{
-          {"reference_type", CanonicalValue("frame")},
-          {"reference", CanonicalValue(CanonicalValue::Object{
-              {"component_id", CanonicalValue("component")},
-              {"frame_id", CanonicalValue("frame")},
-              {"extra", CanonicalValue("x")}})}})))),
-      OperatorAlarmError);
-  // Nine maximal strings exceed the 2,048-byte canonical details bound.
-  CanonicalValue::Object oversized;
-  for (const auto key : {"input_problem", "path", "reason", "reference_id",
-                         "reference_type", "required_action", "source_kind",
-                         "source_reference", "component_id"}) {
-    oversized.emplace_back(key, CanonicalValue(std::string(250U, 'x')));
-  }
-  const auto origin_of = [](CanonicalValue kind, CanonicalValue node,
-                            CanonicalValue owner_api) {
-    return CanonicalValue(CanonicalValue::Object{
-        {"kind", std::move(kind)},
-        {"node_instance_id", std::move(node)},
-        {"owner_api", std::move(owner_api)},
-    });
-  };
-  for (const auto &[field, replacement] :
-       std::vector<std::pair<std::string, CanonicalValue>>{
-           {"details", CanonicalValue(CanonicalValue::Object{
-                           {"unregistered", CanonicalValue("x")}})},
-           {"details",
-            CanonicalValue(CanonicalValue::Object{
-                {"reason", CanonicalValue(std::string(257U, 'x'))}})},
-           {"details",
-            CanonicalValue(CanonicalValue::Object{
-                {"reason", CanonicalValue(CanonicalValue::Object{})}})},
-           {"details",
-            CanonicalValue(CanonicalValue::Object{
-                {"reason", CanonicalValue(CanonicalValue::Array{})}})},
-           {"details", CanonicalValue(oversized)},
-           {"details", CanonicalValue(CanonicalValue::Object{})},
-           {"details", CanonicalValue("reason")},
-           {"origin", CanonicalValue(nullptr)},
-           {"origin", CanonicalValue("owner")},
-           {"origin",
-            origin_of(CanonicalValue("kernel"), CanonicalValue("node.move"),
-                      CanonicalValue(nullptr))},
-           {"origin",
-            origin_of(CanonicalValue("program_node"), CanonicalValue(nullptr),
-                      CanonicalValue(nullptr))},
-           {"origin", origin_of(CanonicalValue("program_node"),
-                                CanonicalValue("node.move"),
-                                CanonicalValue("kernel.operation"))},
-           {"origin",
-            origin_of(CanonicalValue("owner"), CanonicalValue(nullptr),
-                      CanonicalValue("kernel.operation"))},
-           {"origin",
-            origin_of(CanonicalValue("program_runner"), CanonicalValue(nullptr),
-                      CanonicalValue("kernel.operation"))},
-           {"origin", origin_of(CanonicalValue("owner"),
-                                CanonicalValue(std::string(257U, 'n')),
-                                CanonicalValue(nullptr))},
-           {"origin",
-            origin_of(CanonicalValue("owner"), CanonicalValue("node.move"),
-                      CanonicalValue(""))},
-           {"origin", CanonicalValue(CanonicalValue::Object{
-                          {"kind", CanonicalValue("program_runner")},
-                          {"node_instance_id", CanonicalValue(nullptr)},
-                      })},
-       }) {
-    EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(
-                     with(record, field, replacement))),
-                 OperatorAlarmError)
-        << field << " " << content_identity::canonical_json(replacement);
-  }
-  auto succeeded = with(record, "state", CanonicalValue("succeeded"));
-  EXPECT_THROW(static_cast<void>(core.RecordProgramDiagnostic(succeeded)),
-               OperatorAlarmError);
+  const auto &event = Member(Array(page, "events").front(), "event");
+  const auto &payload = Member(event, "payload");
+  EXPECT_EQ(Text(event, "component"), "manyforge.headless");
+  EXPECT_EQ(Text(event, "severity"), "INFO");
+  EXPECT_EQ(Text(payload, "clock_owner"), "headless:api.epoch.1");
+  // Headless's own event clock (the test clock) stamps the anchor.
+  const auto owner_ns = content_identity::parse_nonnegative_int64(
+      Member(payload, "owner_monotonic_ns"));
+  EXPECT_GT(owner_ns, 1000);
+  EXPECT_EQ(Text(event, "occurred_at_ns"), std::to_string(owner_ns));
+  EXPECT_GT(content_identity::parse_nonnegative_int64(
+                Member(payload, "raw_monotonic_ns")),
+            0);
+  EXPECT_EQ(Text(payload, "utc_wall"), "2026-08-05T00:00:00Z");
 }
 
 TEST(HeadlessApiCore,
@@ -3127,12 +3328,13 @@ TEST(HeadlessApiCore,
       std::get<bool>(Member(*recovered_motion, "reconciled").storage()));
   EXPECT_EQ(Unsigned(*recovered_motion, "unknown_source_count"), 0U);
 
+  // Two rows, plus the start's clock anchor.
   const auto deadline = std::chrono::steady_clock::now() + 2s;
-  while (HistoryCount(core) < 2U &&
+  while (HistoryCount(core) < 3U &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
-  EXPECT_EQ(HistoryCount(core), 2U);
+  EXPECT_EQ(HistoryCount(core), 3U);
   // One execution host serves the whole start, so no later host epoch
   // retires these faults; the start's end does.
 }
@@ -3176,7 +3378,7 @@ TEST(HeadlessApiCore, OrderedJournalCapturesPreserveExactInt64HistoryIngress) {
                       .as_object();
     for (auto &[name, value] : fields) {
       if (name == "api_version")
-        value = CanonicalValue("manyforge.operation_journal_record.v10");
+        value = CanonicalValue("manyforge.operation_journal_record.v11");
       if (name == "operation_state") {
         auto state = value.as_object();
         state.emplace_back("journal_capture_order",
@@ -3204,7 +3406,7 @@ TEST(HeadlessApiCore,
                     .as_object();
   for (auto &[name, value] : fields) {
     if (name == "api_version")
-      value = CanonicalValue("manyforge.operation_journal_record.v10");
+      value = CanonicalValue("manyforge.operation_journal_record.v11");
     if (name != "operation_state")
       continue;
     auto state = value.as_object();
@@ -4273,15 +4475,15 @@ const std::string kPreviousStart = "00000000000000aa";
 CanonicalValue PreviousSessionReport(const std::string &message =
     "Previous session journals retained; old events are not imported into History.") {
   return CanonicalValue(CanonicalValue::Object{
-      {"schema_version", CanonicalValue("manyforge.workbench_previous_session.v2")},
+      {"schema_version", CanonicalValue("manyforge.workbench_previous_session.v3")},
       {"session_id", CanonicalValue(std::string(32U, 'a'))},
       {"archive_relative_path", CanonicalValue("previous-runs/" + std::string(32U, 'a'))},
       {"shutdown", CanonicalValue("clean")},
       {"effects", CanonicalValue("closed")},
       {"history_coverage", CanonicalValue("not_imported")},
       {"journal_families", CanonicalValue(CanonicalValue::Array{
-          CanonicalValue("program_cycle"), CanonicalValue("scene"),
-          CanonicalValue("manager"), CanonicalValue("kernel_operation")})},
+          CanonicalValue("program_cycle"), CanonicalValue("manager"),
+          CanonicalValue("kernel_operation")})},
       {"message", CanonicalValue(message)},
       {"unfinished_operations", CanonicalValue(CanonicalValue::Array{
           CanonicalValue(CanonicalValue::Object{
@@ -4331,6 +4533,248 @@ TEST(HeadlessApiCore, PreviousSessionReportCommitsBeforeReceiptAndDeduplicatesAc
     FAIL() << "same archived session accepted conflicting report content";
   } catch (const EventHistorianError &error) {
     EXPECT_EQ(error.code(), "historian_event_identity_conflict");
+  }
+}
+
+// A current (v4) report: v3, how the previous run ended, the marker format of
+// an older build's session archived at an upgrade, its start and when the
+// launcher wrote the report.
+CanonicalValue Version4PreviousSessionReport(
+    CanonicalValue application_end, CanonicalValue started_at_wall = CanonicalValue(nullptr),
+    CanonicalValue reported_at_wall = CanonicalValue("2026-11-24T10:00:03.500000+00:00"),
+    CanonicalValue archived_older_marker = CanonicalValue(nullptr)) {
+  auto fields = PreviousSessionReport().as_object();
+  for (auto &[name, value] : fields) {
+    if (name == "schema_version") value = CanonicalValue("manyforge.workbench_previous_session.v4");
+  }
+  fields.emplace_back("application_end", std::move(application_end));
+  fields.emplace_back("archived_older_marker", std::move(archived_older_marker));
+  fields.emplace_back("started_at_wall", std::move(started_at_wall));
+  fields.emplace_back("reported_at_wall", std::move(reported_at_wall));
+  return CanonicalValue(std::move(fields));
+}
+
+CanonicalValue EndedProcess(CanonicalValue exit_status, CanonicalValue signal,
+                            const bool core_dumped = false) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"role", CanonicalValue("execution_host")},
+      {"pid", CanonicalValue(4242.0)},
+      {"exit_status", std::move(exit_status)},
+      {"signal", std::move(signal)},
+      {"core_dumped", CanonicalValue(core_dumped)}});
+}
+
+CanonicalValue ApplicationEnd(CanonicalValue process,
+                              const std::string &ended_by = "process_exit",
+                              const std::string &ended_at = "2026-11-24T09:59:58.250Z") {
+  return CanonicalValue(CanonicalValue::Object{
+      {"schema_version", CanonicalValue("manyforge.application_end.v1")},
+      {"ended_by", CanonicalValue(ended_by)},
+      {"process", std::move(process)},
+      {"ended_at_wall", CanonicalValue(ended_at)}});
+}
+
+TEST(HeadlessApiCore, PreviousSessionReportVersion4IsFiledAndItsApplicationEndValidated) {
+  TemporaryDirectory directory;
+  HistorianQuery query;
+  query.components.insert("manyforge.workbench");
+  query.event_types.insert("previous_session_report");
+  for (auto end : {CanonicalValue(nullptr), ApplicationEnd(CanonicalValue(nullptr), "stop_signal"),
+                   ApplicationEnd(CanonicalValue(nullptr), "manager_failure"),
+                   ApplicationEnd(EndedProcess(CanonicalValue(nullptr), CanonicalValue(9.0), true)),
+                   ApplicationEnd(EndedProcess(CanonicalValue(1.0), CanonicalValue(nullptr))),
+                   ApplicationEnd(CanonicalValue(nullptr), "shutdown_runtime")}) {
+    TemporaryDirectory store;
+    HeadlessApiCore core(Config(store, "api.epoch.1"), Clocks());
+    const auto report = Version4PreviousSessionReport(end);
+    EXPECT_EQ(Text(core.AppendWorkbenchPreviousSessionReport(report), "status"), "stored");
+    const auto page = core.HistoryPage(query);
+    ASSERT_EQ(Array(page, "events").size(), 1U);
+    EXPECT_EQ(content_identity::canonical_json(
+                  Member(Member(Array(page, "events").front(), "event"), "payload")),
+              content_identity::canonical_json(report));
+  }
+  {
+    // An older build's session archived at an upgrade names its marker format.
+    TemporaryDirectory store;
+    HeadlessApiCore core(Config(store, "api.epoch.1"), Clocks());
+    EXPECT_EQ(Text(core.AppendWorkbenchPreviousSessionReport(Version4PreviousSessionReport(
+                       CanonicalValue(nullptr), CanonicalValue(nullptr),
+                       CanonicalValue("2026-11-24T10:00:03.500000+00:00"),
+                       CanonicalValue("manyforge.workbench_session.v2"))),
+                   "status"),
+              "stored");
+  }
+  const auto older = [](CanonicalValue marker) {
+    return Version4PreviousSessionReport(CanonicalValue(nullptr), CanonicalValue(nullptr),
+                                         CanonicalValue("2026-11-24T10:00:03.500000+00:00"),
+                                         std::move(marker));
+  };
+  const auto with = [](CanonicalValue value, const std::string &field, CanonicalValue replacement) {
+    auto fields = value.as_object();
+    bool found = false;
+    for (auto &[name, member] : fields) {
+      if (name == field) { member = replacement; found = true; }
+    }
+    if (!found) fields.emplace_back(field, std::move(replacement));
+    return CanonicalValue(std::move(fields));
+  };
+  const auto process = EndedProcess(CanonicalValue(nullptr), CanonicalValue(9.0));
+  const auto end = ApplicationEnd(process);
+  auto version3_with_end = PreviousSessionReport().as_object();
+  version3_with_end.emplace_back("application_end", CanonicalValue(nullptr));
+  const auto version4_without = [](const std::string &field) {
+    auto fields = Version4PreviousSessionReport(CanonicalValue(nullptr)).as_object();
+    std::erase_if(fields, [&](const auto &member) { return member.first == field; });
+    return CanonicalValue(std::move(fields));
+  };
+  const std::vector<CanonicalValue> refused{
+      CanonicalValue(std::move(version3_with_end)),
+      version4_without("application_end"),
+      version4_without("archived_older_marker"),
+      older(CanonicalValue("manyforge.workbench_session.v")),
+      older(CanonicalValue("manyforge.workbench_session.v2x")),
+      older(CanonicalValue("manyforge.workbench_session.v" + std::string(40U, '9'))),
+      older(CanonicalValue("manyforge.other.v2")),
+      older(CanonicalValue(2.0)),
+      version4_without("started_at_wall"),
+      version4_without("reported_at_wall"),
+      Version4PreviousSessionReport(CanonicalValue("process_exit")),
+      Version4PreviousSessionReport(with(end, "schema_version", CanonicalValue("manyforge.application_end.v2"))),
+      Version4PreviousSessionReport(with(end, "ended_by", CanonicalValue("crashed"))),
+      // A process exit names its process; every other ending names none.
+      Version4PreviousSessionReport(ApplicationEnd(CanonicalValue(nullptr))),
+      Version4PreviousSessionReport(with(end, "ended_by", CanonicalValue("stop_signal"))),
+      Version4PreviousSessionReport(with(end, "ended_at_wall", CanonicalValue("2026-11-24T09:59:58+00:00"))),
+      Version4PreviousSessionReport(with(end, "ended_at_wall", CanonicalValue("yesterday"))),
+      Version4PreviousSessionReport(with(end, "extra", CanonicalValue(true))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "pid", CanonicalValue(0.0)))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "pid", CanonicalValue("4242")))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "signal", CanonicalValue(9.5)))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "exit_status", CanonicalValue("1")))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "core_dumped", CanonicalValue(nullptr)))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "role", CanonicalValue("")))),
+      Version4PreviousSessionReport(with(end, "process", with(process, "cgroup", CanonicalValue("x"))))};
+  for (const auto &report : refused) {
+    HeadlessApiCore core(Config(directory, "api.epoch.invalid"), Clocks());
+    try {
+      static_cast<void>(core.AppendWorkbenchPreviousSessionReport(report));
+      FAIL() << content_identity::canonical_json(report);
+    } catch (const OperatorAlarmError &) {
+    }
+  }
+}
+
+TEST(HeadlessApiCore, PreviousSessionReportIsFiledAtThePreviousStartWithItsReportTime) {
+  TemporaryDirectory directory;
+  auto config = Config(directory, "api.epoch.1");
+  HistorianQuery query;
+  query.components.insert("manyforge.workbench");
+  query.event_types.insert("previous_session_report");
+  const auto started = CanonicalValue("2026-11-24T08:00:00.125000+00:00");
+  const auto report = Version4PreviousSessionReport(CanonicalValue(nullptr), started);
+  {
+    HeadlessApiCore core(config, Clocks());
+    EXPECT_EQ(Text(core.AppendWorkbenchPreviousSessionReport(report), "status"), "stored");
+    const auto page = core.HistoryPage(query);
+    ASSERT_EQ(Array(page, "events").size(), 1U);
+    const auto &event = Member(Array(page, "events").front(), "event");
+    EXPECT_EQ(Text(event, "occurred_at_wall"), "2026-11-24T08:00:00.125000+00:00");
+    EXPECT_EQ(Text(event, "occurred_at_ns"), "0");
+    // The payload is the report as written, its report time included.
+    EXPECT_EQ(content_identity::canonical_json(Member(event, "payload")),
+              content_identity::canonical_json(report));
+    EXPECT_EQ(Text(Member(event, "payload"), "reported_at_wall"),
+              "2026-11-24T10:00:03.500000+00:00");
+    // A time filter around the previous start finds it.
+    HistorianQuery around = query;
+    around.start_utc_ns = 1795507200125000000LL - 1000000000LL;
+    around.end_utc_ns = 1795507200125000000LL + 1000000000LL;
+    EXPECT_EQ(Array(core.HistoryPage(around), "events").size(), 1U);
+    around.start_utc_ns = 1795507200125000000LL + 1000000000LL;
+    around.end_utc_ns = 1795507200125000000LL + 2000000000LL;
+    EXPECT_TRUE(Array(core.HistoryPage(around), "events").empty());
+    // The registration of the same report is the same record.
+    EXPECT_EQ(Text(core.ObserveWorkbenchPreviousSessionReport(report), "status"), "quiet");
+    ASSERT_EQ(Array(core.HistoryPage(query), "events").size(), 1U);
+  }
+  config.application_start_id = "api.epoch.2";
+  {
+    HeadlessApiCore replacement(config, Clocks());
+    EXPECT_EQ(Text(replacement.AppendWorkbenchPreviousSessionReport(report), "status"),
+              "duplicate");
+  }
+  // Without the previous start the time stays unknown; the report time is kept.
+  TemporaryDirectory other;
+  HeadlessApiCore unknown(Config(other, "api.epoch.1"), Clocks());
+  static_cast<void>(unknown.AppendWorkbenchPreviousSessionReport(
+      Version4PreviousSessionReport(CanonicalValue(nullptr))));
+  const auto unknown_page = unknown.HistoryPage(query);
+  const auto &event = Member(Array(unknown_page, "events").front(), "event");
+  EXPECT_EQ(Text(event, "occurred_at_wall"), "unknown");
+  EXPECT_EQ(Text(Member(event, "payload"), "reported_at_wall"), "2026-11-24T10:00:03.500000+00:00");
+  for (auto invalid : {Version4PreviousSessionReport(CanonicalValue(nullptr), CanonicalValue("yesterday")),
+                       Version4PreviousSessionReport(CanonicalValue(nullptr), CanonicalValue(1.0)),
+                       Version4PreviousSessionReport(CanonicalValue(nullptr), started,
+                                                     CanonicalValue(nullptr)),
+                       Version4PreviousSessionReport(CanonicalValue(nullptr), started,
+                                                     CanonicalValue("2026-11-24"))}) {
+    EXPECT_THROW(static_cast<void>(unknown.AppendWorkbenchPreviousSessionReport(
+                     std::move(invalid))), OperatorAlarmError);
+  }
+}
+
+// A report of the previous version (v2) names the scene's journal family too.
+CanonicalValue Version2PreviousSessionReport(const CanonicalValue::Array &families) {
+  auto fields = PreviousSessionReport().as_object();
+  for (auto &[name, value] : fields) {
+    if (name == "schema_version") value = CanonicalValue("manyforge.workbench_previous_session.v2");
+    if (name == "journal_families") value = CanonicalValue(families);
+  }
+  return CanonicalValue(std::move(fields));
+}
+
+const CanonicalValue::Array kVersion2Families{
+    CanonicalValue("program_cycle"), CanonicalValue("scene"),
+    CanonicalValue("manager"), CanonicalValue("kernel_operation")};
+
+TEST(HeadlessApiCore, PreviousSessionReportOfTheEarlierVersionIsFiledAsRecorded) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const auto report = Version2PreviousSessionReport(kVersion2Families);
+  EXPECT_EQ(Text(core.AppendWorkbenchPreviousSessionReport(report), "status"), "stored");
+  HistorianQuery query;
+  query.components.insert("manyforge.workbench");
+  query.event_types.insert("previous_session_report");
+  const auto page = core.HistoryPage(query);
+  ASSERT_EQ(Array(page, "events").size(), 1U);
+  EXPECT_EQ(content_identity::canonical_json(Member(Member(Array(page, "events").front(), "event"), "payload")),
+            content_identity::canonical_json(report));
+}
+
+TEST(HeadlessApiCore, PreviousSessionReportFamiliesFollowItsVersion) {
+  TemporaryDirectory directory;
+  const auto version3 = PreviousSessionReport().as_object();
+  auto version3_with_scene = version3;
+  for (auto &[name, value] : version3_with_scene) {
+    if (name == "journal_families") value = CanonicalValue(kVersion2Families);
+  }
+  auto unknown_version = version3;
+  for (auto &[name, value] : unknown_version) {
+    if (name == "schema_version") value = CanonicalValue("manyforge.workbench_previous_session.v1");
+  }
+  const std::array refused{
+      CanonicalValue(std::move(version3_with_scene)),
+      Version2PreviousSessionReport(Member(PreviousSessionReport(), "journal_families").as_array()),
+      CanonicalValue(std::move(unknown_version))};
+  for (const auto &report : refused) {
+    HeadlessApiCore core(Config(directory, "api.epoch.invalid"), Clocks());
+    try {
+      static_cast<void>(core.AppendWorkbenchPreviousSessionReport(report));
+      FAIL() << content_identity::canonical_json(report);
+    } catch (const OperatorAlarmError &error) {
+      EXPECT_EQ(error.code(), "headless_previous_session_report_invalid");
+    }
   }
 }
 
@@ -4429,6 +4873,70 @@ TEST(HeadlessApiCore, PreviousSessionNoticeUsesExistingNonMotionAcknowledgementA
   EXPECT_EQ(Text(next.ObserveWorkbenchPreviousSessionReport(
       ClassifiedPreviousSessionReport("unknown", "unknown", std::string(32U, 'b'))), "status"), "registered");
   EXPECT_EQ(PreviousSessionAlarms(next).size(), 1U);
+}
+
+TEST(HeadlessApiCore, PreviousSessionAlarmNamesTheEndedProcessWhenKnown) {
+  const auto unclean = [](CanonicalValue end) {
+    auto fields = Version4PreviousSessionReport(std::move(end)).as_object();
+    for (auto &[name, value] : fields) {
+      if (name == "shutdown") value = CanonicalValue("unknown");
+    }
+    return CanonicalValue(std::move(fields));
+  };
+  const auto headline = [](HeadlessApiCore &core) -> std::optional<std::string> {
+    const auto alarms = PreviousSessionAlarms(core);
+    EXPECT_EQ(alarms.size(), 1U);
+    // The catalog message stays the alarm's fixed text.
+    EXPECT_EQ(Text(alarms.front(), "message"), "ManyForge did not close correctly last time. The cell started empty; nothing from the previous session was resumed. Its records are kept; details in History.");
+    const auto *failure = Member(alarms.front(), "details").find_object_member("failure");
+    if (failure == nullptr) return std::nullopt;
+    return Text(*failure, "message");
+  };
+  const std::vector<std::pair<CanonicalValue, std::optional<std::string>>> cases{
+      {CanonicalValue(nullptr), std::nullopt},
+      {ApplicationEnd(CanonicalValue(nullptr), "stop_signal"), std::nullopt},
+      {ApplicationEnd(CanonicalValue(nullptr), "manager_failure"),
+       "ManyForge did not close correctly last time: the Manager failed at "
+       "2026-11-24T09:59:58.250Z. The cell started empty; nothing from the previous session "
+       "was resumed. Its records are kept; details in History."},
+      {ApplicationEnd(EndedProcess(CanonicalValue(nullptr), CanonicalValue(9.0), true)),
+       "ManyForge did not close correctly last time: execution_host (pid 4242) was ended by "
+       "signal 9 (core dumped) at 2026-11-24T09:59:58.250Z. The cell started empty; nothing "
+       "from the previous session was resumed. Its records are kept; details in History."},
+      {ApplicationEnd(EndedProcess(CanonicalValue(3.0), CanonicalValue(nullptr))),
+       "ManyForge did not close correctly last time: execution_host (pid 4242) exited with "
+       "status 3 at 2026-11-24T09:59:58.250Z. The cell started empty; nothing from the "
+       "previous session was resumed. Its records are kept; details in History."},
+      {ApplicationEnd(EndedProcess(CanonicalValue(nullptr), CanonicalValue(nullptr))),
+       "ManyForge did not close correctly last time: execution_host (pid 4242) ended at "
+       "2026-11-24T09:59:58.250Z. The cell started empty; nothing from the previous session "
+       "was resumed. Its records are kept; details in History."}};
+  for (const auto &[end, expected] : cases) {
+    TemporaryDirectory directory;
+    HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+    EXPECT_EQ(Text(core.ObserveWorkbenchPreviousSessionReport(unclean(end)), "status"), "registered");
+    EXPECT_EQ(headline(core), expected);
+  }
+  // An older build's session archived at an upgrade: its shutdown is unknown.
+  auto upgraded = Version4PreviousSessionReport(
+      CanonicalValue(nullptr), CanonicalValue(nullptr),
+      CanonicalValue("2026-11-24T10:00:03.500000+00:00"),
+      CanonicalValue("manyforge.workbench_session.v2")).as_object();
+  for (auto &[name, value] : upgraded) {
+    if (name == "shutdown" || name == "effects") value = CanonicalValue("unknown");
+  }
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  EXPECT_EQ(Text(core.ObserveWorkbenchPreviousSessionReport(CanonicalValue(std::move(upgraded))),
+                 "status"),
+            "registered");
+  EXPECT_EQ(headline(core),
+            "ManyForge was upgraded: the previous session ran an older build (marker "
+            "manyforge.workbench_session.v2) and was archived to previous-runs/" +
+                std::string(32U, 'a') +
+                "; whether it closed correctly is unknown. The cell started empty; nothing "
+                "from the previous session was resumed. Its records are kept; details in "
+                "History.");
 }
 
 TEST(HeadlessApiCore, PreviousSessionReportAndUncleanAlarmAreFiledUnderTheStartTheyDescribe) {
@@ -5308,7 +5816,7 @@ TEST(HeadlessApiCore,
 CanonicalValue ProgramFailureCondition(const std::string &resource) {
   return CanonicalValue(CanonicalValue::Object{
       {"schema_version",
-       CanonicalValue("manyforge.program_failure_condition.v2")},
+       CanonicalValue("manyforge.program_failure_condition.v3")},
       {"execution_control_revision", CanonicalValue(2.0)},
       {"program_run_id", CanonicalValue(1.0)},
       {"run_revision", CanonicalValue(4.0)},
@@ -5325,7 +5833,47 @@ CanonicalValue ProgramFailureCondition(const std::string &resource) {
        CanonicalValue(CanonicalValue::Array{CanonicalValue(resource)})},
       {"failure", CanonicalValue(CanonicalValue::Object{
                       {"code", CanonicalValue("planning_failed")},
-                      {"message", CanonicalValue("original failure")}})}});
+                      {"message", CanonicalValue("original failure")}})},
+      {"resolved_by", CanonicalValue(nullptr)}});
+}
+
+// OD-457: the caller of the operator command that released the hold.
+CanonicalValue ResolvedBy(const AlarmCallerAttribution &caller) {
+  return CanonicalValue(CanonicalValue::Object{
+      {"request_key", CanonicalValue(caller.request_key)},
+      {"source_label", CanonicalValue(caller.source_label)},
+      {"transport_kind", CanonicalValue(caller.transport_kind)},
+      {"adapter_id", CanonicalValue(caller.adapter_id)},
+      {"assurance", CanonicalValue(caller.assurance)},
+      {"trusted_principal_id",
+       caller.trusted_principal_id.has_value()
+           ? CanonicalValue(*caller.trusted_principal_id)
+           : CanonicalValue(nullptr)}});
+}
+
+// The Program-failure alarm's History rows, oldest first, once `count` are
+// written.
+std::vector<CanonicalValue> ProgramFailureHistory(HeadlessApiCore &core,
+                                                  const std::size_t count) {
+  HistorianQuery query;
+  query.components = {"manyforge.alarm"};
+  std::vector<CanonicalValue> rows;
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  do {
+    rows.clear();
+    const auto page = core.HistoryPage(query);
+    for (const auto &stored : Array(page, "events")) {
+      const auto &event = Member(stored, "event");
+      const auto *definition =
+          Member(event, "payload").find_object_member("definition_id");
+      if (definition != nullptr && definition->is_string() &&
+          definition->as_string() == "manyforge.program.operation_failure")
+        rows.insert(rows.begin(), event); // the page is newest first
+    }
+    if (rows.size() >= count) break;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  return rows;
 }
 
 CanonicalValue ProgramFailureState(CanonicalValue value,
@@ -5425,6 +5973,114 @@ TEST(HeadlessApiCore,
             "returned_unacknowledged");
   EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
             "duplicate");
+}
+
+// OD-457: an operator release acknowledges the exact activation it
+// returned, by its own caller, with the ordinary History acknowledgement.
+TEST(HeadlessApiCore, ProgramFailureReleasedByAnOperatorIsAcknowledgedByThem) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  static_cast<void>(core.ObserveProgramFailureCondition(active));
+  const auto raised = OnlyAlarm(core.AlarmSnapshot());
+  AlarmCallerAttribution releaser{
+      manyforge::content_identity::sha256_digest("release.1").substr(7U, 32U),
+      "composer", "websocket", "manyforge.headless.websocket.v1",
+      "authenticated:test", "principal.operator"};
+  auto clear = ProgramFailureState(active, "clear", 3, 5);
+  clear = JournalField(clear, "resolved_by", ResolvedBy(releaser));
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
+            "observed");
+  // Returned and acknowledged: it leaves the live set.
+  EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(clear), "status"),
+            "duplicate");
+  const auto rows = ProgramFailureHistory(core, 3U);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(Text(rows[0], "event_type"), "operator_alarm_activated");
+  EXPECT_EQ(Text(rows[1], "event_type"), "operator_alarm_returned");
+  EXPECT_EQ(Text(rows[2], "event_type"), "operator_alarm_acknowledged");
+  const auto &payload = Member(rows[2], "payload");
+  EXPECT_EQ(Text(payload, "activation_id"), Text(raised, "activation_id"));
+  EXPECT_EQ(Text(payload, "current_state"), "returned_acknowledged");
+  const auto &caller = Member(payload, "caller");
+  EXPECT_EQ(Text(caller, "request_key"), releaser.request_key);
+  EXPECT_EQ(Text(caller, "source_label"), "composer");
+  EXPECT_EQ(Text(caller, "transport_kind"), "websocket");
+  EXPECT_EQ(Text(caller, "adapter_id"), "manyforge.headless.websocket.v1");
+  EXPECT_EQ(Text(caller, "trusted_principal_id"), "principal.operator");
+}
+
+// OD-457: a clear with no operator release stays to be acknowledged; an
+// alarm acknowledged while active is not acknowledged again by its release.
+TEST(HeadlessApiCore, ProgramFailureReleaseAcknowledgesOnlyAnUnacknowledgedReturn) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  static_cast<void>(core.ObserveProgramFailureCondition(active));
+  static_cast<void>(core.ObserveProgramFailureCondition(
+      ProgramFailureState(active, "clear", 3, 5)));
+  EXPECT_EQ(Text(OnlyAlarm(core.AlarmSnapshot()), "lifecycle_state"),
+            "returned_unacknowledged");
+
+  auto second =
+      JournalField(active, "occurrence",
+                   JournalField(Member(active, "occurrence"), "node_attempt_id",
+                                CanonicalValue(2.0)));
+  second = ProgramFailureState(second, "active", 4, 6);
+  static_cast<void>(core.ObserveProgramFailureCondition(second));
+  const auto snapshot = core.AlarmSnapshot();
+  ASSERT_EQ(Array(snapshot, "alarms").size(), 2U);
+  for (const auto &alarm : Array(snapshot, "alarms"))
+    if (Text(alarm, "lifecycle_state") == "active_unacknowledged")
+      static_cast<void>(core.AcknowledgeAlarm(
+          Text(alarm, "condition_id"), Text(alarm, "activation_id"),
+          Unsigned(alarm, "record_revision"), Caller(), std::nullopt, true));
+  auto release = ProgramFailureState(second, "clear", 5, 7);
+  release = JournalField(release, "resolved_by",
+                         ResolvedBy(Caller("release.2")));
+  EXPECT_EQ(Text(core.ObserveProgramFailureCondition(release), "status"),
+            "observed");
+  // The acknowledged one returned and left; the first still waits.
+  const auto left = OnlyAlarm(core.AlarmSnapshot());
+  EXPECT_EQ(Text(left, "lifecycle_state"), "returned_unacknowledged");
+  const auto rows = ProgramFailureHistory(core, 5U);
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(std::count_if(rows.begin(), rows.end(),
+                          [](const CanonicalValue &row) {
+                            return Text(row, "event_type") ==
+                                   "operator_alarm_acknowledged";
+                          }),
+            1);
+}
+
+// OD-457: a caller is named only with a clear, in its closed shape.
+TEST(HeadlessApiCore, ProgramFailureResolutionCallerIsClosedAndOnlyOnAClear) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto active = ProgramFailureCondition(resource);
+  EXPECT_THROW(static_cast<void>(core.ObserveProgramFailureCondition(
+                   JournalField(active, "resolved_by", ResolvedBy(Caller())))),
+               OperatorAlarmError);
+  auto unverified = Caller();
+  unverified.assurance = "unverified";
+  EXPECT_THROW(
+      static_cast<void>(core.ObserveProgramFailureCondition(JournalField(
+          ProgramFailureState(active, "clear", 3, 5), "resolved_by",
+          ResolvedBy(unverified)))),
+      OperatorAlarmError);
 }
 
 TEST(HeadlessApiCore,
@@ -5568,7 +6224,7 @@ TEST(HeadlessApiCore,
   EXPECT_THROW(IngestJournalEvent(core, JournalField(value, "api_version",
                     CanonicalValue("manyforge.operation_journal_record.v7")), 1U), OperatorAlarmError);
   value = JournalField(value, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
   auto mismatch = participants;
   mismatch.front() =
       JournalField(mismatch.front(), "terminal_error", CanonicalValue(nullptr));
@@ -5655,7 +6311,7 @@ CanonicalValue OperationFailureFacts(const std::string &resource,
                        CanonicalValue(std::move(participants)));
   payload = JournalField(payload, "operation_state", state);
   return JournalField(payload, "api_version",
-                      CanonicalValue("manyforge.operation_journal_record.v10"));
+                      CanonicalValue("manyforge.operation_journal_record.v11"));
 }
 
 TEST(HeadlessApiCore,
@@ -5729,7 +6385,7 @@ TEST(HeadlessApiCore,
       participants.front() = CanonicalValue(std::move(fields));
       payload =
           JournalField(payload, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
     }
     if (context == "cleanup" || context == "mismatched") {
       const auto error = CanonicalValue(CanonicalValue::Object{
@@ -5791,6 +6447,42 @@ TEST(HeadlessApiCore, OperationWithoutStopEventIsOrdinaryProgramFailure) {
       EXPECT_TRUE(Array(snapshot, "alarms").empty());
     }
   }
+}
+
+// OD-463 (2): a runtime-monitor Stop raises its alarm once per Stop. Its
+// later revisions (`stopping`, then `stopped`) are no new occurrence; a
+// different Stop on the same operation is.
+TEST(HeadlessApiCore, RuntimeMonitorStopRaisesItsAlarmOncePerStop) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto revision = [](const CanonicalValue &row, const double value) {
+    return JournalField(Member(row, "operation_state"), "operation_revision",
+                        CanonicalValue(value));
+  };
+  const auto observe = [&](const CanonicalValue &state) {
+    static_cast<void>(ObserveOperationTable(
+        core, {OperationTableEntry(state, CanonicalValue(nullptr), RuntimeMonitorStop())}));
+  };
+  observe(revision(StopStateRow("stop_accepted", "stopping", resource), 1.0));
+  observe(revision(StopStateRow("stop_terminal_committed", "stopped", resource), 2.0));
+  {
+    const auto snapshot = core.AlarmSnapshot();
+    const auto &alarm = OnlyAlarm(snapshot);
+    EXPECT_EQ(Text(alarm, "definition_id"), "manyforge.motion.runtime_collision");
+    EXPECT_EQ(Unsigned(alarm, "occurrence_count"), 1U);
+    EXPECT_EQ(Unsigned(alarm, "activation_count"), 1U);
+  }
+  // A second Stop of the same operation: a new occurrence.
+  observe(revision(StopStateRow("stop_terminal_committed", "stopped", resource, 3U), 3.0));
+  const auto snapshot = core.AlarmSnapshot();
+  const auto &alarm = OnlyAlarm(snapshot);
+  EXPECT_EQ(Unsigned(alarm, "occurrence_count"), 2U);
+  EXPECT_EQ(Unsigned(alarm, "activation_count"), 1U);
+  EXPECT_EQ(Unsigned(Member(alarm, "details"), "stop_event_id"), 3U);
 }
 
 TEST(HeadlessApiCore,
@@ -5890,7 +6582,7 @@ TEST(HeadlessApiCore,
       }
       payload =
           JournalField(payload, "api_version",
-                       CanonicalValue("manyforge.operation_journal_record.v10"));
+                       CanonicalValue("manyforge.operation_journal_record.v11"));
       EXPECT_THROW(
           IngestJournalEvent(
               core, JournalField(payload, "operation_state", JournalField(
@@ -5910,7 +6602,7 @@ TEST(HeadlessApiCore, LogicalPreemptionRequiresExactDistinctCapturedActor) {
   auto payload = CapturedOperation("robot.1", CollisionFailure());
   payload =
       JournalField(payload, "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
   const auto state = Member(payload, "operation_state");
   const auto ingest = [&](const CanonicalValue &preemption,
                           const CanonicalValue &captured_state) {
@@ -6002,7 +6694,7 @@ TEST(HeadlessApiCore,
       OperatorAlarmError);
   payload =
       JournalField(payload, "api_version",
-                   CanonicalValue("manyforge.operation_journal_record.v10"));
+                   CanonicalValue("manyforge.operation_journal_record.v11"));
   EXPECT_THROW(IngestJournalEvent(
                    core,
                    JournalField(payload, "operation_state",
@@ -6061,7 +6753,7 @@ TEST(HeadlessApiCore,
 // Exact durable native40 state_observed row17, including its real I/O-rule
 // evidence. This is recorded producer data, not a fabricated successful trip.
 CanonicalValue Native40IoRuleRecord() {
-  return content_identity::parse_canonical_json(R"native40({"api_version":"manyforge.operation_journal_record.v7","effect_pending":false,"intent":{"transition_reason":"runtime_scale_status_observed"},"operation_state":{"active_stop_generation":null,"active_stop_id":null,"coordination_policy":"independent","journal_capture_order":"8","operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participants":[{"capability_id":"execution.trajectory.execute","capability_provider_binding_id":null,"capability_provider_binding_revision":null,"command_target_id":"arm","control_binding_id":"lite6_robot.arm.execution-trajectory-execute","control_binding_revision":"sha256:8e3f32bc78e641e62fc0b9902b615e6a3ebe7626d83eb39e81efd9ca3c2425e6","control_domain_id":"lite6_robot.arm.control","control_domain_revision":"sha256:669ef8a3882b5167bc6e94e6c253f72e88a511990821348f46b3ca2c6cb2937c","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","execution_scope":{"node_attempt_id":"attempt:aa48a448ad3b425681b41b013bcae166","node_instance_id":"search_trip"},"io_rule_outcomes":[{"error":null,"evidence":{"evaluation_error":null,"source_losses":[],"state":"retired","trip":null},"registration":{"catalog_generation":"2","owner_epoch":"kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41","policy_id":"node.9d4549f11850b1b2fc25f067c5c1a46e727105f792656507e8739f08ac7b859a","registration_id":"1","scope":{"command_target_id":"arm","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","kind":"operation","motion_interrupt_scope_id":"node.9d4549f11850b1b2fc25f067c5c1a46e727105f792656507e8739f08ac7b859a","operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","preparation_id":"2","prepared_contract_digest":"sha256:3b41addb986ce1e6507c476d16d0f5598d6ce8c86f4f482b35e35fedcaa82d04"}},"stop_certificate_id":null,"stop_certificate_revision":null,"stop_generation":null,"stop_id":null,"stop_result":null,"terminal_cause":"no_signal_trip"}],"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","payload_kind":"motion","progress":1,"resources":["lite6_robot.arm.coordinate.000000","lite6_robot.arm.coordinate.000001","lite6_robot.arm.coordinate.000002","lite6_robot.arm.coordinate.000003","lite6_robot.arm.coordinate.000004","lite6_robot.arm.coordinate.000005"],"state":"completed","terminal_error":null,"terminal_fact":{"effect":"effect_settled","error":null,"kind":"computed_completion"}}],"program_binding_id":"sha256:5ef2d8159a7dc41022f543ece89a058120b49cd679656ec6181ddeaac093858e","program_run_id":"program-cycle.1","runtime_scale_generation":0,"state":"completed","updated_at_ns":595434142274283},"owner_epoch":"kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41","record_kind":"state_observed","result":null,"runtime_scale_status":{"effective_scale":1,"operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participants":[{"accepted_generation":0,"acknowledgement_sequence":1888,"acknowledgement_source_epoch":"execution-host-ab1ab108c01811d071cbf157d05eef41","acknowledgement_timestamp_ns":595434139380760,"active_control_configuration_generation":1,"active_control_configuration_id":"active.i6.native.arm","applied_scale":1,"capability_id":"execution.trajectory.execute","command_target_id":"arm","commanded_scale":1,"control_binding_id":"lite6_robot.arm.execution-trajectory-execute","control_binding_revision":"sha256:8e3f32bc78e641e62fc0b9902b615e6a3ebe7626d83eb39e81efd9ca3c2425e6","control_domain_id":"lite6_robot.arm.control","control_domain_revision":"sha256:669ef8a3882b5167bc6e94e6c253f72e88a511990821348f46b3ca2c6cb2937c","control_route_id":"arm_position","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","controller_topology_id":"manyforge.ros2_control_arm_direct","coordinated_barrier_id":null,"error":null,"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","resources":["lite6_robot.arm.coordinate.000000","lite6_robot.arm.coordinate.000001","lite6_robot.arm.coordinate.000002","lite6_robot.arm.coordinate.000003","lite6_robot.arm.coordinate.000004","lite6_robot.arm.coordinate.000005"],"scaling_domain_id":"lite6_robot.arm.runtime_scale","state":"pending","supported":true,"topology_revision":"sha256:299f321da75dc2279ca2cebf66887ae13fb365a8a9db07d5c93d8aae6303352a","virtual_trajectory_time_s":2.533308666}],"requested_scale":1,"runtime_scale_generation":0,"state":"pending","updated_at_ns":595434145763632}})native40");
+  return content_identity::parse_canonical_json(R"native40({"api_version":"manyforge.operation_journal_record.v7","effect_pending":false,"intent":{"transition_reason":"runtime_scale_status_observed"},"operation_state":{"active_stop_generation":null,"active_stop_id":null,"coordination_policy":"independent","journal_capture_order":"8","operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participants":[{"capability_id":"execution.trajectory.execute","capability_provider_binding_id":null,"capability_provider_binding_revision":null,"command_target_id":"arm","control_binding_id":"lite6_robot.arm.execution-trajectory-execute","control_binding_revision":"sha256:8e3f32bc78e641e62fc0b9902b615e6a3ebe7626d83eb39e81efd9ca3c2425e6","control_domain_id":"lite6_robot.arm.control","control_domain_revision":"sha256:669ef8a3882b5167bc6e94e6c253f72e88a511990821348f46b3ca2c6cb2937c","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","execution_scope":{"node_attempt_id":"attempt:aa48a448ad3b425681b41b013bcae166","node_instance_id":"search_trip"},"io_rule_outcomes":[{"error":null,"evidence":{"evaluation_error":null,"source_losses":[],"state":"retired","trip":null},"registration":{"catalog_generation":"2","owner_epoch":"kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41","policy_id":"node.9d4549f11850b1b2fc25f067c5c1a46e727105f792656507e8739f08ac7b859a","registration_id":"1","scope":{"command_target_id":"arm","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","kind":"operation","motion_interrupt_scope_id":"node.9d4549f11850b1b2fc25f067c5c1a46e727105f792656507e8739f08ac7b859a","operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","preparation_id":"2","prepared_contract_digest":"sha256:3b41addb986ce1e6507c476d16d0f5598d6ce8c86f4f482b35e35fedcaa82d04"}},"stop_certificate_id":null,"stop_certificate_revision":null,"stop_generation":null,"stop_id":null,"stop_result":null,"terminal_cause":"no_signal_trip"}],"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","payload_kind":"motion","progress":1,"resources":["lite6_robot.arm.coordinate.000000","lite6_robot.arm.coordinate.000001","lite6_robot.arm.coordinate.000002","lite6_robot.arm.coordinate.000003","lite6_robot.arm.coordinate.000004","lite6_robot.arm.coordinate.000005"],"state":"completed","terminal_error":null,"terminal_fact":{"effect":"effect_settled","error":null,"kind":"computed_completion"}}],"program_binding_id":"sha256:5ef2d8159a7dc41022f543ece89a058120b49cd679656ec6181ddeaac093858e","program_run_id":"program-cycle.1","runtime_scale_generation":0,"state":"completed","updated_at_ns":595434142274283},"owner_epoch":"kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41","record_kind":"state_observed","result":null,"runtime_scale_status":{"effective_scale":1,"operation_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2","operation_revision":1,"participants":[{"accepted_generation":0,"acknowledgement_sequence":1888,"acknowledgement_source_epoch":"execution-host-ab1ab108c01811d071cbf157d05eef41","acknowledgement_timestamp_ns":595434139380760,"active_control_configuration_generation":1,"active_control_configuration_id":"active.native.arm","applied_scale":1,"capability_id":"execution.trajectory.execute","command_target_id":"arm","commanded_scale":1,"control_binding_id":"lite6_robot.arm.execution-trajectory-execute","control_binding_revision":"sha256:8e3f32bc78e641e62fc0b9902b615e6a3ebe7626d83eb39e81efd9ca3c2425e6","control_domain_id":"lite6_robot.arm.control","control_domain_revision":"sha256:669ef8a3882b5167bc6e94e6c253f72e88a511990821348f46b3ca2c6cb2937c","control_route_id":"arm_position","controllable_component_id":"lite6_robot","controller_goal_generation":1,"controller_goal_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.controller-goal.1","controller_topology_id":"manyforge.ros2_control_arm_direct","coordinated_barrier_id":null,"error":null,"participant_id":"operation.kernel-owner-execution-host-ab1ab108c01811d071cbf157d05eef41.2.participant.1","resources":["lite6_robot.arm.coordinate.000000","lite6_robot.arm.coordinate.000001","lite6_robot.arm.coordinate.000002","lite6_robot.arm.coordinate.000003","lite6_robot.arm.coordinate.000004","lite6_robot.arm.coordinate.000005"],"scaling_domain_id":"lite6_robot.arm.runtime_scale","state":"pending","supported":true,"topology_revision":"sha256:299f321da75dc2279ca2cebf66887ae13fb365a8a9db07d5c93d8aae6303352a","virtual_trajectory_time_s":2.533308666}],"requested_scale":1,"runtime_scale_generation":0,"state":"pending","updated_at_ns":595434145763632}})native40");
 }
 
 // Re-pin the captured factual participant through the CURRENT typed journal
@@ -6143,7 +6835,7 @@ core::OperationJournalEventDTO NativeCurrentIoRuleEvent(const TemporaryDirectory
       core::OperationRevision(Unsigned(original, "operation_revision")),
       core::ProgramBindingId(Text(original, "program_binding_id")),
       core::ProgramRunNumber(1U),
-      core::OperationCoordinationPolicy::kIndependent, core::OperationStateKind::kCompleted,
+      core::OperationStateKind::kCompleted,
       {participant}, content_identity::parse_nonnegative_int64(Member(original, "updated_at_ns")),
       std::nullopt,
       core::RuntimeScaleGeneration(Unsigned(original, "runtime_scale_generation")),
@@ -6171,7 +6863,7 @@ TEST(HeadlessApiCore, NativeV8IoRuleRecordKeepsTypedProducerEnvelopeAndParticipa
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
   const auto event = NativeCurrentIoRuleEvent(directory);
   const auto payload = content_identity::parse_canonical_json(event.payload_json);
-  ASSERT_EQ(Text(payload, "api_version"), "manyforge.operation_journal_record.v10");
+  ASSERT_EQ(Text(payload, "api_version"), "manyforge.operation_journal_record.v11");
   const auto operation = Unsigned(Member(payload, "operation_state"), "operation_id");
   const auto ingest = [&](const CanonicalValue& value, const std::string& digest) {
     return core.IngestOperationEvent(

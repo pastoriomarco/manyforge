@@ -42,6 +42,10 @@ export interface Fault {
   /** On an owner's fault, the members it concerns. */
   concerns?: string[];
   since_ns: number;
+  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  since_utc_ns?: string;
+  /** A launch fault's last lines of the launched process's output (details `output_tail`). */
+  output_tail?: string;
 }
 
 /** An emergency stop the component reports (a stop, not a fault). */
@@ -49,6 +53,8 @@ export interface ComponentStop {
   code: 'estop';
   message: string;
   since_ns: number;
+  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  since_utc_ns?: string;
   vendor_code?: string;
   vendor_text?: string;
 }
@@ -88,7 +94,7 @@ export interface ComponentStream {
 /** The one view of a component. */
 export interface ComponentState {
   component_id: string;
-  /** The machine (owner component) this component is a member of. */
+  /** The robot controller (owner component) this component is a member of. */
   owner_id?: string;
   /** Its member slot (arm, controller_io, tool_io, ...). */
   role?: string;
@@ -124,7 +130,7 @@ export interface ComponentEndpoint {
 export const OWNER_UNAVAILABLE = 'owner_unavailable';
 /** A member action refused while its owner isn't prepared. */
 export const OWNER_NOT_PREPARED = 'owner_not_prepared';
-/** A member's reason while its machine reports an e-stop. */
+/** A member's reason while its robot controller reports an e-stop. */
 export const STOPPED_BY_ESTOP = 'stopped_by_estop';
 
 export const LATCH_CAUSE_KINDS = ['fault', 'offline', 'activity_unknown', 'stop'] as const;
@@ -270,10 +276,10 @@ export interface ApplyPreview {
   }[];
   /** What the Preview was computed from; sent back verbatim with its Apply. */
   scope: Record<string, unknown>;
-  /** Whether the Program stays executable after this Apply. */
+  /** Whether the Program stays executable after this Apply; a non-executable
+   * Program always names at least one unresolved reference. */
   program: {
     executable: boolean;
-    program_id: string | null;
     unresolved_references: ApplyUnresolvedReference[];
     affected_nodes: string[];
     affected_execution_groups: string[];
@@ -281,6 +287,45 @@ export interface ApplyPreview {
   attachment_changed_components: string[];
   /** Kept in the cell, detached at their authored position. */
   detached_components: string[];
+  /** The cell collision rules this Apply adds, removes or changes; confirming the Preview confirms them. */
+  collision_rules: ApplyCollisionRuleChange[];
+  /** Depth rules and trip depths that select a mesh that is not closed; a report, not a confirmation. */
+  mesh_depth_reports: ApplyMeshDepthReport[];
+}
+
+/**
+ * A cell rule with a depth (`collision_rule_id`) or a Mock input with a trip
+ * depth (`signal_id`) that selects a mesh that is not closed: its depth
+ * cannot be measured.
+ */
+export interface ApplyMeshDepthReport {
+  code: 'mesh_not_closed';
+  collision_rule_id?: string;
+  signal_id?: string;
+  member:
+    | { kind: 'link'; component_id: string; link: string }
+    | { kind: 'scene_object'; scene_resource_id: string };
+  mesh_uri: string;
+}
+
+/** One member of a rule side, resolved against the cell model. */
+export type ApplyCollisionRuleMember =
+  | { kind: 'link'; component_id: string; link: string }
+  | { kind: 'attached_object'; component_id: string }
+  | { kind: 'scene_objects' };
+
+/** A rule's authored row and its resolved members, before or after the Apply. */
+export interface ApplyCollisionRuleState {
+  rule: Record<string, unknown>;
+  a: ApplyCollisionRuleMember[];
+  b: ApplyCollisionRuleMember[];
+}
+
+export interface ApplyCollisionRuleChange {
+  rule_id: string;
+  change: 'added' | 'removed' | 'changed';
+  now: ApplyCollisionRuleState | null;
+  was: ApplyCollisionRuleState | null;
 }
 
 /** Apply, Load and New. */

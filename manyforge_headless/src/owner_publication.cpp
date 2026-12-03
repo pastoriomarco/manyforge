@@ -278,9 +278,12 @@ CanonicalValue FenceScope(const core::ConfigurationFenceScopeDTO &scope) {
   });
 }
 
+// `settling`: a journaled success whose admission claim release is still
+// pending; it is published as not yet terminal (OD-387).
 std::string_view ApplyPhase(
-    const component_manager::PersistedManagerApplyStatus &value) noexcept {
-  if (value.terminal_outcome.has_value()) {
+    const component_manager::PersistedManagerApplyStatus &value,
+    const bool settling) noexcept {
+  if (value.terminal_outcome.has_value() && !settling) {
     return "terminal";
   }
   if (value.fence_released.has_value()) {
@@ -365,7 +368,7 @@ ApplyFence(const component_manager::PersistedManagerApplyStatus &value) {
 // every other record carries null. The journal keeps every receipt.
 CanonicalValue
 ApplyStatus(const component_manager::PersistedManagerApplyStatus &value,
-            const bool installed_active) {
+            const bool installed_active, const bool settling) {
   const auto &intent = value.intent.intent;
   CanonicalValue prepared_activation(nullptr);
   if (installed_active) {
@@ -380,7 +383,7 @@ ApplyStatus(const component_manager::PersistedManagerApplyStatus &value,
     }
   }
   const auto terminal_state =
-      value.terminal_outcome.has_value()
+      value.terminal_outcome.has_value() && !settling
           ? CanonicalValue(std::string(component_manager::ToString(
                 value.terminal_outcome->terminal_outcome.state)))
           : CanonicalValue(nullptr);
@@ -396,9 +399,9 @@ ApplyStatus(const component_manager::PersistedManagerApplyStatus &value,
       {"expected_active_projection_revision",
        ProjectionRevision(intent.expected_active_projection_revision)},
       {"fence", ApplyFence(value)},
-      {"incomplete", CanonicalValue(!value.terminal_outcome.has_value())},
+      {"incomplete", CanonicalValue(!value.terminal_outcome.has_value() || settling)},
       {"intent_digest", CanonicalValue(value.intent.intent_digest.value())},
-      {"phase", CanonicalValue(std::string(ApplyPhase(value)))},
+      {"phase", CanonicalValue(std::string(ApplyPhase(value, settling)))},
       {"prepared_activation", std::move(prepared_activation)},
       {"scene_initialization",
        CanonicalValue(std::string(
@@ -412,28 +415,6 @@ ApplyStatus(const component_manager::PersistedManagerApplyStatus &value,
        })},
       {"terminal_state", terminal_state},
   });
-}
-
-std::string_view ContactMode(const core::CollisionContactPolicyMode value) {
-  switch (value) {
-  case core::CollisionContactPolicyMode::kContactRelease:
-    return "contact_release";
-  case core::CollisionContactPolicyMode::kBoundedPenetration:
-    return "bounded_penetration";
-  case core::CollisionContactPolicyMode::kContactProcess:
-    return "contact_process";
-  }
-  return {};
-}
-
-std::string_view ReleaseEvidence(const core::ContactReleaseEvidenceMode value) {
-  switch (value) {
-  case core::ContactReleaseEvidenceMode::kSignedPenetration:
-    return "signed_penetration";
-  case core::ContactReleaseEvidenceMode::kBinaryContact:
-    return "binary_contact";
-  }
-  return {};
 }
 
 CanonicalValue Pair(const core::CollisionPairId &value) {
@@ -452,49 +433,10 @@ CanonicalValue PairArray(const std::vector<core::CollisionPairId> &values) {
   return CanonicalValue(std::move(result));
 }
 
+// The Scene's policy holds no collision rules: those belong to one move.
 CanonicalValue CollisionPolicy(const core::CollisionPolicySnapshot &value) {
-  CanonicalValue::Array support_contacts;
-  support_contacts.reserve(value.support_contacts.size());
-  for (const auto &contact : value.support_contacts) {
-    support_contacts.emplace_back(CanonicalValue(CanonicalValue::Object{
-        {"allow_recontact", CanonicalValue(contact.allow_recontact)},
-        {"enforce_max_start_penetration",
-         CanonicalValue(contact.enforce_max_start_penetration)},
-        {"max_contact_penetration_m",
-         CanonicalValue(contact.max_contact_penetration_m)},
-        {"max_start_penetration_m",
-         CanonicalValue(contact.max_start_penetration_m)},
-        {"min_release_progress_m",
-         CanonicalValue(contact.min_release_progress_m)},
-        {"mode", CanonicalValue(std::string(ContactMode(contact.mode)))},
-        {"pair", Pair(contact.pair)},
-        {"release_evidence_mode", CanonicalValue(std::string(ReleaseEvidence(
-                                      contact.release_evidence_mode)))},
-        {"release_tolerance_m", CanonicalValue(contact.release_tolerance_m)},
-        {"require_separation_by_end",
-         CanonicalValue(contact.require_separation_by_end)},
-        {"require_strictly_decreasing_penetration",
-         CanonicalValue(contact.require_strictly_decreasing_penetration)},
-    }));
-  }
-  CanonicalValue::Array grasps;
-  grasps.reserve(value.contact_grasps.size());
-  for (const auto &grasp : value.contact_grasps) {
-    grasps.emplace_back(CanonicalValue(CanonicalValue::Object{
-        {"allowed_robot_links", StringArray(grasp.allowed_robot_links)},
-        {"max_penetration_m", CanonicalValue(grasp.max_penetration_m)},
-        {"policy_id", Text(grasp.policy_id, "contact grasp policy_id")},
-        {"selected_object_id",
-         Text(grasp.selected_object_id, "contact grasp selected_object_id")},
-        {"terminal_window_start_fraction",
-         CanonicalValue(grasp.terminal_window_start_fraction)},
-    }));
-  }
   return CanonicalValue(CanonicalValue::Object{
-      {"allowed_static_static_pairs",
-       PairArray(value.allowed_static_static_pairs)},
       {"allowed_touch_link_pairs", PairArray(value.allowed_touch_link_pairs)},
-      {"contact_grasps", CanonicalValue(std::move(grasps))},
       {"policy_id", Text(value.policy_id, "collision policy_id")},
       {"require_full_diagnostics",
        CanonicalValue(value.require_full_diagnostics)},
@@ -505,29 +447,7 @@ CanonicalValue CollisionPolicy(const core::CollisionPolicySnapshot &value) {
            {"revision_id", Unsigned(value.revision.revision_id,
                                     "collision policy revision_id", true)},
        })},
-      {"support_contacts", CanonicalValue(std::move(support_contacts))},
-  });
-}
-
-CanonicalValue SupportDeclaration(const core::SupportContactDTO &value) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"allow_recontact", CanonicalValue(value.allow_recontact)},
-      {"enforce_max_start_penetration",
-       CanonicalValue(value.enforce_max_start_penetration)},
-      {"max_contact_penetration_m",
-       CanonicalValue(value.max_contact_penetration_m)},
-      {"max_start_penetration_m",
-       CanonicalValue(value.max_start_penetration_m)},
-      {"min_release_progress_m", CanonicalValue(value.min_release_progress_m)},
-      {"mode", CanonicalValue(std::string(ContactMode(value.mode)))},
-      {"release_evidence_mode", CanonicalValue(std::string(ReleaseEvidence(
-                                    value.release_evidence_mode)))},
-      {"release_tolerance_m", CanonicalValue(value.release_tolerance_m)},
-      {"require_separation_by_end",
-       CanonicalValue(value.require_separation_by_end)},
-      {"require_strictly_decreasing_penetration",
-       CanonicalValue(value.require_strictly_decreasing_penetration)},
-      {"support_object_id", CanonicalValue(value.support_object_id)},
+      {"static_body_ids", StringArray(value.static_body_ids)},
   });
 }
 
@@ -632,11 +552,6 @@ CanonicalValue SceneObject(const core::SceneObjectSnapshotDTO &value) {
   for (const auto &shape : value.collision_shapes) {
     shapes.emplace_back(Shape(shape));
   }
-  CanonicalValue::Array support_contacts;
-  support_contacts.reserve(value.support_contacts.size());
-  for (const auto &contact : value.support_contacts) {
-    support_contacts.emplace_back(SupportDeclaration(contact));
-  }
   const auto placement = std::visit(
       [](const auto &entry) -> CanonicalValue {
         using T = std::decay_t<decltype(entry)>;
@@ -666,7 +581,6 @@ CanonicalValue SceneObject(const core::SceneObjectSnapshotDTO &value) {
                                 ? ProviderEvidence(*value.provider_evidence)
                                 : CanonicalValue(nullptr)},
       {"scene_resource_id", CanonicalValue(value.scene_resource_id.value())},
-      {"support_contacts", CanonicalValue(std::move(support_contacts))},
   };
   // Absent at zero, like the logical scene codec.
   if (value.mass_kg > 0.0) {
@@ -769,6 +683,17 @@ CanonicalValue BuildManagerSourcePayload(
                                    apply_availability);
 }
 
+namespace {
+// The Apply's journaled success awaits its admission claim release: it is
+// published exactly as before its terminal record (OD-387).
+bool Settling(const component_manager::PersistedManagerApplyStatus &apply,
+              const std::optional<core::ApplyId> &success_settlement_pending) noexcept {
+  return success_settlement_pending.has_value() && apply.terminal_outcome.has_value() &&
+         apply.terminal_outcome->terminal_outcome.succeeded() &&
+         apply.intent.intent.apply_id == *success_settlement_pending;
+}
+} // namespace
+
 CanonicalValue BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
@@ -777,7 +702,8 @@ CanonicalValue BuildManagerSourcePayload(
     const component_manager::SqliteManagerApplyJournal &apply_journal,
     const std::vector<component_manager::PersistedManagerApplyStatus>
         &apply_inventory,
-    const ManagerApplyMutationAvailability apply_availability) {
+    const ManagerApplyMutationAvailability apply_availability,
+    const std::optional<core::ApplyId> &success_settlement_pending) {
   Require(manyforge::deployment::verify_retained_bundle_identity(active_bundle),
           "active retained bundle failed identity verification");
   Require(runtime.plan.valid(), "active runtime plan is invalid");
@@ -829,8 +755,12 @@ CanonicalValue BuildManagerSourcePayload(
           &publication.request.transaction_ref);
   const component_manager::PersistedManagerApplyStatus *newest_terminal =
       nullptr;
+  const auto terminal = [&](const auto &apply) {
+    return apply.terminal_outcome.has_value() &&
+           !Settling(apply, success_settlement_pending);
+  };
   for (const auto &apply : apply_inventory) {
-    if (apply.terminal_outcome.has_value()) {
+    if (terminal(apply)) {
       newest_terminal = &apply;
     }
   }
@@ -840,17 +770,17 @@ CanonicalValue BuildManagerSourcePayload(
     const bool installed_active =
         installer != nullptr && installer->apply_id == intent.apply_id &&
         installer->apply_generation == intent.apply_generation;
-    if (apply.terminal_outcome.has_value() && !installed_active &&
-        &apply != newest_terminal) {
+    if (terminal(apply) && !installed_active && &apply != newest_terminal) {
       continue;
     }
     Require(intent.cell_id == apply_journal.cell_id(),
             "Apply status belongs to a different cell");
-    applies.emplace_back(ApplyStatus(apply, installed_active));
+    applies.emplace_back(ApplyStatus(apply, installed_active,
+                                     Settling(apply, success_settlement_pending)));
   }
   const bool apply_in_progress = std::any_of(
       apply_inventory.begin(), apply_inventory.end(),
-      [](const auto &status) { return !status.terminal_outcome.has_value(); });
+      [&](const auto &status) { return !terminal(status); });
 
   const bool apply_available =
       apply_availability == ManagerApplyMutationAvailability::kAvailable;

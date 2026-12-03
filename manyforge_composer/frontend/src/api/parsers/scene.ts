@@ -485,11 +485,10 @@ export function parseSourceModelProjection(value: unknown): SourceModelProjectio
     .map((item, index) => parseSourceModelTarget(item, `sourceModel.targets[${index}]`));
   let modelMapContract: SourceModelProjection['model_map_contract'] = null;
   let modelMapProductId: string | null = null;
-  if (occurrences.length === 0) {
-    if (record.model_map_contract !== null || record.model_map_product_id !== null) {
-      return fail('sourceModel.model_map_contract', 'null for an empty occurrence set');
-    }
-  } else {
+  // A graph without models may still retain one model map, with no
+  // occurrences (after New); a named map is checked either way.
+  if (occurrences.length > 0 || record.model_map_contract !== null
+      || record.model_map_product_id !== null) {
     const contract = objectAt(record.model_map_contract, 'sourceModel.model_map_contract');
     exactKeysAt(contract, ['contract_id', 'contract_revision'], 'sourceModel.model_map_contract');
     modelMapContract = {
@@ -593,7 +592,7 @@ function parseLogicalSceneObject(value: unknown, path: string): LogicalSceneObje
   const record = objectAt(value, path);
   allowedKeysAt(
     record,
-    ['collision_shapes', 'placement', 'provider_evidence', 'scene_resource_id', 'support_contacts'],
+    ['collision_shapes', 'placement', 'provider_evidence', 'scene_resource_id'],
     ['mass_kg'],
     path,
   );
@@ -638,8 +637,6 @@ function parseLogicalSceneObject(value: unknown, path: string): LogicalSceneObje
     provider_evidence: record.provider_evidence === null
       ? null
       : jsonRecordAt(record.provider_evidence, `${path}.provider_evidence`),
-    support_contacts: boundedArrayAt(record.support_contacts, `${path}.support_contacts`, 4096)
-      .map((item, index) => jsonRecordAt(item, `${path}.support_contacts[${index}]`)),
     ...(record.mass_kg === undefined
       ? {}
       : { mass_kg: positiveNumberAt(record.mass_kg, `${path}.mass_kg`) }),

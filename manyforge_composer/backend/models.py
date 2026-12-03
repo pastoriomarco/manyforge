@@ -27,11 +27,6 @@ class UnavailableDetail(BaseModel):
 
     code: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=2048)
-    restoration_gates: list[str] = Field(
-        default_factory=list,
-        alias="restorationGates",
-        max_length=16,
-    )
 
 
 class UnavailableResponse(BaseModel):
@@ -58,6 +53,7 @@ class CatalogCapabilityResponse(BaseModel):
     scope: str
     effectful: bool
     target_parameter: str | None = Field(default=None, alias="targetParameter")
+    target_item_field: str | None = Field(default=None, alias="targetItemField")
     component_parameter: str | None = Field(
         default=None,
         alias="componentParameter",
@@ -66,12 +62,27 @@ class CatalogCapabilityResponse(BaseModel):
     when_equals: Any | None = Field(default=None, alias="whenEquals")
 
 
-class CatalogExecutionResponse(BaseModel):
+class CatalogTimingResponse(BaseModel):
+    """The node `timing` values a kind accepts and its default (catalog v4)."""
+
     model_config = _STRICT_ALIAS_CONFIG
 
-    blocking: bool
+    accepted: list[str]
+    default: str
+
+
+class CatalogExecutionResponse(BaseModel):
+    """A catalog v4 entry's `execution` (spec 440 §4.6)."""
+
+    model_config = _STRICT_ALIAS_CONFIG
+
+    awaits_result: bool = Field(alias="awaitsResult")
     cancellable: bool
     owner_api: str = Field(alias="ownerApi")
+    timing: CatalogTimingResponse | None
+    later_motions_depend: Literal["tool_or_scene", "end_position"] | None = Field(
+        alias="laterMotionsDepend"
+    )
 
 
 class CatalogEntryResponse(BaseModel):

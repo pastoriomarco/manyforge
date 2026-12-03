@@ -44,7 +44,9 @@ def native(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class Core:
         def __init__(self, *args: object) -> None:
-            assert len(args) == 12  # No constructor vector or single-report side path.
+            # No constructor vector or single-report side path; the last is
+            # the Manager run root of History (S1.10b).
+            assert len(args) == 13
 
         def append_workbench_previous_session_report(self, payload: str) -> str:
             value = json.loads(payload)
@@ -78,6 +80,8 @@ def native(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 def test_serve_passes_report_root_to_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     observed = []
+    # The serve path configures the root logger; keep the test process's own.
+    monkeypatch.setattr(cli, "setup_logging", lambda level, *, process: None)
     monkeypatch.setattr(cli, "create_app", lambda config: observed.append(config) or object())
     monkeypatch.setattr(cli.uvicorn, "run", lambda *_args, **_kwargs: None)
     args = [

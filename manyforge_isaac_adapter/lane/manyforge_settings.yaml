@@ -24,8 +24,7 @@ hardware:
 # The controller manager's process settings (the values the Isaac lane ran
 # with before v2): no memory locking (a simulator host isn't a real-time
 # machine, and locking fails without the container's memlock limit) and the
-# stock real-time thread priority. The strict real-time profile replaces
-# `lock_memory` with `true` on every lane (OD-59).
+# stock real-time thread priority.
 controller_manager:
   lock_memory: "false"
   thread_priority: "50"

@@ -140,7 +140,7 @@ function observationAt(
   selector: IoSignalSelector,
   path: string,
 ): IoSignalReading {
-  if (envelope.api_version !== 'manyforge.execution_command_response.v6'
+  if (envelope.api_version !== 'manyforge.execution_command_response.v7'
     || envelope.command !== command || envelope.ok !== true) {
     return fail(path, `a successful ${command} response`);
   }

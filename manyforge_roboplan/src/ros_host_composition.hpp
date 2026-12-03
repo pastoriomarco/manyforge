@@ -6,11 +6,13 @@
 #include "mock_io_input_result.hpp"
 
 #include "execution_host_config.hpp"
+#include "execution_host_device_line_stalls.hpp"
 #include "host_component_runtime.hpp"
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <stop_token>
 #include "execution_host_scene_bridge.hpp"
 #include "product_backed_runtime_participant_resolver.hpp"
+#include <manyforge_core/cell_model_state.hpp>
 #include <manyforge_core/pick_place_planning_owner.hpp>
 #include <manyforge_core/types/validation.hpp>
 #include <manyforge_core/ports/iio_signal_service.hpp>
@@ -45,7 +47,7 @@
 
 namespace manyforge::ros2_control_execution { class VolatileMotionTrace; }
 
-namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; }
+namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; }
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -191,6 +193,11 @@ struct Composition final : ExecutionProduct {
   // Same qualified physical sources as the cell frame resolver, including
   // numeric channel metadata for authorities that must remain unavailable.
   std::vector<CellFrameStateSource> cell_frame_state_sources;
+  // The observed-state publication of every component of this cell that has
+  // model coordinates (set on the cell root). Installed with the composition:
+  // every robot's collision checks and planner place the other components
+  // where these sources observe them.
+  std::shared_ptr<const core::CellModelStateSources> cell_model_state_sources;
 #if defined(MANYFORGE_ENABLE_FOCUSED_PICK_PLACE_PLANNING_FIXTURE)
   std::shared_ptr<void> pick_place_planning_fixture_lifetime;
 #endif
@@ -201,6 +208,10 @@ struct Composition final : ExecutionProduct {
   std::shared_ptr<deployment::FilesystemVerifiedRetainedProviderManifestSource>
       provider_manifest_source;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> ros2_control_runtime_handle;
+  // An arm's component runtime identity as a simulated arm's reset-position
+  // target names it (no site fact): derived once when the arm's composition
+  // is built (Apply), never per read (OD-456; F19 and the Reset compare it).
+  std::optional<core::ContentDigest> reset_position_runtime_identity;
   // Prepared with the candidate; published only when this composition is selected.
   HostRobotTcpReader staged_robot_tcp_reader;
   void StageRobotTcpReader();
@@ -226,15 +237,19 @@ struct Composition final : ExecutionProduct {
   // serve. Several components can pin the same shared consumer.
   std::vector<std::pair<std::string, std::shared_ptr<AdapterTransportConsumer>>>
       adapter_transport_consumers;
-  /// This component's owner (machine) and member role, when
+  /// A simulator component's Program requests (its family's
+  /// `ComponentAdapters::simulation_requests`, OD-427): the clients the
+  /// host's simulator element calls; null for every other component.
+  std::shared_ptr<ISimulationRequests> simulation_requests;
+  /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
   std::optional<std::string> member_role;
   /// On an arm member's composition (the
-  /// machine's process runs here), its owner component, built before the arm;
+  /// robot controller's process runs here), its owner component, built before the arm;
   /// with a lane row, also the owner's family and the handle its members get.
   /// With the arm deactivated the owner is a view of its own and these name
-  /// that view (it then runs the machine's process).
+  /// that view (it then runs the robot controller's process).
   std::optional<core::CoordinatedComponent> owner_component;
   std::shared_ptr<void> owner_handle;
   const ComponentAdapterFamily *owner_family{};
@@ -249,6 +264,10 @@ struct Composition final : ExecutionProduct {
   [[nodiscard]] core::ResourceAddressedExecutionKernel *
   active_addressed_kernel() const noexcept;
 
+  /// What identifies this view among its cell's: its component and, for a
+  /// gripper view, its gripper target (empty otherwise). A component has one
+  /// view, except a tool with several gripper targets: one view per target.
+  [[nodiscard]] std::pair<core::ControllableComponentId, std::string> owner_key() const;
   [[nodiscard]] const void *component_runtime_identity() const noexcept;
 
   [[nodiscard]] std::vector<core::RuntimeUnitEpochBindingDTO>
@@ -282,8 +301,8 @@ struct Composition final : ExecutionProduct {
       std::optional<core::ProgramTargetReferenceDTO> selected_status_gripper_target);
 };
 
-/// The machine owners that ride on a member's view (an armed
-/// machine's owner is built on its arm's composition, with no view of its
+/// The robot controller owners that ride on a member's view (an armed
+/// robot controller's owner is built on its arm's composition, with no view of its
 /// own), sorted. A retained member keeps its carried owner.
 [[nodiscard]] std::vector<core::ControllableComponentId>
 MemberCarriedOwnerIds(const Composition &cell);
@@ -363,6 +382,11 @@ struct ExecutionCompositionAccess final {
 
   // Stable host diagnostic owner; independent of component/rebind lifetime.
   std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace{};
+  // Stable for the host: every robot's Kernel and planner hold it, and read
+  // through it the installed cell's observed-state sources. replace_current
+  // replaces the list together with the composition.
+  std::shared_ptr<core::CellModelStateHandle> cell_model_state{
+      std::make_shared<core::CellModelStateHandle>()};
   mutable std::shared_mutex mutex;
   Composition *current{};
   // Mutually exclusive with current, changed under this SAME mutex. No
@@ -371,6 +395,12 @@ struct ExecutionCompositionAccess final {
   // Caller holds mutex. Invalid parallel physical/logical selections refuse;
   // there is no precedence fallback to a stale copy.
   [[nodiscard]] ExecutionProduct *product() const;
+  // Read without `mutex` by the speed-change lane (OD-414). `physical_cell`:
+  // `current` is set; changed with it, under `mutex`. `apply_in_progress`:
+  // the host is installing an Apply (no motion runs meanwhile), so a speed
+  // change is refused at once instead of waiting for the lock.
+  std::atomic<bool> physical_cell{};
+  std::atomic<bool> apply_in_progress{};
   // The stable cell Kernel. It is installed once and outlives every
   // composition; the Stop lane and cell admission read it without the
   // composition lock.
@@ -381,6 +411,10 @@ struct ExecutionCompositionAccess final {
   // stable Kernel and kept across Apply. The Stop lane and the host tick read
   // it without the composition lock.
   std::shared_ptr<HostComponentRuntime> component_runtime{};
+  // The I/O devices whose engine-link line counts as stalled (O10): set by
+  // the command surface's router, read by the component runtime's
+  // shared-transport fault hook without a lock.
+  std::shared_ptr<DeviceLineStalls> engine_line_stalls{std::make_shared<DeviceLineStalls>()};
 
   // Publish the installed transport membership while the existing Apply
   // mutation pin is held, before component state is refreshed. The callback
@@ -403,6 +437,10 @@ struct ExecutionCompositionAccess final {
   std::function<core::Result<void>(const core::IoProgramBlackboardScopeDTO &)>
       prepare_program_blackboard_context;
 
+  // O20 (S1.7 (b)): whether the installed product's NamedApply is still
+  // pending (memory, the composition by try_lock; nullopt while busy).
+  std::function<std::optional<bool>()> program_blackboard_apply_pending;
+
   // Retire borrowed Kernel/journal pointers and quiesce in-flight shared
   // call leases before their actual owners begin destruction.
   void detach_addressed_owner();
@@ -416,11 +454,22 @@ struct ExecutionCompositionAccess final {
       std::shared_ptr<ExecutionProduct> replacement);
 
 };
+/// The cell's observed-state sources for collision checks and planning, from
+/// the cell's qualified physical sources: every source that has a coordinate
+/// observation, with its component's stream-stale flag from `stream_stale`.
+/// A source without one (a pneumatic gripper: no coordinate observation
+/// exists) is left out, so its coordinates keep the model's value and it
+/// never makes another component's state "absent".
+[[nodiscard]] std::shared_ptr<const core::CellModelStateSources> CellModelStateSourcesOf(
+    std::span<const CellFrameStateSource> sources,
+    const std::function<std::shared_ptr<const core::ComponentStreamStaleFlag>(
+        const core::ControllableComponentId &)> &stream_stale);
+
 /// Every component of `cell` with its adapter, in cell order: each view's
 /// owner (on an arm member's view), its component adapter, then the I/O
 /// provider components of its driver group; members carry owner and role.
 /// Owners come before their members (the arm builds the owner; I/O member
-/// views follow the robot views). The owner of a machine with its arm
+/// views follow the robot views). The owner of a robot controller with its arm
 /// deactivated is a view of its own (`owner_component` names the view
 /// itself): it is listed once, as the owner.
 [[nodiscard]] std::vector<core::CoordinatedComponent> CoordinatedComponentsOf(

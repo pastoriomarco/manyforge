@@ -1,0 +1,410 @@
+{
+  "fixtures": [
+    {
+      "file": "l1/apply_operation_recovery_accepted.json",
+      "kind": "apply_operation_recovery_accepted",
+      "link": "l1",
+      "producer": "ApplyOperationRecoveryResponseValue/AnswerOf",
+      "sha256": "sha256:99e4abbaa4fd584c6fc7f7da6fcd6da173b99e197d5421ffd5fdc41df73db1d4"
+    },
+    {
+      "file": "l1/apply_operation_recovery_refused.json",
+      "kind": "apply_operation_recovery_refused",
+      "link": "l1",
+      "producer": "ApplyOperationRecoveryResponseValue/AnswerOf",
+      "sha256": "sha256:ed029daa08ba848862d14686b620e86f345e75e694290919c7daf2a4024dd24a"
+    },
+    {
+      "file": "l1/cell_admission_acquire_claim.json",
+      "kind": "cell_admission_acquire_claim",
+      "link": "l1",
+      "producer": "CellAdmissionResponseValue/AnswerOf",
+      "sha256": "sha256:c493f1f3ca0550b7006954641538035fe24b7262696daa3b268580f171dc22ce"
+    },
+    {
+      "file": "l1/cell_admission_release.json",
+      "kind": "cell_admission_release",
+      "link": "l1",
+      "producer": "CellAdmissionResponseValue/AnswerOf",
+      "sha256": "sha256:ad3b187aa0988e1c6a62f21b2af012e491e379c4a393753df2929b0652d6c6a0"
+    },
+    {
+      "file": "l1/cell_pending.json",
+      "kind": "cell_pending",
+      "link": "l1",
+      "producer": "EngineCellFactValue/EngineFactPublisher",
+      "sha256": "sha256:a1931bd95a454aabd1a1e1542251214284b5bb6d82c6f7d97c41b480aab80f14"
+    },
+    {
+      "file": "l1/cell_retired.json",
+      "kind": "cell_retired",
+      "link": "l1",
+      "producer": "EngineCellFactValue/EngineFactPublisher",
+      "sha256": "sha256:c0dd582bb92d92c335b7ca3cc6c101f4dc043f64566268c3e6691d9398f68ee5"
+    },
+    {
+      "file": "l1/gripper_status_pending.json",
+      "kind": "gripper_status_pending",
+      "link": "l1",
+      "producer": "GripperStatusFact/EngineFactPublisher",
+      "sha256": "sha256:7e10318151d618b700905e8d26952e65b52078c1640b9480e1dd3812b2c4acfc"
+    },
+    {
+      "file": "l1/gripper_status_retired.json",
+      "kind": "gripper_status_retired",
+      "link": "l1",
+      "producer": "GripperStatusFact/EngineFactPublisher",
+      "sha256": "sha256:2e98db27b1716e80681c091c3c39e1578db161591a1c10b72dc1f24aa759d032"
+    },
+    {
+      "file": "l1/host_refusal.json",
+      "kind": "host_refusal",
+      "link": "l1",
+      "producer": "HostRefusal",
+      "sha256": "sha256:bb6733cd738c81ae578945d987732f9e1573673e9c4ab6ecfa4c41e233933e4a"
+    },
+    {
+      "file": "l1/job_pending.json",
+      "kind": "job_pending",
+      "link": "l1",
+      "producer": "EnginePlanningJobFactValues/EngineFactPublisher",
+      "sha256": "sha256:63e78a1edda69ded9e75f13c717c654e764c42f11a225003a8d0b0a5067bd8b1"
+    },
+    {
+      "file": "l1/job_retired.json",
+      "kind": "job_retired",
+      "link": "l1",
+      "producer": "EnginePlanningJobFactValues/EngineFactPublisher",
+      "sha256": "sha256:6b891721eff5c27095f68bc1d9b2ab3c5cea4767865af6192f5afdd26365c68d"
+    },
+    {
+      "file": "l1/motion_interrupted_resident.json",
+      "kind": "motion_interrupted_resident",
+      "link": "l1",
+      "producer": "EngineMotionEndValue",
+      "sha256": "sha256:23a785c079cfea702b886f36378399400b367a7ea08b75ad72b701be1b186a6e"
+    },
+    {
+      "file": "l1/motion_interrupted_retired.json",
+      "kind": "motion_interrupted_retired",
+      "link": "l1",
+      "producer": "EngineMotionEndValue",
+      "sha256": "sha256:d2fa7208e017660b325da96ce7d22b56e1cd120c289442250fa47975ab96527b"
+    },
+    {
+      "file": "l1/motion_succeeded.json",
+      "kind": "motion_succeeded",
+      "link": "l1",
+      "producer": "EngineMotionEndValue",
+      "sha256": "sha256:81e528c11541b2b59e0c61907f6fe57cfee67a861293d23625b7a9a20ccc0562"
+    },
+    {
+      "file": "l1/open_run_waits_for_scope.json",
+      "kind": "open_run_waits_for_scope",
+      "link": "l1",
+      "producer": "EngineOpenRunValue",
+      "sha256": "sha256:df094a1eeddd51832628b77d9a786bf68cc9d4b9398441c05c72f9c33973715f"
+    },
+    {
+      "file": "l1/open_run_with_scope.json",
+      "kind": "open_run_with_scope",
+      "link": "l1",
+      "producer": "EngineOpenRunValue",
+      "sha256": "sha256:bc496e974ec3c18d009af809ffd95fe3bd242dfe6ab2dee944c528b8c3b2d964"
+    },
+    {
+      "file": "l1/operation_assessment_pending.json",
+      "kind": "operation_assessment_pending",
+      "link": "l1",
+      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
+      "sha256": "sha256:0e9025155386528ac03b5e10b3b99b74af0d9c8cffb29c4e576cc0f72452fe1e"
+    },
+    {
+      "file": "l1/operation_assessment_retired.json",
+      "kind": "operation_assessment_retired",
+      "link": "l1",
+      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
+      "sha256": "sha256:02c0112ae9d776a4bd295ffa3ce9a2824319e3bbf5f622de95e3f822548ad0a5"
+    },
+    {
+      "file": "l1/operation_assessment_settled.json",
+      "kind": "operation_assessment_settled",
+      "link": "l1",
+      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
+      "sha256": "sha256:316d2efd0b9b5056755b42091fa29ad1aefe830a005c4a9e7da67a24a3020a8b"
+    },
+    {
+      "file": "l1/plan_pick_accepted.json",
+      "kind": "plan_pick_accepted",
+      "link": "l1",
+      "producer": "PlanningJobValue",
+      "sha256": "sha256:d894e2815e078035567cb084e4d655381b63c26ea90d633c267f5f4205e003cd"
+    },
+    {
+      "file": "l1/plan_place_failed.json",
+      "kind": "plan_place_failed",
+      "link": "l1",
+      "producer": "PlanningJobValue",
+      "sha256": "sha256:87c6d73f7149b89f96c085d91be0ef5176a3ea63512ba85040d7cad213d4bd1e"
+    },
+    {
+      "file": "l1/query_target_io_fresh.json",
+      "kind": "query_target_io_fresh",
+      "link": "l1",
+      "producer": "IoSignalResponseValue/AnswerOf",
+      "sha256": "sha256:21ca5fcbb5567b4e1b50882df4707b8e2142d7005c8ea22aa47e81e550009444"
+    },
+    {
+      "file": "l1/query_target_io_stale.json",
+      "kind": "query_target_io_stale",
+      "link": "l1",
+      "producer": "IoSignalResponseValue/AnswerOf",
+      "sha256": "sha256:5d0deef84d8fd6c28104bd089bbf5801b27e7e49228f3e700a5584f929d52c27"
+    },
+    {
+      "file": "l1/read_manual_handover_clear.json",
+      "kind": "read_manual_handover_clear",
+      "link": "l1",
+      "producer": "ManualHandoverResponseValue/AnswerOf",
+      "sha256": "sha256:2574aa12a3012a3adcb53492c95e52c11f7ccdb12cfe1f1b69fdd8acb324c945"
+    },
+    {
+      "file": "l1/read_manual_handover_held.json",
+      "kind": "read_manual_handover_held",
+      "link": "l1",
+      "producer": "ManualHandoverResponseValue/AnswerOf",
+      "sha256": "sha256:ed3984bfda31ee2bcf84e7046897dcf84d733a51e546aea876a8fe31d85c5119"
+    },
+    {
+      "file": "l1/reset_position_capability_pending.json",
+      "kind": "reset_position_capability_pending",
+      "link": "l1",
+      "producer": "EngineResetPositionCapabilityValue/EngineFactPublisher",
+      "sha256": "sha256:1d33daf572845a2a03c704b735b2ead1caeae4e19e5197ee004889414e927687"
+    },
+    {
+      "file": "l1/reset_position_capability_retired.json",
+      "kind": "reset_position_capability_retired",
+      "link": "l1",
+      "producer": "EngineResetPositionCapabilityValue/EngineFactPublisher",
+      "sha256": "sha256:f58ceb9caef7e440df6a6562f4e04cfc64db8991735f7afe8f90ed5d80a39ba4"
+    },
+    {
+      "file": "l1/robot_reset_accepted.json",
+      "kind": "robot_reset_accepted",
+      "link": "l1",
+      "producer": "OperationControlResponseValue/AnswerOf",
+      "sha256": "sha256:35e1e7e0fd4ba9588e9a2391c106b5be8045655df303765a75bc3feffa478b4d"
+    },
+    {
+      "file": "l1/robot_reset_retained.json",
+      "kind": "robot_reset_retained",
+      "link": "l1",
+      "producer": "EngineControlEndValue",
+      "sha256": "sha256:7abdab2fc9c28841854204373efc536c4442f387d905e0893cf76210b3644003"
+    },
+    {
+      "file": "l1/robot_reset_succeeded.json",
+      "kind": "robot_reset_succeeded",
+      "link": "l1",
+      "producer": "EngineControlEndValue",
+      "sha256": "sha256:667227159453252a9bb12a10efd1e906a00edcf06af1efe9162f5c21a5774c98"
+    },
+    {
+      "file": "l1/robot_reset_superseded.json",
+      "kind": "robot_reset_superseded",
+      "link": "l1",
+      "producer": "EngineControlEndValue",
+      "sha256": "sha256:c4bdc584710a8bf0c882a193468755ee768319eb421810678f5894536419c9c4"
+    },
+    {
+      "file": "l1/robot_reset_unknown.json",
+      "kind": "robot_reset_unknown",
+      "link": "l1",
+      "producer": "EngineControlEndValue",
+      "sha256": "sha256:7ae52064874127880501436cff9a1f52a030404e11f634d60ba1acd2aa6c4730"
+    },
+    {
+      "file": "l1/rule_state_pending.json",
+      "kind": "rule_state_pending",
+      "link": "l1",
+      "producer": "EngineRuleStateValue/EngineFactPublisher",
+      "sha256": "sha256:e8c2f872fdc2df05d570a6448dac53f5e3e51206525c124782d69f88d68cf6e2"
+    },
+    {
+      "file": "l1/rule_state_retired.json",
+      "kind": "rule_state_retired",
+      "link": "l1",
+      "producer": "EngineRuleStateValue/EngineFactPublisher",
+      "sha256": "sha256:b5c9dfe872aa0668c2a1d4ac7626230cd0471ea0d6bccd7eee0cc3a32dba3f7a"
+    },
+    {
+      "file": "l1/run_scope_pending.json",
+      "kind": "run_scope_pending",
+      "link": "l1",
+      "producer": "EngineRunScopeValue/EngineFactPublisher",
+      "sha256": "sha256:86b49248fb7c523efdd2c71ed0cdf53f742c58c5399dec87301f277f9b36f0a7"
+    },
+    {
+      "file": "l1/run_scope_settled.json",
+      "kind": "run_scope_settled",
+      "link": "l1",
+      "producer": "EngineRunScopeValue/EngineFactPublisher",
+      "sha256": "sha256:c5195ec688550feda2f5f56556fcd43a3871209c5a3846713e6221b7ca05c4ac"
+    },
+    {
+      "file": "l1/set_io_output_succeeded.json",
+      "kind": "set_io_output_succeeded",
+      "link": "l1",
+      "producer": "IoOutputWriteResponseValue/AnswerOf",
+      "sha256": "sha256:68efc0339ca2e7dc4dfa0808ba9f1369226c634e09f9bdced6161863bd2ec027"
+    },
+    {
+      "file": "l1/set_io_output_unknown.json",
+      "kind": "set_io_output_unknown",
+      "link": "l1",
+      "producer": "IoOutputWriteResponseValue/AnswerOf",
+      "sha256": "sha256:f61e2b8811073cb24870c5dffd06161e14ecbd6288c121d5a5c1bafc1896647d"
+    },
+    {
+      "file": "l1/simulation_reset_interrupted.json",
+      "kind": "simulation_reset_interrupted",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:f3d2d34008166186ddaeeb77d6fd92c6014f9dcd621b135d84fa497cc0104dd7"
+    },
+    {
+      "file": "l1/simulation_reset_succeeded.json",
+      "kind": "simulation_reset_succeeded",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:bf8c75bb82922fce3c3dd9dab4ede48e7bedd3aeb34fd77e5dd71a2b8e640027"
+    },
+    {
+      "file": "l1/simulation_set_entity_pose_succeeded.json",
+      "kind": "simulation_set_entity_pose_succeeded",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:d9c9c80f6e0869b0458062e94abb44422ca304490622723d568d5f8d44d0ca63"
+    },
+    {
+      "file": "l1/simulation_set_state_succeeded.json",
+      "kind": "simulation_set_state_succeeded",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:0422bc35f595cb38b02fbdc0d329ce50a104636c1a2c1ad4fcb2348202499125"
+    },
+    {
+      "file": "l1/simulation_step_failed.json",
+      "kind": "simulation_step_failed",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:d4b75d1df838694b5678299b6e3fd00cd3bf31f1443ae1115071e1bc1864da8f"
+    },
+    {
+      "file": "l1/simulation_step_succeeded.json",
+      "kind": "simulation_step_succeeded",
+      "link": "l1",
+      "producer": "ServeSimulationRequest",
+      "sha256": "sha256:84c52bdd9f8ade9cd1424409ab481e65819571bdab659fdd4bf30b88f71ba949"
+    },
+    {
+      "file": "l1/stop_program_selection_accepted.json",
+      "kind": "stop_program_selection_accepted",
+      "link": "l1",
+      "producer": "ProgramSelectionAcceptedValue",
+      "sha256": "sha256:8abc94dd6d442270e34c9ed55b4c6828eec65793354a840ec83ca1ff0c476045"
+    },
+    {
+      "file": "l1/stop_record_pending.json",
+      "kind": "stop_record_pending",
+      "link": "l1",
+      "producer": "StopEventStatusValue/EngineFactPublisher",
+      "sha256": "sha256:66eeb8794ff2dc0381a144b8ab7f84c0685b7486fdbb066cc8e57f9942d7520b"
+    },
+    {
+      "file": "l1/stop_record_settled.json",
+      "kind": "stop_record_settled",
+      "link": "l1",
+      "producer": "StopEventStatusValue/EngineFactPublisher",
+      "sha256": "sha256:7b2cfb3cb92fd9d3ab11e1d8640f58625eb004a0dfa9c4fe070f540e11af548f"
+    },
+    {
+      "file": "l1/stop_result_contained.json",
+      "kind": "stop_result_contained",
+      "link": "l1",
+      "producer": "EngineStopResultValue",
+      "sha256": "sha256:e1185b5caf907b20adc6bbcd62bf321599fedf329b968cf2e5e1819d0bba9626"
+    },
+    {
+      "file": "l1/stop_result_uncontained.json",
+      "kind": "stop_result_uncontained",
+      "link": "l1",
+      "producer": "EngineStopResultValue",
+      "sha256": "sha256:5205efe029760c21ec2827a04eb2f262f32823904aea38dce106196ec716c416"
+    },
+    {
+      "file": "l1/system_value_active_tcp_pending.json",
+      "kind": "system_value_active_tcp_pending",
+      "link": "l1",
+      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
+      "sha256": "sha256:16e716d3b14df5aa557e5dd5266d0abfebc6e8ae3de969856f5b54a5696a2b61"
+    },
+    {
+      "file": "l1/system_value_active_tcp_retired.json",
+      "kind": "system_value_active_tcp_retired",
+      "link": "l1",
+      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
+      "sha256": "sha256:3b1b47f1d78125409169b7717092c65bcb5c612731e7a12ae76951f863340f96"
+    },
+    {
+      "file": "l1/system_value_grasp_lost_pending.json",
+      "kind": "system_value_grasp_lost_pending",
+      "link": "l1",
+      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
+      "sha256": "sha256:0efadb49f09079637beeb0875aa921e5cb92c1dde9a4a090f6845aa5d4ffd7a7"
+    },
+    {
+      "file": "l1/value_source_ready_cell_pending.json",
+      "kind": "value_source_ready_cell_pending",
+      "link": "l1",
+      "producer": "EngineValueSourceReadyValue/EngineFactPublisher",
+      "sha256": "sha256:3d4e421cc9f856f7a6e5af7052043303b692eb4680441b3aaa6a142c6b342668"
+    },
+    {
+      "file": "l1/value_source_ready_run_pending.json",
+      "kind": "value_source_ready_run_pending",
+      "link": "l1",
+      "producer": "EngineValueSourceReadyValue/EngineFactPublisher",
+      "sha256": "sha256:559d20d934a5756853a11f670f690e42657bf14ed86817c94c9d64ee707d8ec7"
+    },
+    {
+      "file": "l1/watch_matched_io_pending.json",
+      "kind": "watch_matched_io_pending",
+      "link": "l1",
+      "producer": "EngineIoWatchMatchValue/EngineRuleWatchMatchValue/EngineFactPublisher",
+      "sha256": "sha256:b2a3c4db8864b1ef9bef951e35337012c53bba7b0403fefeab9b81cb6df361b0"
+    },
+    {
+      "file": "l1/watch_matched_rule_pending.json",
+      "kind": "watch_matched_rule_pending",
+      "link": "l1",
+      "producer": "EngineIoWatchMatchValue/EngineRuleWatchMatchValue/EngineFactPublisher",
+      "sha256": "sha256:4caa6dfe2f2585705b374e5f64aba40e677930f8613ad9d015e92edbcae285b4"
+    }
+  ],
+  "link": "l1",
+  "schema_version": "manyforge.real_producer_fixture_manifest.v1",
+  "sources": {
+    "manyforge_private_stream/src/engine_link.cpp": "sha256:9080dd9fcda1e0325bd91a3da5f518ab35420cb23db383ac6906d28349113e33",
+    "manyforge_roboplan/src/cell_admission_command_codec.cpp": "sha256:268540295a8c1edab8860fcbf1685ae38e278014c0a4e48562b6011071040662",
+    "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:240ee8221a876de59ed30266e1cbbb3be1a86b1ef136b32e1806cbb09e01a9a2",
+    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:7a8f28dd8b291a3f949b525f5dd2320e59c66b953d63bfa68f4d128db74cfd08",
+    "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:04829731a17d1e4519c710acab55751f5111a73dce0ed1dc50f4f7b1f8010f0c",
+    "manyforge_roboplan/src/execution_host_responses.cpp": "sha256:c2e48ec75c0fb6fa79e1b249db1987cbfa0f8916333c7f82dfddaa5938f186c5",
+    "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:15c955ae23bdc0acf0ac5bed87de05de6c964cc8d5b96c502282ccc37e3084ee",
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:ec0cea4fcb0d475135f1c344840ff56d7d7f244e222e654abcb7cd14ed76c19e",
+    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:81b410621c9adb4856c4c77456299c28019a16a076a9430eaa913c5f1ac206de",
+    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:a305a869d22a45c3a6af3670782fbfcffc06ba42e93dc0faaad0d8cbf279bfbf"
+  }
+}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from dataclasses import dataclass
 from typing import Any
 
@@ -184,6 +185,98 @@ def test_forwarded_deadline_preserves_authenticated_issue_time_not_receipt_time(
     assert stamps[0].valid_until_monotonic_ns == (
         issued_at + request.command_envelope.freshness.valid_for_ns
     )
+
+
+def test_freshness_is_aged_at_receipt_not_after_a_slow_owner_read() -> None:
+    """OD-240: a command received in time is admitted even though the backend
+    validates it after the lifetime; one received too late is refused."""
+
+    clock = _Clock()
+    stamps: list[ExecutionIngressStamp] = []
+    authority = ControlFreshnessAuthority(clock_ns=clock, secret=b"x" * 32)
+
+    def slow_projection() -> int:
+        # The owner read before validation outlasts the whole lifetime.
+        clock.now_ns += 2 * 750_000_000
+        return 7
+
+    def dispatch(request, stamp):
+        stamps.append(stamp)
+        return (
+            ExecutionIngressResult(
+                disposition="received",
+                code="program_run_received",
+                execution_control_revision=7,
+                current_identity=None,
+            ),
+            {"accepted": True},
+        )
+
+    ingress = ExecutionControlIngress(
+        projection=slow_projection,
+        dispatch=dispatch,
+        application_start_id=APPLICATION_START_ID,
+        authority=authority,
+        clock_ns=clock,
+    )
+
+    def command() -> ExecutionCommandRequestDTO:
+        freshness = authority.issue(execution_control_revision=7)
+        return ExecutionCommandRequestDTO.model_validate(
+            {
+                "command_envelope": {
+                    "schema_version": EXECUTION_COMMAND_SCHEMA,
+                    "command_kind": "program_run",
+                    "source_label": "test",
+                    "control_session_number": None,
+                    "client_sequence": None,
+                    "freshness": freshness.model_dump(mode="json"),
+                    "expected_execution_control_revision": 7,
+                },
+                "payload": {},
+            }
+        )
+
+    async def exercise():
+        results: dict[str, Any] = {}
+        # Received by Headless 749 ms after issue.
+        request = command()
+        clock.now_ns += 749_000_000
+        results["in_time"] = await ingress.submit(request, transport_kind="rest")
+        # Received by Composer 700 ms after issue, forwarded and received by
+        # Headless 300 ms later.
+        request = command()
+        forwarded = clock.now_ns + 700_000_000
+        clock.now_ns += 1_000_000_000
+        results["forwarded_in_time"] = await ingress.submit(
+            request, transport_kind="rest", received_monotonic_ns=forwarded
+        )
+        # Received by Headless 751 ms after issue.
+        request = command()
+        clock.now_ns += 751_000_000
+        with pytest.raises(ControlProtocolError) as late:
+            await ingress.submit(request, transport_kind="rest")
+        results["late"] = late.value.code
+        # Received by Composer 751 ms after issue.
+        request = command()
+        forwarded = clock.now_ns + 751_000_000
+        with pytest.raises(ControlProtocolError) as late:
+            await ingress.submit(
+                request, transport_kind="rest", received_monotonic_ns=forwarded
+            )
+        results["forwarded_late"] = late.value.code
+        return results
+
+    try:
+        results = asyncio.run(exercise())
+    finally:
+        ingress.close()
+
+    assert results["in_time"].receipt.disposition == "received"
+    assert results["forwarded_in_time"].receipt.disposition == "received"
+    assert results["late"] == "control_freshness_expired"
+    assert results["forwarded_late"] == "control_freshness_expired"
+    assert len(stamps) == 2
 
 
 def test_stop_is_stamped_at_lane_admission_without_a_program_projection_read() -> None:
@@ -375,12 +468,10 @@ def test_native_command_uses_projected_execution_owner_fence_and_surfaces_reject
     "kind,case",
     [
         ("operation_reset", "current"),
-        ("operation_acknowledge_completed", "current"),
         ("operation_reset", "other_operation"),
         ("operation_reset", "old_revision"),
         ("operation_reset", "retired"),
         ("operation_reset", "not_allowed"),
-        ("operation_reset", "recovery"),
     ],
 )
 def test_running_program_controls_only_exact_native_manual_operation(kind, case):
@@ -393,7 +484,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
                 "execution_control_revision": 7,
                 "cycle_generation": 3,
                 "program_run_id": 1,
-                "state": "recovery_required" if case == "recovery" else "running",
+                "state": "running",
                 "allowed_commands": [
                     {
                         "command_kind": kind,
@@ -437,7 +528,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
             )
             return {"ok": True, "accepted": {}}
 
-        execution_reset = execution_acknowledge_completed = execute_control
+        execution_reset = execute_control
 
     ingress, _ = _ingress(_Clock())
     try:
@@ -454,7 +545,7 @@ def test_running_program_controls_only_exact_native_manual_operation(kind, case)
         ingress.close()
     result, _ = _dispatch(Service())(request, _stamp())
     # Like Stop, a Reset resolves to the operation's current revision.
-    if case in {"current", "recovery", "old_revision"}:
+    if case in {"current", "old_revision"}:
         assert result.disposition == "received"
         assert calls == ["projection", "effect"]
     else:
@@ -560,7 +651,7 @@ def test_idle_manual_gripper_start_during_cell_stop_forwards_exact_native_decisi
     forwarded = submitted[0][0].model_dump(mode="json")
     assert forwarded["participants"] == payload["participants"]
     for key in (
-        "program_id", "program_revision", "program_binding_id", "program_run_id",
+        "program_revision", "program_binding_id", "program_run_id",
         "expected_graph_revision", "expected_retained_bundle_id", "expected_scene_revision",
     ):
         assert forwarded[key] == payload[key]
@@ -575,19 +666,23 @@ def test_idle_manual_gripper_start_during_cell_stop_forwards_exact_native_decisi
     )
 
 
-@pytest.mark.parametrize("accepted", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("requested", [(False, False), (True, False), (False, True), (True, True)])
+_RESET_SELECTORS = list(itertools.product((False, True), repeat=3))
+
+
+@pytest.mark.parametrize("accepted", _RESET_SELECTORS)
+@pytest.mark.parametrize("requested", _RESET_SELECTORS)
 def test_reset_join_requires_exact_accepted_options(accepted, requested):
     clock = _Clock()
     ingress, _stamps = _ingress(clock)
+    names = ("reload_initial_scene", "reset_robot_position", "reset_stored_values")
     try:
         request = _request(ingress, kind="program_reset").model_copy(update={"payload": {
             "program_run_id": None, "expected_cycle_generation": 3,
-            "reload_initial_scene": requested[0], "reset_robot_position": requested[1],
+            **dict(zip(names, requested)),
         }})
         cycle = {"execution_control_revision": 7,
                  "cycle_generation": 3, "program_run_id": None, "state": "resetting",
-                 "reset_options": {"reload_initial_scene": accepted[0], "reset_robot_position": accepted[1]}}
+                 "reset_options": dict(zip(names, accepted))}
         disposition, projection = _dispatch(object())._reduce_unavailable(request, cycle, None)
         assert disposition.disposition == ("joined" if accepted == requested else "rejected")
         assert disposition.code == ("program_reset_already_current" if accepted == requested else "program_run_request_conflict")
@@ -695,3 +790,99 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
     assert key is not None and key[:16] == "40" + "00000000000005"
     assert int(key[16:], 16) >= 1
     assert service.requests[2].request_context.request_key == key
+
+
+def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
+    """OD-457: the caller of each recent hold-releasing command is kept by
+    the key it was forwarded with, the oldest dropped beyond eight; other
+    commands keep none."""
+
+    class Service:
+        @staticmethod
+        def program_cycle_status(**_kwargs: Any) -> dict[str, Any]:
+            return {
+                "execution_control_revision": 7,
+                "cycle_generation": 3,
+                "program_run_id": 1,
+                "state": "running",
+                "allowed_commands": [
+                    {"command_kind": kind, "allowed": True, "disabled_reason": None}
+                    for kind in ("execution_recovery", "program_run")
+                ],
+            }
+
+        @staticmethod
+        def _reply(request: Any) -> dict[str, Any]:
+            return {
+                "schema_version": "manyforge.program_command_reply.v1",
+                "command": {
+                    "kind": "recovery_action",
+                    "request_key": request.request_key,
+                    "step": "admitting",
+                    "accepted_at_ns": "1763112345678901234",
+                    "end": None,
+                },
+            }
+
+        def cycle_recovery_action(self, request: Any) -> dict[str, Any]:
+            return self._reply(request)
+
+        def program_run_start(self, request: Any) -> dict[str, Any]:
+            return self._reply(request)
+
+    dispatch = _dispatch(Service())
+    ingress, _stamps = _ingress(_Clock())
+    recovery = {
+        "offer_id": "sha256:" + "b" * 64,
+        "offer_revision": 1,
+        "action_id": "retry_runtime_step",
+    }
+    stamp = ExecutionIngressStamp(
+        transport_kind="websocket",
+        received_server_sequence=1,
+        received_monotonic_ns=1,
+        trusted_principal_id="principal.operator",
+        assurance="authenticated:test",
+    )
+    try:
+        keys = []
+        for sequence in range(1, 10):
+            result, _reply = dispatch(
+                _request(
+                    ingress,
+                    kind="execution_recovery",
+                    client_sequence=sequence,
+                    payload=recovery,
+                ),
+                stamp,
+            )
+            keys.append(result.request_key)
+        assert dispatch.release_caller(keys[-1]) == {
+            "request_key": keys[-1],
+            "source_label": "test",
+            "transport_kind": "websocket",
+            "adapter_id": "manyforge.headless.websocket.v1",
+            "assurance": "authenticated:test",
+            "trusted_principal_id": "principal.operator",
+        }
+        assert dispatch.release_caller(keys[0]) is None  # dropped beyond eight
+        assert all(dispatch.release_caller(key) is not None for key in keys[1:])
+        digest = "sha256:" + "a" * 64
+        start, _reply = dispatch(
+            _request(
+                ingress,
+                kind="program_run",
+                client_sequence=20,
+                payload={
+                    "scenario_id": "cell.demo",
+                    "source_document_digest": digest,
+                    "expected_applied_record_digest": digest,
+                    "draft_program_revision": digest,
+                },
+            ),
+            stamp,
+        )
+        assert start.disposition == "received"
+        assert dispatch.release_caller(start.request_key) is None
+    finally:
+        ingress.close()

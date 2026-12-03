@@ -41,22 +41,16 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert health.json()["components"]["runtime"] == "unavailable"
     assert "assistant_bridge" not in health.json()["components"]
     assert health.json()["runtimeAvailability"]["code"] == (
-        "composable_cell_runtime_unavailable"
+        "runtime_unavailable"
     )
-    assert health.json()["runtimeAvailability"]["restorationGates"] == [
-        "N7",
-        "L0",
-        "P5",
-        "I",
-        "R",
-        "T",
-    ]
+    assert set(health.json()["runtimeAvailability"]) == {"code", "message"}
 
     catalog = client.get("/api/catalog")
     assert catalog.status_code == 200
     payload = catalog.json()
-    assert len(payload["entries"]) == 51  # rules.set_active, io.clear_outside_change
-    assert payload["apiVersion"] == "manyforge.node_catalog.v3"
+    # rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
+    assert len(payload["entries"]) == 53  # OD-432 io.set_outputs
+    assert payload["apiVersion"] == "manyforge.node_catalog.v4"
     assert payload["contentVersion"] == NodeCatalog(BUILTIN_CATALOG_PATH).content_version
     assert payload["catalogId"] == "manyforge_builtin"
     assert payload["catalogDigest"].startswith("sha256:")
@@ -76,11 +70,20 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert duration["schema"]["minimum"] == 0.0
     sequence = next(entry for entry in payload["entries"] if entry["id"] == "sequence")
     assert sequence["execution"] == {
-        "blocking": False,
+        "awaitsResult": False,
         "cancellable": False,
         "ownerApi": "orchestration.control_flow",
+        "timing": None,
+        "laterMotionsDepend": None,
     }
-    assert sequence["runners"] == {"py_trees": "sequence_v1"}
+    assert sequence["runners"] == {"program_engine": "sequence_v1"}
+    set_value = next(entry for entry in payload["entries"] if entry["id"] == "logic.set_value")
+    assert set_value["execution"]["timing"] == {
+        "accepted": ["blocking", "in_flow"],
+        "default": "in_flow",
+    }
+    set_tcp = next(entry for entry in payload["entries"] if entry["id"] == "motion.set_tcp")
+    assert set_tcp["execution"]["laterMotionsDepend"] == "tool_or_scene"
     assert "bbReaderParams" not in sequence
     parameter_without_default = next(
         parameter
@@ -94,7 +97,7 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert environment.status_code == 200
     environment_payload = environment.json()
     assert environment_payload["catalog"]["catalogDigest"] == payload["catalogDigest"]
-    assert len(environment_payload["executableRegistry"]) == 51
+    assert len(environment_payload["executableRegistry"]) == 53
 
 
 def test_removed_runtime_routes_fail_with_one_typed_unavailable_reason() -> None:
@@ -115,7 +118,7 @@ def test_removed_runtime_routes_fail_with_one_typed_unavailable_reason() -> None
         response = getattr(client, method)(path)
         assert response.status_code == 503
         assert response.json()["detail"]["code"] == (
-            "composable_cell_runtime_unavailable"
+            "runtime_unavailable"
         )
 
 
@@ -141,7 +144,7 @@ def test_program_workspace_is_available_while_effectful_actions_need_headless() 
     loaded = TestClient(create_app(state)).get("/api/program/draft")
     assert loaded.status_code == 200
     assert loaded.json()["program_loaded"] is True
-    assert loaded.json()["program"]["api_version"] == "manyforge.program.v3"
+    assert loaded.json()["program"]["api_version"] == "manyforge.program.v5"
     assert loaded.json()["draft_revision"] == 1
     assert loaded.json()["saved"] is True
     assert loaded.json()["applied"] is False
@@ -466,6 +469,8 @@ def test_filesystem_browser_preserves_bounded_sorted_authoring_entries(
     (allowed / "A.program.yml").write_text("x: 1\n", encoding="utf-8")
     (allowed / "ignored.deployment.yaml").write_text("x: 1\n", encoding="utf-8")
     (allowed / "part.glb").write_bytes(b"glTF")
+    (allowed / "jaw.STL").write_bytes(b"solid jaw\n")
+    (allowed / "housing.dae").write_text("<COLLADA/>\n", encoding="utf-8")
     (allowed / "ignored.txt").write_text("x\n", encoding="utf-8")
     client = _client(allowed_fs_roots=[str(allowed)])
 
@@ -511,7 +516,20 @@ def test_filesystem_browser_preserves_bounded_sorted_authoring_entries(
     assert [entry["name"] for entry in mesh_response.json()["entries"]] == [
         "A-directory",
         "z-directory",
+        "jaw.STL",
         "part.glb",
+    ]
+    # A generated tool's meshes (OD-364): .stl and .dae.
+    tool_mesh_response = client.get(
+        "/api/files/browse",
+        params={"path": str(allowed), "kind": "tool_mesh"},
+    )
+    assert tool_mesh_response.status_code == 200
+    assert [entry["name"] for entry in tool_mesh_response.json()["entries"]] == [
+        "A-directory",
+        "z-directory",
+        "housing.dae",
+        "jaw.STL",
     ]
 
 

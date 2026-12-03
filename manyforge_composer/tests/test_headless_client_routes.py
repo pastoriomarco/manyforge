@@ -20,7 +20,6 @@ from manyforge_behavior.canonical_artifact import (
     compute_content_identity,
     raw_sha256_digest,
 )
-from manyforge_behavior.executable_node_resolver import build_executable_node_resolver
 from manyforge_behavior.node_environment import build_node_environment
 from manyforge_composer.backend import headless_ws
 from manyforge_composer.backend.app import create_app
@@ -50,6 +49,14 @@ def _key(number: int) -> str:
     return f"{number:032x}"
 
 
+def _headless_key(sent: str) -> str:
+    """The key Headless forms for an HTTP request (class 3)."""
+
+    from manyforge_headless_api.identity import format_request_key, http_request_key
+
+    return format_request_key(http_request_key(sent))
+
+
 _BINDING_FIXTURE = (
     Path(__file__).resolve().parents[2]
     / "manyforge_deployment/resources/program_binding_lite6_native.fixture.json"
@@ -61,7 +68,6 @@ def _binding_for_program(program: dict[str, Any]) -> dict[str, Any]:
     binding.update(
         {
             "program_binding_id": "sha256:" + "0" * 64,
-            "program_id": program["program_id"],
             "program_revision": program["program_revision"],
             "retained_bundle_id": "sha256:" + "4" * 64,
             "graph_revision": "sha256:" + "5" * 64,
@@ -71,7 +77,7 @@ def _binding_for_program(program: dict[str, Any]) -> dict[str, Any]:
         binding,
         own_field="program_binding_id",
         identity_domain="program-binding-id",
-        api_version="manyforge.program_binding.v3",
+        api_version="manyforge.program_binding.v4",
     )
     return binding
 
@@ -115,7 +121,7 @@ def _alarms() -> dict[str, Any]:
 
 def _execution_observation() -> dict[str, Any]:
     return {
-        "api_version": "manyforge.execution_command_response.v6",
+        "api_version": "manyforge.execution_command_response.v7",
         "command": "observation",
         "ok": True,
         "observation": {
@@ -178,7 +184,11 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
     digest_b = "sha256:" + "b" * 64
     digest_c = "sha256:" + "c" * 64
     return {
-        "schema_version": "manyforge.program_run_status.v5",
+        "schema_version": "manyforge.program_run_status.v8",
+        "node_running_since_utc_ns": {},
+        "node_wait_values": {},
+        "look_ahead": [],
+        "motion_marks": {},
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -188,7 +198,6 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
             "applied_record_digest": digest_c,
             "scenario_id": "cell-pick",
             "source_document_digest": digest_a,
-            "program_id": "pick",
             "program_revision": digest_b,
             "program_binding_id": digest_c,
             "retained_bundle_id": digest_a,
@@ -222,12 +231,8 @@ def headless_client() -> (
     requests: list[dict[str, Any]] = []
     environment = build_node_environment()
     manifest = environment.manifest
-    dispositions = {
-        item.row: item
-        for item in build_executable_node_resolver(environment).dispositions
-    }
     node_environment = {
-        "schema_version": "manyforge.node_environment_projection.v3",
+        "schema_version": "manyforge.node_environment_projection.v4",
         "retained_bundle_id": "bundle.1",
         "graph_revision": "graph.1",
         "catalog_id": manifest.catalog_id,
@@ -247,9 +252,7 @@ def headless_client() -> (
             "execution_available": False,
             "implementations": [
                 {
-                    "adapter_build_qualified": dispositions[
-                        row
-                    ].adapter_build_qualified,
+                    "adapter_build_qualified": True,
                     "authoring_available": True,
                     "binding_available": False,
                     "engine_id": row.engine_id,
@@ -258,28 +261,12 @@ def headless_client() -> (
                     "implementation_id": row.implementation_id,
                     "implementation_identity_resolved": True,
                     "node_id": row.node_id,
-                    "owner_health_available": (
-                        dispositions[row].adapter_build_qualified
-                        and dispositions[row].owner_port_name is None
-                    ),
+                    "owner_health_available": False,
                     "reasons": [],
-                    "reason_codes": sorted(
-                        {
-                            "program_binding_unselected",
-                            *(
-                                [dispositions[row].unavailable_reason_code]
-                                if dispositions[row].unavailable_reason_code is not None
-                                else []
-                            ),
-                            *(
-                                ["program_runtime_owner_unavailable"]
-                                if dispositions[row].owner_port_name is not None
-                                or not dispositions[row].adapter_build_qualified
-                                else []
-                            ),
-                        }
-                    ),
-                    "restoration_gates": list(dispositions[row].restoration_gates),
+                    "reason_codes": [
+                        "program_binding_unselected",
+                        "program_runtime_owner_unavailable",
+                    ],
                 }
                 for row in manifest.executable_registry
             ],
@@ -289,7 +276,6 @@ def headless_client() -> (
                 "program_binding_unselected",
                 "program_runtime_owner_unavailable",
             ],
-            "restoration_gates": ["I6", "N"],
         },
         "source": {
             "projection_generation": 4,
@@ -416,7 +402,7 @@ def headless_client() -> (
             }
         elif path == "/api/control/state":
             payload = {
-                "schema_version": "manyforge.execution_control_projection.v2",
+                "schema_version": "manyforge.execution_control_projection.v3",
                 "execution_control_revision": 4,
             }
         elif path == "/api/control/commands":
@@ -537,13 +523,13 @@ def headless_client() -> (
             "/api/execution/runtime-scale-control",
         } or path.startswith("/api/execution/operations/"):
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "ok": True,
                 "operation": {"operation_id": 1},
             }
         elif path == "/api/execution/manual-handover":
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "command": "read_manual_handover",
                 "ok": True,
                 "request_key": body["request_context"]["request_key"],
@@ -559,7 +545,7 @@ def headless_client() -> (
             "/api/execution/capability-command-previews",
         }:
             payload = {
-                "api_version": "manyforge.execution_command_response.v6",
+                "api_version": "manyforge.execution_command_response.v7",
                 "command": (
                     "preview_motion"
                     if path.endswith("motion-previews")
@@ -583,7 +569,8 @@ def headless_client() -> (
                         "ok": False,
                         "projection_status": "not_attempted",
                         "replay_status": "accepted_new",
-                        "request_key": _key(0x5C2),
+                        # As Headless: the class 3 key it formed.
+                        "request_key": _headless_key(body["request_context"]["request_key"]),
                         "transaction_sequence": None,
                         "update_status": None,
                     },
@@ -652,13 +639,13 @@ def headless_client() -> (
         elif path.startswith("/api/execution/pick-place/plans/job-1"):
             payload = (
                 {
-                    "api_version": "manyforge.execution_command_response.v6",
+                    "api_version": "manyforge.execution_command_response.v7",
                     "command": "release_planning_job",
                     "ok": True,
                 }
                 if path.endswith("/release")
                 else {
-                    "api_version": "manyforge.execution_command_response.v6",
+                    "api_version": "manyforge.execution_command_response.v7",
                     "command": (
                         "cancel_planning_job"
                         if path.endswith("/cancel")
@@ -834,7 +821,6 @@ def _without_authoring_owner_calls(
 
 def test_headless_http_client_rejects_rehashed_malformed_binding_ingress() -> None:
     program = {
-        "program_id": "fixture",
         "program_revision": "sha256:" + "a" * 64,
     }
     binding = _binding_for_program(program)
@@ -843,12 +829,11 @@ def test_headless_http_client_rejects_rehashed_malformed_binding_ingress() -> No
         binding,
         own_field="program_binding_id",
         identity_domain="program-binding-id",
-        api_version="manyforge.program_binding.v3",
+        api_version="manyforge.program_binding.v4",
     )
     projection = {
         "program_binding": binding,
         "program_binding_id": binding["program_binding_id"],
-        "program_id": binding["program_id"],
         "program_revision": binding["program_revision"],
         "retained_bundle_id": binding["retained_bundle_id"],
         "graph_revision": binding["graph_revision"],
@@ -912,6 +897,39 @@ def test_composer_passes_a_run_failure_record_through_unchanged() -> None:
         raw.close()
     assert response.status_code == 200
     assert response.json() == failed
+
+
+def test_composer_forwards_the_run_key_values_read_with_its_start():
+    values = {
+        "schema_version": "manyforge.program_runtime_blackboard_values.v1",
+        "owner_id": "runner.1",
+        "program_run_id": 1,
+        "run_revision": 2,
+        "node_status_revision": 3,
+        "keys": [{"key": "count", "type": "int64", "value_state": "value", "value": 2}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/program/runs/1/blackboard-values"
+        assert request.url.params["application_start_id"] == _A
+        return httpx.Response(200, json=values, request=request)
+
+    raw = httpx.Client(
+        base_url="http://headless.test",
+        transport=httpx.MockTransport(handler),
+    )
+    client = HeadlessHttpClient("http://unused.test", client=raw)
+    try:
+        state = ComposerState(application_start_id=0x3F9A0000000000A1, headless_client=client)
+        state.authoring_admission = None
+        response = TestClient(create_app(state)).get(
+            "/api/program/runs/1/blackboard-values", params={"application_start_id": _A}
+        )
+    finally:
+        raw.close()
+    assert response.status_code == 200
+    assert response.json() == values
 
 
 def _caller() -> dict[str, Any]:
@@ -1273,12 +1291,8 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
         },
     }
     with _composer(client) as composer:
-        for endpoint in ("reset", "acknowledge-completed"):
-            response = composer.post(
-                f"/api/execution/operations/1/{endpoint}",
-                json=control,
-            )
-            assert response.status_code == 200, response.text
+        response = composer.post("/api/execution/operations/1/reset", json=control)
+        assert response.status_code == 200, response.text
         assert composer.post("/api/execution/stops", json=stop).status_code == 200
         assert (
             composer.post("/api/execution/stop-all", json=stop_all).status_code == 200
@@ -1382,7 +1396,6 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
     ]
     assert [item["path"].rsplit("/", 1)[-1] for item in forwarded] == [
         "reset",
-        "acknowledge-completed",
         "stops",
         "stop-all",
         "halt",
@@ -1391,14 +1404,14 @@ def test_composer_operation_controls_are_strict_stateless_forwarders(
         "runtime-scale-control",
     ]
     assert forwarded[0]["body"] == control
-    assert forwarded[2]["body"] == stop
-    assert forwarded[3]["body"] == stop_all
-    assert forwarded[4]["body"] == halt
-    assert forwarded[5]["body"] == scale_control
+    assert forwarded[1]["body"] == stop
+    assert forwarded[2]["body"] == stop_all
+    assert forwarded[3]["body"] == halt
+    assert forwarded[4]["body"] == scale_control
+    assert forwarded[5]["method"] == "GET"
     assert forwarded[6]["method"] == "GET"
-    assert forwarded[7]["method"] == "GET"
     assert json.loads(
-        dict(parse_qsl(forwarded[7]["query"]))["group_targets"]
+        dict(parse_qsl(forwarded[6]["query"]))["group_targets"]
     ) == [
         {"component_id": "robot-a", "command_target_id": "arm"},
         {"component_id": "robot-b", "command_target_id": "arm"},
@@ -1575,7 +1588,6 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
             "source_label": "composer_ui",
         },
         "application_start_id": _A,
-        "program_id": "manyforge.direct_control.gripper",
         "program_revision": "sha256:" + "a" * 64,
         "program_binding_id": "sha256:" + "b" * 64,
         "program_run_id": None,
@@ -1610,7 +1622,6 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
     with _composer(client) as composer:
@@ -1624,7 +1635,7 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
     assert response.json()["command"] == command
     if command == "read_manual_handover":
         assert response.json() == {
-            "api_version": "manyforge.execution_command_response.v6",
+            "api_version": "manyforge.execution_command_response.v7",
             "command": command,
             "ok": True,
             "request_key": body["request_context"]["request_key"],
@@ -1713,6 +1724,7 @@ def test_composer_runtime_scene_transaction_omits_authoring_fences(
                 **body,
                 "operation": {
                     **body["operation"],
+                    "carrier_component_id": None,
                     "grasp_lost_bound": None,
                     "on_grasp_lost": None,
                 },
@@ -1775,7 +1787,7 @@ def test_program_scene_and_viewer_draft_edits_have_no_runtime_effect(
     assert not any(request["path"] == "/api/scene/transactions" for request in requests)
 
 
-def test_composer_rejects_draft_and_save_during_an_active_run(
+def test_composer_rejects_draft_edit_during_an_active_run(
     headless_client,
     tmp_path: Path,
 ) -> None:
@@ -1829,7 +1841,6 @@ def test_composer_rejects_draft_and_save_during_an_active_run(
     )
 
     with client:
-        saved = client.post("/api/program/save", json=body)
         mutated = client.post(
             "/api/program/draft/mutations",
             json={
@@ -1839,8 +1850,6 @@ def test_composer_rejects_draft_and_save_during_an_active_run(
             },
         )
 
-    assert saved.status_code == 409, saved.text
-    assert saved.json()["detail"]["code"] == "authoring_not_ready"
     assert mutated.status_code == 409, mutated.text
     assert mutated.json()["detail"]["code"] == "authoring_not_ready"
     assert (
@@ -1879,7 +1888,7 @@ def test_new_program_rotates_fenced_draft_without_disk_or_headless_mutation(
     assert workspace["draft"]["draftRevision"] == 1
     assert workspace["draft"]["program"] is None
     assert workspace["draft"]["candidateAvailable"] is False
-    assert workspace["draft"]["authoring"]["name"] == "Untitled Program"
+    assert "name" not in workspace["draft"]["authoring"]
     assert workspace["draft"]["authoring"]["forest"] == []
     assert workspace["draft"]["diagnostics"][0]["code"] == (
         "authoring_forest_root_count"
@@ -2013,7 +2022,7 @@ def test_composer_preserves_complete_scene_rejection(
         "ok": False,
         "projection_status": "not_attempted",
         "replay_status": "accepted_new",
-        "request_key": _key(0x5C2),
+        "request_key": _headless_key(_key(0x5C2)),
         "transaction_sequence": None,
         "update_status": None,
     }
@@ -2108,43 +2117,6 @@ def test_composer_rejects_a_mismatched_active_environment_without_local_fallback
     assert catalog.json()["detail"]["code"] == ("node_environment_projection_invalid")
 
 
-def test_composer_rejects_a_mismatched_local_adapter_disposition(
-    headless_client,
-) -> None:
-    client, _requests, node_environment = headless_client
-    row = next(
-        item
-        for item in node_environment["availability"]["implementations"]
-        if item["node_id"] == "simulation.reset"
-    )
-    row["restoration_gates"] = ["I9", "N"]
-
-    with _composer(client) as composer:
-        response = composer.get("/api/catalog")
-
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == ("node_environment_projection_invalid")
-
-
-def test_composer_rejects_false_owner_health_for_an_owner_neutral_adapter(
-    headless_client,
-) -> None:
-    client, _requests, node_environment = headless_client
-    row = next(
-        item
-        for item in node_environment["availability"]["implementations"]
-        if item["node_id"] == "sequence"
-    )
-    row["owner_health_available"] = False
-    row["reason_codes"].append("program_runtime_owner_unavailable")
-
-    with _composer(client) as composer:
-        response = composer.get("/api/catalog")
-
-    assert response.status_code == 503
-    assert response.json()["detail"]["code"] == ("node_environment_projection_invalid")
-
-
 def test_composer_does_not_fall_back_when_the_headless_environment_is_lost() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -2235,7 +2207,6 @@ def test_composer_forwards_the_node_correction_preview_as_a_strict_query(
         "request_key": _key(0x7),
         "application_start_id": _A,
         "program_run_id": 7,
-        "program_id": "lite6_program",
         "program_revision": "sha256:" + "a" * 64,
         "program_binding_id": "sha256:" + "a" * 64,
         "node_instance_id": "move_to_pick",
@@ -2262,7 +2233,6 @@ def test_composer_forwards_the_node_correction_preview_as_a_strict_query(
     assert forwarded == [{"method": "POST", "path": path, "query": "", "body": body}]
 
 
-
 def test_composer_does_not_serve_removed_runtime_override_routes(headless_client) -> None:
     client, requests, _node_environment = headless_client
     removed = [
@@ -2279,7 +2249,7 @@ def test_composer_does_not_serve_removed_runtime_override_routes(headless_client
     assert [response.status_code for response in responses] == [503] * len(removed)
     assert {
         response.json()["detail"]["code"] for response in responses
-    } == {"composable_cell_runtime_unavailable"}
+    } == {"runtime_unavailable"}
     assert not any("runtime-override" in path for path in served)
     assert not any("runtime-override" in item["path"] for item in requests)
 
@@ -2352,8 +2322,9 @@ def test_close_detach_rechecks_concurrent_deployment_edit_under_shared_serialize
                 "schema_version": "manyforge.composer_deployment_draft_state.v2",
                 "draft_id": identity.deployment_draft_id,
                 "draft_revision": identity.deployment_draft_revision + 1,
-                "document": {"api_version": "manyforge.deployment_intent.v2", "deployment_artifact_id": "changed",
-                    "name": "Concurrent Deployment edit", "components": [], "attachments": [], "policies": {}},
+                "document": {"api_version": "manyforge.deployment_intent.v3",
+                    "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+                    "components": [], "attachments": [], "policies": {}},
                 "saved_path": None, "saved_document": None,
             })
             # A real ordinary Deployment Draft edit takes this serializer, but
@@ -2415,7 +2386,7 @@ def test_composer_motion_preview_preserves_only_valid_failure_diagnostic(diagnos
     class Client:
         def preview_motion(self, body):
             assert body["participants"][0]["payload"]["motion"]["joint_names"] == ["joint1"]
-            response = {"api_version": "manyforge.execution_command_response.v6", "ok": False,
+            response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
                         "error": {"code": "validation_collision", "message": "collision", "details": {"reason": "contact"}}}
             if diagnostic is not None:
                 response["diagnostic_preview"] = diagnostic

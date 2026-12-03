@@ -93,7 +93,7 @@ const setValue: CatalogEntry = {
     { id: 'value', required: true, schema: VALUE_SCHEMA, schemaHash: 'sha256:v', hasDefault: false },
   ],
   requiredCapabilities: [],
-  execution: { blocking: false, cancellable: false, ownerApi: 'orchestration.blackboard' },
+  execution: { awaitsResult: false, cancellable: false, ownerApi: 'orchestration.blackboard', timing: null, laterMotionsDepend: null },
   runners: {},
   tags: [],
   minProgramProfile: null,

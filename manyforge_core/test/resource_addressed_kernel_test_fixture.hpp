@@ -1383,7 +1383,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
                                         command.topology_revision,
                                         command.control_route_id,
                                         command.scaling_domain_id,
-                                        command.coordinated_barrier_id,
                                         command.resources,
                                         command.active_control_configuration_id,
                                         command.active_control_configuration_generation,
@@ -1394,6 +1393,12 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   }
 
   void store_runtime_scale_setting(const double scale, const std::uint64_t sequence) override {
+    std::function<void()> store_hook;
+    {
+      std::lock_guard lock(runtime_scale_mutex_);
+      store_hook = runtime_scale_store_hook;
+    }
+    if (store_hook) store_hook();
     std::lock_guard lock(runtime_scale_mutex_);
     stored_runtime_scale_settings.emplace_back(scale, sequence);
   }
@@ -1432,7 +1437,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         command.topology_revision,
         command.control_route_id,
         command.scaling_domain_id,
-        command.coordinated_barrier_id,
         command.resources,
         command.active_control_configuration_id,
         command.active_control_configuration_generation,
@@ -1811,6 +1815,11 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     std::lock_guard lock(runtime_scale_mutex_);
     runtime_scale_effect_hook = std::move(hook);
   }
+  /// Runs inside store_runtime_scale_setting, before the store is recorded.
+  void SetRuntimeScaleStoreHook(std::function<void()> hook) {
+    std::lock_guard lock(runtime_scale_mutex_);
+    runtime_scale_store_hook = std::move(hook);
+  }
   [[nodiscard]] RuntimeScaleMechanismAvailability runtime_scale_availability()
       const noexcept override {
     return scale_availability.load();
@@ -1829,6 +1838,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   mutable std::mutex prepared_command_mutex_;
   std::optional<KernelEvent> event_during_execute;
   bool defer_prepare_completion{};
+  bool withhold_prepared_event{};
   bool supports_motion_replacement{};
   bool cold_backend_prepared{};
   std::optional<StopEventId> settled_stop_event_id;
@@ -1873,6 +1883,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::function<void()> translate_stop_stage_hook;
   std::function<void()> participant_stop_settlement_hook;
   std::function<void()> runtime_scale_effect_hook;
+  std::function<void()> runtime_scale_store_hook;
   mutable std::function<void()> recovery_assessment_hook;
   std::function<void()> recovery_action_hook;
   bool throw_during_recovery_assessment{};
@@ -1953,7 +1964,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     PlanRequestDTO plan_request{
         request.binding.operation_id,
         request.binding.participant_id,
-        request.binding.program_id,
         request.binding.program_revision,
         request.binding.program_binding_id,
         request.binding.program_run_id,
@@ -1993,8 +2003,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         request.tolerances,
         request.speed_profile,
         request.planner,
-        request.contact_policy_id.empty() ? std::nullopt
-                                          : std::optional<std::string>{request.contact_policy_id},
         request.per_resource_dynamics_limits,
         request.timeouts.planning_timeout_s,
         0U,
@@ -2046,7 +2054,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
           request.binding.operation_id,
           authority.operation_revision,
           request.binding.participant_id,
-          request.binding.program_id,
           request.binding.program_revision,
           request.binding.program_binding_id,
           request.binding.program_run_id,
@@ -2077,12 +2084,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     std::sort(scopes.begin(), scopes.end(),
               [](const auto& left, const auto& right) { return left.scope_id < right.scope_id; });
 
-    std::optional<PreparedContactPolicyRefDTO> contact_policy;
-    if (request.resolved_contact_grasp) {
-      contact_policy =
-          PreparedContactPolicyRefDTO{request.resolved_contact_grasp->contact_policy_id,
-                                      request.resolved_contact_grasp->contact_policy_revision};
-    }
     PreparedMotionExecutionDTO payload{
         MoveId(request.move_id),
         plan_request,
@@ -2096,7 +2097,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
                                  std::vector<double>(trajectory.joint_names.size(), 0.5),
                                  std::vector<double>(trajectory.joint_names.size(), 0.0), 0.1}},
          world, CollisionPolicyRevision{1U, Digest('d')}, decision},
-        std::move(contact_policy),
+        request.collision_rules,
         authority.requested_tcp_linear_speed_mps,
         authority.deployment_maximum_tcp_linear_speed_mps,
         std::move(scopes),
@@ -2119,7 +2120,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         request.binding.operation_id,
         authority.operation_revision,
         request.binding.participant_id,
-        binding.program_id,
         binding.program_revision,
         binding.program_binding_id,
         request.binding.program_run_id,
@@ -2229,6 +2229,9 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
             {{"prepared_contract_digest", retained->prepared_contract_digest.value()}}});
       }
     }
+    // The Kernel then finds the prepared product by its reconcile pass only.
+    if (withhold_prepared_event && event->type == KernelEventType::kParticipantPrepared)
+      return Result<void>::Ok();
     const auto snapshot = CallbackSnapshot();
     for (const auto& [id, callback] : snapshot) {
       (void)id;
@@ -2357,11 +2360,15 @@ class FakeOperationJournal final : public IOperationJournal {
     return Record("operation_accepted", state);
   }
 
-  Result<std::uint64_t> RecordControlAccepted(const OperationControlRequestDTO&,
-                                              const OperationControlAcceptedDTO&,
+  Result<std::uint64_t> RecordControlAccepted(const OperationControlRequestDTO& request,
+                                              const OperationControlAcceptedDTO& accepted,
                                               const OperationStateDTO& state) {
     if (control_acceptance_hook) {
       control_acceptance_hook();
+    }
+    {
+      std::lock_guard lock(mutex);
+      control_rows.emplace_back(request, accepted);
     }
     return Record("control_accepted", state);
   }
@@ -2515,6 +2522,8 @@ class FakeOperationJournal final : public IOperationJournal {
   std::atomic<int> stop_acceptance_calls{};
   std::atomic<int> stop_terminal_calls{};
   std::vector<OperationStateDTO> states;
+  /// Each written control acceptance: its request (source label) and acceptance.
+  std::vector<std::pair<OperationControlRequestDTO, OperationControlAcceptedDTO>> control_rows;
   /// The written kinds of each batch, in writer order.
   std::vector<std::vector<std::string>> batches;
   std::uint64_t dropped_records{};
@@ -3021,7 +3030,7 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
     bool include_second_angular_resource = false,
     std::string planner_capability_revision =
         "sha256:0f6cb2fda7e1d05f20a5867203b84c0e0427440f4b11657941a907c2e2a23dce",
-    bool include_contact_grasp = false) {
+    bool include_collision_rule_body = false) {
   std::vector<std::string> compiled_group_joint_names{
       kind == CoordinateKind::kAngular ? "mf2_joint_1" : "mf2_finger_joint"};
   std::vector<RuntimeResourceBindingDTO> resources{RuntimeResourceBindingDTO{
@@ -3046,24 +3055,19 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
         ProviderManifestRevision(test_digest('e')), RuntimeUnitId("runtime.native"),
         RuntimeEpoch("runtime-epoch.1")});
   }
-  std::vector<ProgramContactGraspBindingDTO> contact_grasps;
-  if (include_contact_grasp) {
+  // The one collision body a test's collision rules may select.
+  std::vector<ProgramCollisionRuleBodyBindingDTO> collision_rule_bodies;
+  if (include_collision_rule_body) {
     const CollisionBodyRoleId body_role("gripper_collision");
-    contact_grasps.push_back(ProgramContactGraspBindingDTO{
-        ContactPolicyId("selected_object_grasp"),
-        ContactPolicyRevision("contact-policy-revision"),
-        RuntimeObjectId("selected_object"),
-        {ProgramContactGraspBodyBindingDTO{
-            {ControllableComponentId("robot.1"), body_role},
-            ModelRoleId("body"),
-            ModelInstanceId("robot.model"),
-            ModelRevision("model-revision"),
-            {make_component_collision_body_id(ControllableComponentId("robot.1"),
-                                              ModelInstanceId("robot.model"), body_role, 0U)}}},
-        ContactGraspEnvelopeDTO{0.002, 0.8}});
+    collision_rule_bodies.push_back(ProgramCollisionRuleBodyBindingDTO{
+        {ControllableComponentId("robot.1"), body_role},
+        ModelRoleId("body"),
+        ModelInstanceId("robot.model"),
+        ModelRevision("model-revision"),
+        {make_component_collision_body_id(ControllableComponentId("robot.1"),
+                                          ModelInstanceId("robot.model"), body_role, 0U)}});
   }
   RuntimeParticipantBindingDTO value{
-      ProgramId("program.pick"),
       ProgramRevision(test_digest('0')),
       ProgramBindingId(test_digest('1')),
       RetainedBundleId(test_digest('6')),
@@ -3114,13 +3118,13 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
               ? std::optional(RuntimeScaleRouteQualificationDTO{
                     ControlRouteId("route.native"), ScalingDomainId("scale.native"),
                     EndpointRoleId("runtime_scale_command"), EndpointRoleId("runtime_scale_state"),
-                    std::nullopt, RuntimeScaleAcknowledgementKind::kAppliedState, 4.0, 100'000'000})
+                    RuntimeScaleAcknowledgementKind::kAppliedState, 4.0, 100'000'000})
               : std::nullopt},
       std::nullopt,
       std::move(supporting_paths),
       {RuntimeUnitEpochBindingDTO{RuntimeUnitId("runtime.native"),
                                   RuntimeEpoch("runtime-epoch.1")}},
-      std::move(contact_grasps)};
+      std::move(collision_rule_bodies)};
   if (kind == CoordinateKind::kAngular) {
     value.motion_endpoint = RuntimeMotionEndpointBindingDTO{
         {value.controllable_component_id, value.command_target_id}, value.frame_bindings.back(), {}};
@@ -3149,7 +3153,6 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
 [[nodiscard]] RuntimeParticipantBinding same_control_scope_program_alias(
     const RuntimeParticipantBinding& source) {
   auto value = source.value();
-  value.program_id = ProgramId("program.direct-control");
   value.program_revision = ProgramRevision(test_digest('2'));
   value.program_binding_id = ProgramBindingId(test_digest('3'));
   if (value.motion_endpoint) {
@@ -3450,13 +3453,6 @@ inline constexpr std::array<const char*, 3> kDefaultProgramCapabilities{
          capability.value();
 }
 
-/// Node of participant `index` (from 0) of a coordinated motion of `count`
-/// robots: its own synchronized (common-start) selection `sync<count>`.
-[[nodiscard]] inline std::string default_program_sync_node_id(const std::size_t count,
-                                                              const std::size_t index) {
-  return "x.sync" + std::to_string(count) + "." + std::to_string(index + 1U);
-}
-
 /// Scope one participant to its default node (attempt 1).
 inline void scope_default_program_participant(OperationParticipantIntentDTO& participant) {
   participant.execution_scope = ProgramNodeExecutionScopeDTO{
@@ -3476,7 +3472,6 @@ inline void rescope_default_program_intent(OperationIntentDTO& intent) {
   OperationIntentDTO intent{
       PublicRequestContextDTO{TestRequestKey(std::move(request_id)),
                               "test"},
-      ProgramId("program.pick"),
       ProgramRevision(test_digest('0')),
       ProgramBindingId(test_digest('1')),
       ProgramRunNumber(1U),
@@ -3498,10 +3493,8 @@ inline void rescope_default_program_intent(OperationIntentDTO& intent) {
                                      std::nullopt,
                                      std::nullopt,
                                      JointGoalDTO{{"joint_1"}, {0.2}},
-                                     std::nullopt,
                                      {{"joint_1", JointDynamicsLimitDTO{1.0, 2.0, std::nullopt}}},
-                                     {}}}},
-      OperationCoordinationPolicy::kIndependent};
+                                     {}}}}};
   // Program work is scoped to its captured node (run equality).
   scope_default_program_participant(intent.participants.front());
   return intent;
@@ -3526,47 +3519,6 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
   if (participant.execution_scope) scope_default_program_participant(participant);
 }
 
-[[nodiscard]] OperationIntentDTO coordinated_motion_operation(
-    std::string request_id, const std::size_t participant_count = 2U) {
-  auto operation = motion_operation(std::move(request_id));
-  operation.coordination_policy = OperationCoordinationPolicy::kCoordinatedAll;
-  operation.participants.reserve(participant_count);
-  for (std::size_t index = 1U; index < participant_count; ++index) {
-    auto participant = operation.participants.front();
-    const auto suffix = std::to_string(index + 1U);
-    participant.target.component_id = ControllableComponentId("robot." + suffix);
-    std::get<MotionParticipantIntentDTO>(participant.payload).base_frame.component_id = participant.target.component_id;
-    std::get<MotionParticipantIntentDTO>(participant.payload).move_id = MoveId("move." + suffix);
-    operation.participants.push_back(std::move(participant));
-  }
-  // Coordinated Program motion is an authored synchronized selection.
-  for (std::size_t index = 0U; index < operation.participants.size(); ++index)
-    operation.participants[index].execution_scope = ProgramNodeExecutionScopeDTO{
-        ProgramNodeInstanceId(default_program_sync_node_id(participant_count, index)),
-        NodeAttemptNumber(1U)};
-  return operation;
-}
-
-/// Mixed or command-only coordinated work as work that names no run: a
-/// captured synchronized selection holds only motion nodes (capture rule), so
-/// it has no Program form. No-run, non-intrinsic coordinated work is admitted
-/// with no claim (kops:~3666-3673; only intrinsic registrations are refused,
-/// kops:1600-1604) and holds no cell claim, as the base admitted it with no
-/// claim. Use on `make_unclaimed_kernel`.
-[[nodiscard]] inline OperationIntentDTO no_run_coordinated_work(OperationIntentDTO operation) {
-  operation.program_run_id.reset();
-  for (auto& participant : operation.participants) participant.execution_scope.reset();
-  return operation;
-}
-
-/// The coordinated motion-only builder as no-run work (beside the mixed
-/// builders above, in the same tests).
-[[nodiscard]] OperationIntentDTO no_run_coordinated_motion_operation(
-    std::string request_id, const std::size_t participant_count = 2U) {
-  return no_run_coordinated_work(
-      coordinated_motion_operation(std::move(request_id), participant_count));
-}
-
 [[nodiscard]] OperationIntentDTO command_operation(std::string request_id = "request.command.1") {
   const ProgramCommandSchemaRefDTO schema{
       CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
@@ -3585,50 +3537,11 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
   return operation;
 }
 
-[[nodiscard]] OperationIntentDTO coordinated_command_operation(
-    std::string request_id, const std::size_t participant_count = 2U) {
-  auto operation = command_operation(std::move(request_id));
-  operation.coordination_policy = OperationCoordinationPolicy::kCoordinatedAll;
-  operation.participants.reserve(participant_count);
-  for (std::size_t index = 1U; index < participant_count; ++index) {
-    auto participant = operation.participants.front();
-    const auto suffix = std::to_string(index + 1U);
-    participant.target.component_id = ControllableComponentId("robot." + suffix);
-
-    operation.participants.push_back(std::move(participant));
-  }
-  return no_run_coordinated_work(std::move(operation));
-}
-
-[[nodiscard]] OperationIntentDTO coordinated_motion_command_operation(std::string request_id) {
-  auto operation = motion_operation(std::move(request_id));
-  operation.coordination_policy = OperationCoordinationPolicy::kCoordinatedAll;
-  auto command = command_operation().participants.front();
-  command.target.component_id = ControllableComponentId("robot.2");
-  operation.participants.push_back(std::move(command));
-  return no_run_coordinated_work(std::move(operation));
-}
-
 [[nodiscard]] RuntimeParticipantBinding grouped_command_binding() {
   const ProgramCommandSchemaRefDTO schema{
       CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
       CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
   return make_binding("arm", "tool.gripper.command", CoordinateKind::kLinear, schema);
-}
-
-// Surviving prepare-all/Stop/recovery fixtures: one motion and ordinary commands.
-[[nodiscard]] OperationIntentDTO grouped_motion_commands_operation(
-    std::string request_id, const std::size_t participant_count = 2U,
-    const std::size_t motion_index = 0U) {
-  auto operation = coordinated_motion_operation(std::move(request_id), participant_count);
-  for (std::size_t index = 0; index < participant_count; ++index) {
-    if (index == motion_index) continue;
-    auto& participant = operation.participants[index];
-    const auto command = command_operation().participants.front();
-    participant.required_capability_id = command.required_capability_id;
-    participant.payload = command.payload;
-  }
-  return no_run_coordinated_work(std::move(operation));
 }
 
 [[nodiscard]] OperationControlRequestDTO control_request(std::string request_id,
@@ -3673,7 +3586,6 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
   auto binding = std::make_shared<ProgramBindingDTO>(ProgramBindingDTO{
       std::string(kProgramBindingApiVersion),
       intent.program_binding_id,
-      intent.program_id,
       intent.program_revision,
       intent.expected_retained_bundle_id,
       intent.expected_graph_revision,
@@ -3695,7 +3607,6 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
   table->named_selections = {{"arm", {0U}}, {"supervision", {1U}}};
   return {CellAdmissionClaimGeneration(1U),
           *intent.program_run_id,
-          intent.program_id,
           intent.program_revision,
           intent.program_binding_id,
           intent.expected_retained_bundle_id,
@@ -3707,8 +3618,7 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
 /// The default capture of `make_claimed_kernel`: `program_execution_capture`
 /// (node 0 `move`, node 1 `timer`, groups `arm` and `supervision`) plus one
 /// effectful node per (component, target, capability) the tests use, sorted
-/// after `timer`, and the synchronized selections `sync2`/`sync3` of
-/// `coordinated_motion_operation`.
+/// after `timer`.
 [[nodiscard]] ProgramRunExecutionCaptureDTO default_program_capture(
     const CellAdmissionClaimGeneration claim_generation = CellAdmissionClaimGeneration(1U)) {
   auto capture = program_execution_capture();
@@ -3741,33 +3651,9 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
       }
     }
   }
-  for (const std::size_t count : {2U, 3U})
-    for (std::size_t index = 0U; index < count; ++index)
-      extra.push_back(ProgramExecutionNodeDTO{
-          ProgramNodeInstanceId(default_program_sync_node_id(count, index)),
-          "kernel.operation",
-          {{{ControllableComponentId("robot." + std::to_string(index + 1U)),
-             CommandTargetId("arm")},
-            CapabilityId("execution.trajectory.execute"),
-            true}}});
   std::sort(extra.begin(), extra.end(),
             [](const auto& a, const auto& b) { return a.instance_id < b.instance_id; });
   for (auto& node : extra) table->nodes.push_back(std::move(node));
-  for (const std::size_t count : {2U, 3U}) {
-    ProgramExecutionSelectionDTO selection{"sync" + std::to_string(count), {},
-                                           ProgramExecutionPolicy::kCommonStart};
-    for (std::size_t index = 0U; index < count; ++index) {
-      const ProgramNodeInstanceId id(default_program_sync_node_id(count, index));
-      const auto node = std::lower_bound(
-          table->nodes.begin(), table->nodes.end(), id,
-          [](const auto& row, const auto& value) { return row.instance_id < value; });
-      selection.node_indices.push_back(static_cast<std::uint32_t>(node - table->nodes.begin()));
-    }
-    std::sort(selection.node_indices.begin(), selection.node_indices.end());
-    table->named_selections.push_back(std::move(selection));
-  }
-  std::sort(table->named_selections.begin(), table->named_selections.end(),
-            [](const auto& a, const auto& b) { return a.group_id < b.group_id; });
   for (auto& target : targets) {
     const auto existing = std::find_if(binding->target_bindings.begin(),
                                        binding->target_bindings.end(), [&](const auto& row) {
@@ -3868,7 +3754,6 @@ inline void start_default_program(ResourceAddressedExecutionKernel& kernel,
 /// Binding (run equality: Program work names the claimed, captured run).
 /// Call on an unclaimed Kernel.
 inline void establish_program_as(ResourceAddressedExecutionKernel& kernel,
-                                 const ProgramId& program_id,
                                  const ProgramRevision& program_revision,
                                  const ProgramBindingId& program_binding_id,
                                  const std::optional<RetainedBundleId>& retained_bundle_id = {},
@@ -3878,16 +3763,14 @@ inline void establish_program_as(ResourceAddressedExecutionKernel& kernel,
   const auto claim = kernel.AcquireCellAdmissionClaim(CellAdmissionClaimIntentDTO{
       CellAdmissionClaimKindDTO::kProgramCycle, ApplicationRole::kProgramRunner,
       CellAdmissionOwnerTransactionId(ProgramRunNumber(1U)),
-      TestRequestKey("request.program-cycle.claim." + program_id.value()),
+      TestRequestKey("request.program-cycle.claim." + program_revision.value()),
       kernel.GetAuthoringAdmission().admission_generation, {},
       ProgramCycleAdmissionEvidenceDTO{program_revision, program_revision}, std::nullopt});
   ASSERT_TRUE(claim.ok()) << claim.error().message;
   auto capture = default_program_capture();
   auto binding = std::make_shared<ProgramBindingDTO>(*capture.binding);
-  binding->program_id = program_id;
   binding->program_revision = program_revision;
   binding->program_binding_id = program_binding_id;
-  capture.program_id = program_id;
   capture.program_revision = program_revision;
   capture.program_binding_id = program_binding_id;
   if (retained_bundle_id) {
@@ -3907,7 +3790,7 @@ inline void establish_program_as(ResourceAddressedExecutionKernel& kernel,
   ASSERT_TRUE(scope.ok()) << scope.error().message;
   const auto started = kernel.start_program_selection(
       ProgramExecutionSelectionRequestDTO{
-          PublicRequestContextDTO{TestRequestKey("request.program.run." + program_id.value()),
+          PublicRequestContextDTO{TestRequestKey("request.program.run." + program_revision.value()),
                                   "test"},
           ProgramRunNumber(1U),
           {"all"},

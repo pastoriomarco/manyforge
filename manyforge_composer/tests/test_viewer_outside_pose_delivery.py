@@ -43,7 +43,7 @@ class Client:
 
 
 def execution() -> dict[str, Any]:
-    return {'api_version': 'manyforge.execution_command_response.v6', 'command': 'observation',
+    return {'api_version': 'manyforge.execution_command_response.v7', 'command': 'observation',
             'ok': True, 'observation': {
                 'schema_version': 'manyforge.execution_observation.v5',
                 'application_start_id': 'owner', 'cell_id': 'cell', 'retained_bundle_id': 'bundle',

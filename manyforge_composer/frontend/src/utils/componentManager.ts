@@ -1,6 +1,7 @@
 import type {
   JsonValue,
   SourceModelTarget,
+  ToolReplacement,
 } from '../types/api';
 import {
   IO_OUTPUT_PROFILE_LABELS,
@@ -12,7 +13,7 @@ import type {
   ComponentCatalogEntry,
   ComponentCatalogKind,
   ComponentProfileFacts,
-  MachineCatalogEntry,
+  RobotControllerCatalogEntry,
 } from '../types/componentCatalog';
 import { draftAttachments, fromDraft } from '../state/kinematicIndex';
 import { componentTree, flattenComponentTree } from '../state/componentPresentation';
@@ -36,7 +37,7 @@ export interface ComponentManagerRow {
   mount: string | null;
   /** A member's owner component; null for owners and owner-less components. */
   owner: string | null;
-  /** A member's slot in its machine (`arm`, `controller_io`, ...); null otherwise. */
+  /** A member's slot in its robot controller (`arm`, `controller_io`, ...); null otherwise. */
   role: string | null;
   /** False for a deactivated member (`active: false`): it stays in the Draft, the compiler leaves it out. */
   active: boolean;
@@ -47,7 +48,7 @@ export interface ComponentManagerRow {
 }
 
 export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
-  machine: 'Machine',
+  robot_controller: 'Robot controller',
   robot: 'Robot',
   tool: 'Tool',
   io_device: 'I/O device',
@@ -55,6 +56,7 @@ export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
   ai_model: 'AI model',
   sensor: 'Sensor',
   assistant: 'AI assistant',
+  simulator: 'Simulator',
 };
 
 /** The kind a row's `runtime_kind` names (other rows carry a robot or tool model). */
@@ -64,6 +66,7 @@ const RUNTIME_KINDS: Record<string, ComponentCatalogKind> = {
   ai_model: 'ai_model',
   sensor: 'sensor',
   assistant: 'assistant',
+  simulator: 'simulator',
 };
 
 /** The Deployment intent's component id rule (`deployment_intent.py`). */
@@ -76,8 +79,9 @@ function record(value: JsonValue | undefined): Record<string, JsonValue> | null 
 
 /**
  * A model row is a tool when its component type is tagged `tool`, else a
- * robot; a member without a model source is an I/O bank (its signals come
- * from its model).
+ * robot; a row with neither a runtime kind nor a model source that isn't a
+ * robot controller (the caller tells owners apart) is an I/O bank, a member's
+ * or an owner-less device's (its signals come from its model).
  */
 export function componentKindOf(
   row: Record<string, JsonValue>,
@@ -85,7 +89,7 @@ export function componentKindOf(
 ): ComponentCatalogKind {
   const runtimeKind = record(row.configuration)?.runtime_kind;
   return (typeof runtimeKind === 'string' ? RUNTIME_KINDS[runtimeKind] : undefined)
-    ?? (typeof row.owner === 'string' && row.model_source === undefined ? 'io_device' : undefined)
+    ?? (runtimeKind === undefined && row.model_source === undefined ? 'io_device' : undefined)
     ?? (facts?.tags.includes('tool') ? 'tool' : 'robot');
 }
 
@@ -95,7 +99,7 @@ export function ownerOf(row: Record<string, JsonValue>): string | null {
 }
 
 /** The Draft rows of the members of `ownerId`, in Draft order. */
-export function machineMembers(
+export function robotControllerMembers(
   document: Record<string, JsonValue> | null,
   ownerId: string,
 ): Array<Record<string, JsonValue>> {
@@ -103,15 +107,15 @@ export function machineMembers(
 }
 
 /**
- * The Draft's `components` and `attachments` without a machine: the owner,
+ * The Draft's `components` and `attachments` without a robot controller: the owner,
  * its members and every attachment naming one of them (a tool mounted on the
  * arm stays in the Draft, unmounted).
  */
-export function withoutMachine(
+export function withoutRobotController(
   document: Record<string, JsonValue>,
   ownerId: string,
 ): { components: JsonValue[]; attachments: JsonValue[] } {
-  const removed = new Set([ownerId, ...machineMembers(document, ownerId).map((row) => row.component_id as string)]);
+  const removed = new Set([ownerId, ...robotControllerMembers(document, ownerId).map((row) => row.component_id as string)]);
   const components = Array.isArray(document.components) ? document.components : [];
   const attachments = Array.isArray(document.attachments) ? document.attachments : [];
   const named = (value: JsonValue, side: 'parent' | 'child') => {
@@ -194,7 +198,7 @@ export function componentManagerRows(
   profiles: Readonly<Record<string, ComponentProfileFacts>> = {},
 ): ComponentManagerRow[] {
   const applied = new Set(appliedIds ?? []);
-  if (document?.api_version !== 'manyforge.deployment_intent.v2') {
+  if (document?.api_version !== 'manyforge.deployment_intent.v3') {
     return [...applied].sort().map((id): ComponentManagerRow => ({
       componentId: id, profileId: null, kind: null, mount: null, owner: null, role: null, active: true, change: 'applied',
       depth: 0,
@@ -215,7 +219,7 @@ export function componentManagerRows(
       return {
         componentId: id,
         profileId,
-        kind: mount !== null ? 'tool' : owners.has(id) ? 'machine'
+        kind: mount !== null ? 'tool' : owners.has(id) ? 'robot_controller'
           : componentKindOf(row, profileId === null ? undefined : profiles[profileId]),
         mount,
         owner: ownerOf(row),
@@ -277,33 +281,33 @@ export function defaultMemberId(ownerId: string, role: string): string {
 }
 
 /**
- * Add component for a machine model: one entry with the model's ready
+ * Add component for a robot controller model: one entry with the model's ready
  * rows as they are (ids
  * `default_owner_id` and `<default_owner_id>_<role>`, inner references
  * included): the owner on `lane`, each member naming its owner and role.
  * Id edits rename them like any catalog entry (`renameComponentRows`).
  */
-export function machineCatalogEntry(
-  machine: MachineCatalogEntry,
+export function robotControllerCatalogEntry(
+  robotController: RobotControllerCatalogEntry,
   lane: string,
   profiles: Readonly<Record<string, ComponentProfileFacts>>,
 ): ComponentCatalogEntry {
-  const ownerId = machine.defaultOwnerId;
-  const members = machine.members.map((member): Record<string, JsonValue> => ({
+  const ownerId = robotController.defaultOwnerId;
+  const members = robotController.members.map((member): Record<string, JsonValue> => ({
     ...member.row, owner: ownerId, role: member.role,
   }));
   const armProfile = members.find((row) => row.model_source !== undefined)?.component_profile_id;
   return {
-    entryId: `machine/${machine.modelId}`,
-    kind: 'machine',
+    entryId: `robot_controller/${robotController.modelId}`,
+    kind: 'robot_controller',
     componentId: ownerId,
-    componentProfileId: machine.modelId,
+    componentProfileId: robotController.modelId,
     modelFamilyId: null,
     tags: typeof armProfile === 'string' ? profiles[armProfile]?.tags ?? [] : [],
     lane,
-    description: machine.title,
+    description: robotController.title,
     sources: [],
-    components: [{ ...machine.ownerRow, lane }, ...members],
+    components: [{ ...robotController.ownerRow, lane }, ...members],
   };
 }
 
@@ -364,6 +368,26 @@ export function withMountRobot(
   return rows.map((row) => bind(row, null) as Record<string, JsonValue>);
 }
 
+/**
+ * What Replace tool did (OD-367), and what the references now naming the new
+ * tool name that it does not declare: fix those before Apply.
+ */
+export function toolReplacementText(replacement: ToolReplacement): string {
+  const { componentId: previous, replacementComponentId: next, lacks } = replacement;
+  const done = `${previous} replaced by ${next} in the Drafts; Apply brings it into the cell.`;
+  if (lacks === null) {
+    return `${done} What ${next} declares could not be read (check its parameters); Preview shows what is missing.`;
+  }
+  const missing = ([
+    ['command targets', lacks.commandTargets],
+    ['frames', lacks.frames],
+    ['collision bodies', lacks.collisionBodies],
+  ] as const).filter(([, ids]) => ids.length > 0).map(([label, ids]) => `${label} ${ids.join(', ')}`);
+  return missing.length === 0 ? done
+    : `${done} ${next} does not declare what the Program or Deployment names on it: ${missing.join('; ')}. `
+      + 'Change those references, or the tool, before Apply.';
+}
+
 /** Why the renamed rows cannot be added to the Draft, or null. */
 export function addComponentProblem(
   rows: ReadonlyArray<Record<string, JsonValue>>,
@@ -411,7 +435,7 @@ export function componentFrameTargets(
 
 /** The authored gripper rows of a Draft (intent components or compiled runtime units). */
 function gripperRows(document: Record<string, JsonValue> | null): Array<Record<string, JsonValue>> {
-  const holders = document?.api_version === 'manyforge.deployment_intent.v2'
+  const holders = document?.api_version === 'manyforge.deployment_intent.v3'
     ? document.components : record(document?.graph)?.runtime_units;
   return (Array.isArray(holders) ? holders : []).flatMap((holder) => {
     const configuration = record(record(holder)?.configuration);

@@ -1,6 +1,13 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cstring>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -24,8 +31,22 @@
 #include <vector>
 
 #include "manyforge_headless/headless_api_core.hpp"
+#include "manyforge_headless/history_link.hpp"
+#include "manyforge_headless/history_records.hpp"
+#include "manyforge_headless/node_availability_join.hpp"
+#include "manyforge_headless/run_readiness.hpp"
 
 namespace py = pybind11;
+
+namespace manyforge::headless::gateway {
+// Defined in gateway_bindings.cpp, gateway_event_bindings.cpp and
+// program_link_bindings.cpp.
+void RegisterGateway(py::module_ &module);
+void RegisterGatewayEvents(py::module_ &module);
+void RegisterProgramLink(py::module_ &module);
+// engine_link_bindings.cpp: the model receiver's end of L3 (S2.6).
+void RegisterModelReceiver(py::module_ &module);
+}  // namespace manyforge::headless::gateway
 
 namespace manyforge::headless {
 namespace {
@@ -37,7 +58,6 @@ py::dict
 DeploymentDraftValue(const deployment::CompiledDeploymentDraft &compiled) {
   py::dict result;
   result["canonical_json"] = compiled.canonical_json;
-  result["deployment_artifact_id"] = compiled.deployment_artifact_id;
   result["deployment_revision"] = compiled.deployment_revision;
   result["graph_revision"] = compiled.graph_revision;
   return result;
@@ -93,6 +113,137 @@ template <typename Callback> std::string Invoke(Callback &&callback) {
     return content_identity::canonical_json(ErrorValue(
         "headless_api_internal_failure", "unknown headless API failure"));
   }
+}
+
+CanonicalValue ParseArgument(const std::string &text) {
+  return content_identity::parse_canonical_json(
+      text, content_identity::CanonicalJsonParseLimits{
+                content_identity::kMaximumCanonicalJsonBytes,
+                content_identity::kMaximumCanonicalJsonDepth,
+                content_identity::kMaximumCanonicalJsonNodes});
+}
+
+/// RunReadiness through the one C++ rule (S1.10): canonical JSON in, the
+/// Invoke envelope out. `cycle` is {state, resume_halt_allowed} or
+/// {unknown: <code>}.
+std::string RunReadinessBinding(const std::string &component_model,
+                                const std::string &cycle,
+                                const std::string &applied_status,
+                                const bool manual_operation_in_progress) {
+  return Invoke([&] {
+    const auto cycle_value = ParseArgument(cycle);
+    RunReadinessCycle facts = RunCycleUnknown{};
+    if (const auto *unknown = cycle_value.find_object_member("unknown")) {
+      facts = RunCycleUnknown{unknown->as_string()};
+    } else {
+      facts = RunCycleFacts{
+          cycle_value.find_object_member("state")->as_string(),
+          cycle_value.find_object_member("resume_halt_allowed")->as_bool()};
+    }
+    return RunReadiness(ParseArgument(component_model), facts,
+                        ParseArgument(applied_status),
+                        manual_operation_in_progress);
+  });
+}
+
+/// RunReadiness's two input reads (S1.10), the Manager's own: the cycle facts
+/// of a Program cycle status, and whether a manual operation is resident.
+std::string RunCycleFactsBinding(const std::string &program_cycle) {
+  return Invoke([&] {
+    const auto facts = RunCycleFactsOf(ParseArgument(program_cycle));
+    return CanonicalValue(CanonicalValue::Object{
+        {"resume_halt_allowed", CanonicalValue(facts.resume_halt_allowed)},
+        {"state", CanonicalValue(facts.state)}});
+  });
+}
+
+std::string ManualOperationResidentBinding(const std::string &control_state) {
+  return Invoke([&] {
+    return CanonicalValue(ManualOperationResident(ParseArgument(control_state)));
+  });
+}
+
+/// The Manager's History service (S1.10b: its store, writer and
+/// `manager-history.sock`) for the test fixtures of Headless's Python
+/// package, which run a native core without a Manager.
+class HistoryService final {
+public:
+  HistoryService(const std::string &manager_run_root,
+                 const std::string &historian_directory,
+                 const std::string &application_start_id)
+      : store_(std::make_shared<SqliteEventHistoryStore>(historian_directory,
+                                                         application_start_id)),
+        historian_(store_) {
+    const auto path =
+        (std::filesystem::path(manager_run_root) / std::string(kManagerHistorySocketName))
+            .string();
+    sockaddr_un address{};
+    if (path.size() >= sizeof(address.sun_path))
+      throw std::invalid_argument("the History socket path is too long");
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
+    static_cast<void>(::unlink(path.c_str()));
+    listening_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (listening_ < 0 ||
+        ::bind(listening_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
+        ::chmod(path.c_str(), 0600) != 0 || ::listen(listening_, 16) != 0)
+      throw std::runtime_error("cannot serve the History socket");
+    path_ = path;
+    server_ = std::make_unique<HistoryServer>(listening_, store_, historian_);
+    server_->Start();
+  }
+  ~HistoryService() { Close(); }
+  void Close() {
+    if (server_ == nullptr) return;
+    server_->Close();
+    server_.reset();
+    historian_.Shutdown();
+    store_->Close();
+    ::close(listening_);
+    static_cast<void>(::unlink(path_.c_str()));
+  }
+
+private:
+  std::shared_ptr<SqliteEventHistoryStore> store_;
+  AsyncEventHistorian historian_;
+  int listening_{-1};
+  std::string path_;
+  std::unique_ptr<HistoryServer> server_;
+};
+
+/// One activity record from its facts, by the one C++ builder
+/// (history_records.hpp, S1.10b).
+template <CanonicalValue (*Builder)(const CanonicalValue &)>
+std::string ActivityRecordBinding(const std::string &facts) {
+  return Invoke([&] { return Builder(ParseArgument(facts)); });
+}
+
+/// The node-availability join (S1.10): the projected rows, or its refusal
+/// with its details (`program_node_availability_stale`).
+std::string JoinNodeAvailabilityBinding(const std::string &environment,
+                                        const std::string &availability,
+                                        const std::string &applied,
+                                        const std::string &installed_environment_digest) {
+  std::optional<std::string> refusal;
+  auto envelope = Invoke([&] {
+    try {
+      return CanonicalValue(JoinNodeAvailability(ParseArgument(environment),
+                                                 ParseArgument(availability),
+                                                 ParseArgument(applied),
+                                                 installed_environment_digest));
+    } catch (const NodeAvailabilityRefusal &error) {
+      refusal = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+          {"error", CanonicalValue(CanonicalValue::Object{
+                        {"code", CanonicalValue(error.code())},
+                        {"details", CanonicalValue(error.details())},
+                        {"message", CanonicalValue(std::string(error.what()))},
+                    })},
+          {"ok", CanonicalValue(false)},
+      }));
+      return CanonicalValue(nullptr);
+    }
+  });
+  return refusal.has_value() ? *refusal : envelope;
 }
 
 py::dict AssetError(const std::string_view code,
@@ -199,7 +350,8 @@ public:
                     std::string application_start_id,
                     const std::uint64_t freshness_milliseconds,
                     const std::size_t historian_queue_capacity,
-                    const std::size_t historian_record_retention)
+                    const std::size_t historian_record_retention,
+                    std::string history_socket_root)
       : core_(std::make_unique<HeadlessApiCore>(HeadlessApiCoreConfig{
             std::move(install_root),
             std::move(artifact_root),
@@ -215,6 +367,7 @@ public:
             },
             historian_queue_capacity,
             historian_record_retention,
+            std::move(history_socket_root),
         })) {}
 
   std::string RuntimeSnapshot() {
@@ -240,6 +393,11 @@ public:
     return core_->ViewerPoseSources();
   }
 
+  std::optional<std::string> LogicalSceneActiveProjection() {
+    py::gil_scoped_release release;
+    return core_->LogicalSceneActiveProjection();
+  }
+
   std::string NodeEnvironmentProjection() {
     py::gil_scoped_release release;
     return Invoke([this]() { return core_->NodeEnvironmentProjection(); });
@@ -262,9 +420,11 @@ public:
     });
   }
 
-  std::string AppliedProgramSelection() {
+  std::string ProgramFrameFacts(std::string identities_json) {
     py::gil_scoped_release release;
-    return Invoke([this]() { return core_->AppliedProgramSelection(); });
+    return Invoke([this, identities_json = std::move(identities_json)]() {
+      return core_->ProgramFrameFacts(ParseArgument(identities_json));
+    });
   }
 
   std::string LookupComponentFrame(std::string request_json) {
@@ -278,16 +438,6 @@ public:
         throw OperatorAlarmError("component_frame_lookup_invalid", "component frame lookup request is invalid");
       }
     });
-  }
-
-  std::string AppliedProgramStatus() {
-    py::gil_scoped_release release;
-    return Invoke([this]() { return core_->AppliedProgramStatus(); });
-  }
-
-  std::string CommittedScenarioActivation() {
-    py::gil_scoped_release release;
-    return Invoke([this]() { return core_->CommittedScenarioActivation(); });
   }
 
   py::dict ViewerModelUrdf() {
@@ -537,18 +687,6 @@ public:
             "Program model-attempt record is not canonical JSON");
       }
       return core_->CommitProgramModelAttempt(std::move(record));
-    });
-  }
-
-  std::string RecordProgramDiagnostic(const std::string& record_json) {
-    py::gil_scoped_release release;
-    return Invoke([this, &record_json]() {
-      if (record_json.size() > 64U * 1024U) {
-        throw OperatorAlarmError("program_diagnostic_invalid",
-                                 "Program diagnostic exceeds its byte bound");
-      }
-      auto record = deployment::parse_strict_json_model_yaml(record_json).root();
-      return core_->RecordProgramDiagnostic(std::move(record));
     });
   }
 
@@ -1053,6 +1191,68 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
   module.doc() =
       "Thin binding over the C++ ManyForge headless runtime API core";
   manyforge::headless::RegisterExpressionModule(module);
+  manyforge::headless::gateway::RegisterGateway(module);
+  manyforge::headless::gateway::RegisterGatewayEvents(module);
+  manyforge::headless::gateway::RegisterProgramLink(module);
+  manyforge::headless::gateway::RegisterModelReceiver(module);
+  module.def("run_readiness", &manyforge::headless::RunReadinessBinding,
+             py::arg("component_model"), py::arg("cycle"),
+             py::arg("applied_status"),
+             py::arg("manual_operation_in_progress"),
+             py::call_guard<py::gil_scoped_release>());
+  py::class_<manyforge::headless::HistoryService>(module, "HistoryService")
+      .def(py::init<const std::string &, const std::string &, const std::string &>(),
+           py::arg("manager_run_root"), py::arg("historian_directory"),
+           py::arg("application_start_id"), py::call_guard<py::gil_scoped_release>())
+      .def("close", &manyforge::headless::HistoryService::Close,
+           py::call_guard<py::gil_scoped_release>());
+  // The model receiver's audit commit on manager-history.sock (Q-S4): the
+  // receipt, or the Manager's refusal (the node's typed failure).
+  module.def(
+      "commit_program_model_attempt",
+      [](const std::string &manager_run_root, const std::string &record) {
+        return manyforge::headless::Invoke([&] {
+          manyforge::headless::RemoteEventHistoryStore store(manager_run_root);
+          return store.CommitModelAttempt(manyforge::headless::ParseArgument(record));
+        });
+      },
+      py::arg("manager_run_root"), py::arg("record"),
+      py::call_guard<py::gil_scoped_release>());
+  module.def("node_attempt_activity_record",
+             &manyforge::headless::ActivityRecordBinding<
+                 &manyforge::headless::NodeAttemptActivityRecord>,
+             py::arg("facts"), py::call_guard<py::gil_scoped_release>());
+  module.def("run_event_activity_record",
+             &manyforge::headless::ActivityRecordBinding<
+                 &manyforge::headless::RunEventActivityRecord>,
+             py::arg("facts"), py::call_guard<py::gil_scoped_release>());
+  module.def("records_lost_activity_record",
+             &manyforge::headless::ActivityRecordBinding<
+                 &manyforge::headless::RecordsLostActivityRecord>,
+             py::arg("facts"), py::call_guard<py::gil_scoped_release>());
+  module.def("program_reset_activity_record",
+             &manyforge::headless::ActivityRecordBinding<
+                 &manyforge::headless::ProgramResetActivityRecord>,
+             py::arg("facts"), py::call_guard<py::gil_scoped_release>());
+  module.def("run_cycle_facts", &manyforge::headless::RunCycleFactsBinding,
+             py::arg("program_cycle"), py::call_guard<py::gil_scoped_release>());
+  module.def("manual_operation_resident",
+             &manyforge::headless::ManualOperationResidentBinding,
+             py::arg("control_state"), py::call_guard<py::gil_scoped_release>());
+  module.def(
+      "node_availability_request",
+      [](const std::string &applied) {
+        return manyforge::headless::Invoke([&] {
+          return manyforge::headless::NodeAvailabilityRequest(
+              manyforge::headless::ParseArgument(applied));
+        });
+      },
+      py::arg("applied"), py::call_guard<py::gil_scoped_release>());
+  module.def("join_node_availability",
+             &manyforge::headless::JoinNodeAvailabilityBinding,
+             py::arg("environment"), py::arg("availability"), py::arg("applied"),
+             py::arg("installed_environment_digest"),
+             py::call_guard<py::gil_scoped_release>());
   module.def(
       "compile_deployment_draft",
       [](const std::string &source) {
@@ -1063,7 +1263,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def(py::init<std::string, std::string,
                     std::string, std::string, std::string, std::string,
                     std::string, std::string, std::string,
-                    std::uint64_t, std::size_t, std::size_t>(),
+                    std::uint64_t, std::size_t, std::size_t, std::string>(),
            py::arg("install_root"),
            py::arg("artifact_root"), py::arg("node_catalog_path"),
            py::arg("node_environment_manifest_path"),
@@ -1072,13 +1272,17 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("application_start_id"),
            py::arg("freshness_milliseconds") = 2000U,
            py::arg("historian_queue_capacity") = 1024U,
-           py::arg("historian_record_retention") = 100000U)
+           py::arg("historian_record_retention") = 100000U,
+           // The Manager run root: History is the Manager's (S1.10b).
+           py::arg("history_socket_root") = std::string())
       .def("runtime_snapshot", &HeadlessApiBridge::RuntimeSnapshot)
       .def("apply_manager_status_frame",
            &HeadlessApiBridge::ApplyManagerStatusFrame, py::arg("frame"))
       .def("mark_manager_status_disconnected",
            &HeadlessApiBridge::MarkManagerStatusDisconnected)
       .def("viewer_pose_sources", &HeadlessApiBridge::ViewerPoseSources)
+      .def("logical_scene_active_projection",
+           &HeadlessApiBridge::LogicalSceneActiveProjection)
       .def("node_environment_projection",
            &HeadlessApiBridge::NodeEnvironmentProjection)
       .def("source_model_projection", &HeadlessApiBridge::SourceModelProjection)
@@ -1086,12 +1290,8 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("assistant_mode_context", &HeadlessApiBridge::AssistantModeContext,
            py::arg("mode_id"))
       .def("lookup_component_frame", &HeadlessApiBridge::LookupComponentFrame)
-      .def("applied_program_selection",
-           &HeadlessApiBridge::AppliedProgramSelection)
-      .def("applied_program_status",
-           &HeadlessApiBridge::AppliedProgramStatus)
-      .def("committed_scenario_activation",
-           &HeadlessApiBridge::CommittedScenarioActivation)
+      .def("program_frame_facts", &HeadlessApiBridge::ProgramFrameFacts,
+           py::arg("identities"))
       .def("viewer_model_urdf", &HeadlessApiBridge::ViewerModelUrdf)
       .def("viewer_model_resource", &HeadlessApiBridge::ViewerModelResource,
            py::arg("expected_retained_bundle_id"), py::arg("logical_uri"))
@@ -1163,8 +1363,6 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("observe_workbench_previous_session_report",
            &HeadlessApiBridge::ObserveWorkbenchPreviousSessionReport,
            py::arg("report_json"))
-      .def("record_program_diagnostic",
-           &HeadlessApiBridge::RecordProgramDiagnostic, py::arg("record_json"))
       .def("record_activity", &HeadlessApiBridge::RecordActivity,
            py::arg("record_json"))
       .def("commit_program_model_attempt",

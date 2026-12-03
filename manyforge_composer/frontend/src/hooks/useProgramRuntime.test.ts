@@ -53,7 +53,7 @@ function admissionFixtures() {
       runRevision: null, nodeStatusRevision: null,
       runtimeControlRevision: null,
       executionControlRevision: 1,
-      causalRequestKey: null, causalDisplay: null, currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] },
+      causalRequestKey: null, causalDisplay: null, currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failureReleases: [],
       failure: null, resetPhase: null, resetOptions: null,
       resetRobotPosition: { available: false, reason: 'unsupported' }, allowedCommands: [],
       run: null, runtimeControls: null,
@@ -345,6 +345,31 @@ describe('Program command settlement', () => {
     }).run).toBe(advanced);
   });
 
+  it('applies a run-revision-only change with its controls (OC-459 write fence)', () => {
+    const run = {
+      runRevision: 123,
+      nodeStatusRevision: 8,
+      capture: { programRunId: 3 },
+      nodeStatuses: { first: 'running' },
+    } as unknown as ProgramRunStatus;
+    const controls = {
+      programRunId: 3,
+      runRevision: 123,
+      runtimeControls: { runtimeControlRevision: 9 },
+    } as ProgramRuntimeControlProjection;
+    // Only the run revision moved (a hold change); node statuses and the
+    // runtime control revision are unchanged.
+    const newerRun = { ...run, runRevision: 124 } as ProgramRunStatus;
+    const newerControls = { ...controls, runRevision: 124 } as ProgramRuntimeControlProjection;
+    const projected = programRuntimeAfterSnapshot(run, controls, {
+      programRunId: 3,
+      run: newerRun,
+      runtimeControls: newerControls,
+    } as Parameters<typeof programRuntimeAfterSnapshot>[2]);
+    expect(projected.run).toBe(newerRun);
+    expect(projected.controls).toBe(newerControls);
+  });
+
   it('never lets an older shared snapshot undo a newer command response', () => {
     const currentRun = {
       runRevision: 5,
@@ -577,6 +602,29 @@ describe('Program command settlement', () => {
     expect(controlPendingAfterProjection(pending, focused(2), focused(3), run)).toBeNull();
     expect(controlPendingAfterProjection(pending, focused(2), focused(null), run)).toBeNull();
   });
+
+  it('keeps an operator-question answer pending until that question changes or is retired', () => {
+    const run = {
+      state: 'running',
+      capture: { programRunId: 1 },
+    } as unknown as ProgramRunStatus;
+    const questionId = `sha256:${'4'.repeat(64)}`;
+    const otherId = `sha256:${'5'.repeat(64)}`;
+    const asking = (revision: number | null, other = 1) => ({
+      programRunId: 1,
+      recoveryOffer: null,
+      recoveryHolds: [],
+      operatorQuestions: [
+        ...(revision === null ? [] : [{ offerId: questionId, offerRevision: revision }]),
+        { offerId: otherId, offerRevision: other },
+      ],
+    } as unknown as NonNullable<Parameters<typeof controlPendingAfterProjection>[1]>);
+    const pending = `recovery:${questionId}:continue`;
+    expect(controlPendingAfterProjection(pending, asking(3), asking(3), run)).toBe(pending);
+    expect(controlPendingAfterProjection(pending, asking(3), asking(3, 2), run)).toBe(pending);
+    expect(controlPendingAfterProjection(pending, asking(3), asking(4), run)).toBeNull();
+    expect(controlPendingAfterProjection(pending, asking(3), asking(null), run)).toBeNull();
+  });
 });
 
 describe('Program runtime authority requests', () => {
@@ -624,7 +672,7 @@ describe('Program runtime authority requests', () => {
         runRevision: null, nodeStatusRevision: null,
         runtimeControlRevision: null,
         executionControlRevision: 1,
-        causalRequestKey: null, causalDisplay: null, currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] },
+        causalRequestKey: null, causalDisplay: null, currentCommandKind: null, runnerCommands: { inProgress: null, ended: [] }, failureReleases: [],
         failure: null, resetPhase: null, resetOptions: null,
         resetRobotPosition: { available: false, reason: 'unsupported' }, allowedCommands: [{
           commandKind: 'program_reset', semanticTarget: {},
@@ -642,14 +690,14 @@ describe('Program runtime authority requests', () => {
       expected_claim_generation: 12,
       terminal_reference: terminalReference,
       settlement_evidence_digest: terminalReference,
-      reload_initial_scene: false, reset_robot_position: false,
+      reload_initial_scene: false, reset_robot_position: false, reset_stored_values: false,
     });
     expect(buildProgramResetRequest(
       {
         ...terminalSnapshot,
         programCycle: {
           ...terminalSnapshot.programCycle,
-          state: 'recovery_required',
+          state: 'running',
           terminalOrSettlementReference: null,
         },
       },
@@ -660,7 +708,7 @@ describe('Program runtime authority requests', () => {
       expected_claim_generation: 12,
       terminal_reference: null,
       settlement_evidence_digest: null,
-      reload_initial_scene: false, reset_robot_position: false,
+      reload_initial_scene: false, reset_robot_position: false, reset_stored_values: false,
     });
     expect(buildProgramResetRequest(
       {

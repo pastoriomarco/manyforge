@@ -42,7 +42,6 @@ def _body(**changes: Any) -> dict[str, Any]:
         "schema_version": "manyforge.program_node_correction_preview_request.v2",
         "request_key": _KEY,
         "program_run_id": _RUN,
-        "program_id": "lite6_program",
         "program_revision": _DIGEST_A,
         "program_binding_id": _DIGEST_A,
         "node_instance_id": "move_to_pick",
@@ -64,7 +63,6 @@ def _operation() -> dict[str, Any]:
             "request_key": _KEY,
             "source_label": "manyforge_behavior",
         },
-        "program_id": "lite6_program",
         "program_revision": _DIGEST_A,
         "program_binding_id": _DIGEST_A,
         "program_run_id": _RUN,
@@ -105,7 +103,7 @@ def _operation() -> dict[str, Any]:
                         "joint_names": ["j1"],
                         "positions_rad": [0.1],
                     },
-                    "contact_policy_id": None,
+                    "collision_rules": [],
                     "planner": None,
                     "per_joint_dynamics_limits": {},
                     "motion_interrupt_scopes": [],
@@ -113,7 +111,6 @@ def _operation() -> dict[str, Any]:
                 },
             }
         ],
-        "coordination_policy": "independent",
     }
 
 
@@ -123,7 +120,6 @@ def _built(*, unavailable: dict[str, str] | None = None) -> dict[str, Any]:
         "request_key": _KEY,
         "program_run_id": _RUN,
         "run_revision": 4,
-        "program_id": "lite6_program",
         "program_revision": _DIGEST_A,
         "program_binding_id": _DIGEST_A,
         "retained_bundle_id": _DIGEST_B,
@@ -251,7 +247,7 @@ def test_inexact_runner_preview_is_refused_before_the_native_owner(mutate) -> No
 def test_runner_refusal_and_path_mismatch_keep_their_codes() -> None:
     runner = _Runner(
         ProgramRunnerClientError(
-            "program_node_preview_input_invalid", "selects captured binding meaning", 400
+            "program_node_preview_input_invalid", "selects captured binding meaning"
         )
     )
     execution = FakeExecution()

@@ -333,7 +333,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
   if (cell_latched_locked()) return Result<void>::Ok();
   for (auto& [id, operation] : active_operations_) {
     if (selected_operation && id != *selected_operation) continue;
-    if (terminal(operation->state.state)) continue;
+    if (operation->ended()) continue;
     std::optional<RuleStopCandidate> selection;
     int selected_priority = -1;
     std::optional<RuleSourceOrder> selected_source;

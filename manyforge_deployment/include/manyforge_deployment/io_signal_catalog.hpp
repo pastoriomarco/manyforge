@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_core/types/cell_graph.hpp>
+#include <manyforge_core/types/collision_rule.hpp>
 #include <manyforge_core/types/deployment_applicability.hpp>
 #include <manyforge_core/types/io_signal.hpp>
 #include <manyforge_core/types/json_value.hpp>
@@ -45,6 +46,19 @@ struct IoSignalProviderConfiguration final {
   std::optional<core::SceneResourceId> target_scene_resource_id{};
   /// Robot observed by geometric contact.
   std::optional<core::ControllableComponentId> robot_component_id{};
+  /// Geometric contact between two selections (OD-356), in place of the
+  /// robot's TCP contact bodies against `target_scene_resource_id`: the
+  /// collision-rule kinds `component`, `collision_body` (OD-371), `link`,
+  /// `attached_object` (optionally of one collision body role, OD-371),
+  /// `scene_objects` and `scene_object` (by id), as authored; the provider
+  /// resolves them against its collision world.
+  std::vector<core::CollisionRuleSelectionDTO> contact_a{};
+  std::vector<core::CollisionRuleSelectionDTO> contact_b{};
+  /// True only while a pair penetrates deeper than this; absent: any contact.
+  std::optional<double> trip_depth_m{};
+  /// Hysteresis (OD-360): once true, false again only when the depth falls
+  /// below this (above 0, below `trip_depth_m`); absent: `trip_depth_m`.
+  std::optional<double> release_depth_m{};
   /// Optional synthetic feedback from an output of this I/O component.
   std::optional<std::string> echo_output_signal_name{};
   std::optional<core::Duration> echo_delay_ns{};
@@ -64,7 +78,7 @@ struct IoSignalProviderConfiguration final {
 [[nodiscard]] bool IsGenericIoProviderProfile(std::string_view profile) noexcept;
 
 /// An output whose provider acknowledges each write (`ros_set_bool` and every
-/// adapter profile but a machine's I/O bank, `component_adapter`, whose
+/// adapter profile but a robot controller's I/O bank, `component_adapter`, whose
 /// vendor family reports the write result itself); its device carries
 /// `output_source_ack_timeout_s`.
 [[nodiscard]] bool IsAcknowledgedIoOutputProfile(std::string_view profile) noexcept;
@@ -102,7 +116,7 @@ struct RetainedIoProviderDeviceConfiguration final {
   /// Required after normalization for acknowledged ROS service outputs.
   /// Mock outputs have immediate synthetic acceptance and no deadline budget.
   std::optional<core::Duration> output_source_ack_timeout_ns{};
-  /// Set on a machine's I/O member (its owner's component id
+  /// Set on a robot controller's I/O member (its owner's component id
   /// and its member role); absent otherwise.
   std::optional<std::string> owner_component_id{};
   std::optional<std::string> member_role{};
@@ -155,7 +169,7 @@ inline constexpr std::string_view kGripperCommandCapabilityId =
 [[nodiscard]] std::string
 CarriedObjectLostSignalName(std::string_view command_target_id);
 
-/// The provider profile of a machine's I/O bank on the real
+/// The provider profile of a robot controller's I/O bank on the real
 /// lane (`{bank}`; its vendor family serves it through the owner's
 /// connection). Inputs sampled periodically (sample-age freshness), outputs
 /// with read-back, one channel per signal.

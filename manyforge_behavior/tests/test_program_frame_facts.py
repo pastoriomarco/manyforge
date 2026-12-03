@@ -65,7 +65,7 @@ def test_runtime_program_checks_captured_match_and_allowed_frames() -> None:
     )
 
     program = object.__new__(Program)
-    program._data = {"api_version": "manyforge.program.v3", "scene": []}
+    program._data = {"api_version": "manyforge.program.v5", "scene": []}
     program.blackboard_keys = {
         "pose": BlackboardKeyDeclaration("pose", "stored_pose", "read_write", "run", {}),
     }
@@ -96,91 +96,3 @@ def test_runtime_program_checks_captured_match_and_allowed_frames() -> None:
     }
     with pytest.raises(ProgramValidationError, match="allowed_frames"):
         captured.validate_key_value("pose", pose("alias"), path="pose")
-
-
-def test_run_and_between_run_values_keep_the_same_typed_frame_evidence() -> None:
-    from manyforge_behavior.orchestration_values import ProgramValueError, validate_blackboard_value
-    from manyforge_behavior.program import BlackboardKeyDeclaration, Program, ProgramFrameReferenceError
-
-    declaration = BlackboardKeyDeclaration("pose", "stored_pose", "read_write", "persistent", {})
-    base = object.__new__(Program)
-    base._data = {"api_version": "manyforge.program.v3", "scene": []}
-    base.blackboard_keys = {"pose": declaration}
-    snapshot = ProgramFrameFacts.from_capture(facts(), IDENTITY)
-    for captured in (base.with_program_frame_facts(snapshot), base.with_program_frame_facts(snapshot)):
-        bad = {"frame_ref": {"kind": "target_frame", "frame": {
-                   "component_id": "arm", "frame_id": "ambiguous"}},
-               "position_m": [0.0, 0.0, 0.0],
-               "orientation": {"xyzw": [0.0, 0.0, 0.0, 1.0]}}
-        with pytest.raises(ProgramValueError) as error:
-            validate_blackboard_value(captured, declaration, bad, label="pose")
-        assert isinstance(error.value.__cause__, ProgramFrameReferenceError)
-        assert error.value.__cause__.code == "reference_ambiguous"
-
-
-def test_reset_keeps_existing_removal_semantics_but_dynamic_write_uses_facts() -> None:
-    from manyforge_behavior.orchestration_values import ProgramValueError, ProgramValueStore
-    from manyforge_behavior.program import BlackboardKeyDeclaration, Program
-
-    def pose(frame_id: str) -> dict:
-        return {"frame_ref": {"kind": "target_frame", "frame": {
-                    "component_id": "arm", "frame_id": frame_id}},
-                "position_m": [0.0, 0.0, 0.0],
-                "orientation": {"xyzw": [0.0, 0.0, 0.0, 1.0]}}
-
-    declaration = BlackboardKeyDeclaration(
-        "pose", "stored_pose", "read_write", "persistent", {},
-        has_initial=True, initial=pose("ambiguous"),
-    )
-    program = object.__new__(Program)
-    program._data = {"api_version": "manyforge.program.v3", "scene": []}
-    program.blackboard_keys = {"pose": declaration}
-    program.parameters = {}
-    captured = program.with_program_frame_facts(ProgramFrameFacts.from_capture(facts(), IDENTITY))
-    removed = []
-    store = ProgramValueStore(
-        captured, restored={"pose": pose("alias")},
-        persistent_commit=lambda *_: None,
-        persistent_forget=lambda declaration, _metadata: removed.append(declaration.key),
-    )
-    store.reset_to_initial("pose")
-    assert removed == ["pose"]
-    assert store.read("pose") == pose("ambiguous")
-    with pytest.raises(ProgramValueError) as error:
-        store.write("pose", pose("ambiguous"))
-    assert error.value.__cause__.code == "reference_ambiguous"
-    with pytest.raises(ProgramValueError):
-        ProgramValueStore(captured, persistent_commit=lambda *_: None)
-
-
-def test_node_input_failure_keeps_typed_ambiguous_reference() -> None:
-    from pathlib import Path
-    import manyforge_behavior.program as program_module
-    from manyforge_behavior.catalog import NodeCatalog
-    from manyforge_behavior.orchestration_values import (
-        NodeAttemptInputResolver, NodeInputError, ProgramValueStore,
-    )
-    from manyforge_behavior.program import BlackboardKeyDeclaration, Program
-
-    declaration = BlackboardKeyDeclaration("pose", "stored_pose", "read_write", "run", {})
-    program = object.__new__(Program)
-    program._data = {"api_version": "manyforge.program.v3", "scene": []}
-    program.blackboard_keys = {"pose": declaration}
-    program.parameters = {}
-    from types import SimpleNamespace
-    program.expressions = SimpleNamespace(computed_keys={}, computed_key_order=())
-    captured = program.with_program_frame_facts(ProgramFrameFacts.from_capture(facts(), IDENTITY))
-    catalog = NodeCatalog(Path(program_module.__file__).resolve().parent.parent / "resources/node_catalog.yaml")
-    resolver = NodeAttemptInputResolver(
-        program=captured, catalog=catalog, value_store=ProgramValueStore(captured),
-    )
-    value = {"frame_ref": {"kind": "target_frame", "frame": {
-                 "component_id": "arm", "frame_id": "ambiguous"}},
-             "position_m": [0.0, 0.0, 0.0],
-             "orientation": {"xyzw": [0.0, 0.0, 0.0, 1.0]}}
-    with pytest.raises(NodeInputError) as error:
-        resolver.snapshot(node_id="logic.set_value", node_instance_id="set",
-                          parameters={"key": "pose", "value": value}, value_sources={})
-    assert error.value.details["reason"] == "reference_ambiguous"
-    assert error.value.details["component_id"] == "arm"
-    assert error.value.details["reference_id"] == "ambiguous"

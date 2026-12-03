@@ -20,6 +20,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
@@ -46,12 +47,12 @@ inline constexpr std::string_view kHistorianDetailSchemaVersion =
     "manyforge.historian_detail.v3";
 inline constexpr std::string_view kHistorianCapturePageSchemaVersion =
     "manyforge.historian_capture_page.v1";
-/// Program diagnostic versions this History file holds. Only their
-/// producer-level identity fields are correlation attribution; blackboard
-/// values are data. History opens only its own format version, so no earlier
-/// diagnostic is ever read from it.
-inline constexpr std::array<std::string_view, 1>
-    kProgramDiagnosticSchemaVersions{"manyforge.program_diagnostic.v5"};
+/// Program record versions whose producer-level (top-level) identity fields
+/// alone are correlation attribution: the identities inside a flight
+/// recorder's attempts and a count record's nodes stay in its payload
+/// (detail, export) without filling the correlation index (OD-455).
+inline constexpr std::array<std::string_view, 2> kProgramRecordTopLevelIdentitySchemaVersions{
+    "manyforge.program_node_counts.v1", "manyforge.program_flight_recorder.v1"};
 inline constexpr std::size_t kDefaultHistorianQueueCapacity = 1024U;
 /// Minimum interval between the starts of two writer commits. Events that
 /// arrive meanwhile wait in memory and share the next transaction.
@@ -217,12 +218,45 @@ public:
   Read(std::uint64_t sequence) = 0;
 };
 
+/// The whole retained History a process reads and writes (industrial
+/// execution S1.10b, OD-416 D4): the store in the Manager
+/// (SqliteEventHistoryStore), or Headless's link to it
+/// (RemoteEventHistoryStore, history_link.hpp).
+class IRetainedHistoryStore : public IEventHistoryStore {
+public:
+  /// Bounded newest-first list of failure captures (at most 32 per page).
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue Captures(
+      std::optional<std::uint64_t> before_capture_id, std::size_t limit) = 0;
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue
+  QuerySummaries(const HistorianQuery &query) = 0;
+  /// Apply the export byte budget before decoding full retained records.
+  [[nodiscard]] virtual HistorianPage QueryExport(const HistorianQuery &query) = 0;
+  [[nodiscard]] virtual manyforge::content_identity::CanonicalValue Discover(
+      const std::string &kind, const std::string &after, std::size_t limit,
+      const std::optional<std::string> &application_start_id = std::nullopt) = 0;
+  virtual void Close() = 0;
+  /// The store owner's writer health (`AsyncHistorianHealthValue`) and disk
+  /// signals (`{queue_full, storage_full}`, OD-215) when the store is another
+  /// process's; nullopt: this process's writer is the store's.
+  [[nodiscard]] virtual std::optional<manyforge::content_identity::CanonicalValue>
+  OwnerHealth() {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<manyforge::content_identity::CanonicalValue>
+  OwnerDiskSignals() {
+    return std::nullopt;
+  }
+  /// The owner's writer was in a loss episode at its last reading (memory;
+  /// read each time the owner's disk signals or health are read).
+  [[nodiscard]] virtual bool OwnerLosing() const { return false; }
+};
+
 /// History store in a directory. Its file is named by its format version,
 /// ``history.v<N>.sqlite3``, and only that file is opened or created; a file
 /// holding another format is refused (``historian_storage_foreign``). Earlier
 /// History files in the directory are listed once at open, never opened, and
 /// reported in the retention document.
-class SqliteEventHistoryStore final : public IEventHistoryStore {
+class SqliteEventHistoryStore final : public IRetainedHistoryStore {
 public:
   /// The current-format History file in ``directory``.
   [[nodiscard]] static std::filesystem::path DatabasePath(
@@ -252,20 +286,20 @@ public:
   [[nodiscard]] HistorianPage Query(const HistorianQuery &query) override;
   /// Bounded newest-first list of failure captures (at most 32 per page).
   [[nodiscard]] manyforge::content_identity::CanonicalValue Captures(
-      std::optional<std::uint64_t> before_capture_id, std::size_t limit);
+      std::optional<std::uint64_t> before_capture_id, std::size_t limit) override;
   [[nodiscard]] manyforge::content_identity::CanonicalValue QuerySummaries(
-      const HistorianQuery& query);
+      const HistorianQuery& query) override;
   /// Apply the export byte budget before decoding full retained records.
-  [[nodiscard]] HistorianPage QueryExport(const HistorianQuery& query);
+  [[nodiscard]] HistorianPage QueryExport(const HistorianQuery& query) override;
   /// A start-scoped kind (``program_run_id`` and the other ids minted
   /// inside a start) lists one start's values (``application_start_id``,
   /// else this store's start) in number order; other kinds span all starts.
   [[nodiscard]] manyforge::content_identity::CanonicalValue Discover(
       const std::string& kind, const std::string& after, std::size_t limit,
-      const std::optional<std::string>& application_start_id = std::nullopt);
+      const std::optional<std::string>& application_start_id = std::nullopt) override;
   [[nodiscard]] std::optional<HistorianStoredEvent>
   Read(std::uint64_t sequence) override;
-  void Close();
+  void Close() override;
 
 private:
   class Impl;
@@ -365,6 +399,13 @@ private:
   bool queue_full_{};
   /// The episode's one log line, until the writer writes it.
   std::optional<std::string> unlogged_loss_;
+  /// The current episode's first and last loss: host CLOCK_MONOTONIC and UTC
+  /// nanoseconds. When the episode ends, the writer appends one
+  /// `historian_records_lost` row with them.
+  std::pair<std::int64_t, std::int64_t> first_loss_{};
+  std::pair<std::int64_t, std::int64_t> last_loss_{};
+  /// Losses counted when the previous episode ended.
+  std::uint64_t reported_losses_{};
   std::uint64_t health_generation_{};
   std::optional<std::string> error_code_;
   std::optional<std::string> error_message_;

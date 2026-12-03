@@ -334,10 +334,9 @@ export interface HistorianCapturePage {
 }
 
 export interface HistorianRetention {
-  schemaVersion: 'manyforge.historian_retention.v3';
+  schemaVersion: 'manyforge.historian_retention.v4';
   captures: HistorianCaptureRetention;
   partitionRowLimit: string;
-  partitionRecordByteLimit: string;
   databasePageByteLimit: string;
   durationGuaranteed: false;
   priorPruningKnown: boolean;
@@ -348,11 +347,13 @@ export interface HistorianRetention {
     format: string | null;
   }>;
   partitions: Array<{
-    partition: 'routine' | 'important';
+    partition: 'routine' | 'important' | 'node_attempts';
     retainedCount: string;
     retainedBytes: string;
     prunedCount: string;
     prunedBytes: string;
+    /** This partition's record byte budget. */
+    recordByteLimit: string;
     lastPrunedSequence: string | null;
     unknownTimeCount: string;
     regressedTimeCount: string;
@@ -397,4 +398,60 @@ export interface HistorianDetail {
   sequence: number;
   event: HistorianEvent;
   sections: Record<HistorianDetailSectionName, HistorianDetailSection>;
+}
+
+/** One counted instant node in one window (OD-455, `program_node_counts.v1`). */
+export interface ProgramNodeCountRow {
+  nodeInstanceId: string;
+  nodeId: string;
+  succeeded: number;
+  failed: number;
+  firstFinishedUtcNs: string;
+  lastFinishedUtcNs: string;
+}
+
+/** The counts of a run's instant nodes in one window (a count row, or a flight recorder's `counts`). */
+export interface ProgramNodeCounts {
+  fromUtcNs: string;
+  toUtcNs: string;
+  nodes: ProgramNodeCountRow[];
+  succeeded: number;
+  failed: number;
+}
+
+export type ProgramFlightRecorderTriggerKind =
+  | 'run_failed' | 'failure_pause' | 'stop' | 'halt' | 'cell_latched';
+
+/** One attempt a flight recorder kept (the batch v4 attempt entry, shown in part). */
+export interface ProgramFlightRecorderAttempt {
+  nodeInstanceId: string;
+  nodeId: string;
+  nodeAttemptId: number;
+  outcome: string;
+  startedUtcNs: string;
+  finishedUtcNs: string;
+  errorCode: string | null;
+}
+
+/** A run's last attempts saved at a failure, Stop, Halt or alarm (OD-455, `program_flight_recorder.v1`). */
+export interface ProgramFlightRecorder {
+  programRunId: number;
+  trigger: {
+    kind: ProgramFlightRecorderTriggerKind;
+    atUtcNs: string;
+    nodeInstanceId: string | null;
+    nodeAttemptId: number | null;
+    stopEventId: number | null;
+    code: string | null;
+  };
+  attempts: ProgramFlightRecorderAttempt[];
+  overwritten: number;
+  /** The counts at that instant: window and totals; their nodes are in the `parts` count rows saved with it. */
+  counts: {
+    fromUtcNs: string;
+    toUtcNs: string;
+    succeeded: number;
+    failed: number;
+    parts: number;
+  };
 }

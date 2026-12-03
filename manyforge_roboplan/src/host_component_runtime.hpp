@@ -101,6 +101,12 @@ class HostComponentRuntime final {
   /// cell-wide Stops; PD-2). Called after the Kernel's locks are released.
   void InterruptActions(const core::StopComponentInterrupts &interrupts);
 
+  /// OD-452: the Stops of these components ended uncontained ("stop
+  /// unconfirmed"): each one's next state report goes to the Kernel even when
+  /// unchanged, so an already-idle controller's own fresh idle report clears
+  /// the mark. Called after the Kernel's locks are released; memory only.
+  void ForwardNextStates(const core::StopComponentInterrupts &components);
+
   /// The host tick: reads every adapter and publishes on change.
   void Refresh();
 

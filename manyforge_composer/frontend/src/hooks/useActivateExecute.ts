@@ -123,7 +123,7 @@ export function useActivateExecute(
   /**
    * The next Recover and enable, then Enable all once none is left: the
    * causes are read again and must stay within what the operator confirmed
-   * (a recovered machine drops out); anything new stops the activation and
+   * (a recovered robot controller drops out); anything new stops the activation and
    * shows it.
    */
   const recoverNext = useCallback((current: number) => {

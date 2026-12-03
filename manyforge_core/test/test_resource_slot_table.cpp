@@ -97,11 +97,8 @@ TEST(ResourceSlotTableTest, TransfersCoordinatedDispatchedOwnersAtomicallyWithOn
                   .reserve_batch({reservation_owner(first, {ResourceId("a")}),
                                   reservation_owner(second, {ResourceId("b")})})
                   .ok());
-  ASSERT_TRUE(table
-                  .transition_batch({reservation_owner(first, {ResourceId("a")}),
-                                     reservation_owner(second, {ResourceId("b")})},
-                                    ResourceSlotState::kDispatched)
-                  .ok());
+  ASSERT_TRUE(table.transition(first, {ResourceId("a")}, ResourceSlotState::kDispatched).ok());
+  ASSERT_TRUE(table.transition(second, {ResourceId("b")}, ResourceSlotState::kDispatched).ok());
   const auto before = table.coherent_snapshot();
   const auto transferred = table.transfer_dispatched_owners(
       before, {transfer_owner(first, next_first, {ResourceId("a")}),
@@ -231,10 +228,10 @@ TEST(ResourceSlotTableTest, TransferValidatesCompleteCanonicalScopesAndEveryRowB
                                   reservation_owner(second, {ResourceId("c")})})
                   .ok());
   ASSERT_TRUE(table
-                  .transition_batch({reservation_owner(first, {ResourceId("a"), ResourceId("b")}),
-                                     reservation_owner(second, {ResourceId("c")})},
-                                    ResourceSlotState::kDispatched)
+                  .transition(first, {ResourceId("a"), ResourceId("b")},
+                              ResourceSlotState::kDispatched)
                   .ok());
+  ASSERT_TRUE(table.transition(second, {ResourceId("c")}, ResourceSlotState::kDispatched).ok());
   const auto before = table.coherent_snapshot();
   const auto first_row = transfer_owner(first, next_first, {ResourceId("a"), ResourceId("b")});
   const auto second_row = transfer_owner(second, next_second, {ResourceId("c")});
@@ -272,11 +269,8 @@ TEST(ResourceSlotTableTest, TransferRejectsInvalidOrReusedTargetIdentityWithoutM
                                   reservation_owner(second, {ResourceId("b")}),
                                   reservation_owner(unrelated, {ResourceId("c")})})
                   .ok());
-  ASSERT_TRUE(table
-                  .transition_batch({reservation_owner(first, {ResourceId("a")}),
-                                     reservation_owner(second, {ResourceId("b")})},
-                                    ResourceSlotState::kDispatched)
-                  .ok());
+  ASSERT_TRUE(table.transition(first, {ResourceId("a")}, ResourceSlotState::kDispatched).ok());
+  ASSERT_TRUE(table.transition(second, {ResourceId("b")}, ResourceSlotState::kDispatched).ok());
   const auto before = table.coherent_snapshot();
   const auto reject_next = [&](ResourceSlotOwnerDTO next_first, ResourceSlotOwnerDTO next_second) {
     EXPECT_FALSE(
@@ -506,7 +500,7 @@ TEST(ResourceSlotTableTest, BatchReservationRejectsOverlapAndRevisionDisagreemen
   EXPECT_EQ(table.coherent_snapshot().operation_resource_generation, 0U);
 }
 
-TEST(ResourceSlotTableTest, BatchTransitionAndReleaseEachAdvanceTheGenerationOnce) {
+TEST(ResourceSlotTableTest, BatchReleaseAdvancesTheGenerationOnce) {
   ResourceSlotTable table({ResourceId("robot.a.joint"), ResourceId("robot.b.joint")});
   const auto first = owner(1004U, 15U);
   const auto second = owner(1004U, 16U);
@@ -515,23 +509,20 @@ TEST(ResourceSlotTableTest, BatchTransitionAndReleaseEachAdvanceTheGenerationOnc
       reservation_owner(second, {ResourceId("robot.b.joint")})};
   ASSERT_TRUE(table.reserve_batch(owners).ok());
 
-  ASSERT_TRUE(table.transition_batch(owners, ResourceSlotState::kDispatched).ok());
-  auto snapshot = table.coherent_snapshot();
-  EXPECT_EQ(snapshot.operation_resource_generation, 2U);
-  EXPECT_TRUE(std::all_of(snapshot.slots.begin(), snapshot.slots.end(), [](const auto& slot) {
-    return slot.state == ResourceSlotState::kDispatched;
-  }));
-
-  ASSERT_TRUE(table.transition_batch(owners, ResourceSlotState::kTerminal).ok());
+  for (const auto& row : owners) {
+    ASSERT_TRUE(table.transition(row.owner, row.resources, ResourceSlotState::kDispatched).ok());
+    ASSERT_TRUE(table.transition(row.owner, row.resources, ResourceSlotState::kTerminal).ok());
+  }
+  const auto before = table.coherent_snapshot().operation_resource_generation;
   ASSERT_TRUE(table.release_batch(owners).ok());
-  snapshot = table.coherent_snapshot();
-  EXPECT_EQ(snapshot.operation_resource_generation, 4U);
+  const auto snapshot = table.coherent_snapshot();
+  EXPECT_EQ(snapshot.operation_resource_generation, before + 1U);
   EXPECT_TRUE(std::all_of(snapshot.slots.begin(), snapshot.slots.end(), [](const auto& slot) {
     return slot.state == ResourceSlotState::kFree && !slot.owner.has_value();
   }));
 }
 
-TEST(ResourceSlotTableTest, BatchTransitionAndReleasePrevalidateWithoutPartialMutation) {
+TEST(ResourceSlotTableTest, BatchReleasePrevalidatesWithoutPartialMutation) {
   ResourceSlotTable table({ResourceId("robot.a.joint"), ResourceId("robot.b.joint")});
   const auto first = owner(1004U, 15U);
   const auto second = owner(1004U, 16U);
@@ -543,11 +534,6 @@ TEST(ResourceSlotTableTest, BatchTransitionAndReleasePrevalidateWithoutPartialMu
 
   auto stale = owners;
   stale.back().owner.operation_revision = OperationRevision(2U);
-  const auto transition = table.transition_batch(stale, ResourceSlotState::kDispatched);
-  ASSERT_FALSE(transition.ok());
-  EXPECT_EQ(transition.error().details.at("reason"), "resource_owner_mismatch");
-  EXPECT_EQ(table.coherent_snapshot(), before);
-
   const auto release = table.release_batch(stale);
   ASSERT_FALSE(release.ok());
   EXPECT_EQ(release.error().details.at("reason"), "resource_owner_mismatch");
@@ -856,34 +842,6 @@ TEST(ResourceSlotTableTest, BatchRevisionAdvancesEveryParticipantOwnerExactlyOnc
   EXPECT_EQ(snapshot.operation_resource_generation, generation_before + 1U);
   EXPECT_TRUE(std::all_of(snapshot.slots.begin(), snapshot.slots.end(), [](const auto& slot) {
     return slot.state == ResourceSlotState::kReserved && slot.owner.has_value() &&
-           slot.owner->operation_revision == OperationRevision(2U);
-  }));
-}
-
-TEST(ResourceSlotTableTest, BatchTransitionRevisionPrevalidatesWithoutPartialMutation) {
-  ResourceSlotTable table({ResourceId("arm.j1"), ResourceId("gripper.j1")});
-  const std::vector<ResourceSlotReservationOwnerDTO> owners{
-      reservation_owner(owner(1U, 19U), {ResourceId("arm.j1")}),
-      reservation_owner(owner(1U, 20U), {ResourceId("gripper.j1")})};
-  ASSERT_TRUE(table.reserve_batch(owners).ok());
-  auto invalid = owners;
-  invalid.back().owner.operation_id = OperationNumber(2U);
-  const auto rejected = table.transition_and_revise_owner_batch(
-      invalid, ResourceSlotState::kTerminal, OperationRevision(2U));
-  ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "resource_revision_batch_row_invalid");
-  const auto unchanged = table.snapshot();
-  EXPECT_TRUE(std::all_of(unchanged.begin(), unchanged.end(), [](const auto& slot) {
-    return slot.state == ResourceSlotState::kReserved && slot.owner.has_value() &&
-           slot.owner->operation_revision == OperationRevision(1U);
-  }));
-
-  const auto revised = table.transition_and_revise_owner_batch(owners, ResourceSlotState::kTerminal,
-                                                               OperationRevision(2U));
-  ASSERT_TRUE(revised.ok()) << revised.error().message;
-  const auto terminal = table.snapshot();
-  EXPECT_TRUE(std::all_of(terminal.begin(), terminal.end(), [](const auto& slot) {
-    return slot.state == ResourceSlotState::kTerminal && slot.owner.has_value() &&
            slot.owner->operation_revision == OperationRevision(2U);
   }));
 }

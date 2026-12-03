@@ -44,17 +44,15 @@ const entry = (id: string, name: string): CatalogEntry => ({
   id, name, category: 'motion', description: name, stability: 'stable',
   kind: 'leaf', childrenMin: 0, childrenMax: 0, parameters: [],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'kernel.operation' },
-  runners: { py_trees: `${id}_v1` }, tags: [],
-  minProgramProfile: 'composable-cell-v1', blackboard: { reads: [], writes: [] },
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'kernel.operation', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: `${id}_v1` }, tags: [],
+  minProgramProfile: 'manyforge-cell-v1', blackboard: { reads: [], writes: [] },
   ownerContext: null, outcomes: {}, eventFamily: null,
 });
 
 const program = {
   api_version: 'manyforge.program.v2',
-  program_id: 'trip_presets',
-  program_profile: 'composable-cell-v1',
-  name: 'Trip presets',
+  program_profile: 'manyforge-cell-v1',
   catalog: { api_version: 'manyforge.node_catalog.v2', content_version: '2.7.0' },
   component_roles: {},
   target_roles: {},

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_core VERSION 0.3.1 LANGUAGES CXX)
+project(manyforge_core VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,6 +36,7 @@ endif()
 # Core library
 add_library(manyforge_core
   src/addressed_observed_state_publication.cpp
+  src/cell_model_state.cpp
   src/configured_robot_measured_state.cpp
   src/component_lifecycle.cpp
   src/component_state.cpp
@@ -92,6 +93,7 @@ add_library(manyforge_core
   src/trajectory_progress_projection.cpp
   src/observed_robot_state_provider.cpp
   src/pose_math.cpp
+  src/process_diagnostics.cpp
   src/resource_addressed_execution_kernel.cpp
   src/resource_addressed_kernel_admission.cpp
   src/resource_addressed_kernel_runtime.cpp
@@ -129,6 +131,9 @@ add_library(manyforge_core
   src/trajectory_sampler.cpp
   src/trajectory_splice.cpp
   src/collision_policy_evaluator.cpp
+  src/collision_rule.cpp
+  src/collision_rule_codec.cpp
+  src/collision_rule_resolver.cpp
   src/collision_validation_coordinator.cpp
   src/ordered_contact_validation.cpp
   src/parallel_collision_validation_worker_pool.cpp
@@ -218,6 +223,12 @@ if(BUILD_TESTING)
   add_executable(test_version test/test_version.cpp)
   target_link_libraries(test_version PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_version
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_process_diagnostics test/test_process_diagnostics.cpp)
+  target_link_libraries(test_process_diagnostics PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_process_diagnostics
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_kinematic_state_view_provider
@@ -622,6 +633,13 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_runtime_collision_monitor
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  add_executable(test_cell_model_state
+    test/test_cell_model_state.cpp)
+  target_link_libraries(test_cell_model_state PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_cell_model_state
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_runtime_collision_query_session
     test/test_runtime_collision_query_session.cpp)
   target_link_libraries(test_runtime_collision_query_session PRIVATE
@@ -635,6 +653,14 @@ if(BUILD_TESTING)
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_execution_progress_publication
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_execution_progress_publication_timing
+    test/test_execution_progress_publication_timing.cpp src/execution_progress_publication.cpp)
+  target_compile_definitions(test_execution_progress_publication_timing PRIVATE
+    MANYFORGE_CORE_PROGRESS_TIMING)
+  target_link_libraries(test_execution_progress_publication_timing PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_execution_progress_publication_timing PROPERTIES TIMEOUT 30)
 
   add_executable(test_trajectory_progress_projection
     test/test_trajectory_progress_projection.cpp)
@@ -768,6 +794,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_collision_policy_evaluator PRIVATE
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_collision_policy_evaluator
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_collision_rule_resolver
+    test/test_collision_rule_resolver.cpp)
+  target_link_libraries(test_collision_rule_resolver PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_collision_rule_resolver
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_collision_rule_wire_codec
+    test/test_collision_rule_wire_codec.cpp)
+  target_link_libraries(test_collision_rule_wire_codec PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_collision_rule_wire_codec
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_collision_validation_coordinator

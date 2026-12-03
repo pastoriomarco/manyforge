@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_roboplan VERSION 0.3.1 LANGUAGES CXX)
+project(manyforge_roboplan VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,7 +111,9 @@ if(NOT TARGET manyforge_component_manager OR
 endif()
 
 # The execution host's event stream is served by the shared private stream
-# server (header-only; its own tests stay in its standalone build).
+# server (header-only; its own tests stay in its standalone build); the same
+# directory builds the engine link library (manyforge::engine_link) that
+# serves execution-engine.sock.
 if(NOT TARGET manyforge::private_stream)
   add_subdirectory(
     "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_private_stream"
@@ -141,7 +143,8 @@ target_include_directories(manyforge_roboplan_scene_factory PUBLIC
 target_compile_definitions(manyforge_roboplan_scene_factory PRIVATE
   COAL_DISABLE_HPP_FCL_WARNINGS)
 target_link_libraries(manyforge_roboplan_scene_factory PUBLIC
-  roboplan::roboplan)
+  roboplan::roboplan
+  PRIVATE manyforge_collision)
 
 add_library(manyforge_roboplan_collision_projection
   src/retained_collision_world_projector.cpp
@@ -493,6 +496,28 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   manyforge_register_component_adapter_family(
     manyforge_pointcloud_adapter_family pointcloud)
 
+  # The vendor-neutral I/O bank (an owner-less model-form I/O device on its
+  # `manyforge_io_interfaces` topics, OD-327). The interface package is built
+  # first into the ROS overlay (scripts/ros/build-ros2-control-runtime.sh); a
+  # configure without it builds no `ros_io_bank` family.
+  find_package(manyforge_io_interfaces QUIET)
+  if(manyforge_io_interfaces_FOUND)
+    add_library(manyforge_io_bank_adapter_family SHARED
+      src/io_bank_adapter_family.cpp
+      src/io_bank_component.cpp
+      src/ros_io_bank_link.cpp)
+    target_include_directories(manyforge_io_bank_adapter_family PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(manyforge_io_bank_adapter_family PRIVATE
+      manyforge_roboplan_ros2_control_runtime
+      rclcpp::rclcpp
+      ${manyforge_io_interfaces_TARGETS})
+    manyforge_register_component_adapter_family(
+      manyforge_io_bank_adapter_family ros_io_bank)
+  else()
+    message(STATUS "manyforge_io_interfaces not found: no ros_io_bank adapter family")
+  endif()
+
   # The assistant (a `kind: assistant` model); its host runs as the
   # component's own process and owns the chat bridge.
   add_library(manyforge_assistant_adapter_family SHARED
@@ -524,6 +549,9 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_assistant_adapter_family
     manyforge_xarm_adapter_family
     manyforge_isaac_adapter_family)
+  if(TARGET manyforge_io_bank_adapter_family)
+    list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_io_bank_adapter_family)
+  endif()
 endif()
 
 add_library(manyforge_roboplan_worker_protocol STATIC
@@ -588,6 +616,23 @@ target_link_libraries(manyforge_roboplan_cell_admission_command_codec
 
 install(TARGETS manyforge_roboplan_candidate_worker RUNTIME DESTINATION bin)
 
+# The execution host's engine-link routing: element lines, the planner pool
+# and the capacities sized from the captured Program (engine-receiver
+# contract §1, §2; S1.5). ROS-free.
+# S1.6: the pushed facts' publisher (contract §4) is part of it.
+# OD-427: the simulator element's requests on the simulator component's
+# clients (ISimulationRequests) are part of it too.
+add_library(manyforge_roboplan_engine_routing STATIC
+  src/execution_host_engine_routing.cpp
+  src/execution_host_engine_facts.cpp
+  src/execution_host_engine_elements.cpp
+  src/execution_host_simulation_requests.cpp)
+target_include_directories(manyforge_roboplan_engine_routing
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(manyforge_roboplan_engine_routing
+  PUBLIC manyforge_core manyforge::engine_link Threads::Threads)
+
 if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   # The host's units, compiled once with the installed host's flags and
   # shared with its test variants below. The common units read no fixture
@@ -607,6 +652,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   add_library(manyforge_ros2_control_execution_host_production_objects OBJECT
     src/managed_projection_registry.cpp
     src/execution_host_surface.cpp
+      src/execution_host_surface_engine.cpp
     src/applied_program_blackboard_installation.cpp
     src/applied_global_io_rule_installation.cpp
     src/host_io_provider_installation.cpp
@@ -636,6 +682,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
       manyforge_component_manager
       manyforge::content_identity
       manyforge::private_stream
+      manyforge::engine_link
+      manyforge_roboplan_engine_routing
       manyforge::scene
       manyforge::scene_value_codec
       manyforge_deployment
@@ -664,6 +712,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_component_manager
     manyforge::content_identity
     manyforge::private_stream
+    manyforge::engine_link
+    manyforge_roboplan_engine_routing
     manyforge::scene
     manyforge::scene_value_codec
     manyforge_deployment
@@ -712,6 +762,7 @@ if(BUILD_TESTING)
       $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
       src/managed_projection_registry.cpp
       src/execution_host_surface.cpp
+      src/execution_host_surface_engine.cpp
       src/applied_program_blackboard_installation.cpp
       src/applied_global_io_rule_installation.cpp
       src/host_io_provider_installation.cpp
@@ -741,6 +792,8 @@ if(BUILD_TESTING)
       manyforge_component_manager
       manyforge::content_identity
       manyforge::private_stream
+      manyforge::engine_link
+      manyforge_roboplan_engine_routing
       manyforge::scene
       manyforge::scene_value_codec
       manyforge_deployment
@@ -758,6 +811,7 @@ if(BUILD_TESTING)
       $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
       src/managed_projection_registry.cpp
       src/execution_host_surface.cpp
+      src/execution_host_surface_engine.cpp
       src/applied_program_blackboard_installation.cpp
       src/applied_global_io_rule_installation.cpp
       src/host_io_provider_installation.cpp
@@ -790,6 +844,8 @@ if(BUILD_TESTING)
       manyforge_component_manager
       manyforge::content_identity
       manyforge::private_stream
+      manyforge::engine_link
+      manyforge_roboplan_engine_routing
       manyforge::scene
       manyforge::scene_value_codec
       manyforge_deployment
@@ -1176,6 +1232,19 @@ if(BUILD_TESTING)
       gtest_discover_tests(test_pointcloud_source_adapter
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+      # The shared I/O bank tracker and the `ros_io_bank` component (ROS-free,
+      # with a fake link).
+      add_executable(test_io_bank_component
+        test/test_io_bank_tracker.cpp
+        test/test_io_bank_component.cpp
+        src/io_bank_component.cpp)
+      target_include_directories(test_io_bank_component PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include")
+      target_link_libraries(test_io_bank_component PRIVATE
+        manyforge_core manyforge::content_identity GTest::gtest_main)
+      gtest_discover_tests(test_io_bank_component
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
       add_executable(test_assistant_component_adapter
         test/test_assistant_component_adapter.cpp
         src/assistant_component_adapter.cpp)
@@ -1187,18 +1256,21 @@ if(BUILD_TESTING)
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
       # The registry loads the real Mock and simulation_interfaces family
-      # libraries from a test index.
+      # libraries from a test index, and every family of this build tree's
+      # index as the execution host does (discovered below, in the host
+      # tests' environment).
+      list(LENGTH MANYFORGE_COMPONENT_ADAPTER_FAMILIES _MANYFORGE_ADAPTER_FAMILY_COUNT)
       add_executable(test_component_adapter_registry
         test/test_component_adapter_registry.cpp)
       target_compile_definitions(test_component_adapter_registry PRIVATE
         MANYFORGE_MOCK_ADAPTER_FAMILY_LIBRARY="$<TARGET_FILE:manyforge_mock_adapter_family>"
-        MANYFORGE_SIMULATION_ADAPTER_FAMILY_LIBRARY="$<TARGET_FILE:manyforge_simulation_adapter_family>")
+        MANYFORGE_SIMULATION_ADAPTER_FAMILY_LIBRARY="$<TARGET_FILE:manyforge_simulation_adapter_family>"
+        MANYFORGE_COMPONENT_ADAPTER_PREFIX="${MANYFORGE_COMPONENT_ADAPTER_PREFIX}"
+        MANYFORGE_COMPONENT_ADAPTER_FAMILY_COUNT=${_MANYFORGE_ADAPTER_FAMILY_COUNT})
       add_dependencies(test_component_adapter_registry
-        manyforge_mock_adapter_family manyforge_simulation_adapter_family)
+        ${MANYFORGE_COMPONENT_ADAPTER_FAMILIES})
       target_link_libraries(test_component_adapter_registry PRIVATE
         manyforge_roboplan_ros2_control_runtime GTest::gtest_main)
-      gtest_discover_tests(test_component_adapter_registry
-        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     endif()
 
     add_executable(test_ros2_control_component_state
@@ -1206,12 +1278,41 @@ if(BUILD_TESTING)
     target_link_libraries(test_ros2_control_component_state PRIVATE
       manyforge_roboplan_ros2_control_component_state GTest::gtest_main)
 
+    add_executable(test_execution_host_engine_routing
+      test/test_execution_host_engine_routing.cpp)
+    target_link_libraries(test_execution_host_engine_routing PRIVATE
+      manyforge_roboplan_engine_routing GTest::gtest_main)
+
+    add_executable(test_execution_host_engine_facts
+      test/test_execution_host_engine_facts.cpp)
+    target_link_libraries(test_execution_host_engine_facts PRIVATE
+      manyforge_roboplan_engine_routing GTest::gtest_main)
+    add_executable(test_execution_host_engine_elements
+      test/test_execution_host_engine_elements.cpp)
+    target_link_libraries(test_execution_host_engine_elements PRIVATE
+      manyforge_roboplan_engine_routing GTest::gtest_main)
+
     add_executable(test_host_component_runtime
       test/test_host_component_runtime.cpp)
     target_include_directories(test_host_component_runtime PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_host_component_runtime PRIVATE
       manyforge_roboplan_execution_host_support GTest::gtest_main)
+
+    # OD-452: after an unconfirmed Stop the host forwards the robot's next
+    # state report; a real Kernel from the core test fixture (which supplies
+    # the allocator hooks of this executable).
+    add_executable(test_host_stop_unconfirmed_forward
+      test/test_host_stop_unconfirmed_forward.cpp)
+    target_include_directories(test_host_stop_unconfirmed_forward PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+    target_include_directories(test_host_stop_unconfirmed_forward SYSTEM PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
+    target_compile_definitions(test_host_stop_unconfirmed_forward PRIVATE
+      MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+    target_link_libraries(test_host_stop_unconfirmed_forward PRIVATE
+      manyforge_roboplan_execution_host_support manyforge_core SQLite::SQLite3 GTest::gtest_main)
 
     add_executable(test_retained_cell_runtime
       test/test_retained_cell_runtime.cpp)
@@ -1335,25 +1436,29 @@ if(BUILD_TESTING)
         manyforge_deployment manyforge_component_manager manyforge_core
         manyforge_core_sqlite_operation_journal
         manyforge::content_identity manyforge::scene_value_codec
+        manyforge::private_stream
         SQLite::SQLite3 Threads::Threads GTest::gtest_main)
       add_dependencies(test_host_io_provider_installation
         manyforge_prepare_activation)
       gtest_discover_tests(test_host_io_provider_installation
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS}
           FIXTURES_REQUIRED ProgramCapturePackage)
-      # The Deployment package's fixture test isn't part of this build's
-      # tests; produce the same prepared activation here.
-      add_test(NAME ProgramCapturePackage
-        COMMAND "${CMAKE_COMMAND}" -E env
-          "PYTHONPATH=${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_behavior:${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
-          "${Python3_EXECUTABLE}"
-          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test/produce_activation_package.py"
-          --tool "$<TARGET_FILE:manyforge_prepare_activation>"
-          --workspace "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
-          --package-root "${_MANYFORGE_PROGRAM_CAPTURE_BINARY_DIR}/program_capture_package"
-          --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell")
-      set_tests_properties(ProgramCapturePackage PROPERTIES
-        FIXTURES_SETUP ProgramCapturePackage TIMEOUT 120)
+      # Produce the prepared activation here only when the Deployment
+      # package's own fixture test (a superset, same directory) is not part of
+      # this build's tests: two setups would rewrite one package directory.
+      if(NOT TARGET test_program_contract)
+        add_test(NAME ProgramCapturePackage
+          COMMAND "${CMAKE_COMMAND}" -E env
+            "PYTHONPATH=${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_behavior:${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
+            "${Python3_EXECUTABLE}"
+            "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test/produce_activation_package.py"
+            --tool "$<TARGET_FILE:manyforge_prepare_activation>"
+            --workspace "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}"
+            --package-root "${_MANYFORGE_PROGRAM_CAPTURE_BINARY_DIR}/program_capture_package"
+            --scenario "examples/mock_lite6_pick_and_place.scenario=lite6_pick_place_cell")
+        set_tests_properties(ProgramCapturePackage PROPERTIES
+          FIXTURES_SETUP ProgramCapturePackage TIMEOUT 120)
+      endif()
 
       # The real command surface with the host's sources (no main), served
       # over its ordinary socket: the output lane.
@@ -1379,6 +1484,8 @@ if(BUILD_TESTING)
         manyforge_component_manager
         manyforge::content_identity
         manyforge::private_stream
+        manyforge::engine_link
+        manyforge_roboplan_engine_routing
         manyforge::scene
         manyforge::scene_value_codec
         manyforge_deployment
@@ -1388,6 +1495,52 @@ if(BUILD_TESTING)
         GTest::gtest_main)
       gtest_discover_tests(test_execution_host_io_output_lane
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      add_executable(generate_l1_producer_fixtures
+        test/generate_l1_producer_fixtures.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>)
+      target_include_directories(generate_l1_producer_fixtures PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+      target_compile_definitions(generate_l1_producer_fixtures PRIVATE MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+      get_target_property(_l1_fixture_link_libraries test_execution_host_io_output_lane LINK_LIBRARIES)
+      # The Core test fixture supplies the allocator hooks for this executable.
+      add_executable(test_execution_host_control_end
+        test/test_execution_host_control_end.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_production_objects>)
+      target_include_directories(test_execution_host_control_end PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+      target_include_directories(test_execution_host_control_end SYSTEM PRIVATE
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
+      target_compile_definitions(test_execution_host_control_end PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1
+        MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+      target_link_libraries(test_execution_host_control_end PRIVATE ${_l1_fixture_link_libraries})
+      gtest_discover_tests(test_execution_host_control_end
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      # E5: one table-driven test per element; the fake Kernel answers with
+      # the host's own encoders (execution_host_responses.hpp, C13).
+      add_executable(test_execution_host_engine_element_tables
+        test/test_execution_host_engine_element_tables.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>)
+      target_include_directories(test_execution_host_engine_element_tables PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+      target_compile_definitions(test_execution_host_engine_element_tables PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+      target_link_libraries(test_execution_host_engine_element_tables PRIVATE
+        ${_l1_fixture_link_libraries})
+      gtest_discover_tests(test_execution_host_engine_element_tables
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      list(REMOVE_ITEM _l1_fixture_link_libraries GTest::gtest_main)
+      target_link_libraries(generate_l1_producer_fixtures PRIVATE ${_l1_fixture_link_libraries})
+      add_test(NAME L1RealProducerFixturesFresh
+        COMMAND "${Python3_EXECUTABLE}"
+          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_program_engine/test/fixtures/generate_l1_producer_fixtures.py"
+          --check --producer "$<TARGET_FILE:generate_l1_producer_fixtures>")
     endif()
 
     add_executable(test_managed_kernel_admission_gate
@@ -1947,6 +2100,14 @@ if(BUILD_TESTING)
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    if(TARGET test_component_adapter_registry)
+      # The host tests' library environment: a family the host couldn't
+      # load fails here by name.
+      gtest_discover_tests(test_component_adapter_registry
+        PROPERTIES
+          ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+          TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    endif()
     if(TARGET test_retained_execution_host_unit_adapter)
     # The execution host loads its adapter families from the build tree's
     # ament prefix, as scripts/test-all.sh does.
@@ -2014,6 +2175,22 @@ if(BUILD_TESTING)
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_execution_host_engine_routing
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_execution_host_engine_facts
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_execution_host_engine_elements
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_host_stop_unconfirmed_forward
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     gtest_discover_tests(test_host_component_runtime
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
@@ -2067,5 +2244,77 @@ if(BUILD_TESTING)
           "PYTHONOPTIMIZE=1;PYTHONPATH=${_MANYFORGE_WORKSPACE_ROOT};LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  endif()
+endif()
+
+# S2.8 step 2: reference tests of the host's engine elements, per source file
+# (test/test_ref_<source>.cpp).
+if(BUILD_TESTING AND GTest_FOUND)
+  add_executable(test_ref_test_pneumatic_gripper_route
+    test/test_ref_test_pneumatic_gripper_route.cpp)
+  target_link_libraries(test_ref_test_pneumatic_gripper_route PRIVATE
+    manyforge_roboplan_engine_routing GTest::gtest_main)
+  gtest_discover_tests(test_ref_test_pneumatic_gripper_route
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  add_executable(test_ref_test_mock_simulation_runner
+    test/test_ref_test_mock_simulation_runner.cpp)
+  target_link_libraries(test_ref_test_mock_simulation_runner PRIVATE
+    manyforge_roboplan_engine_routing GTest::gtest_main)
+  gtest_discover_tests(test_ref_test_mock_simulation_runner
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  # OD-427: the runner's simulator port's results on the host element.
+  add_executable(test_ref_test_program_simulation_port
+    test/test_ref_test_program_simulation_port.cpp)
+  target_link_libraries(test_ref_test_program_simulation_port PRIVATE
+    manyforge_roboplan_engine_routing GTest::gtest_main)
+  gtest_discover_tests(test_ref_test_program_simulation_port
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # These decode the engine's requests with the host's command decoder
+  # (execution_host_commands.cpp), linked as test_execution_host_io_output_lane.
+  if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
+    foreach(_host_test
+        test_ref_test_gateway_calls
+        test_ref_test_io_watch_transport)
+      add_executable(${_host_test}
+        test/${_host_test}.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_production_objects>)
+      target_include_directories(${_host_test} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+      target_compile_definitions(${_host_test} PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS
+        MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+      target_link_libraries(${_host_test} PRIVATE
+        manyforge_roboplan_managed_kernel_apply_fence
+        manyforge_deployment_program_io_condition_compiler
+        manyforge_roboplan_cell_admission_command_codec
+        manyforge_roboplan_ros2_control_runtime
+        manyforge_roboplan_process_candidate_client
+        manyforge_roboplan_retained_consumer
+        manyforge_roboplan_scene_factory
+        manyforge_component_manager
+        manyforge::content_identity
+        manyforge::private_stream
+        manyforge::engine_link
+        manyforge_roboplan_engine_routing
+        manyforge::scene
+        manyforge::scene_value_codec
+        manyforge_deployment
+        manyforge::persistence
+        SQLite::SQLite3
+        Threads::Threads
+        GTest::gtest_main)
+      gtest_discover_tests(${_host_test}
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    endforeach()
   endif()
 endif()

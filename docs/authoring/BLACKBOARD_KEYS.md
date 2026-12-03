@@ -54,7 +54,7 @@ blackboard:
 | Persistence | Lifetime | Starting value at Run |
 | --- | --- | --- |
 | `run` | One Program run | `initial:`, otherwise empty |
-| `persistent` | Survives runs, Reset (unless Reset reloads the initial scene) and restarts | The stored value, otherwise `initial:`, otherwise empty |
+| `persistent` | Survives runs, Reset (unless the Reset resets stored values) and restarts | The stored value, otherwise `initial:`, otherwise empty |
 
 A key with no value yet can still be written; a node that **reads** it
 before any value exists fails, naming the key. Starting values are loaded by
@@ -82,15 +82,18 @@ the Program runner itself, so a key declared `read` still receives its
 - Stored values follow the Program the runner actually activates. An Apply
   that a later one replaced before the runner activated it has no effect on
   them.
-- A Reset with **Reload initial scene** also resets every persistent key,
-  whatever its access, to `initial:` (or empty). Its confirmation lists the
-  stored values it resets (current value → new value), and each reset is
-  recorded in the stored-value edits with that Reset. If they cannot be
-  reset, the Reset fails by name before the Scene is reloaded and the stored
-  values stay; Reset again to retry. The keys are reset before the Scene
-  reloads: if the Scene reload then fails, Reset again to finish it (after New
-  or Load instead, the keys stay reset although the Scene was not reloaded).
-  A Reset without that option keeps them.
+- A Reset with **Reset stored values to their initial values** (off by
+  default) resets every persistent key, whatever its access, to `initial:`
+  (or empty). The option is independent of **Reload initial scene** and
+  **Reset robot position**. Its confirmation lists the stored values it
+  resets (current value → new value), and each reset is recorded in the
+  stored-value edits with that Reset. If they cannot be reset, the Reset
+  fails by name before the Scene is reloaded or the robot moved, and the
+  stored values stay; Reset again to retry. The keys are reset first: if the
+  Scene reload or the position reset then fails, Reset again to finish it
+  (after New or Load instead, the keys stay reset although the Scene was not
+  reloaded). A Reset without that option, including one with **Reload initial
+  scene** alone, keeps them.
 - A persistent key cannot be a computed key.
 
 ## 5. Computed keys
@@ -139,7 +142,17 @@ uses a frame of something that moves (another robot, a carried object), that
 frame is read once when the motion starts, and the target stays fixed from
 then on.
 
-**Writing, by the operator** (Program run details → Advanced):
+**Reading, by the operator:** the viewer's **Keys** panel lists every
+declared key of the run with its type and current value (poses in a compact
+form), re-read while the panel is open whenever the run's state or a node's
+status changes. A key without a value shows *no value*; a value too large to
+show (beyond 16 KiB, a text over 2048 bytes, more than 512 elements or nested
+deeper than 16 levels, for example a long model response) shows *too large to
+show*. Without a run the panel shows *No run is active*. The same values are
+read with `GET /api/program/runs/{program_run_id}/blackboard-values?application_start_id=<id>`
+(`manyforge.program_runtime_blackboard_values.v1`); the read changes nothing.
+
+**Writing, by the operator** (the viewer's **Keys** panel):
 
 - Runtime blackboard: write a value, with an editor for the key's type, for
   keys declared `write` or `read_write`, while the run is running or paused
@@ -152,15 +165,49 @@ then on.
 
 ## 7. System keys
 
-The system writes three families of read-only keys: `node_outcome.<node>`
-(each motion node's last outcome, `none` until it ends in this Run),
+The system writes four families of read-only keys: `node_outcome.<node>`
+(each motion node's last outcome, `none` until it ends in this Run and
+again while it runs a new attempt),
 `interrupt_state.<rule_id>` (each Deployment global rule's state: `inactive`,
-`clear` or `tripped`; no value while the rule can't watch its signals) and
+`clear` or `tripped`; no value while the rule can't watch its signals),
+`motion_group_state.<group>` (each motion group's state, as its row in the
+Motion panel shows it) and
 `active_tcp/<component_id>/<command_target_id>` (the
 [Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`). You never declare or write
 these keys, and no key, namespace or Program parameter may use the names
-`node_outcome`, `interrupt_state` or `active_tcp`. The first two values are
-listed in [Interrupts](INTERRUPTS.md#6-system-keys-and-their-values).
+`node_outcome`, `interrupt_state`, `motion_group_state` or `active_tcp`. The
+values of the first three are listed in
+[Interrupts](INTERRUPTS.md#6-system-keys-and-their-values).
+
+### Motion group state
+
+Every motion group of the Program has a `string` key
+`motion_group_state.<group>`: one for each execution group a node names, and
+`motion_group_state.all` for the **All groups** row. Program logic reads it
+like any key (Check value, Wait, conditions, computed keys, **Use key…**), for
+example to test whether one robot is stopped while another keeps working.
+
+| Value | Motion panel | Meaning |
+| --- | --- | --- |
+| `ready` | Waiting for Run | The group's work has not been released yet: it starts when Run is pressed |
+| `running` | Running | Released; none of its nodes is held |
+| `stopping` | Stopping | A Stop of the group is in progress (until each motion it stopped is recorded), or a Halt is settling |
+| `held` | Stopped | Every node of the group is stopped (Resume continues it), or the run is halted (Execute continues it) |
+| `mixed` | Mixed | Some of its nodes are held, others are not |
+| `faulted` | Stop fault | A Stop of the group failed and needs recovery |
+| `unavailable` | — | No current Run (before the first Run, after Reset, once the Run has ended), or the group's state cannot be read |
+
+- The value is the group's state in the run's runtime controls, written by
+  the Program runner each time it changes. It is `unavailable` between
+  Runs and becomes the group's state when a Run starts (`ready` while its
+  work waits for Run).
+- A group stopped by a failure pause (all groups, or the failed node's own
+  groups with `intervention_stop_scope: own_groups`) is `held` until the
+  hold that owns it is retried or continued.
+- A Halt shows every group `stopping` until it settles, then `held`; a group
+  whose Stop failed shows `faulted`.
+- Neither nodes nor the operator can write it. A Program that reads the key
+  of a group it does not have is refused by validation.
 
 `active_tcp` is a structured key. The runtime uses it for a move's **Current**
 selector, and the run view displays it. Robot Control reads the robot's status.

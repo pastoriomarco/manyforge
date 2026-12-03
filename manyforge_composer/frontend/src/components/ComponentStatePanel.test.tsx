@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { reactPropsHost } from '../test/reactPropsHost';
 import type { ComponentState } from '../types/components';
-import { CellComponentsCard, ComponentStatePanel } from './ComponentStatePanel';
+import { CellComponentsCard, ComponentStatePanel, requestErrorText } from './ComponentStatePanel';
+import { ApiError } from '../api/client';
 
 const api = vi.hoisted(() => ({
   action: vi.fn(),
@@ -21,7 +22,7 @@ vi.mock('../api/client', async (original) => ({
   } },
 }));
 
-afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
 
 function state(patch: Partial<ComponentState> = {}): ComponentState {
   return {
@@ -61,10 +62,26 @@ describe('ComponentStatePanel', () => {
         vendor_code: 'C31', vendor_text: 'Abnormal current', since_ns: 1 },
     })} />);
     expect(html).toContain('Robot stopped itself');
+    // The typed code beside the catalogue text, so the operator can quote it.
+    expect(html).toContain('<strong>Robot stopped itself (fault_protective_stop)</strong>');
     expect(html).toContain('Check for an obstruction, then Recover.');
     expect(html).toContain('Operator action: Recover');
     expect(html).toContain('Vendor: C31 · Abnormal current');
     expect(html).toContain('status-error');
+  });
+
+  it('shows when a fault began and a launch fault\'s output tail, collapsed with Copy', () => {
+    vi.stubEnv('TZ', 'Asia/Kolkata');
+    const html = renderToStaticMarkup(<ComponentStatePanel enabled state={state({
+      lifecycle: 'fault',
+      fault: { code: 'fault_process_exited', message: 'exited', clearable: true, operator_action: 'recover',
+        since_ns: 1, since_utc_ns: '1795514400123000000', output_tail: 'line 1\nValueError: bad <config>' },
+    })} />);
+    expect(html).toContain('<small class="muted" title="2026-11-24 10:00:00.123 UTC"> since 2026-11-24 15:30:00.123 (');
+    expect(html).toContain('<details class="process-output-tail"><summary>Process output (last lines)</summary>');
+    expect(html).toContain('<pre>line 1\nValueError: bad &lt;config&gt;</pre>');
+    expect(html).toContain('>Copy</button>');
+    expect(html).not.toContain('<details class="process-output-tail" open');
   });
 
   it('shows reason, action in progress and the last result; buttons wait for the action', () => {
@@ -99,7 +116,17 @@ describe('ComponentStatePanel', () => {
   });
 });
 
-describe('ComponentStatePanel in a machine', () => {
+it('names a refused component request by its catalogue text and its typed code', () => {
+  expect(requestErrorText(new ApiError('C31', 409, { detail: { code: 'fault_protective_stop', message: 'C31' } })))
+    .toBe('Robot stopped itself (fault_protective_stop)');
+  // Without a catalogue row the message stands for the text; a code-only text is not repeated.
+  expect(requestErrorText(new ApiError('owner busy', 409, { detail: { code: 'x_busy', message: 'owner busy' } })))
+    .toBe('owner busy (x_busy)');
+  expect(requestErrorText(new ApiError('x_busy', 409, { detail: { code: 'x_busy', message: '' } }))).toBe('x_busy');
+  expect(requestErrorText(new Error('busy'))).toBe('busy');
+});
+
+describe('ComponentStatePanel in a robot controller', () => {
   const owner = state({
     component_id: 'lite6', lifecycle: 'fault', capabilities: ['power_off', 'reboot'],
     fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
@@ -190,8 +217,8 @@ describe('ComponentActions power confirmation', () => {
     });
   }
 
-  it('other actions run without a confirmation; a machine recovers as a group', async () => {
-    // A machine's Recover runs as a group so its unprepared members prepare after it.
+  it('other actions run without a confirmation; a robot controller recovers as a group', async () => {
+    // A robot controller's Recover runs as a group so its unprepared members prepare after it.
     api.groupAction.mockResolvedValueOnce({ action: 'recover' });
     const { root, button, dialogs } = await mounted();
     try {
@@ -263,14 +290,14 @@ describe('CellComponentsCard', () => {
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(host as unknown as Element);
     await act(() => root.render(<CellComponentsCard enabled states={[
-      state({ component_id: 'machine', lifecycle: 'not_prepared' }),
-      state({ component_id: 'machine_arm', owner_id: 'machine', role: 'arm', lifecycle: 'offline' }),
+      state({ component_id: 'controller', lifecycle: 'not_prepared' }),
+      state({ component_id: 'controller_arm', owner_id: 'controller', role: 'arm', lifecycle: 'offline' }),
       state({ component_id: 'gripper', lifecycle: 'prepared' }),
       state({ component_id: 'camera', lifecycle: 'enabled' }),
     ]} />));
     try {
       await act(() => find((props) => props.type === 'button' && props.children === 'Prepare all').onClick?.());
-      expect(api.groupAction).toHaveBeenCalledExactlyOnceWith('prepare', ['machine', 'machine_arm']);
+      expect(api.groupAction).toHaveBeenCalledExactlyOnceWith('prepare', ['controller', 'controller_arm']);
     } finally { await act(() => root.unmount()); }
   });
 
@@ -312,16 +339,16 @@ describe('CellComponentsCard', () => {
 
 describe('Recover and enable (OD-54)', () => {
   const stop = { code: 'estop' as const, message: 'E-stop pressed or not yet cleared', since_ns: 1, vendor_code: 'C2' };
-  const machine = state({ component_id: 'lite6', stop });
+  const robotController = state({ component_id: 'lite6', stop });
   const arm = state({ owner_id: 'lite6', reason: { code: 'stopped_by_estop', message: '' } });
 
-  it('labels Enable "Recover and enable" while the machine reports an e-stop, and shows the e-stop', () => {
-    const armHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={arm} states={[machine, arm]} />);
+  it('labels Enable "Recover and enable" while the robot controller reports an e-stop, and shows the e-stop', () => {
+    const armHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={arm} states={[robotController, arm]} />);
     expect(armHtml).toContain('>Recover and enable</button>');
     expect(armHtml).toContain('Stopped by e-stop');
-    const machineHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={machine} states={[machine, arm]} />);
-    expect(machineHtml).toContain('<dd>E-stop</dd>');
-    expect(machineHtml).toContain('E-stop pressed or not yet cleared (C2)');
+    const robotControllerHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={robotController} states={[robotController, arm]} />);
+    expect(robotControllerHtml).toContain('<dd>E-stop</dd>');
+    expect(robotControllerHtml).toContain('E-stop pressed or not yet cleared (C2)');
     // Without a fault or e-stop it stays plain Enable.
     expect(renderToStaticMarkup(<ComponentStatePanel enabled state={state()} />)).toContain('>Enable</button>');
   });
@@ -338,7 +365,7 @@ describe('Recover and enable (OD-54)', () => {
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(host as unknown as Element);
     try {
-      await act(() => root.render(<ComponentStatePanel enabled state={arm} states={[machine, arm]}
+      await act(() => root.render(<ComponentStatePanel enabled state={arm} states={[robotController, arm]}
         applicationStartId="3f9a000000000001" />));
       await act(() => find((props) => props.type === 'button' && props.children === 'Recover and enable').onClick?.());
       await act(async () => { await new Promise((resolve) => { setTimeout(resolve, 0); }); });

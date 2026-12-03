@@ -2,8 +2,12 @@
 # simulator is a component like any other: `playing` = enabled, paused or
 # stopped = prepared with the reason, unreachable = offline; Enable plays,
 # Disable pauses, capability sim_reset. It runs on the generic simulator adapter
-# (`simulation_interfaces`); this row holds the Isaac-specific values.
-api_version: manyforge.component_package.v1
+# (`simulation_interfaces`); this row holds the Isaac-specific values. A
+# Scenario's simulator component serves its `simulation.*` nodes (OD-427):
+# `{component_id: isaac_sim, component_profile_id: nvidia.isaac_sim, lane:
+# isaac, configuration: {runtime_kind: simulator, runtime_configuration: {}},
+# target_settings: {}}`.
+api_version: manyforge.component_package.v2
 kind: simulator
 id: nvidia.isaac_sim
 version: 1.0.0
@@ -17,8 +21,12 @@ lanes:
     get_state_service: /get_simulation_state
     set_state_service: /set_simulation_state
     reset_service: /reset_simulation
-    # A loaded scene answers within a few seconds; the program simulation
-    # site uses the same bound.
+    # The Program's simulation.step and simulation.set_entity_pose nodes
+    # (OD-427); the adapter makes their clients when the Scenario is applied.
+    step_service: /step_simulation
+    set_entity_state_service: /set_entity_state
+    # A loaded scene answers within a few seconds. A simulation.* node waits
+    # up to this for the service, and again for its response.
     response_timeout_s: 10.0
     # The standard has no state topic, so the adapter reads the state at this
     # period; play/pause by hand in Isaac shows within it.

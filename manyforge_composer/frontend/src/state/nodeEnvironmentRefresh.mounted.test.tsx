@@ -279,7 +279,7 @@ function resolveCatalog(request: PendingFetch): void {
     status: 200,
     statusText: 'OK',
     json: async () => ({
-      apiVersion: 'manyforge.node_catalog.v3',
+      apiVersion: 'manyforge.node_catalog.v4',
       contentVersion: 'test',
       catalogId: 'test',
       entries: [],

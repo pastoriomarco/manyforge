@@ -11,7 +11,6 @@ import re
 import stat
 from typing import Any, Mapping, Protocol, Sequence
 import unicodedata
-from urllib.parse import urlsplit
 
 import rfc8785
 
@@ -90,12 +89,20 @@ class HeadlessApiConfig:
     execution_timeout_seconds: float = 10.0
     execution_event_poll_milliseconds: int = 100
     maximum_request_body_bytes: int = MAX_STANDARD_REQUEST_BODY_BYTES
-    program_runner_url: str | None = None
+    # The Manager run root, where the Manager relays the Program runner's
+    # sockets (manager-run.sock, manager-run-status.sock; S1.10); None: no
+    # runner is configured.
+    program_runner_socket_root: Path | None = None
+    # Limits connecting to the Program runner only; a connected command
+    # waits for its answer at acceptance (OD-214).
     program_runner_timeout_seconds: float = 30.0
     activation_preparer_path: Path | None = None
     activation_preparer_capability_root: Path | None = None
     activation_preparer_activation_root: Path | None = None
     activation_preparer_timeout_seconds: float = 120.0
+    # The allowed folders of scene meshes an API scene call adds (OD-335),
+    # from MANYFORGE_FS_ROOTS.
+    scene_mesh_allowed_roots: tuple[str, ...] = ()
     canonical_empty_admission_filename: Path | None = None
     workbench_previous_session_reports_root: Path | None = None
     workbench_previous_session_id: str | None = None
@@ -168,20 +175,11 @@ class HeadlessApiConfig:
         # currency bound and hold Program motion unreconciled.
         if not 10 <= self.execution_event_poll_milliseconds <= 250:
             raise ValueError("execution_event_poll_milliseconds must be between 10 and 250")
-        if self.program_runner_url is not None:
-            parsed_runner_url = urlsplit(self.program_runner_url)
-            if (
-                parsed_runner_url.scheme not in {"http", "https"}
-                or not parsed_runner_url.netloc
-                or parsed_runner_url.username is not None
-                or parsed_runner_url.password is not None
-                or parsed_runner_url.path not in {"", "/"}
-                or bool(parsed_runner_url.query)
-                or bool(parsed_runner_url.fragment)
-            ):
-                raise ValueError(
-                    "program_runner_url must be an absolute credential-free HTTP(S) URL"
-                )
+        if (
+            self.program_runner_socket_root is not None
+            and not self.program_runner_socket_root.is_absolute()
+        ):
+            raise ValueError("program_runner_socket_root must be absolute")
         if not 0 < self.program_runner_timeout_seconds <= 60:
             raise ValueError("program_runner_timeout_seconds must be in (0, 60]")
         preparer_parts = (
@@ -242,6 +240,8 @@ class ViewerModelAsset:
 class HeadlessCorePort(Protocol):
     def runtime_snapshot(self) -> dict[str, Any]: ...
 
+    def logical_scene_active_projection(self) -> dict[str, Any] | None: ...
+
     def node_environment_projection(self) -> dict[str, Any]: ...
 
     def source_model_projection(self) -> dict[str, Any]: ...
@@ -250,13 +250,9 @@ class HeadlessCorePort(Protocol):
 
     def assistant_mode_context(self, mode_id: str) -> dict[str, Any]: ...
 
-    def applied_program_selection(self) -> dict[str, Any]: ...
-
-    def applied_program_status(self) -> dict[str, Any]: ...
-
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def committed_scenario_activation(self) -> dict[str, Any]: ...
+    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def viewer_model_urdf(self) -> ViewerModelAsset: ...
 
@@ -295,8 +291,6 @@ class HeadlessCorePort(Protocol):
     def history_captures(self, *, before_capture_id: int | None, limit: int) -> dict[str, Any]: ...
     def history_detail(self, sequence: int) -> dict[str, Any]: ...
     def record_client_incident(self, **kwargs: Any) -> dict[str, Any]: ...
-
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
 
@@ -391,6 +385,50 @@ def strict_json_object(
     return value
 
 
+def native_rule(method: str, *arguments: Any) -> Any:
+    """One shared C++ rule of ``manyforge_headless_py`` (S1.10: the node-
+    availability join and RunReadiness, the same implementation the Manager
+    runs): JSON values in, the value out; a refusal raises its code (and
+    details)."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
+
+    texts = [
+        argument if isinstance(argument, (str, bool)) else rfc8785.dumps(argument).decode()
+        for argument in arguments
+    ]
+    payload = getattr(core, method)(*texts)
+    if not isinstance(payload, str):
+        raise HeadlessApiError(
+            "headless_projection_response_invalid",
+            f"native {method} returned a non-text envelope",
+        )
+    envelope = strict_json_object(
+        payload, label=f"native {method} response", maximum_bytes=MAX_NATIVE_RESPONSE_BYTES
+    )
+    if envelope.get("ok") is True and set(envelope) == {"ok", "value"}:
+        return envelope["value"]
+    error = envelope.get("error")
+    if (
+        envelope.get("ok") is False
+        and isinstance(error, dict)
+        and isinstance(error.get("code"), str)
+        and error["code"]
+        and isinstance(error.get("message"), str)
+        and set(error) <= {"code", "details", "message"}
+    ):
+        details = error.get("details")
+        raise HeadlessApiError(
+            error["code"],
+            error["message"],
+            details=details if isinstance(details, dict) else None,
+        )
+    raise HeadlessApiError(
+        "headless_projection_response_invalid",
+        f"native {method} returned an invalid envelope",
+    )
+
+
 class NativeHeadlessCore:
     """Decode the canonical bridge envelope without recreating owner state."""
 
@@ -418,6 +456,9 @@ class NativeHeadlessCore:
                 config.freshness_milliseconds,
                 config.historian_queue_capacity,
                 config.historian_record_retention,
+                # History is the Manager's (S1.10b, OD-416 D4): its
+                # manager-history.sock in the Manager run root.
+                str(config.manager_run_root),
             )
             if config.workbench_previous_session_reports_root is not None:
                 self._replay_previous_session_reports(
@@ -709,7 +750,9 @@ class NativeHeadlessCore:
     def apply_manager_status_frame(self, frame: bytes) -> dict[str, Any]:
         """Apply one Manager status stream frame to the one mirror (OD-216).
 
-        Returns ``{control_changed, tick_advanced, viewer_changed}``; raises the frame's own code for
+        Returns ``{control_changed, scene_changes, tick_advanced, viewer_changed}``
+        (``scene_changes``: a usable ``scene_changes`` value
+        ``{application_start_id, records}`` or None, OD-400); raises the frame's own code for
         an ``error`` frame and ``manager_status_stream_invalid`` for an
         invalid one."""
 
@@ -729,6 +772,18 @@ class NativeHeadlessCore:
 
         sources = self._native.viewer_pose_sources()
         return None if sources is None else (sources[0], sources[1])
+
+    def logical_scene_active_projection(self) -> dict[str, Any] | None:
+        """The logical scene's active projection revision from the mirror's
+        last valid value, whatever its freshness; None before a value or while
+        it shows none. Lock-free: no core lock, no runtime snapshot (OD-378)."""
+
+        shown = self._native.logical_scene_active_projection()
+        return (
+            None
+            if shown is None
+            else strict_json_object(shown, label="native active projection")
+        )
 
     def node_environment_projection(self) -> dict[str, Any]:
         return self._require_object(
@@ -754,28 +809,18 @@ class NativeHeadlessCore:
             method="assistant_mode_context",
         )
 
-    def applied_program_selection(self) -> dict[str, Any]:
+    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]:
+        # The applied read's frame facts, made again from their identities by
+        # the same capture (S1.10).
+        encoded = rfc8785.dumps(dict(identities)).decode("utf-8")
         return self._require_object(
-            self._invoke("applied_program_selection"),
-            method="applied_program_selection",
-        )
-
-    def applied_program_status(self) -> dict[str, Any]:
-        return self._require_object(
-            self._invoke("applied_program_status"),
-            method="applied_program_status",
+            self._invoke("program_frame_facts", encoded), method="program_frame_facts",
         )
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
         encoded = rfc8785.dumps(dict(request)).decode("utf-8")
         return self._require_object(
             self._invoke("lookup_component_frame", encoded), method="lookup_component_frame",
-        )
-
-    def committed_scenario_activation(self) -> dict[str, Any]:
-        return self._require_object(
-            self._invoke("committed_scenario_activation"),
-            method="committed_scenario_activation",
         )
 
     def viewer_model_urdf(self) -> ViewerModelAsset:
@@ -892,18 +937,6 @@ class NativeHeadlessCore:
         return self._require_object(
             self._invoke("record_client_incident", **kwargs),
             method="record_client_incident",
-        )
-
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        encoded = rfc8785.dumps(dict(record))
-        if len(encoded) > 64 * 1024:
-            raise HeadlessApiError(
-                "program_diagnostic_invalid",
-                "Program diagnostic exceeds its byte bound",
-            )
-        return self._require_object(
-            self._invoke("record_program_diagnostic", encoded.decode("utf-8")),
-            method="record_program_diagnostic",
         )
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]:

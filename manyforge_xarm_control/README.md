@@ -7,15 +7,15 @@ vendor page, [vendor/README.md](vendor/README.md).
 
 ## Parts
 
-An xArm is one machine of several components: the owner
-(the machine) and its members (the arm, the controller I/O, the tool I/O).
+An xArm is several components: the owner (its robot controller) and its
+members (the arm, the controller I/O, the tool I/O).
 
 - `XArmOwnerAdapter` (`IComponentAdapter`): the owner. It holds the driver
   services, the controller's report (`robot_states`) and the single
   `xarm_io_states` subscription (with `xarm_cgpio_states`), and runs the
-  machine-wide steps: the process restart, `clean_error` and `clean_warn`
-  (Prepare, Recover, motors left off), the capabilities `power_off` and
-  `reboot` through `system_control` (members disabled first). Controller
+  steps for the whole robot controller: the process restart, `clean_error`
+  and `clean_warn` (Prepare, Recover, motors left off), the capabilities
+  `power_off` and `reboot` through `system_control` (members disabled first). Controller
   errors, a lost report, the GPIO module's errors and external control of
   the arm are its faults (`xarm_fault`), each naming the members it concerns.
 - `XArmArmAdapter` (`IComponentAdapter`): the arm member, around the
@@ -35,7 +35,8 @@ An xArm is one machine of several components: the owner
   each request once, never retried.
 - `make_xarm_launch_contribution`: the launch contribution of a model's
   `lanes.real` row from the vendor folder.
-- `make_xarm_machine`: one machine's owner adapter and its subscriptions.
+- `make_xarm_robot_controller`: one robot controller's owner adapter and its
+  subscriptions.
 - The adapter family `xarm` (`src/xarm_adapter_family.cpp`), which the
   execution host loads only through the `manyforge_component_adapters`
   index: one factory call per component, by role (the owner

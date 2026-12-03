@@ -30,17 +30,14 @@ const environment: NodeEnvironmentResponse = {
   portableAuthoringAvailable: true,
   executionAvailable: false,
   reasonCodes: [],
-  restorationGates: [],
   active: null,
 };
 
 function workspaceWithDraft(): ProgramWorkspaceResponse {
   const authoring: ProgramAuthoringDocument = {
-    api_version: 'manyforge.program.v3',
-    program_id: 'selection-test',
-    program_profile: 'composable-cell-v1',
-    name: 'Selection test',
-    catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '2.4.0' },
+    api_version: 'manyforge.program.v5',
+    program_profile: 'manyforge-cell-v1',
+    catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '2.4.0' },
     parameters: [],
     blackboard: { namespaces: [], keys: [] },
     schema_version: 'manyforge.composer_authoring_forest.v2',
@@ -144,7 +141,7 @@ describe('ProgramWorkspace controlled selection', () => {
             catalog={{
               status: 'ready',
               data: {
-                apiVersion: 'manyforge.node_catalog.v3',
+                apiVersion: 'manyforge.node_catalog.v4',
                 contentVersion: '2.4.0',
                 catalogId: 'selection-test',
                 entries: [],

@@ -66,13 +66,13 @@ TEST(XArmFault, UnmappedCodesPassThroughAsVendorFaultAndZeroIsNoFault) {
   EXPECT_FALSE(xarm_fault(-1, 0).has_value());
 }
 
-TEST(XArmFault, EachCodeConcernsItsPartOfTheMachine) {
+TEST(XArmFault, EachCodeConcernsItsPartOfTheRobotController) {
   EXPECT_EQ(xarm_fault_scope(33), XArmFaultScope::kControllerIo);
   EXPECT_EQ(xarm_fault_scope(19), XArmFaultScope::kToolIo);
   for (const int code : {10, 17, 21, 22, 23, 24, 25, 31, 35, 60})
     EXPECT_EQ(xarm_fault_scope(code), XArmFaultScope::kArm) << code;
   for (const int code : {1, 2, 3, 26, 999})
-    EXPECT_EQ(xarm_fault_scope(code), XArmFaultScope::kMachine) << code;
+    EXPECT_EQ(xarm_fault_scope(code), XArmFaultScope::kRobotController) << code;
 }
 
 TEST(XArmFault, ExternalControlIsClearableByEnable) {

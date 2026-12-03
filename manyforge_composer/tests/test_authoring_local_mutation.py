@@ -577,7 +577,7 @@ def test_install_failure_after_a_save_write_is_logged_once_and_published(
     assert headless.events == ["acquire", "wake"]
 
     template = json.dumps({
-        "schema_version": "manyforge.execution_control.v4",
+        "schema_version": "manyforge.execution_control.v6",
         "message_kind": "delta",
         "control_session_number": 1,
         "server_sequence": "2",
@@ -1104,7 +1104,7 @@ def test_idle_draft_edit_commits_without_a_cell_claim(tmp_path) -> None:
 
 
 def _set_deployment(deployment, name: str) -> bool:
-    deployment._document = {"name": name}
+    deployment._document = {"label": name}
     deployment._revision += 1
     return True
 
@@ -1302,7 +1302,6 @@ def test_idle_draft_edit_ignores_kernel_authoring_admission(tmp_path) -> None:
         {"state": "starting"},
         {"state": "resetting"},
         {"state": "terminal_awaiting_reset"},
-        {"state": "recovery_required"},
         HeadlessClientError("headless_http_timeout", "timed out"),
     ],
 )
@@ -1945,6 +1944,7 @@ def test_preparation_settles_a_lost_answer_claim_before_it_reads_admission(
         "captured_input_digest": "sha256:" + "2" * 64,
         "deployment": {},
         "model_source_closure": {},
+        "scene_mesh_closure": {},
         "program": None,
         "expected_admission_generation": 7,
         "application_start_id": "3f9a0000000000a1",

@@ -64,7 +64,6 @@ function workspace(draftId: string, revision: number): ProgramWorkspaceResponse 
       unavailableReason: {
         code: 'program_apply_unavailable',
         message: 'Apply waits for N7.',
-        restorationGates: ['N7'],
       },
     },
     hasUnsavedChanges: false,
@@ -123,7 +122,7 @@ describe('Program workspace request fencing', () => {
     }, {
       type: 'request_started',
       generation: 4,
-      action: 'save',
+      action: 'save_scenario_document',
     });
     const failed = programWorkspaceReducer(ready, {
       type: 'request_failed',

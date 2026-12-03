@@ -1,0 +1,14 @@
+{
+  "fixtures": {
+    "history-event.program-flight-recorder.json": "sha256:2508291c79a405b7a9f5ffa7f2b543c1ee802de62381c84e4a57d638d349bf86",
+    "history-event.program-node-counts.json": "sha256:ee7199e2a3cafcdcfea7094e7a327174af6bd1f6e3d19340d29bb8587329392c"
+  },
+  "producer": "generate_program_history_fixtures",
+  "schema_version": "manyforge.real_producer_fixture_manifest.v1",
+  "sources": {
+    "manyforge_headless/src/event_historian.cpp": "sha256:8781c166dc5ec6b78811450d8cd612fc2ed70ba0c38f40b2b8df6a44ab7a82cf",
+    "manyforge_headless/src/history_records.cpp": "sha256:fac4d7f556eda1e57511631ffe5a0336a53102414ca096aca42d5801cbc981a2",
+    "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:37ca0b73a1a90e4e9e840542adc6c74944ee2da76100dc38d9ee16adcb895069",
+    "manyforge_program_engine/src/history_records.cpp": "sha256:ec871f365b16ecd97b9a95c6e41c679ecd505b875c5ef1e58c7ae70b0cf8cde1"
+  }
+}

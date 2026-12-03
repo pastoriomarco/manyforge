@@ -1,17 +1,10 @@
-api_version: manyforge.program.v3
-program_id: isaac_lite6_lite_gripper_pick_and_place
-program_revision: sha256:6c3186e9df79d552664cd804b6860bab9ac6402711d40b783fcbc23c2681cc6e
-program_profile: composable-cell-v1
-name: isaac_lite6_lite_gripper_pick_and_place
-description: Retained Isaac-compatible Lite6 pick-and-place Program. It preserves the scan poses, exact
-  scene and rest coordinates, linear lite-gripper commands, carried-object transitions, and typed simulator
-  lifecycle. Manager-owned observed-scene latching replaces the retired trajectory-reset node.
+api_version: manyforge.program.v5
+program_revision: sha256:1638b6ac35d50c1784ab7e05fa0d7545ac56cef36b7dbb3b32d15e4a64a8191f
+program_profile: manyforge-cell-v1
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 3.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.1.0
 compatibility:
-  lanes:
-  - isaac-sim
   assistant: forbidden
   requires:
   - lite_gripper

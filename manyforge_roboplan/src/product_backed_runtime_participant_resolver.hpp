@@ -5,6 +5,7 @@
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/types/motion_preview.hpp>
 #include <manyforge_core/types/active_control_configuration.hpp>
+#include <manyforge_core/types/collision_rule.hpp>
 #include <manyforge_core/types/operation_intent.hpp>
 #include <manyforge_deployment/program_binding.hpp>
 #include <manyforge_deployment/program_contract.hpp>
@@ -130,19 +131,29 @@ public:
 
   /// Resolve a read against the same immutable product as admission. This
   /// neither creates an OperationIntent nor grants execution authority.
+  /// `held_run` is the context of the capture the Kernel holds: a read of
+  /// that run's Binding resolves from it (OD-234), others read their sources.
   [[nodiscard]] core::Result<ResolvedTargetObservation>
   ResolveObservationTarget(const core::ProgramBindingId &program_binding_id,
                            const core::ProgramTargetReferenceDTO &target,
                            const core::CapabilityId &capability_id,
                            const core::RuntimeParticipantBinding &physical,
                            std::span<const core::RuntimeParticipantBinding>
-                               current_representatives) const;
+                               current_representatives,
+                           const core::ProgramRunResolutionContext &held_run = {}) const;
 
   /// Apply the exact collision-body projection already derived from this
   /// retained model map. Independent observation adapters use this instead of
   /// reconstructing the semantic-to-physical alias authority.
   [[nodiscard]] core::Result<core::RuntimeParticipantBinding>
   BindCollisionBodyAliases(core::RuntimeParticipantBinding binding) const;
+
+  /// The Deployment's collision rules as the Kernel takes them: every
+  /// `collision_body` selection becomes the ids of that body's collision
+  /// bodies in this product's collision world. The other selections are
+  /// resolved by the Kernel against each move's collision world.
+  [[nodiscard]] core::Result<std::vector<core::CollisionRule>>
+  ResolveCellCollisionRules(const std::vector<core::CollisionRuleDTO> &rules) const;
 
   /// Verified static mount membership and live TCP body projection for I/O.
   [[nodiscard]] std::set<core::ControllableComponentId>
@@ -151,10 +162,14 @@ public:
   ActiveTcpContactBodies(const core::RuntimeParticipantBinding &robot_binding,
                          const std::optional<ActiveTcp> &active) const;
 
-  /// Resolve the current TCP for a verified bound Scene holder.
-  [[nodiscard]] core::Result<core::FrameRoleId> ResolveAttachActiveTcp(
+  /// Resolve the current TCP for a verified bound Scene holder: a frame of
+  /// the holder, or (OD-372) of a component mounted on the holder's robot
+  /// that the robot's kinematics places. A holder of the held run's Binding
+  /// resolves from `held_run` (OD-234), as ResolveObservationTarget.
+  [[nodiscard]] core::Result<core::ProgramFrameReferenceDTO> ResolveAttachActiveTcp(
       const core::ProgramBindingId &binding_id, const core::ProgramTargetReferenceDTO &holder,
-      const std::function<std::optional<ActiveTcp>(const core::ControllableComponentId &)> &read) const;
+      const std::function<std::optional<ActiveTcp>(const core::ControllableComponentId &)> &read,
+      const core::ProgramRunResolutionContext &held_run = {}) const;
 
   [[nodiscard]] core::Result<core::ProgramFrameBindingDTO> ResolveObservationFrame(
       const core::ProgramFrameReferenceDTO &reference) const;
@@ -216,8 +231,7 @@ private:
                       const core::ProgramTargetReferenceDTO &)> &default_tcp_of_target,
                   bool joint_goal = false) const;
   [[nodiscard]] std::shared_ptr<const deployment::ProgramBindingContract>
-  LoadProgram(const core::ProgramId &program_id,
-              const core::ProgramRevision &program_revision) const;
+  LoadProgram(const core::ProgramRevision &program_revision) const;
 
   const std::filesystem::path package_root_;
   deployment::FilesystemVerifiedProgramSource programs_;

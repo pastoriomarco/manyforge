@@ -24,9 +24,9 @@ namespace deployment = manyforge::deployment;
 using content_identity::CanonicalValue;
 
 inline constexpr std::string_view kCommandApiVersion =
-    "manyforge.execution_command.v4";
+    "manyforge.execution_command.v5";
 inline constexpr std::string_view kResponseApiVersion =
-    "manyforge.execution_command_response.v6";
+    "manyforge.execution_command_response.v7";
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";
 inline constexpr std::string_view kControlSocketFileName = "execution-control.sock";
 inline constexpr std::string_view kObservationSocketFileName =
@@ -38,7 +38,7 @@ inline constexpr std::string_view kComponentSocketFileName =
 inline constexpr std::string_view kEventStreamSocketFileName = "execution-events.sock";
 inline constexpr std::string_view kManagerSocketFileName = "manager-command.sock";
 inline constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v2";
+    "manyforge.manager_command.v5";
 inline constexpr std::string_view kManagerResponseApiVersion =
     "manyforge.manager_command_response.v3";
 inline constexpr std::string_view kLockFileName = ".execution-host.lock";
@@ -53,8 +53,9 @@ inline constexpr double kMaximumSafeInteger = 9'007'199'254'740'991.0;
 inline constexpr std::size_t kRandomTokenBytes = 16U;
 inline constexpr int kManagedPackageRootFd = 6;
 inline constexpr int kManagedProgramArtifactRootFd = 8;
-// Optional Manager-opened scene-asset root; never a retained package root.
-inline constexpr int kManagedSceneAssetRootFd = 9;
+// Optional Manager-opened scene content (activation) root; never a retained
+// package root.
+inline constexpr int kManagedSceneContentRootFd = 9;
 inline constexpr int kSocketBacklog = 16;
 // The host tick: subordinate reconciliation and the component-state refresh.
 inline constexpr int kReconcilePeriodMilliseconds = 5;
@@ -72,9 +73,6 @@ inline constexpr std::size_t kMaximumPendingDeferredCommands = 8U;
 // answer, ended by the reply, the Manager closing the connection or the
 // host's own drain (the request's stop token).
 inline constexpr int kManagerConnectDeadlineMilliseconds = 5000;
-inline constexpr std::size_t kPlanningSceneSynchronizationAttempts = 32U;
-inline constexpr auto kPlanningSceneSynchronizationRetryDelay =
-    std::chrono::milliseconds(10);
 
 [[nodiscard]] inline constexpr std::string_view SelectedExecutionRuntimeRole() {
   return deployment::ros2_control_execution_runtime_contract::kRuntimeRoleId;
@@ -85,9 +83,10 @@ struct ManagedRuntimeChildConfig final {
   int manager_liveness_channel_fd{-1};
   int package_root_fd{-1};
   int program_artifact_root_fd{-1};
-  /// Approved scene-asset root for relative scene meshes; absent when the
-  /// Manager has none configured (relative scene meshes then fail closed).
-  std::optional<int> scene_asset_root_fd;
+  /// Scene content (activation) root: Program scene meshes are read from its
+  /// raw-artifact store by digest; absent when the Manager has no activation
+  /// root configured (scene meshes then fail closed).
+  std::optional<int> scene_content_root_fd;
   /// Generic machine site facts (`manyforge.site.v2`); absent when the
   /// Manager has no site settings file configured.
   std::optional<component_manager::SiteSettings> site_settings;

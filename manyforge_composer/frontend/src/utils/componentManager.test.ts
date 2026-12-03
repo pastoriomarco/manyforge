@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import type { JsonValue, SourceModelTarget } from '../types/api';
-import type { MachineCatalogEntry } from '../types/componentCatalog';
+import type { RobotControllerCatalogEntry } from '../types/componentCatalog';
 import {
   addComponentProblem,
-  machineCatalogEntry,
-  machineMembers,
-  withoutMachine,
+  robotControllerCatalogEntry,
+  robotControllerMembers,
+  withoutRobotController,
   componentFrameTargets,
   componentManagerRows,
   componentRowText,
@@ -51,7 +51,7 @@ const device = {
 };
 
 function document(...components: JsonValue[]): Record<string, JsonValue> {
-  return { api_version: 'manyforge.deployment_intent.v2', components, attachments: [], policies: {} };
+  return { api_version: 'manyforge.deployment_intent.v3', components, attachments: [], policies: {} };
 }
 
 describe('Component Manager rows', () => {
@@ -67,6 +67,14 @@ describe('Component Manager rows', () => {
       .map((row) => [row.componentId, row.change])).toEqual([['a', 'applied'], ['b', 'applied']]);
     // Nothing applied yet: every Draft component is to be added.
     expect(componentManagerRows(document(robot), null).map((row) => row.change)).toEqual(['added']);
+  });
+
+  it('lists an owner-less I/O bank (a model-form device of its own) as an I/O device', () => {
+    const bank = {
+      component_id: 'plc_io', component_profile_id: 'manyforge.io_bank_64x64', configuration: {}, lane: 'mock',
+    };
+    expect(componentManagerRows(document(robot, bank), null).map((row) => [row.componentId, row.kind]))
+      .toEqual([['lite6_robot', 'robot'], ['plc_io', 'io_device']]);
   });
 });
 
@@ -199,7 +207,7 @@ describe('Component page facts', () => {
     configuration: { runtime_kind: 'io_provider', runtime_configuration: { io_signals: signals } },
   });
   const cell = {
-    api_version: 'manyforge.deployment_intent.v2',
+    api_version: 'manyforge.deployment_intent.v3',
     components: [
       { component_id: 'lite6_robot', component_profile_id: 'lite6_mock_commanded_v0',
         configuration: { runtime_kind: 'ros2_control', runtime_configuration: {} } },
@@ -298,8 +306,8 @@ describe('Component page facts', () => {
 
 });
 
-describe('machines: owners and members', () => {
-  const owner = { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', lane: 'real', configuration: {} };
+describe('robot controllers: owners and members', () => {
+  const owner = { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', lane: 'real', configuration: {} };
   const arm = {
     component_id: 'lite6_robot', component_profile_id: 'ufactory.lite6', owner: 'lite6', role: 'arm',
     model_source: { urdf: { project_path: 'lite6.urdf' }, package_roots: {} },
@@ -308,10 +316,10 @@ describe('machines: owners and members', () => {
     owner: 'lite6', role: 'controller_io' };
   const tool = { component_id: 'lite6_robot_tool_io', component_profile_id: 'ufactory.lite6_tool_io',
     owner: 'lite6', role: 'tool_io', active: false };
-  const machine: MachineCatalogEntry = {
-    modelId: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
+  const robotController: RobotControllerCatalogEntry = {
+    modelId: 'ufactory.lite6_controller', title: 'UFACTORY Lite 6', lanes: ['mock', 'real'],
     defaultOwnerId: 'lite6',
-    ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', configuration: {} },
+    ownerRow: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', configuration: {} },
     members: [
       { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm',
         row: { component_id: 'lite6_arm', component_profile_id: 'ufactory.lite6', model_source: arm.model_source } },
@@ -320,13 +328,13 @@ describe('machines: owners and members', () => {
     ],
   };
 
-  it('lists a machine as its owner with its members right under it', () => {
+  it('lists a robot controller as its owner with its members right under it', () => {
     const rows = componentManagerRows(document(io, device, tool, owner, arm), ['lite6'], {
       'ufactory.lite6': { tags: ['articulated-arm'], attachmentInterfaces: ['flange'], tcpTargets: [] },
     });
     expect(rows.map((row) => [row.componentId, row.kind, row.owner, row.role, row.active])).toEqual([
       ['gripper_io', 'io_device', null, null, true],
-      ['lite6', 'machine', null, null, true],
+      ['lite6', 'robot_controller', null, null, true],
       ['lite6_robot', 'robot', 'lite6', 'arm', true],
       ['lite6_robot_controller_io', 'io_device', 'lite6', 'controller_io', true],
       ['lite6_robot_tool_io', 'io_device', 'lite6', 'tool_io', false],
@@ -334,10 +342,10 @@ describe('machines: owners and members', () => {
     // Members sort under their owner, whatever their own ids.
     const early = { ...io, component_id: 'a_io' };
     expect(componentManagerRows(document(early, owner), null).map((row) => row.componentId)).toEqual(['lite6', 'a_io']);
-    expect(machineMembers(document(owner, arm, device), 'lite6').map((row) => row.component_id)).toEqual(['lite6_robot']);
+    expect(robotControllerMembers(document(owner, arm, device), 'lite6').map((row) => row.component_id)).toEqual(['lite6_robot']);
   });
 
-  it('lists one tree: the machine, its arm with the tool mounted on it, then its I/O members', () => {
+  it('lists one tree: the robot controller, its arm with the tool mounted on it, then its I/O members', () => {
     const gripper = { component_id: 'lite_gripper', component_profile_id: 'ufactory.lite_gripper' };
     const draft = { ...document(gripper, owner, arm, io, tool, device), attachments: [toolMountRow('lite6_robot', 'lite_gripper')] };
     expect(mountParents(draft)).toEqual({ lite_gripper: 'lite6_robot' });
@@ -354,7 +362,7 @@ describe('machines: owners and members', () => {
       const row = rows.find((candidate) => candidate.componentId === id)!;
       return componentRowText(row, row.owner === null && row.depth > 0);
     };
-    expect(text('lite6')).toBe('Machine · ufactory.lite6_machine');
+    expect(text('lite6')).toBe('Robot controller · ufactory.lite6_controller');
     expect(text('lite6_robot')).toBe('Arm · ufactory.lite6');
     expect(text('lite_gripper')).toBe('Tool on flange · ufactory.lite_gripper');
     expect(text('lite6_robot_controller_io')).toBe('I/O device · controller_io');
@@ -373,23 +381,23 @@ describe('machines: owners and members', () => {
     expect(withMountRobot([arm], 'other_robot')[0].owner).toBe('lite6');
   });
 
-  it('removes a machine with its members and their attachments; other rows stay', () => {
+  it('removes a robot controller with its members and their attachments; other rows stay', () => {
     const draft = { ...document(owner, arm, io, device), attachments: [
       { parent: { component_id: 'lite6_robot', interface: 'flange' }, child: { component_id: 'hand', interface: 'mount' } },
       { parent: { component_id: 'other', interface: 'flange' }, child: { component_id: 'hand2', interface: 'mount' } },
     ] };
-    const kept = withoutMachine(draft, 'lite6');
+    const kept = withoutRobotController(draft, 'lite6');
     expect(kept.components).toEqual([device]);
     expect(kept.attachments).toHaveLength(1);
   });
 
-  it('builds a machine add from the model\'s ready rows: owner on its lane, members with default ids', () => {
-    const added = machineCatalogEntry(machine, 'real', {
+  it('builds a robot controller add from the model\'s ready rows: owner on its lane, members with default ids', () => {
+    const added = robotControllerCatalogEntry(robotController, 'real', {
       'ufactory.lite6': { tags: ['articulated-arm'], attachmentInterfaces: ['flange'], tcpTargets: [] },
     });
-    expect(added).toMatchObject({ kind: 'machine', componentId: 'lite6', tags: ['articulated-arm'], lane: 'real' });
+    expect(added).toMatchObject({ kind: 'robot_controller', componentId: 'lite6', tags: ['articulated-arm'], lane: 'real' });
     expect(added.components).toEqual([
-      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', lane: 'real', configuration: {} },
+      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', lane: 'real', configuration: {} },
       { component_id: 'lite6_arm', component_profile_id: 'ufactory.lite6', model_source: arm.model_source,
         owner: 'lite6', role: 'arm' },
       { component_id: 'lite6_controller_io', component_profile_id: 'ufactory.lite6_controller_io',

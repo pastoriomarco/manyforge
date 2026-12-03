@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <manyforge_core/types/collision.hpp>
+#include <manyforge_core/types/collision_rule.hpp>
 #include <manyforge_core/types/motion_spec.hpp>
 #include <manyforge_core/types/planner_settings.hpp>
 #include <manyforge_core/types/strong_id.hpp>
@@ -95,17 +96,17 @@ component_description_facts(const core::CellGraphDTO &typed, const CanonicalValu
 ///   (asset, revision, custom TCPs; no placement), the mounts on it (pose,
 ///   interfaces, primary; no collision exclusions) with each mounted child's
 ///   model, whether the child runs no process of its own (and then its custom
-///   TCPs); a machine owner also its arm member's description.
+///   TCPs); a robot controller owner also its arm member's description.
 /// - controllers: its control domains, desired control configurations and
 ///   compiled domain products.
 /// - launch: its runtime-unit rows and products, runtime-contract
 ///   requirements and its rows of the execution host's configuration
-///   (controller profile, machine row, motion limits, fault Stop profiles,
+///   (controller profile, robot controller row, motion limits, fault Stop profiles,
 ///   gripper and I/O signal rows, initial joint positions); a component whose
 ///   motion kernel the host builds also the host scalars (execution tick,
 ///   collision monitor period and budgets, collision workers): they are bound
 ///   at kernel construction; a component with I/O signals on one ROS host
-///   also whether that host is simulated (its simulated PLC); a machine
+///   also whether that host is simulated (its simulated PLC); a robot controller
 ///   owner also its arm member's sections other than description and owner
 ///   (the owner's process is launched with its arm, so the
 ///   host rebuilds the owner whenever it rebuilds that arm).
@@ -118,7 +119,7 @@ component_description_facts(const core::CellGraphDTO &typed, const CanonicalValu
 ///   cite (a cell-global provider only when one of its bindings cites it).
 /// - address: each device address reference it uses with the resolved site
 ///   address (null when the site names none); null without a reference.
-/// - owner: a machine member's owner's spec fingerprint; null otherwise.
+/// - owner: a robot controller member's owner's spec fingerprint; null otherwise.
 struct ComponentSpec final {
   core::ControllableComponentId controllable_component_id;
   CanonicalValue description{nullptr};
@@ -186,7 +187,7 @@ struct CellContext final {
   /// Global interrupt rules.
   CanonicalValue rules;
   /// Planner settings per execution host: seed, collision-check step,
-  /// collision clearance, the fresh-plan pre-dispatch check, search,
+  /// collision rules, the fresh-plan pre-dispatch check, search,
   /// optimize, n, node budget, Cartesian timing, motion timing.
   CanonicalValue planner;
   /// Assistant projection, external resources and the site overlay ref.
@@ -201,7 +202,13 @@ struct CellContext final {
 struct PlannerSettings final {
   std::uint32_t rng_seed{};
   double collision_check_step_rad{core::kDefaultCollisionCheckStepRad};
-  double collision_clearance_m{core::kDefaultCollisionClearanceM};
+  /// The cell's collision rules; the first has no selections and holds every
+  /// robot x environment pair (1 mm where the Deployment names none).
+  std::vector<core::CollisionRuleDTO> collision_rules{core::CollisionRuleDTO{
+      std::string(core::kEverythingCollisionRuleId),
+      {},
+      {},
+      core::CollisionClearanceRule{core::kDefaultCollisionClearanceM}}};
   bool collision_check_fresh_plans{core::kDefaultCollisionCheckFreshPlans};
   core::PlannerSearchDTO search{core::kDefaultPlannerSearch};
   core::PlannerOptimizeDTO optimize{core::kDefaultPlannerOptimize};

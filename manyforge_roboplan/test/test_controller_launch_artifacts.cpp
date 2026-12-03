@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -346,7 +345,7 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
                ControllerLaunchArtifactError);
 }
 
-/// The vendor contribution of a machine whose arm is deactivated (the xArm
+/// The vendor contribution of a robot controller whose arm is deactivated (the xArm
 /// family's `arm` false): the manager block only, the hardware inactive.
 [[nodiscard]] LaunchContribution armless_vendor_contribution() {
   auto contribution = vendor_contribution();
@@ -361,10 +360,10 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
   return contribution;
 }
 
-// With the arm deactivated the machine's
+// With the arm deactivated the robot controller's
 // process keeps the arm's joints in its description (the hardware needs
 // them), loads no arm controller and leaves the hardware inactive.
-TEST(LaunchArtifacts, ArmDeactivatedMachineProcessLoadsNoArmController) {
+TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) {
   TemporaryRoot root;
   const auto urdf = read_file(repository("manyforge_example_models/models/lite6/lite6.urdf"));
   ModelLaneRow row;
@@ -415,22 +414,11 @@ TEST(LaunchArtifacts, ArmDeactivatedMachineProcessLoadsNoArmController) {
                ControllerLaunchArtifactError);
 }
 
-/// The strict real-time resource profile for one test's scope.
-class StrictRtProfile final {
-public:
-  StrictRtProfile() { ::setenv("MANYFORGE_RT_RESOURCE_PROFILE", "strict", 1); }
-  ~StrictRtProfile() { ::unsetenv("MANYFORGE_RT_RESOURCE_PROFILE"); }
-  StrictRtProfile(const StrictRtProfile &) = delete;
-  StrictRtProfile &operator=(const StrictRtProfile &) = delete;
-};
-
-// OD-59: under the strict profile every lane's controller manager locks its
-// memory (stock `lock_memory: true`); a lane's own value (Isaac's `false`)
-// is replaced. Off: the lane's file is unchanged.
-TEST(LaunchArtifacts, TheStrictProfileLocksEveryControllerManagersMemory) {
+// A lane's own `lock_memory` (Isaac's `false`) is kept as written: the
+// controllers file is unchanged.
+TEST(LaunchArtifacts, EachLanesOwnLockMemorySettingIsKept) {
   TemporaryRoot root;
   const auto urdf = read_file(repository("manyforge_example_models/models/lite6/lite6.urdf"));
-  const auto mock_row = lite6_mock_row();
   ModelLaneRow vendor_row;
   vendor_row.adapter = "xarm";
   vendor_row.controller = "lite6_traj_controller";
@@ -444,22 +432,9 @@ TEST(LaunchArtifacts, TheStrictProfileLocksEveryControllerManagersMemory) {
   isaac_shaped.controllers_yaml.replace(
       isaac_shaped.controllers_yaml.find(parameters), parameters.size(),
       "  ros__parameters:\n    lock_memory: false\n    update_rate: 150\n");
-  const auto off = write_launch_artifacts(vendor_row, isaac_shaped, vendor_instance);
-  EXPECT_NE(off.controllers_yaml.find("    lock_memory: false\n"), std::string::npos);
-  EXPECT_EQ(off.controllers_yaml.find("lock_memory: true"), std::string::npos);
-  StrictRtProfile strict;
-  const auto expect_locked = [](const std::string &controllers) {
-    EXPECT_NE(controllers.find("/controller_manager:\n  ros__parameters:\n    lock_memory: true\n"),
-              std::string::npos)
-        << controllers;
-    EXPECT_EQ(count(controllers, "lock_memory:"), 1U) << controllers;
-  };
-  expect_locked(write_launch_artifacts(mock_row, mock_launch_contribution(mock_row, true),
-                                       lite6_instance(root, urdf))
-                    .controllers_yaml);
-  expect_locked(write_launch_artifacts(vendor_row, vendor_contribution(), vendor_instance)
-                    .controllers_yaml);
-  expect_locked(write_launch_artifacts(vendor_row, isaac_shaped, vendor_instance).controllers_yaml);
+  const auto written = write_launch_artifacts(vendor_row, isaac_shaped, vendor_instance);
+  EXPECT_NE(written.controllers_yaml.find("    lock_memory: false\n"), std::string::npos);
+  EXPECT_EQ(written.controllers_yaml.find("lock_memory: true"), std::string::npos);
 }
 
 TEST(LaunchArtifacts, MissingInstanceValuesFailClosed) {

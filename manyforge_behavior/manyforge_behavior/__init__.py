@@ -1,6 +1,6 @@
-"""Behavior authoring plus the closed executable-node source package.
+"""Behavior authoring: the node catalog and environment, the Program format
+and its validation.
 
-Runtime adapters are intentionally not re-exported from the package root.
-Exact v2 rows resolve only through :mod:`executable_node_resolver`; product
-launch remains unavailable until resource binding and topology are available.
+The C++ Program engine (``manyforge_program_engine``) runs Programs; nothing
+here executes one.
 """

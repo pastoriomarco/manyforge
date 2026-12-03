@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,6 +14,7 @@ import type {
   AutomaticRetryAuditEvent,
   TakeoverFallbackAuditEvent,
   CycleRecoveryOffer,
+  ProgramOperatorQuestion,
   ProgramRunStateName,
   RuntimeControlAuditEvent,
   StructuredError,
@@ -26,6 +28,8 @@ import { executionGroupScopes } from '../state/programExecutionGroups';
 import {
   deriveTransportGuidance,
   MotionControlSettings,
+  ProgramKeysPanel,
+  ProgramRunKeyValuesSection,
   ProgramRuntimePanel,
   ProgramTransportControls,
   automaticRetryFailureText,
@@ -35,8 +39,11 @@ import {
   ioSourceUnavailableNodes,
   simulationHeldNodes,
   simulationRefusalAuditText,
+  programOperatorAuditText,
   recoveryClassLabel,
+  RESET_STORED_VALUES_NOTE,
   resetKeptMessage,
+  runKeyValueText,
   selectManualRecoveryTarget,
 } from './ProgramRuntimePanel';
 import { readStyleSource } from '../styles/readStyleSource';
@@ -139,6 +146,7 @@ function ordinaryMotionStopControls(): NonNullable<
     recoveryOffer: ordinaryMotionStopOffer(),
     // An operator Stop is not a failure hold.
     recoveryHolds: [],
+    operatorQuestions: [],
     executionSelections: {
       holdRevision: 1,
       motionHeld: true,
@@ -153,7 +161,9 @@ function ordinaryMotionStopControls(): NonNullable<
           commandTargetId: 'arm',
         },
         runtimeScaleUnavailableReason: null,
-        resourceIds: ['robot.joint_1'] }],
+        resourceIds: ['robot.joint_1'],
+        stoppedBy: null,
+        stoppedByNodeInstanceId: null }],
     },
   } as unknown as NonNullable<ProgramRuntimeController['state']['controls']>;
 }
@@ -225,6 +235,7 @@ function controller(
     cellLatch: null,
     composerRefusalReason: null,
     runnerBusyReason: null,
+    applyInProgress: false,
     state: {
       currentScenario: null,
       applied: {
@@ -232,7 +243,6 @@ function controller(
         scenarioId: 'cell-pick',
         projectPath: '/projects/cell-pick.scenario',
         sourceDocumentDigest: `sha256:${'a'.repeat(64)}`,
-        programId: 'next-pick',
         programRevision: `sha256:${'b'.repeat(64)}`,
         programBindingId: `sha256:${'c'.repeat(64)}`,
         retainedBundleId: `sha256:${'a'.repeat(64)}`,
@@ -247,14 +257,12 @@ function controller(
           applicationStartId: '3f9a00000000002a',
         }],
         program: {
-          api_version: 'manyforge.program.v3',
-          program_id: 'next-pick',
+          api_version: 'manyforge.program.v5',
           program_revision: `sha256:${'b'.repeat(64)}`,
-          program_profile: 'composable-cell-v1',
-          name: 'Next pick',
+          program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
-            content_version: '3.0.0',
+            api_version: 'manyforge.node_catalog.v4',
+            content_version: '5.1.0',
           },
           tree: {
             node_id: 'logic.check_condition',
@@ -264,15 +272,14 @@ function controller(
           },
         },
         programBinding: {
-          api_version: 'manyforge.program_binding.v3',
+          api_version: 'manyforge.program_binding.v4',
           program_binding_id: `sha256:${'c'.repeat(64)}`,
-          program_id: 'next-pick',
           program_revision: `sha256:${'b'.repeat(64)}`,
           retained_bundle_id: `sha256:${'a'.repeat(64)}`,
           graph_revision: `sha256:${'b'.repeat(64)}`,
           node_environment: {
             catalog_id: 'manyforge.default',
-            content_version: '3.0.0',
+            content_version: '5.1.0',
             catalog_digest: `sha256:${'a'.repeat(64)}`,
             environment_digest: `sha256:${'c'.repeat(64)}`,
           },
@@ -282,7 +289,7 @@ function controller(
           collision_body_bindings: [],
           signal_bindings: [],
           node_policies: [],
-          contact_grasp_bindings: [],
+          collision_rule_bodies: [],
           provenance: {
             binding_compiler_contract_digest: `sha256:${'a'.repeat(64)}`,
             source_records: [],
@@ -300,7 +307,7 @@ function controller(
         },
       },
       run: {
-        schemaVersion: 'manyforge.program_run_status.v5',
+        schemaVersion: 'manyforge.program_run_status.v8',
         ownerId: 'program-runner.cell-a',
         runRevision: 4,
         state,
@@ -309,7 +316,6 @@ function controller(
           appliedRecordDigest: `sha256:${'d'.repeat(64)}`,
           scenarioId: 'cell-pick',
           sourceDocumentDigest: `sha256:${'a'.repeat(64)}`,
-          programId: 'pick',
           programRevision: `sha256:${'b'.repeat(64)}`,
           programBindingId: `sha256:${'c'.repeat(64)}`,
           retainedBundleId: `sha256:${'a'.repeat(64)}`,
@@ -331,6 +337,8 @@ function controller(
         message: '',
         runEnd: null,
         halt: ['halting', 'halted'].includes(state) ? { kind: 'halt', sourceLabel: null } : null,
+        lookAhead: [],
+        motionMarks: {},
       },
       controls: null,
       nonExecutable: null,
@@ -363,8 +371,10 @@ function controller(
     resumeHalt: vi.fn(),
     reset: vi.fn(),
     applyRecoveryAction: vi.fn(),
+    answerOperatorQuestion: vi.fn(),
     writeRuntimeBlackboard: vi.fn(),
     persistentValues: { read: vi.fn(), edit: vi.fn(), clear: vi.fn() },
+    readRunKeyValues: vi.fn(() => new Promise<never>(() => undefined)),
     stageManualResult: vi.fn(),
     groupRuntimeScales: {},
     setGroupRuntimeScale: vi.fn(),
@@ -378,10 +388,8 @@ describe('Program runtime projection', () => {
     view.state.applied = null;
     view.state.run = null;
     view.state.nonExecutable = {
-      deploymentArtifactId: 'deployment',
       deploymentRevision: `sha256:${'a'.repeat(64)}`,
       executable: false,
-      programId: null,
       programRevision: null,
       origin: {
         kind: 'scenario',
@@ -394,8 +402,9 @@ describe('Program runtime projection', () => {
       affectedNodes: [],
       affectedExecutionGroups: [],
     };
-    expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={view} />))
-      .toContain('authored-cell · no Program');
+    const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={view} />);
+    expect(markup).toContain('<strong>authored-cell</strong>');
+    expect(markup).toContain('no Program');
   });
 
   it('names each automatic retry in the runtime-control events', () => {
@@ -612,7 +621,7 @@ describe('Program runtime projection', () => {
     // The run number in the display form of the current start (D4).
     expect(markup).toContain('3f9a/run1 · revision 4');
     expect(markup).toContain('revision 4');
-    expect(markup).toContain('next-pick');
+    expect(markup).toContain('cell-pick');
     expect(markup).not.toContain('Selection for the next Run');
     expect(markup).toContain('Program in this run');
     expect(markup).toContain('fixed for this run');
@@ -621,7 +630,7 @@ describe('Program runtime projection', () => {
     expect(markup).not.toContain('Execute Applied Program');
     expect(markup).not.toContain('Reset Program cycle');
     // Advanced tools exist only with run controls; no empty section otherwise.
-    expect(markup).not.toContain('Advanced: runtime blackboard');
+    expect(markup).not.toContain('Advanced: runtime-control audit');
     expect(markup).not.toContain('Runtime overrides');
   });
 
@@ -639,10 +648,11 @@ describe('Program runtime projection', () => {
     halted.runnerAllows = vi.fn((kind: string) => kind !== 'program_runtime_blackboard_write');
     halted.runnerRefusal = vi.fn(() => 'program_run_state_halted');
     const markup = renderToStaticMarkup(
-      <ProgramRuntimePanel enabled controller={halted} />,
+      <ProgramKeysPanel enabled controller={halted} />,
     );
-
-    expect(markup).toContain('Advanced: runtime blackboard, stored values and audit');
+    // The key editor lives in the viewer's Keys panel, not in the run details.
+    expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={halted} />))
+      .not.toContain('Write current-run value');
     // Only writable keys with a typed editor; no raw JSON entry remains.
     expect(markup).toContain('<option value="flag">flag · bool</option>');
     expect(markup).toContain('<option value="layer">layer · int64</option>');
@@ -731,12 +741,12 @@ describe('Program runtime projection', () => {
         controller={controller('stopped', 'terminal_awaiting_reset')}
       />,
     );
-    expect(executionStopped).toContain('<strong>Stopped</strong>');
+    expect(executionStopped).toContain('<strong>Ended · stopped</strong>');
 
     const halted = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={controller('halted')} />,
     );
-    expect(halted).toContain('<strong>Stopped</strong>');
+    expect(halted).toContain('<strong>Halted</strong>');
     // The cause of the current Halt shows while the run is halted.
     expect(halted).toMatch(/aria-label="Halt cause"[^>]*><span>Halted by the operator\.<\/span>/);
     const diskFull = controller('halted');
@@ -903,7 +913,7 @@ describe('Program runtime projection', () => {
     running.state.controls = controls;
     const applied = running.state.applied!;
     applied.program.viewer = { hidden_execution_groups: ['all'] };
-    applied.program.execution_groups = { robot_a: { execution_policy: 'independent' } };
+    applied.program.execution_groups = { robot_a: {} };
     applied.program.tree = {
       node_id: 'motion.move_to_pose', instance_id: 'a',
       parameters: { target: { component_id: 'ur10e', command_target_id: 'arm' } },
@@ -971,6 +981,48 @@ describe('Program runtime projection', () => {
     );
     // Retry lets held motion continue: it needs motion_clear like Run/Resume.
     paused.readiness = { ...paused.readiness!, motion_clear: false };
+    expect(render()).toMatch(/class="transport-group-resume"[^>]*disabled=""[^>]*>Retry<\/button>/);
+  });
+
+  it('shows a cleanly contained collision Stop\'s replan as Retry on its failure hold', () => {
+    // OD-373 (A): the Kernel's replan from the stopped state is the Retry of a
+    // failure hold; an operator Stop's replan stays its Resume.
+    const operatorStop = controller('intervention_required');
+    operatorStop.state.controls = ordinaryMotionStopControls();
+    expect(renderToStaticMarkup(
+      <ProgramTransportControls enabled program={operatorStop} robot={robotController()} />,
+    )).toMatch(/class="transport-group-resume"(?![^>]*disabled)[^>]*>Resume<\/button>/);
+
+    const paused = controller('intervention_required');
+    const controls = ordinaryMotionStopControls();
+    const offer = controls.recoveryOffer!;
+    offer.recoveryClass = 'runtime_collision' as typeof offer.recoveryClass;
+    offer.nodeInstanceId = 'move.1';
+    offer.actions = [{
+      actionId: 'replan_from_stopped_state',
+      requiresConfirmation: false,
+      performsBackendReset: false,
+      enabled: true,
+      disabledReasonCode: null,
+    }, {
+      actionId: 'continue_with_failure',
+      requiresConfirmation: true,
+      performsBackendReset: false,
+      enabled: true,
+      disabledReasonCode: null,
+    }];
+    controls.recoveryHolds = [{ motionGroupIds: ['all'], interventionStopScope: 'all', offer }];
+    paused.state.controls = controls;
+    const render = () => renderToStaticMarkup(
+      <ProgramTransportControls enabled program={paused} robot={robotController()} />,
+    );
+    expect(render()).toMatch(
+      /class="transport-group-resume"(?![^>]*disabled)[^>]*title="Retry move.1 and let all the Program&#x27;s motion continue."[^>]*>Retry<\/button>/,
+    );
+    expect(render()).toContain('>Continue</button>');
+    // The retry limit reached: Retry stays, disabled with its reason.
+    offer.actions[0].enabled = false;
+    offer.actions[0].disabledReasonCode = 'recovery_retry_limit_reached';
     expect(render()).toMatch(/class="transport-group-resume"[^>]*disabled=""[^>]*>Retry<\/button>/);
   });
 
@@ -1134,6 +1186,27 @@ describe('Program runtime projection', () => {
     expect(markup).toMatch(
       /class="danger-button transport-full-stop transport-unique-control"(?![^>]*disabled)[^>]*>Halt<\/button>/,
     );
+  });
+
+  it('disables the speed control during an Apply and says why', () => {
+    const executing = controller('running');
+    const controls = ordinaryMotionStopControls();
+    controls.recoveryOffer = null;
+    const group = controls.executionSelections.groups[0];
+    executing.state.controls = controls;
+    const selector = group.runtimeScaleSelector!;
+    const status = runtimeScaleStatus(selector, 0.4);
+    executing.groupRuntimeScales = {
+      all: { selector, status, draft: 0.4, pending: false, error: null },
+    };
+    executing.applyInProgress = true;
+
+    const markup = renderToStaticMarkup(
+      <ProgramTransportControls enabled program={executing} robot={robotController()} />,
+    );
+
+    expect(markup).toMatch(/class="transport-group-scale" title="A Manager Apply is in progress\."/);
+    expect(markup).toMatch(/type="range"[^>]*disabled=""/);
   });
 
   it('keeps Halt available with no Program executing', () => {
@@ -1509,7 +1582,7 @@ describe('Program runtime projection', () => {
     expect(css).not.toContain('.transport-guidance');
     expect(transport).toMatch(/\.transport-control-layout \{[^}]*display: contents;/s);
     expect(transport).toMatch(
-      /\.transport-motion-panel \{[^}]*border: 1px solid #365563;[^}]*background: rgb\(8 23 32 \/ 94%\);/s,
+      /\.transport-motion-panel \{[^}]*border: 1px solid #365563;[^}]*background: color-mix\(in srgb, #0a1720 72%, transparent\);/s,
     );
     expect(transport).toMatch(
       /\.transport-motion-panel \{[^}]*width: var\(--viewer-transport-motion-panel-width\);/s,
@@ -1524,7 +1597,7 @@ describe('Program runtime projection', () => {
       /\.transport-group-scale \{[^}]*border: 1px solid #405764;[^}]*border-radius: 0\.45rem;/s,
     );
     expect(transport).toMatch(
-      /\.transport-unique-column \{[^}]*border: 1px solid #365563;[^}]*background: rgb\(8 23 32 \/ 94%\);[^}]*margin-left: auto;/s,
+      /\.transport-unique-column \{[^}]*border: 1px solid #365563;[^}]*background: color-mix\(in srgb, #0a1720 72%, transparent\);[^}]*margin-left: auto;/s,
     );
   });
 
@@ -1533,7 +1606,7 @@ describe('Program runtime projection', () => {
     idle.state.run = null;
     idle.state.controls = null;
     idle.state.applied!.program.execution_groups = {
-      robot_group: { execution_policy: 'independent' },
+      robot_group: {},
     };
     idle.state.applied!.program.tree.execution_groups = ['robot_group'];
 
@@ -1744,12 +1817,19 @@ describe('Program runtime projection', () => {
   });
 
   it('points Program faults to recovery and normal terminal runs to Reset', () => {
-    const program = controller('intervention_required', 'recovery_required');
-    program.state.run!.message = 'Participant requires reconciliation';
-    program.cycleFailure = {
-      code: 'program_runtime_control_outcome_unknown',
-      command_kind: 'resume_motion',
-      message: 'The Resume Motion outcome could not be confirmed. Reset is required.',
+    const program = controller('intervention_required');
+    program.state.controls = {
+      ...ordinaryMotionStopControls(),
+      recoveryOffer: {
+        ...ordinaryMotionStopOffer(),
+        recoveryClass: 'node_failure_pause',
+        reason: {
+          code: 'owner_request_failed',
+          message: 'Move to pick was refused.',
+          details: null,
+          origin: null,
+        },
+      },
     };
     const robot = robotController();
     robot.currentStatus = statusFixture();
@@ -1763,17 +1843,15 @@ describe('Program runtime projection', () => {
     const [recovery] = guidance();
     expect(recovery).toMatchObject({
       id: 'recovery.program', severity: 'error', title: 'Program recovery required',
-      message: 'The Resume Motion outcome could not be confirmed. Reset is required.',
+      message: 'Move to pick was refused.',
     });
-    // A recovery-required cycle has no owner offers: its notice carries Reset.
-    expect(recovery.actions?.map((action) => action.label)).toEqual(['Reset']);
+    // A held Program fault offers its owner recovery actions.
+    expect(recovery.actions?.map((action) => action.label)).toEqual(['Review Program recovery']);
     recovery.actions?.[0].run();
-    expect(reset).toHaveBeenCalledOnce();
-    expect(review).not.toHaveBeenCalled();
-    expect(renderToStaticMarkup(<ProgramTransportControls
-      enabled program={program} robot={robot} />))
-      .toMatch(/class="transport-reset transport-unique-control meaningful"(?![^>]*disabled)/);
+    expect(review).toHaveBeenCalledOnce();
+    expect(reset).not.toHaveBeenCalled();
     program.cycleState = 'terminal_awaiting_reset';
+    program.state.controls = null;
     // A normal finished run is information, not a warning or error.
     program.cycleFailure = null;
     expect(guidance()).toEqual([expect.objectContaining({
@@ -1930,7 +2008,11 @@ describe('Program runtime projection', () => {
   });
 
   it('keeps real cell and Program recovery visible alongside verified empty', () => {
-    const program = controller('intervention_required', 'recovery_required');
+    const program = controller('intervention_required');
+    program.state.controls = {
+      ...ordinaryMotionStopControls(),
+      recoveryOffer: { ...ordinaryMotionStopOffer(), recoveryClass: 'node_failure_pause' },
+    };
     const robot = robotController();
     robot.state.status = statusFixture();
     program.cellLatch = { latched: true, causes: [{ component_id: 'lite6_robot', kind: 'offline' }] };
@@ -1996,7 +2078,7 @@ describe('Program runtime projection', () => {
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(node('div') as unknown as Element);
     try {
-      await act(() => { root.render(<ProgramRuntimePanel enabled controller={program} />); });
+      await act(() => { root.render(<ProgramKeysPanel enabled controller={program} />); });
       const chooseKey = (key: string) => act(() => {
         const target = { value: key };
         props(control((candidate) => Array.isArray(candidate.children)
@@ -2057,7 +2139,11 @@ it('shows a failed accepted start and native comparison facts while Reset remain
  * last mounted control whose props match; `mounted` says whether one was
  * mounted; `unmount` restores the globals.
  */
-async function mountTransport(program: ProgramRuntimeController, robot = robotController()) {
+async function mountTransport(
+  program: ProgramRuntimeController,
+  robot = robotController(),
+  element: ReactElement = <ProgramTransportControls enabled program={program} robot={robot} />,
+) {
   const created: Record<string, unknown>[] = [];
   const document: Record<string, unknown> = {
     nodeType: 9, activeElement: null, defaultView: {},
@@ -2094,7 +2180,7 @@ async function mountTransport(program: ProgramRuntimeController, robot = robotCo
   const { act } = await import('react');
   const { createRoot } = await import('react-dom/client');
   const root = createRoot(node('div') as unknown as Element);
-  await act(() => { root.render(<ProgramTransportControls enabled program={program} robot={robot} />); });
+  await act(() => { root.render(element); });
   return {
     rerender: async (resetReloadRequest = 0) => { await act(() => { root.render(<ProgramTransportControls enabled program={program} robot={robot} resetReloadRequest={resetReloadRequest} />); }); },
     press: async (match: (props: Props) => boolean) => {
@@ -2138,7 +2224,7 @@ describe('Reset confirmation and persistent keys', () => {
     } finally { await open.unmount(); }
   });
 
-  it('mentions and lists persistent keys only when the Program has them and Reload is checked', async () => {
+  it('offers Reset stored values, off by default, only when the Program has persistent keys (OD-393)', async () => {
     for (const persistence of ['run', 'persistent'] as const) {
       const program = controller('intervention_required');
       program.state.controls = ordinaryMotionStopControls();
@@ -2152,14 +2238,48 @@ describe('Reset confirmation and persistent keys', () => {
         await open.press((props) => props.children === 'Reset'
           && String(props.className).startsWith('transport-reset'));
         expect(open.mounted((props) => props.id === 'program-reset-confirmation-title')).toBe(true);
+        const stored = (props: Record<string, unknown>) => props.name === 'resetStoredValues';
+        expect(open.mounted((props) => stored(props) && props.checked === false
+          && props.disabled === (persistence !== 'persistent'))).toBe(true);
+        expect(open.mounted((props) => props.children === 'Reset stored values to their initial values')).toBe(true);
         const note = (props: Record<string, unknown>) => props.className === 'transport-reset-option-note'
-          && JSON.stringify(props.children ?? null).includes('Persistent keys return');
+          && JSON.stringify(props.children ?? null).includes(RESET_STORED_VALUES_NOTE);
         expect(open.mounted(note)).toBe(persistence === 'persistent');
-        // The stored-value list is read only once Reload initial scene is checked.
+        const reason = 'The applied Program has no persistent keys, so there are no stored values to reset.';
+        expect(open.mounted((props) => props.className === 'toggle-control' && props.title === reason))
+          .toBe(persistence !== 'persistent');
+        // Reload initial scene no longer resets stored values: no list.
+        await open.change((props) => props.name === 'reloadInitialScene', { target: { checked: true } });
         expect(program.persistentValues.read).not.toHaveBeenCalled();
-        await open.change((props) => props.name === 'reloadInitialScene',
-          { target: { checked: true } });
+        // The stored-value list is read only once Reset stored values is checked.
+        await open.change(stored, { target: { checked: true } });
         expect(vi.mocked(program.persistentValues.read).mock.calls.length > 0).toBe(persistence === 'persistent');
+      } finally {
+        await open.unmount();
+      }
+    }
+  });
+
+  it('sends Reset stored values independently of Reload initial scene', async () => {
+    for (const reload of [false, true]) {
+      const program = controller('succeeded', 'idle_after_reset');
+      program.state.applied!.program.blackboard = {
+        namespaces: [],
+        keys: [{ key: 'layer', type: 'int64', access: 'read_write', persistence: 'persistent', initial: 0 }],
+      };
+      vi.mocked(program.persistentValues.read).mockReturnValue(new Promise<never>(() => undefined));
+      const open = await mountTransport(program);
+      try {
+        await open.press((props) => props.children === 'Reset'
+          && String(props.className).startsWith('transport-reset'));
+        if (reload) {
+          await open.change((props) => props.name === 'reloadInitialScene', { target: { checked: true } });
+        }
+        await open.change((props) => props.name === 'resetStoredValues', { target: { checked: true } });
+        await open.press((props) => props.children === 'Reset Program');
+        expect(program.reset).toHaveBeenCalledWith({
+          reloadInitialScene: reload, resetRobotPosition: false, resetStoredValues: true,
+        });
       } finally {
         await open.unmount();
       }
@@ -2535,7 +2655,7 @@ describe('Per-hold Retry and Continue', () => {
     expect(markup).toContain('aria-label="Continue right: fail held node right.move"');
     // Groups no hold owns keep their ordinary Stop.
     expect(markup.match(/>Continue<\/button>/g)).toHaveLength(2);
-    expect(markup).toMatch(/class="danger-button transport-group-stop"[^>]*>Stopped<\/button>/);
+    expect(markup).toMatch(/class="danger-button transport-group-stop"[^>]*disabled=""[^>]*>Stop<\/button>/);
 
     // Continue the backend does not offer, or disables, keeps Stop or shows why.
     const noContinue = twoHolds();
@@ -2679,8 +2799,9 @@ describe('Per-hold Retry and Continue', () => {
 
   it('shows the Recovery block cause first, with each command\'s reason', () => {
     const program = heldWithAlarms();
-    program.cycleState = 'recovery_required';
-    program.cycleFailure = { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal' };
+    const offer = program.state.controls!.recoveryOffer!;
+    offer.recoveryClass = 'failed_validation' as typeof offer.recoveryClass;
+    offer.reason = { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal', details: null, origin: null };
     const command = (label: string, reason: string | null = null) => ({
       label, enabled: reason === null, reason, run: vi.fn(),
     });
@@ -2694,10 +2815,6 @@ describe('Per-hold Retry and Continue', () => {
           reset: command('Reset'),
         }}
       />,
-    );
-    // The cycle failure is an error, not a green status line.
-    expect(markup).toContain(
-      '<div class="program-feedback error-state" role="status"><span>RoboPlan could not resolve the pose goal</span></div>',
     );
     expect(markup).toContain('class="runtime-control-section program-recovery-failed"');
     expect(markup).toMatch(/<h3 id="runtime-recovery-title">Recovery<\/h3>.*<p class="program-recovery-cause">RoboPlan could not resolve the pose goal<\/p>/);
@@ -2807,6 +2924,12 @@ describe('Recovery class label', () => {
     expect(recoveryClassLabel(
       offer('runtime_collision', 'operation_failed', 'runtime_monitor_checks_stopped'),
     )).toBe('Collision checks stopped');
+  });
+
+  it('names a component fault Stop by its reason, not as a collision', () => {
+    // OD-379: the fault Stop keeps the runtime_collision class.
+    expect(recoveryClassLabel(offer('runtime_collision', 'component_fault', 'component_fault')))
+      .toBe('A component fault stopped motion');
   });
 
   it('keeps the class label for an actual collision and other classes', () => {
@@ -3029,6 +3152,8 @@ describe('Active TCP Resume confirmation', () => {
     robot.controlSource = {
       getShellSnapshot: () => ({ transportStatus }),
       subscribeShell: (listener: () => void) => { onShellChange = listener; return () => {}; },
+      getCellState: () => ({ components: null, latch: null, io: null, readiness: null }),
+      subscribeCellState: () => () => {},
     } as unknown as RobotControlController['controlSource'];
     const transport = await mountTransport(program, robot);
     try {
@@ -3257,5 +3382,317 @@ describe('Active TCP confirmation for halted Program and ready group', () => {
       await transport.press((p) => p.className === 'transport-group-resume');
       expect(program.resumeMotion).toHaveBeenCalledWith(['all']);
     } finally { await transport.unmount(); }
+  });
+});
+
+describe('Operator questions (OD-342)', () => {
+  function question(patch: Partial<ProgramOperatorQuestion> = {}): ProgramOperatorQuestion {
+    return {
+      schemaVersion: 'manyforge.program_operator_question.v1',
+      offerId: `sha256:${'7'.repeat(64)}`,
+      offerRevision: 3,
+      programRunId: 1,
+      nodeInstanceId: 'ask_bin_full',
+      nodeAttemptId: 41,
+      message: 'Bin is full. Empty it, then choose.',
+      severity: 'warning',
+      options: [
+        { optionId: 'continue', label: 'Bin emptied, continue', result: 'success' },
+        { optionId: 'abort', label: 'Abort this cycle', result: 'failure' },
+      ],
+      holdMotionGroupIds: ['left_arm'],
+      ...patch,
+    };
+  }
+
+  function asking(questions: ProgramOperatorQuestion[]): ProgramRuntimeController {
+    const program = controller('running');
+    const controls = ordinaryMotionStopControls();
+    controls.recoveryOffer = null;
+    controls.operatorQuestions = questions;
+    program.state.controls = controls;
+    return program;
+  }
+
+  it('shows each open question with its message, severity, node, held groups and options', () => {
+    const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={asking([
+      question(),
+      question({
+        offerId: `sha256:${'8'.repeat(64)}`, nodeInstanceId: 'ask_tool', severity: 'fault',
+        message: 'Tool lost.', holdMotionGroupIds: [],
+      }),
+    ])} />);
+    expect(markup).toContain('<p class="inline-message severity-warning">Bin is full. Empty it, then choose.</p>');
+    expect(markup).toContain('<p class="inline-message severity-error">Tool lost.</p>');
+    expect(markup).toContain('Warning · node <code>ask_bin_full</code>');
+    expect(markup).toContain('Fault · node <code>ask_tool</code>');
+    expect(markup).toContain('Holds motion left_arm: stopped until Run, also after the answer.');
+    expect(markup.match(/Holds motion/g)).toHaveLength(1);
+    expect(markup).toMatch(/<button type="button">Bin emptied, continue<\/button>/);
+    expect(markup).toMatch(/<button type="button" class="danger-button"[^>]*>Abort this cycle<\/button>/);
+    expect(markup.match(/>Question<\/h3>/g)).toHaveLength(2);
+  });
+
+  it('raises each open question as a notice answered from its actions', () => {
+    const program = asking([question()]);
+    const notices = deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+    });
+    const notice = notices.find((row) => row.id === `program.question.${question().offerId}`);
+    expect(notice).toMatchObject({ severity: 'warning', title: 'Question from ask_bin_full' });
+    expect(notice?.message).toContain('Holds motion left_arm until Run.');
+    expect(notice?.actions?.map((action) => action.label)).toEqual(['Bin emptied, continue', 'Abort this cycle']);
+    notice?.actions?.[0].run();
+    expect(program.answerOperatorQuestion).toHaveBeenCalledWith(question(), 'continue');
+  });
+
+  it('disables the options while a control command is pending', () => {
+    const program = asking([question()]);
+    program.state.controlPending = `recovery:${question().offerId}:continue`;
+    const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={program} />);
+    expect(markup).toMatch(/<button type="button" disabled="">Bin emptied, continue…<\/button>/);
+    expect(markup).toMatch(/class="danger-button" disabled=""[^>]*>Abort this cycle<\/button>/);
+  });
+
+  it('disables the options with the Composer refusal, as for Retry', () => {
+    const program = asking([question()]);
+    program.composerRefusalReason = 'Apply or Discard first: unapplied changes in Program.';
+    const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={program} />);
+    expect(markup).toMatch(
+      /<button type="button" disabled="" title="Apply or Discard first: unapplied changes in Program\.">Bin emptied, continue<\/button>/,
+    );
+    expect(markup).toMatch(/class="danger-button" disabled="" title="Apply or Discard first[^"]*">Abort this cycle<\/button>/);
+  });
+
+  it('answers with the option as the action of the question offer', async () => {
+    const asked = question();
+    const program = asking([asked]);
+    const panel = await mountTransport(program, robotController(),
+      <ProgramRuntimePanel enabled controller={program} />);
+    try {
+      await panel.press((props) => props.children === 'Abort this cycle');
+      expect(program.answerOperatorQuestion).toHaveBeenCalledExactlyOnceWith(asked, 'abort');
+      expect(program.applyRecoveryAction).not.toHaveBeenCalled();
+    } finally {
+      await panel.unmount();
+    }
+  });
+
+  it('names what the running Program waits for (OD-354)', () => {
+    const program = controller('running');
+    program.state.applied!.program.tree = {
+      node_id: 'control.parallel', instance_id: 'root', parameters: {}, children: [
+        { node_id: 'logic.wait_for_value', instance_id: 'robot_1_wait_cycle_on', children: [],
+          parameters: { key: 'cell.cycle_on', operator: '==', value: true } },
+        { node_id: 'logic.wait_for_value', instance_id: 'loader_wait_cycle_on', children: [],
+          parameters: { key: 'cell.cycle_on', operator: '==', value: true } },
+      ],
+    };
+    program.state.run!.nodeStatuses = { root: 'running', robot_1_wait_cycle_on: 'running', loader_wait_cycle_on: 'running' };
+    const notices = deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+    });
+    expect(notices.find((notice) => notice.id === 'program.waiting')).toMatchObject({
+      severity: 'info',
+      title: 'Waiting',
+      pinnedLines: ['cell.cycle_on == true — robot_1_wait_cycle_on, loader_wait_cycle_on'],
+    });
+    // An input wait shows its input's pushed value.
+    program.state.applied!.program.tree.children.push({ node_id: 'io.wait_for_input', instance_id: 'wait_part',
+      children: [], parameters: { signal: { component_id: 'io', signal_name: 'DI1' }, expected_value: true } });
+    program.state.run!.nodeStatuses = { ...program.state.run!.nodeStatuses, wait_part: 'running' };
+    expect(deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+      io: [{ signal_id: 'io/DI1', value: false, source: 'device', age_ns: 4e10, fresh: false }],
+    }).find((notice) => notice.id === 'program.waiting')?.pinnedLines).toEqual([
+      'cell.cycle_on == true — robot_1_wait_cycle_on, loader_wait_cycle_on',
+      'input io/DI1 = true · now false (stale) — wait_part',
+    ]);
+    // A v6 status: how long each wait has run and the key value the runner read.
+    program.state.run!.nodeRunningSinceUtcNs = { loader_wait_cycle_on: '1795514400000000000', wait_part: '1795514430000000000' };
+    program.state.run!.nodeWaitValues = { loader_wait_cycle_on: { kind: 'key', key: 'cell.cycle_on', value: false } };
+    expect(deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+      nowMs: 1_795_514_440_500,
+    }).find((notice) => notice.id === 'program.waiting')?.pinnedLines).toEqual([
+      'cell.cycle_on == true · now false · 40 s — robot_1_wait_cycle_on, loader_wait_cycle_on',
+      'input io/DI1 = true · 10 s — wait_part',
+    ]);
+    program.state.run!.nodeStatuses = { root: 'running', robot_1_wait_cycle_on: 'success', loader_wait_cycle_on: 'success' };
+    expect(deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+    }).some((notice) => notice.id === 'program.waiting')).toBe(false);
+  });
+
+  it('shows a group a Program node stopped as waiting for Run', () => {
+    const program = asking([]);
+    const group = program.state.controls!.executionSelections.groups[0];
+    group.stoppedBy = 'program';
+    group.stoppedByNodeInstanceId = 'stop_left';
+    const markup = renderToStaticMarkup(
+      <ProgramTransportControls enabled program={program} robot={robotController()} />,
+    );
+    expect(markup).toContain('Stopped by Program node stop_left · waits for Run');
+    expect(markup).toContain(`${group.groupId} · by Program`);
+    group.stoppedBy = null;
+    group.stoppedByNodeInstanceId = null;
+    expect(renderToStaticMarkup(
+      <ProgramTransportControls enabled program={program} robot={robotController()} />,
+    )).not.toContain('Stopped by Program node');
+  });
+
+  it('names the question, answer and group-Stop events in the runtime-control history', () => {
+    expect(programOperatorAuditText({
+      eventRevision: 5,
+      kind: 'program_operator_choice_requested',
+      facts: {
+        node_instance_id: 'ask_bin_full', node_attempt_id: 41, severity: 'warning',
+        message: 'Bin is full.', option_ids: ['continue', 'abort'], hold_motion_group_ids: ['left_arm'],
+      },
+    })).toBe('Question on ask_bin_full (warning): Bin is full. · options continue, abort · holds motion left_arm');
+    expect(programOperatorAuditText({
+      eventRevision: 6,
+      kind: 'program_operator_choice_requested',
+      facts: {
+        node_instance_id: 'ask', node_attempt_id: 1, severity: 'info',
+        message: 'Go?', option_ids: ['yes', 'no'], hold_motion_group_ids: [],
+      },
+    })).toBe('Question on ask (info): Go? · options yes, no');
+    expect(programOperatorAuditText({
+      eventRevision: 7,
+      kind: 'program_operator_choice_answered',
+      facts: {
+        node_instance_id: 'ask_bin_full', node_attempt_id: 41, option_id: 'abort',
+        label: 'Abort this cycle', result: 'failure', request_key: 'ab'.repeat(16), source_label: 'operator_ui',
+      },
+    })).toBe('Answer on ask_bin_full: Abort this cycle (failure)');
+    expect(programOperatorAuditText({
+      eventRevision: 8,
+      kind: 'program_operator_choice_answered',
+      facts: {
+        node_instance_id: 'ask', node_attempt_id: 1, option_id: 'yes',
+        label: 'Yes', result: 'success', request_key: 'cd'.repeat(16), source_label: 'operator_ui',
+      },
+    })).toBe('Answer on ask: Yes');
+    expect(programOperatorAuditText({
+      eventRevision: 9,
+      kind: 'program_motion_groups_stopped',
+      facts: { node_instance_id: 'stop_left', node_attempt_id: 2, group_ids: ['left_arm', 'right_arm'] },
+    })).toBe('Program node stop_left stopped motion left_arm, right_arm · waits for Run');
+    expect(programOperatorAuditText({
+      eventRevision: 10, kind: 'program_node_simulation_not_playing', facts: { node_instance_id: 'move' },
+    })).toBeNull();
+  });
+
+  it('renders the operator events in the runtime-control events list', () => {
+    const program = asking([]);
+    const controls = program.state.controls!;
+    controls.runtimeControls = {
+      audit: [{
+        eventRevision: 1,
+        kind: 'program_motion_groups_stopped',
+        facts: { node_instance_id: 'stop_left', node_attempt_id: 2, group_ids: ['left_arm'] },
+      }],
+    } as unknown as typeof controls.runtimeControls;
+    expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={program} />))
+      .toContain('Program node stop_left stopped motion left_arm · waits for Run');
+  });
+});
+
+
+describe('Program keys: current run values (OD-353)', () => {
+  it('formats each value per type and names a missing or omitted one', () => {
+    expect(runKeyValueText({ key: 'count', type: 'int64', valueState: 'value', value: 2 })).toBe('2');
+    expect(runKeyValueText({
+      key: 'pick', type: 'stored_pose', valueState: 'value',
+      value: {
+        frame_ref: { kind: 'cell' }, position_m: [0.1, 0.2, 0.3],
+        orientation: { xyzw: [0, 0, 0, 1] },
+      },
+    })).toBe('cell · [0.1, 0.2, 0.3] m');
+    expect(runKeyValueText({ key: 'label', type: 'string', valueState: 'no_value' })).toBe('no value');
+    expect(runKeyValueText({ key: 'reply', type: 'model_response', valueState: 'omitted' }))
+      .toBe('too large to show');
+  });
+
+  it('shows the values section in the Keys panel and says when no run is active', () => {
+    const idle = controller('running');
+    idle.state.run = null;
+    const markup = renderToStaticMarkup(<ProgramKeysPanel enabled controller={idle} />);
+    expect(markup).toContain('Key values');
+    expect(markup).toContain('No run is active.');
+    expect(idle.readRunKeyValues).not.toHaveBeenCalled();
+    // The values belong to the Keys panel, not to the run details.
+    expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={controller('running')} />))
+      .not.toContain('Key values');
+  });
+
+  it('reads the run values while mounted and again when the run projection changes', async () => {
+    const created: Record<string, unknown>[] = [];
+    const document: Record<string, unknown> = {
+      nodeType: 9, activeElement: null, defaultView: {},
+      addEventListener: () => undefined, removeEventListener: () => undefined,
+      createTextNode: (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: document }),
+    };
+    const node = (tag: string): Record<string, unknown> => {
+      const element: Record<string, unknown> = {
+        nodeType: 1, nodeName: tag.toUpperCase(), tagName: tag.toUpperCase(),
+        namespaceURI: 'http://www.w3.org/1999/xhtml', ownerDocument: document, style: {}, options: [],
+        addEventListener: () => undefined, removeEventListener: () => undefined,
+        appendChild: () => undefined, insertBefore: () => undefined, removeChild: () => undefined,
+        setAttribute: () => undefined, removeAttribute: () => undefined,
+      };
+      created.push(element);
+      return element;
+    };
+    document.createElement = node;
+    document.documentElement = node('html');
+    const window = {
+      document, HTMLIFrameElement: class {},
+      addEventListener: () => undefined, removeEventListener: () => undefined,
+      setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
+    };
+    document.defaultView = window;
+    vi.stubGlobal('window', window);
+    vi.stubGlobal('document', document);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const props = (element: Record<string, unknown>) => element[
+      Object.keys(element).find((name) => name.startsWith('__reactProps$'))!] as Record<string, unknown>;
+    const cells = () => created
+      .filter((element) => element.tagName === 'TD')
+      .filter((element) => Object.keys(element).some((name) => name.startsWith('__reactProps$')))
+      .map((element) => props(element).children);
+
+    let value = 2;
+    const read = vi.fn(async (programRunId: number) => ({
+      programRunId, runRevision: 1, nodeStatusRevision: value,
+      keys: [{ key: 'count', type: 'int64', valueState: 'value' as const, value }],
+    }));
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(node('div') as unknown as Element);
+    try {
+      await act(() => {
+        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:2" read={read} />);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls[0][0]).toBe(7);
+      expect(cells()).toContain('2');
+
+      // The same projection is not read again; a changed one is.
+      await act(() => {
+        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:2" read={read} />);
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      value = 3;
+      await act(() => {
+        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:3" read={read} />);
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(cells()).toContain('3');
+    } finally {
+      await act(() => { root.unmount(); });
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -1,0 +1,341 @@
+{
+  "allowed_commands": [
+    {
+      "allowed": false,
+      "command_kind": "execution_recovery",
+      "disabled_reason": "program_cycle_state_resetting",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": true,
+      "command_kind": "halt",
+      "disabled_reason": null,
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": true,
+      "command_kind": "operation_reset",
+      "disabled_reason": null,
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "operation_start",
+      "disabled_reason": "program_cycle_state_resetting",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "operation_stop",
+      "disabled_reason": "program_cycle_state_resetting",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_discard_halt",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_manual_handover",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_manual_result_stage",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_motion_resume",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_motion_start",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_motion_stop",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_reset",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_resume_halt",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_run",
+      "disabled_reason": "program_cycle_state_resetting",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": false,
+      "command_kind": "program_runtime_blackboard_write",
+      "disabled_reason": "program_run_state_stopped",
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": true,
+      "command_kind": "runtime_scale",
+      "disabled_reason": null,
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    },
+    {
+      "allowed": true,
+      "command_kind": "stop_all",
+      "disabled_reason": null,
+      "semantic_target": {
+        "cycle_generation": 1,
+        "program_run_id": 1
+      }
+    }
+  ],
+  "causal_request_key": "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25",
+  "current_command_kind": "program_reset",
+  "cycle_claim_generation": 5,
+  "cycle_generation": 1,
+  "execution_control_revision": 8,
+  "failure": null,
+  "failure_releases": [
+    {
+      "node_attempt_id": null,
+      "node_instance_id": null,
+      "program_run_id": 1,
+      "request_key": "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25"
+    }
+  ],
+  "node_status_revision": 3,
+  "program_run_id": 1,
+  "recovery_offer": null,
+  "reset_options": {
+    "reload_initial_scene": true,
+    "reset_robot_position": false,
+    "reset_stored_values": false
+  },
+  "reset_phase": "restoring_scene",
+  "reset_robot_position": {
+    "available": false,
+    "reason": "The execution host has no active composition"
+  },
+  "run": {
+    "active_operation_count": 0,
+    "capture": {
+      "applied_record_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "node_environment_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "node_policies": [
+        {
+          "instance_id": "a",
+          "operator_stop_policy": "inherit",
+          "recovery_policy": {
+            "allow_intervention": true,
+            "intervention_stop_scope": "own_groups",
+            "max_retries": 2
+          }
+        },
+        {
+          "instance_id": "b",
+          "operator_stop_policy": "inherit",
+          "recovery_policy": {
+            "allow_intervention": true,
+            "intervention_stop_scope": "own_groups",
+            "max_retries": 2
+          }
+        }
+      ],
+      "node_policy_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+      "owner_identities": [
+        {
+          "application_start_id": "0123456789abcdef",
+          "role": "kernel_operations"
+        },
+        {
+          "application_start_id": "0123456789abcdef",
+          "role": "program_runner"
+        }
+      ],
+      "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "program_revision": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "program_run_id": 1,
+      "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "scenario_id": "ur5-pick-place",
+      "schema_version": "manyforge.program_run_capture.v3",
+      "source_document_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "details": null,
+    "halt": null,
+    "look_ahead": [],
+    "message": "",
+    "motion_marks": {},
+    "node_running_since_utc_ns": {},
+    "node_status_revision": 3,
+    "node_statuses": {
+      "a": "interrupted"
+    },
+    "node_wait_values": {},
+    "operation_failures": [],
+    "origin": null,
+    "owner_id": "program-runner",
+    "reason_code": null,
+    "run_end": {
+      "details": {
+        "stopped_by": "operator"
+      },
+      "end_reason": "stopped"
+    },
+    "run_revision": 3,
+    "schema_version": "manyforge.program_run_status.v8",
+    "state": "stopped",
+    "tree_status": "invalid"
+  },
+  "run_end": {
+    "details": {
+      "stopped_by": "operator"
+    },
+    "end_reason": "stopped"
+  },
+  "run_revision": 3,
+  "runner_commands": {
+    "ended": [
+      {
+        "accepted_at_ns": "1000000000000",
+        "end": {
+          "code": null,
+          "details": null,
+          "finished_at_ns": "1000000000000",
+          "outcome": "succeeded"
+        },
+        "kind": "start",
+        "request_key": "bc804447d8bab347227e7dc8013e393a",
+        "step": "starting_run"
+      }
+    ],
+    "in_progress": {
+      "accepted_at_ns": "1000000000000",
+      "end": null,
+      "kind": "reset",
+      "request_key": "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25",
+      "step": "restoring_scene"
+    }
+  },
+  "runtime_control_revision": 2,
+  "runtime_controls": {
+    "execution_selections": {
+      "groups": [
+        {
+          "group_id": "all",
+          "held_node_count": 0,
+          "node_count": 1,
+          "ordinary_held_node_count": 0,
+          "resource_ids": [],
+          "resume_allowed": false,
+          "resume_unavailable_reason": "program_run_not_running",
+          "runtime_scale_selector": null,
+          "runtime_scale_unavailable_reason": "selection_has_no_motion_targets",
+          "start_allowed": false,
+          "start_unavailable_reason": "program_run_not_running",
+          "state": "unavailable",
+          "stop_allowed": false,
+          "stopped_by": null,
+          "stopped_by_node_instance_id": null
+        }
+      ],
+      "hold_revision": 2,
+      "motion_held": false
+    },
+    "operator_questions": [],
+    "owner_id": "program-runner",
+    "program_run_id": 1,
+    "recovery_offer": null,
+    "recovery_offers": [],
+    "run_revision": 3,
+    "runtime_controls": {
+      "audit": [
+        {
+          "action_id": "reset_cycle",
+          "event_revision": 1,
+          "kind": "program_runtime_controls_reset",
+          "request_key": "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25",
+          "source_label": null
+        }
+      ],
+      "program_run_id": 1,
+      "recovery_fences": {
+        "deployment_generation": 5,
+        "pose_source_apply_generation": 0,
+        "program_generation": 7,
+        "scene_admission_epoch": 41
+      },
+      "retry_counts": {},
+      "runtime_control_revision": 2,
+      "schema_version": "manyforge.program_runtime_controls.v4"
+    },
+    "schema_version": "manyforge.program_runtime_control_projection.v11"
+  },
+  "state": "resetting",
+  "terminal_or_settlement_reference": "sha256:b35f3178c9b377b6c6e14430ed0c19db53320f8f9405d81b2334276aeb5d6cd5"
+}

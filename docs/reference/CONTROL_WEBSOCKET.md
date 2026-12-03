@@ -1,4 +1,4 @@
-# Execution Control WebSocket (v4)
+# Execution Control WebSocket (v5)
 
 `/ws/control` is ManyForge's low-latency command and authoritative-status
 session for the first-party UI and compatible external clients. Composer
@@ -15,12 +15,12 @@ session.
 
 | Property | Value |
 |---|---:|
-| Protocol/schema version | `manyforge.execution_control.v4` |
+| Protocol/schema version | `manyforge.execution_control.v6` |
 | Heartbeat challenge period | 250 ms |
 | Delayed classification | 500 ms without a confirmed heartbeat |
 | Stale command cutoff | 1,000 ms without a confirmed heartbeat |
 | Dead-peer reclamation | 30,000 ms without a heartbeat echo |
-| Command freshness lifetime | 750 ms, measured by the receiving backend clock |
+| Command freshness lifetime | 750 ms from issue to the moment the backend receives the command, on the backend clock |
 | Maximum connected control clients | 16 |
 | Maximum client-message size | 65,536 bytes |
 | Maximum client-message rate | 64 messages/s per session |

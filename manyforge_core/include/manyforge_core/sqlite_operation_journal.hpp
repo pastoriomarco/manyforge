@@ -14,6 +14,8 @@
 
 namespace manyforge::core {
 
+/// v24: no `operation_snapshots.coordination_policy` column; records are
+/// `manyforge.operation_journal_record.v11` (no `coordination_policy`).
 /// v23: `journal_metadata.records_lost` (0 or 1) is 1 once a record of this
 /// start was not written (dropped by the full queue, a failed write, or a
 /// reused Stop ring slot); no cell-admission or claim generation columns.
@@ -39,8 +41,8 @@ namespace manyforge::core {
 /// is an index of journal_records sequences; each Stop payload is stored once,
 /// in journal_records.
 inline constexpr std::string_view kOperationJournalSchemaId =
-    "manyforge.internal.execution.operation-journal.o1.5.v23";
-inline constexpr std::int64_t kOperationJournalSchemaVersion = 23;
+    "manyforge.internal.execution.operation-journal.v24";
+inline constexpr std::int64_t kOperationJournalSchemaVersion = 24;
 inline constexpr std::int64_t kOperationJournalSqliteApplicationId = 0x4D46454A;
 inline constexpr std::string_view kOperationJournalFilename = "operation-journal.sqlite3";
 inline constexpr std::size_t kMaximumOperationJournalHistory = 4096U;

@@ -2,10 +2,11 @@ import type {
   ComponentCatalog,
   ComponentCatalogEntry,
   ComponentCatalogKind,
+  ComponentCollisionBodyTarget,
   ComponentModelPayload,
   ComponentProfileFacts,
   ComponentTcpTarget,
-  MachineCatalogEntry,
+  RobotControllerCatalogEntry,
 } from '../types/componentCatalog';
 import {
   allowedKeysAt,
@@ -21,7 +22,7 @@ import {
   vector3At,
 } from './parsers/shared';
 
-const KINDS: readonly ComponentCatalogKind[] = ['robot', 'tool', 'io_device', 'pose_source', 'ai_model', 'sensor', 'assistant'];
+const KINDS: readonly ComponentCatalogKind[] = ['robot', 'tool', 'io_device', 'pose_source', 'ai_model', 'sensor', 'assistant', 'simulator'];
 
 function strings(value: unknown, path: string): string[] {
   return arrayAt(value, path).map((item, index) => stringAt(item, `${path}[${index}]`));
@@ -52,8 +53,8 @@ function parseEntry(value: unknown, path: string): ComponentCatalogEntry {
   };
 }
 
-/** `{kind: "machine", model_id, title, lanes[], default_owner_id, owner_row, members[]}`. */
-function parseMachineEntry(value: unknown, path: string): MachineCatalogEntry {
+/** `{kind: "robot_controller", model_id, title, lanes[], default_owner_id, owner_row, members[]}`. */
+function parseRobotControllerEntry(value: unknown, path: string): RobotControllerCatalogEntry {
   const record = objectAt(value, path);
   exactKeysAt(record, ['kind', 'model_id', 'title', 'lanes', 'default_owner_id', 'owner_row', 'members'], path);
   return {
@@ -76,8 +77,8 @@ function parseMachineEntry(value: unknown, path: string): MachineCatalogEntry {
   };
 }
 
-function isMachineEntry(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'machine';
+function isRobotControllerEntry(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'robot_controller';
 }
 
 function parsePayload(value: unknown, path: string): ComponentModelPayload {
@@ -98,10 +99,29 @@ function parseTcpTarget(value: unknown, path: string): ComponentTcpTarget {
   };
 }
 
+function parseCollisionBodyTarget(value: unknown, path: string): ComponentCollisionBodyTarget {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['commandTargetId', 'collisionBodyRoleIds', 'tcpContactBodyRoleIds', 'gripBodyRoleId'], path);
+  const contactBodies = objectAt(record.tcpContactBodyRoleIds, `${path}.tcpContactBodyRoleIds`);
+  return {
+    commandTargetId: stringAt(record.commandTargetId, `${path}.commandTargetId`),
+    collisionBodyRoleIds: strings(record.collisionBodyRoleIds, `${path}.collisionBodyRoleIds`),
+    tcpContactBodyRoleIds: Object.fromEntries(Object.entries(contactBodies).map(([frameRoleId, roles]) => (
+      [frameRoleId, strings(roles, `${path}.tcpContactBodyRoleIds.${frameRoleId}`)]
+    ))),
+    gripBodyRoleId: record.gripBodyRoleId === null
+      ? null : stringAt(record.gripBodyRoleId, `${path}.gripBodyRoleId`),
+  };
+}
+
 function parseProfileFacts(value: unknown, path: string): ComponentProfileFacts {
   const record = objectAt(value, path);
-  allowedKeysAt(record, ['tags', 'attachmentInterfaces', 'tcpTargets'], ['payload', 'frameTargets', 'hasMotionTarget', 'lanes'], path);
+  allowedKeysAt(record, ['tags', 'attachmentInterfaces', 'tcpTargets'],
+    ['title', 'payload', 'frameTargets', 'hasMotionTarget', 'lanes', 'collisionBodyTargets'], path);
   return {
+    ...(record.title === undefined || record.title === null ? {} : {
+      title: stringAt(record.title, `${path}.title`),
+    }),
     tags: strings(record.tags, `${path}.tags`),
     attachmentInterfaces: strings(record.attachmentInterfaces, `${path}.attachmentInterfaces`),
     tcpTargets: arrayAt(record.tcpTargets, `${path}.tcpTargets`)
@@ -117,6 +137,10 @@ function parseProfileFacts(value: unknown, path: string): ComponentProfileFacts 
         return { commandTargetId: stringAt(target.commandTargetId, `${targetPath}.commandTargetId`),
           frameRoleIds: strings(target.frameRoleIds, `${targetPath}.frameRoleIds`) };
       }),
+    }),
+    ...(record.collisionBodyTargets === undefined ? {} : {
+      collisionBodyTargets: arrayAt(record.collisionBodyTargets, `${path}.collisionBodyTargets`)
+        .map((target, index) => parseCollisionBodyTarget(target, `${path}.collisionBodyTargets[${index}]`)),
     }),
     ...(record.payload === undefined ? {} : { payload: parsePayload(record.payload, `${path}.payload`) }),
     ...(record.lanes === undefined ? {} : { lanes: strings(record.lanes, `${path}.lanes`) }),
@@ -136,9 +160,9 @@ export function parseComponentCatalog(value: unknown): ComponentCatalog {
     schemaVersion: 'manyforge.composer_component_catalog.v1',
     projectRoot: nullableStringAt(record.projectRoot, `${path}.projectRoot`),
     entries: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
-      isMachineEntry(entry) ? [] : [parseEntry(entry, `${path}.entries[${index}]`)])),
-    machines: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
-      isMachineEntry(entry) ? [parseMachineEntry(entry, `${path}.entries[${index}]`)] : [])),
+      isRobotControllerEntry(entry) ? [] : [parseEntry(entry, `${path}.entries[${index}]`)])),
+    robotControllers: arrayAt(record.entries, `${path}.entries`).flatMap((entry, index) => (
+      isRobotControllerEntry(entry) ? [parseRobotControllerEntry(entry, `${path}.entries[${index}]`)] : [])),
     profilesWithoutEntry: strings(record.profilesWithoutEntry, `${path}.profilesWithoutEntry`),
     componentProfiles: Object.fromEntries(
       Object.entries(objectAt(record.componentProfiles, `${path}.componentProfiles`))

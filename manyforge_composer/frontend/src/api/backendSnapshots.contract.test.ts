@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { parseComponentOverviewProjection } from './parsers/headless';
+import {
+  parseHistorianEvent,
+  parseProgramFlightRecorder,
+  parseProgramNodeCounts,
+} from './parsers/historian';
 import { parseProgramCycleStatus } from './parsers/programRuntime';
 
 /**
@@ -20,6 +25,13 @@ const parsers: Record<string, (value: unknown) => unknown> = {
     'headlessState.component_overview',
   ),
   'program-cycle': parseProgramCycleStatus,
+  // OD-455: History events of a Program's instant-node counts and flight recorder.
+  'history-event': (value) => {
+    const event = parseHistorianEvent(value, 'history.event');
+    return event.eventType === 'program_node_counts'
+      ? parseProgramNodeCounts(event.payload, 'history.event.payload')
+      : parseProgramFlightRecorder(event.payload, 'history.event.payload');
+  },
 };
 
 const entries = Object.entries(fixtures).map(([path, value]) => {
@@ -36,6 +48,13 @@ describe('backend snapshot contract fixtures', () => {
 
   it.each(entries)('$name passes its strict parser', ({ record, value }) => {
     expect(() => parsers[record](value)).not.toThrow();
+  });
+
+  it('keeps a Reset restoring the scene in its own step (once closed the control socket)', () => {
+    const resetting = entries.find(({ name }) => name === 'program-cycle.resetting-scene.json');
+    const cycle = parseProgramCycleStatus(resetting?.value);
+    expect(cycle.resetPhase).toBe('restoring_scene');
+    expect(cycle.runnerCommands.inProgress?.step).toBe('restoring_scene');
   });
 
   it('keeps the held recovery offer and hold Stop scope that once closed the socket', () => {

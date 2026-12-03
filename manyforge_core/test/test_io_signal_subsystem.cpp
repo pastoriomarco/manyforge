@@ -4,6 +4,7 @@
 #include <manyforge_core/io_signal_subsystem.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <utility>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
@@ -226,6 +227,111 @@ TEST(IoSignalSubsystemTest, LevelWatchRetainsSingleAcquiredMatchAfterLatestAndHi
   EXPECT_EQ(result.value().matched_sample->publication.value, true);
   EXPECT_EQ(result.value().observation->latest_sample->publication.value, false);
   EXPECT_EQ(result.value().observation->availability, IoSignalAvailability::kStale);
+}
+
+// OD-456: a met watch marks F1 for the facts publisher, after the
+// subsystem's section is released; a sample that meets no watch marks
+// nothing (its change only raises the event-stream signal).
+TEST(IoSignalSubsystemTest, AMetWatchMarksItsFactAfterTheSection) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->RegisterLevelWatch({scope(), signal_id(), true}).ok());
+  std::vector<ExecutionFactMarks::Mark> marks;
+  static_cast<void>(execution_fact_marks().Take(marks));
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, false), clock.now())).ok());
+  static_cast<void>(execution_fact_marks().Take(marks));
+  EXPECT_TRUE(marks.empty());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, true), clock.now())).ok());
+  static_cast<void>(execution_fact_marks().Take(marks));
+  ASSERT_EQ(marks.size(), 1U);
+  EXPECT_EQ(marks.front().kinds, kFactMarkWatches);
+}
+
+// D8, gap 7 (receiver side): a pulse far shorter than the old 10 ms tick,
+// rising and falling between two reads, is kept at the source; the matched
+// sample is the rising one, and the match raises the change signal (F1).
+TEST(IoSignalSubsystemTest, AShortPulseMeetsLevelAndEdgeWatchesAndIsKept) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, false), clock.now())).ok());
+  const auto level = subsystem->RegisterLevelWatch({scope(1U), signal_id(), true});
+  const auto edge =
+      subsystem->RegisterLevelWatch({scope(2U), signal_id(), true, IoWatchTrigger::kEdge});
+  ASSERT_TRUE(level.ok());
+  ASSERT_TRUE(edge.ok());
+  EXPECT_EQ(subsystem->ReadWatch(level.value()).value().state, IoWatchState::kPending);
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().state, IoWatchState::kPending);
+  const auto before = execution_event_change_signal().Generation();
+  clock.advance(1);  // 1 ns high: far below any period.
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, true), clock.now())).ok());
+  clock.advance(1);
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, false), clock.now())).ok());
+  EXPECT_NE(execution_event_change_signal().Generation(), before);
+  for (const auto& watch : {level.value(), edge.value()}) {
+    const auto result = subsystem->ReadWatch(watch);
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.value().state, IoWatchState::kMatched);
+    EXPECT_EQ(result.value().matched_sample->publication.source_sequence, 2U);
+    EXPECT_EQ(result.value().matched_sample->publication.value, true);
+    EXPECT_EQ(result.value().observation->latest_sample->publication.value, false);
+  }
+}
+
+// D8: an edge watch registered while the signal already has the expected
+// value is not met by it; it is met by the next rise after a fall.
+TEST(IoSignalSubsystemTest, AnEdgeWatchNeedsATransitionAfterRegistration) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, true), clock.now())).ok());
+  const auto level = subsystem->RegisterLevelWatch({scope(1U), signal_id(), true});
+  const auto edge =
+      subsystem->RegisterLevelWatch({scope(2U), signal_id(), true, IoWatchTrigger::kEdge});
+  ASSERT_TRUE(level.ok());
+  ASSERT_TRUE(edge.ok());
+  // Level: met at once (ordering R7). Edge: not by the level it found.
+  EXPECT_EQ(subsystem->ReadWatch(level.value()).value().state, IoWatchState::kMatched);
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().state, IoWatchState::kPending);
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, true), clock.now())).ok());
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().state, IoWatchState::kPending);
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, false), clock.now())).ok());
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().state, IoWatchState::kPending);
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(4, true), clock.now())).ok());
+  const auto met = subsystem->ReadWatch(edge.value());
+  ASSERT_TRUE(met.ok());
+  EXPECT_EQ(met.value().state, IoWatchState::kMatched);
+  EXPECT_EQ(met.value().matched_sample->publication.source_sequence, 4U);
+  // Kept: a later fall does not unmatch it.
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(5, false), clock.now())).ok());
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().matched_sample->publication.source_sequence,
+            4U);
+}
+
+// D8: an edge watch registered while the signal is not fresh needs a fresh
+// sample at the other value first.
+TEST(IoSignalSubsystemTest, AnEdgeWatchWithoutAFreshValueAtRegistrationWaitsForTheOtherValue) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  const auto edge =
+      subsystem->RegisterLevelWatch({scope(), signal_id(), true, IoWatchTrigger::kEdge});
+  ASSERT_TRUE(edge.ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, true), clock.now())).ok());
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().state, IoWatchState::kPending);
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, false), clock.now())).ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, true), clock.now())).ok());
+  EXPECT_EQ(subsystem->ReadWatch(edge.value()).value().matched_sample->publication.source_sequence,
+            3U);
 }
 
 TEST(IoSignalSubsystemTest, StaleOrUnavailableBaselineStaysPendingUntilFreshMatchingPublication) {

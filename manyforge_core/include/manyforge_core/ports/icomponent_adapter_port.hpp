@@ -57,7 +57,7 @@ class IComponentAdapter {
 
   /// Pure, nonblocking read: this Recover repairs a currently failed shared
   /// owner through the host's lifecycle authority. It may run before the
-  /// deployment machine is Prepared; all normal action bookkeeping remains.
+  /// deployment robot controller is Prepared; all normal action bookkeeping remains.
   /// The authority rechecks the exact fault and serializes the shared repair.
   [[nodiscard]] virtual bool CanRecoverSharedOwner() const { return false; }
 

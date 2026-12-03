@@ -6,7 +6,7 @@ namespace manyforge::core {
 namespace {
 ComponentState Owner() {
   ComponentState owner;
-  owner.component_id = "machine";
+  owner.component_id = "robot_controller";
   owner.lifecycle = ComponentLifecycle::kPrepared;
   owner.activity = ComponentActivity::kIdle;
   return owner;
@@ -18,7 +18,7 @@ ComponentStop Estop() {
 ComponentState Member() {
   ComponentState member;
   member.component_id = "arm";
-  member.owner_id = "machine";
+  member.owner_id = "robot_controller";
   member.role = "arm";
   member.lifecycle = ComponentLifecycle::kEnabled;
   member.activity = ComponentActivity::kBusy;
@@ -81,7 +81,7 @@ TEST(ComponentStopTest, LatchRetainsStopAndIndependentFault) {
     return cause.kind == CellLatchCauseKind::kStop;
   });
   ASSERT_NE(stop, causes.end());
-  EXPECT_EQ(stop->component_id, "machine");
+  EXPECT_EQ(stop->component_id, "robot_controller");
   ASSERT_TRUE(stop->stop);
   EXPECT_EQ(*stop->stop, *owner.stop);
   EXPECT_FALSE(stop->fault);

@@ -14,21 +14,33 @@ struct ActivationPreparedIoType final {
   CanonicalValue normalized_configuration;
 };
 
+/// The id of a derived component type: `manyforge.<tag>.<digest of shape>`.
+[[nodiscard]] std::string derived_component_type_id(std::string_view tag,
+                                                    const CanonicalValue &shape);
+
+/// One derived component type per tool generated from a `kind: tool`
+/// parameter file (the profile's `generated_tool`, OD-352 slice 2): its
+/// `tool` target and one gripper target per jaw pair. The id is the
+/// profile's `derived_component_type_id`; there is no configuration.
+[[nodiscard]] std::vector<ActivationPreparedIoType> prepare_activation_tool_types(
+    std::span<const ActivationComponentProfile> profiles,
+    std::span<const QualifiedCapabilityDefinition> capabilities);
+
 [[nodiscard]] std::vector<ActivationPreparedIoType> prepare_activation_io_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles,
     std::span<const QualifiedCapabilityDefinition> capabilities);
 
-/// One derived component type per machine owner (tag
-/// `machine`, no command targets) with its `machines` runtime row
-/// `{controllable_component_id, lane, machine_lane_row?, device_address_ref?,
+/// One derived component type per robot controller owner (tag
+/// `robot_controller`, no command targets) with its `robot_controllers` runtime row
+/// `{controllable_component_id, lane, robot_controller_lane_row?, device_address_ref?,
 /// arm_lane_row?, arm_model_family_id?, arm_description?, arm_joint_names?}`
-/// (`machine_lane_row`: the machine model's `lanes.<lane>` row as canonical
+/// (`robot_controller_lane_row`: the robot controller model's `lanes.<lane>` row as canonical
 /// JSON, absent on a lane it has no row for; the `arm_*` fields: its
 /// deactivated arm's lane row (canonical JSON), model family, description
-/// (URDF) and joints, present exactly when the owner runs the machine's process itself).
+/// (URDF) and joints, present exactly when the owner runs the robot controller's process itself).
 [[nodiscard]] std::vector<ActivationPreparedIoType>
-prepare_activation_machine_types(
+prepare_activation_robot_controller_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles);
 
@@ -53,6 +65,15 @@ prepare_activation_sensor_types(
 /// model component.
 [[nodiscard]] std::vector<ActivationPreparedIoType>
 prepare_activation_assistant_types(
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> profiles);
+
+/// One derived component type per simulator (tag `simulator`, no command
+/// targets, OD-427) with its `sensors` runtime row: `adapter_row` its model's
+/// `lanes.<lane>` row as canonical JSON (the adapter family, the simulator's
+/// services and timing), `settings` `{}`.
+[[nodiscard]] std::vector<ActivationPreparedIoType>
+prepare_activation_simulator_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles);
 

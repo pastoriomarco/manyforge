@@ -4,6 +4,7 @@
 #include "ros2_control_fake_controller.hpp"
 #include "committed_tool_payload_follower.hpp"
 #include "../src/program_reset_position_observation.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 #include <gtest/gtest.h>
 
@@ -155,7 +156,6 @@ public:
 
 [[nodiscard]] core::RuntimeParticipantBinding ArmBinding() {
   core::RuntimeParticipantBindingDTO value{
-      core::ProgramId("program.physical"),
       core::ProgramRevision("program-revision"),
       core::ProgramBindingId("program-binding"),
       core::RetainedBundleId("bundle"),
@@ -703,6 +703,33 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   caller.join();
   ASSERT_EQ(result.outcome, Outcome::kSucceeded) << SwitchFailureText(result);
   EXPECT_TRUE(finished_during_task);
+}
+
+// OD-456: the reset writer's subscription count changing (a second
+// subscriber joins the writer's topic), nothing else changing, marks the
+// published Reset-position capability (F19) at its source: the publisher's
+// matched event.
+TEST(RetainedRos2ControlRuntimeHandleTest, TheResetWritersSubscriptionChangeMarksTheResetCapability) {
+  ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, true);
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return world.handle->mock_reset_writer_inactive() &&
+           RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle);
+  }));
+  std::vector<core::ExecutionFactMarks::Mark> marks;
+  static_cast<void>(core::execution_fact_marks().Take(marks));
+  // A second subscriber on the writer's topic (the fake manager's process).
+  const auto peer = world.manager.node()->create_subscription<std_msgs::msg::Float64MultiArray>(
+      world.prefix + "/reset_writer/commands", rclcpp::QoS(1).reliable(),
+      [](std_msgs::msg::Float64MultiArray::ConstSharedPtr) {});
+  bool marked = false;
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    static_cast<void>(core::execution_fact_marks().Take(marks));
+    for (const auto &mark : marks)
+      marked = marked || (mark.kinds & core::kFactMarkResetCapability) != 0U;
+    return marked;
+  }));
+  EXPECT_TRUE(fake::WaitUntil([&] { return !world.handle->mock_reset_writer_inactive(); }));
 }
 
 TEST(RetainedRos2ControlRuntimeHandleTest,
@@ -1398,7 +1425,7 @@ Statistics(const std::vector<std::pair<std::string, double>> &values) {
   return message;
 }
 
-TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodAndThrottlesItsWarning) {
+TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodAndWarnsOncePerWorstValue) {
   auto clock = std::make_shared<core::FakeClock>();
   clock->set(1'000'000'000);
   std::vector<std::string> warnings;
@@ -1426,8 +1453,9 @@ TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodA
   EXPECT_EQ(snapshot.observed_updates_beyond_margin, 0U);
   EXPECT_TRUE(warnings.empty());
 
-  // Beyond the margin (40 Hz: 25 ms > 20 ms): one throttled warning per second
-  // of observed updates, each labelled as observed statistics.
+  // Beyond the margin (40 Hz: 25 ms > 20 ms). The statistic is the worst
+  // period since activation, so it stays there: one warning for the value,
+  // none for its repetitions, labelled as observed statistics.
   for (int update = 0; update < 5; ++update) {
     monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
     clock->advance(100'000'000);
@@ -1437,18 +1465,26 @@ TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodA
   EXPECT_NE(warnings.front().find("not late-cycle counts"), std::string::npos);
   clock->advance(1'000'000'000);
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
-  EXPECT_EQ(warnings.size(), 2U);
+  EXPECT_EQ(warnings.size(), 1U);
+  // A worse worst period is new information: warned once.
+  monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 30.0}}), clock->now());
+  monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 30.0}}), clock->now());
+  ASSERT_EQ(warnings.size(), 2U);
+  EXPECT_NE(warnings.back().find("0.0333"), std::string::npos);
   snapshot = monitor.Read();
-  EXPECT_EQ(snapshot.observed_statistics_updates, 7U);
-  EXPECT_EQ(snapshot.observed_updates_beyond_margin, 6U);
-  EXPECT_DOUBLE_EQ(*snapshot.since_activation_worst_period_s, 0.025);
+  EXPECT_EQ(snapshot.observed_statistics_updates, 9U);
+  EXPECT_EQ(snapshot.observed_updates_beyond_margin, 8U);
+  EXPECT_DOUBLE_EQ(*snapshot.since_activation_worst_period_s, 1.0 / 30.0);
 
   // After a reactivation the controller manager resets the collector: no
-  // cycle yet (NaN) clears the worst period instead of keeping an old one.
+  // cycle yet (NaN) clears the worst period instead of keeping an old one,
+  // and a slow cycle of the new activation is warned about again.
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min",
                                std::numeric_limits<double>::quiet_NaN()}}),
                   clock->now());
   EXPECT_FALSE(monitor.Read().since_activation_worst_period_s.has_value());
+  monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
+  EXPECT_EQ(warnings.size(), 3U);
   EXPECT_THROW(RetainedControllerStatisticsMonitor({"/cm", "arm_controller", 0.0}, clock, {}),
                std::invalid_argument);
 }
@@ -1934,7 +1970,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   EXPECT_FALSE(kept->age_ns.has_value());
 }
 
-// A machine owner's own launch (arm deactivated) is
+// A robot controller owner's own launch (arm deactivated) is
 // settling until its spawners finished, its process exited or its bound
 // passed; the owner's Prepare awaits the driver's first report meanwhile.
 TEST(RetainedRos2ControlRuntimeHandle, ClosedEmptyHandleRefusesLaterBind) {
@@ -2065,7 +2101,7 @@ struct DriverRestartWorld final {
 
 using LaneActions = std::vector<core::ComponentAction>;
 
-// Decided (OD-211 a), as an xArm machine's driver: Prepare with an exited
+// Decided (OD-211 a), as an xArm robot controller's driver: Prepare with an exited
 // launch restarts it, then runs Prepare on the new launch.
 TEST(Ros2ControlDriverRestartAdapterTest, PrepareRestartsAnExitedLaunchThenPrepares) {
   DriverRestartWorld world;
@@ -2142,7 +2178,7 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverStopsAtAFailedPrepareOnTheNewLa
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWithoutAnArm) {
-  // A machine's process with its arm deactivated. The owner's
+  // A robot controller's process with its arm deactivated. The owner's
   // lifecycle comes from the process: the controller manager present (not
   // offline), its exit a fault; there is no controller to load.
   auto clock = std::make_shared<core::FakeClock>();
@@ -2170,7 +2206,8 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWith
   const auto exited = std::make_shared<std::optional<std::string>>();
   handle->InstallControllerProcessFaultSource(
       [exited] { return *exited; },
-      [exited] { return core::Result<std::optional<std::string>>::Ok(*exited); });
+      [exited] { return core::Result<std::optional<std::string>>::Ok(*exited); },
+      [] { return std::string("driver: connection refused"); });
   handle->StartBackend();
   EXPECT_EQ(observe().lifecycle, core::ComponentLifecycle::kOffline);
   fake::FakeControllerManager manager(prefix + "/controller_manager", "arm_controller",
@@ -2180,9 +2217,13 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWith
   const auto running = handle->ReadObservation(clock->now());
   EXPECT_FALSE(running.controller_loaded);
   EXPECT_FALSE(running.process_fault.has_value());
+  EXPECT_TRUE(running.process_output_tail.empty());
   EXPECT_NE(observe().lifecycle, core::ComponentLifecycle::kOffline);
   *exited = "the launch exited";
-  EXPECT_EQ(observe().lifecycle, core::ComponentLifecycle::kFault);
+  const auto faulted = observe();
+  EXPECT_EQ(faulted.lifecycle, core::ComponentLifecycle::kFault);
+  // The exited launch's last output lines are the fault's detail.
+  EXPECT_EQ(faulted.fault->details.at("output_tail"), "driver: connection refused");
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, MachineExecutorFaultNamesItsOwner) {

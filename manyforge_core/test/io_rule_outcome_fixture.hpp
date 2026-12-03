@@ -77,7 +77,6 @@ inline OperationStateDTO State() {
                           OperationRevision(1U),
                           ProgramBindingId("program.binding"),
                           ProgramRunNumber(1U),
-                          OperationCoordinationPolicy::kIndependent,
                           OperationStateKind::kStopped,
                           {std::move(participant)},
                           INT64_MAX,

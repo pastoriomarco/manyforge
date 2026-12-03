@@ -60,13 +60,23 @@ class CanonicalValue final {
 };
 
 inline constexpr std::size_t kMaximumCanonicalJsonBytes = 16U * 1024U * 1024U;
+/// The largest message that carries one stored artifact whole, and the parse
+/// ceiling: the largest artifact (kMaximumCanonicalJsonBytes, 16 MiB, the
+/// bound of every stored artifact, the retained model map's included) plus
+/// 64 KiB for the envelope around it (the reply's version, kind, identities
+/// and digests). Artifact + envelope, so that a valid artifact never meets
+/// the bound of the message that carries it (E5). The default parse limit
+/// stays kMaximumCanonicalJsonBytes; only a reader of such a message (the
+/// Manager's replies, the engine link's Manager frames) asks for this one.
+inline constexpr std::size_t kMaximumArtifactMessageBytes =
+    kMaximumCanonicalJsonBytes + 64U * 1024U;
 // Explicit legacy consumers may read 64 nested containers plus their scalar.
 // The default stays narrow; widening this ceiling never widens a caller's DTO.
 inline constexpr std::size_t kMaximumCanonicalJsonDepth = 65U;
 inline constexpr std::size_t kMaximumCanonicalJsonNodes = 1024U * 1024U;
 
 /// Caller-selected limits may narrow, but never exceed, the fixed library
-/// ceiling. Depth counts the root value as one node level; nodes count every
+/// ceiling (kMaximumArtifactMessageBytes for bytes). Depth counts the root value as one node level; nodes count every
 /// scalar, array, and object value (object names are covered by the byte
 /// bound).
 struct CanonicalJsonParseLimits final {

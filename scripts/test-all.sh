@@ -18,22 +18,22 @@ SCRIPT_DIR="${BASH_SOURCE[0]%/*}"
 if [[ "$SCRIPT_DIR" == "${BASH_SOURCE[0]}" ]]; then
     SCRIPT_DIR="."
 fi
-# shellcheck source=lib/composable-cell-runtime-availability.sh
-source "$SCRIPT_DIR/lib/composable-cell-runtime-availability.sh"
+# shellcheck source=lib/runtime-availability.sh
+source "$SCRIPT_DIR/lib/runtime-availability.sh"
 
 # No argument and literal `all` selected the historical product-wide matrix,
 # including bindings, integration, runtime qualification, and native lanes.
 # Reusing either spelling for today's smaller retained subset would report a
 # false green.  Reject both before build defaults, imports, or suite runners.
 if (( $# == 0 )); then
-    manyforge_fail_composable_cell_runtime_unavailable
+    manyforge_fail_runtime_unavailable
 fi
 if (( $# > 1 )); then
     echo "test-all.sh accepts exactly one suite name" >&2
     exit 2
 fi
 if [[ "$1" == "all" ]]; then
-    manyforge_fail_composable_cell_runtime_unavailable
+    manyforge_fail_runtime_unavailable
 fi
 FILTER="$1"
 
@@ -572,8 +572,7 @@ run_headless_python_tests() {
         httpx \
         pydantic \
         uvicorn \
-        manyforge_headless_py \
-        manyforge_program_runner; then
+        manyforge_headless_py; then
         echo -e "${RED}  FAIL: missing headless Python or native binding dependencies${NC}"
         FAIL=$((FAIL + 1))
         return
@@ -603,7 +602,6 @@ run_headless_python_tests() {
         pytest \
             manyforge_headless_api/tests/ \
             manyforge_headless_api/process_tests/ \
-            manyforge_program_runner/tests/ \
             "${MOCK_CELL_ROS_PROCESS_TESTS[@]/#/--ignore=}" \
             -p no:cacheprovider \
             -p no:launch_testing -p no:launch_ros \
@@ -658,7 +656,6 @@ run_python_tests() {
         manyforge_behavior/tests/ \
         manyforge_operator/tests/ \
         tests/test_source_identity.py \
-        tests/test_benchmark.py \
         tests/test_public_contract_entrypoint_reconciliation.py \
         tests/test_regen.py \
         tests/test_ros_qualification_helpers.py \
@@ -691,7 +688,7 @@ run_observability_client_tests() {
 
 run_integration_tests() {
     section "Integration tests"
-    manyforge_fail_composable_cell_runtime_unavailable
+    manyforge_fail_runtime_unavailable
 }
 
 run_bridge_tests() {
@@ -703,7 +700,8 @@ run_bridge_tests() {
         FAIL=$((FAIL + 1))
         return
     fi
-    if pytest manyforge_assistant_bridge/tests/ -v; then
+    # The model receiver (S2.6) rides in this lane: same dependencies.
+    if pytest manyforge_assistant_bridge/tests/ manyforge_model_receiver/tests/ -v; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -874,6 +872,7 @@ run_ros_tests() {
 # Manager-owned mock controller launches from the sourced bringup overlay.
 MOCK_CELL_ROS_PROCESS_TESTS=(
     manyforge_headless_api/process_tests/test_dual_robot_grouped_execution.py
+    manyforge_headless_api/process_tests/test_dual_robot_stop_resume_process.py
     manyforge_headless_api/process_tests/test_operator_alarm_motion_attention.py
     manyforge_headless_api/process_tests/test_interrupt_signal_nodes_process.py
 )

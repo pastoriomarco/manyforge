@@ -15,6 +15,8 @@ struct ProgramIoWatchRequestDTO final {
   ProgramNodeExecutionScopeDTO node;
   ProgramSignalReferenceDTO signal;
   bool expected_value;
+  /// D8; `register_io_watch`'s `trigger` member (io_watch_request v4, S1.7).
+  IoWatchTrigger trigger{IoWatchTrigger::kLevel};
 };
 
 /// Exact captured attempt end when the registration reply was unavailable.

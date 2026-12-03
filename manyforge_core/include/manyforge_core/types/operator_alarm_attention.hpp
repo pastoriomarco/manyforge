@@ -131,7 +131,7 @@ struct RetainedOperatorAlarmAttentionDTO final {
     const OperatorAlarmAttentionSnapshotDTO& snapshot);
 
 /// Attention and fencing check for one candidate operation whose exact
-/// reserved resource set (union over coordinated participants) is
+/// reserved resource set is
 /// `reserved_resources`. Returns the refusal, or nothing when this attention
 /// input admits the operation. A matching condition interlock reports
 /// `operator_alarm_interlock_active` with its membership (bounded, see

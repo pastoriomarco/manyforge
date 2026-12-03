@@ -170,7 +170,7 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
       std::move(context), std::move(catalog), std::move(service), held_fence, actual_parent_claim,
       {}, std::move(waiting_for_program)});
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // The original host Apply active-effect and composition pin remain held.
   // This short owner read ends before Kernel state; no nested host/ledger call.
   const auto held = cell_admission_owner_->GetCellAdmissionRecoveryReceipt(
@@ -214,7 +214,7 @@ Result<void> ResourceAddressedExecutionKernel::DiscardStagedGlobalIoRuleCatalog(
   // candidate alive until all Kernel/admission-owner locks have been released.
   std::unique_ptr<StagedGlobalIoRuleCatalog> discarded;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   const auto held = cell_admission_owner_->GetCellAdmissionRecoveryReceipt(
       {actual_parent_claim.intent, actual_parent_claim, std::nullopt});
   if (!held.ok()) return Result<void>::Err(held.error());
@@ -241,7 +241,7 @@ Result<void> ResourceAddressedExecutionKernel::ActivateGlobalIoRuleCatalog(
   std::shared_ptr<IIoSignalService> prior_io_service;
   std::unique_ptr<StagedGlobalIoRuleCatalog> consumed;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
     return Result<void>::Err(global_rule_error("io_global_rule_apply_fence_held"));
@@ -283,7 +283,7 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
   std::shared_ptr<IIoSignalService> prior_io_service;
   std::unique_ptr<StagedGlobalIoRuleCatalog> consumed;
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   // SetRouteRecoveryPending uses this same admission mutex. Read that predicate
   // before state, then retain the actual Manager-health guard through bounded
   // state/signal commit; no host callback or journal/effect runs under it.
@@ -427,7 +427,7 @@ Result<void> ResourceAddressedExecutionKernel::install_global_io_rule_catalog_lo
     set_global_io_rule_state_locked(index, IoGlobalRuleState::kTripped,
                                     row.evidence->trip->triggering_acquisition);
   }
-  execution_event_change_signal().Notify();  // New catalog for event streams.
+  NotifyExecutionChange(kKernelFactMarks);  // New catalog for event streams and F6.
   return Result<void>::Ok();
 }
 
@@ -472,6 +472,87 @@ ResourceAddressedExecutionKernel::ReadInterruptRuleStateBaseline() const {
                                   global_io_rule_catalog_};
 }
 
+std::vector<IoRuleStateFactDTO> ResourceAddressedExecutionKernel::read_rule_state_facts() const {
+  std::lock_guard lock(state_mutex_);
+  std::vector<IoRuleStateFactDTO> facts;
+  if (!global_io_rule_catalog_) return facts;
+  facts.reserve(global_io_rules_.size());
+  for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {
+    const auto& row = global_io_rules_[index];
+    std::vector<std::string> keys;
+    if (index < global_io_rule_catalog_->rules.size()) {
+      const auto& rule = global_io_rule_catalog_->rules[index];
+      keys = rule.waiting_for_program_keys;
+      if (rule.condition)
+        for (const auto& input : rule.condition->inputs())
+          if (const auto* key = std::get_if<IoConditionBlackboardKeyDTO>(&input.source))
+            keys.push_back(key->name);
+      std::sort(keys.begin(), keys.end());
+      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    }
+    facts.push_back({row.state.rule_id, row.state.state, row.state_sequence,
+                     row.state_changed_at_ns, std::move(keys)});
+  }
+  return facts;
+}
+
+Result<std::uint64_t> ResourceAddressedExecutionKernel::register_rule_state_watch(
+    const IoRuleStateWatchRequestDTO& request) {
+  bool met = false;
+  std::uint64_t id = 0U;
+  {
+    std::lock_guard lock(state_mutex_);
+    const auto found = !global_io_rule_catalog_ ? global_io_rules_.end()
+        : std::find_if(global_io_rules_.begin(), global_io_rules_.end(),
+                       [&](const auto& row) { return row.state.rule_id == request.rule_id; });
+    if (found == global_io_rules_.end())
+      return Result<std::uint64_t>::Err(
+          {"rule_unknown", "Rule " + request.rule_id.value() + " is not in the Deployment",
+           {{"rule_id", request.rule_id.value()}}});
+    if (rule_state_watches_.size() >= kMaximumRuleStateWatches ||
+        last_rule_state_watch_id_ == UINT64_MAX)
+      return Result<std::uint64_t>::Err({"execution_rejected",
+                                         "Rule state watch registration bound reached",
+                                         {{"reason", "rule_state_watch_bound_exceeded"}}});
+    id = ++last_rule_state_watch_id_;
+    RuleStateWatch watch{request, std::nullopt};
+    // Level: the current state meets it at once (ordering R7). Edge: only a
+    // later change into a state that meets it does.
+    if (request.trigger == IoWatchTrigger::kLevel &&
+        rule_state_watch_meets(request, found->state.state)) {
+      watch.matched = IoRuleStateFactDTO{found->state.rule_id, found->state.state,
+                                         found->state_sequence, found->state_changed_at_ns, {}};
+      met = true;
+    }
+    rule_state_watches_.emplace(id, std::move(watch));
+    // Raised at the unlock: the facts push the met watch (F1).
+    if (met) state_mutex_.owe_change_signal();
+  }
+  return Result<std::uint64_t>::Ok(id);
+}
+
+IoRuleStateWatchResultDTO ResourceAddressedExecutionKernel::read_rule_state_watch(
+    const std::uint64_t watch_id) const {
+  std::lock_guard lock(state_mutex_);
+  const auto found = rule_state_watches_.find(watch_id);
+  if (found == rule_state_watches_.end()) return {};
+  return {found->second.matched ? IoWatchState::kMatched : IoWatchState::kPending,
+          found->second.matched};
+}
+
+void ResourceAddressedExecutionKernel::release_rule_state_watch(const std::uint64_t watch_id) {
+  std::lock_guard lock(state_mutex_);
+  rule_state_watches_.erase(watch_id);
+}
+
+void ResourceAddressedExecutionKernel::release_run_rule_state_watches(
+    const ProgramRunNumber& program_run_id) {
+  std::lock_guard lock(state_mutex_);
+  std::erase_if(rule_state_watches_, [&](const auto& entry) {
+    return entry.second.request.program_run_id == program_run_id;
+  });
+}
+
 Result<void> ResourceAddressedExecutionKernel::retire_global_io_rules_locked() {
   if (!global_io_rule_service_) return Result<void>::Ok();
   for (auto& row : global_io_rules_) {
@@ -497,11 +578,31 @@ void ResourceAddressedExecutionKernel::set_global_io_rule_state_locked(
   const IoRuleStateDTO next{row.state.rule_id, state, std::move(acquisition),
                             std::move(unavailable_reason)};
   if (row.state == next) return;
+  const auto previous = row.state.state;
   row.state = next;
+  // F6 (D17): the change's sequence and time, memory only.
+  ++row.state_sequence;
+  row.state_changed_at_ns = clock_.now();
+  // D8: each wait on this rule is evaluated at the change and kept once met,
+  // so a trip that clears before anyone reads is not lost. Bounded by
+  // kMaximumRuleStateWatches.
+  if (previous != state) {
+    const IoRuleStateFactDTO fact{row.state.rule_id, state, row.state_sequence,
+                                  row.state_changed_at_ns, {}};
+    for (auto& [id, watch] : rule_state_watches_) {
+      static_cast<void>(id);
+      if (watch.matched || watch.request.rule_id != fact.rule_id ||
+          !rule_state_watch_meets(watch.request, state))
+        continue;
+      watch.matched = fact;
+    }
+  }
   post_journal_record_locked(
       JournalRecord{IoRuleStateChangeDTO{global_io_rule_catalog_->context, next, clock_.now()},
                     "interrupt_rule_state_changed", std::nullopt, false, false});
-  execution_event_change_signal().Notify();  // State key and readiness changed.
+  // State key and readiness changed; raised at the section's unlock, so no
+  // second lock is taken under the Kernel's (S1.6).
+  state_mutex_.owe_change_signal();
 }
 
 Result<void> ResourceAddressedExecutionKernel::unwatch_global_io_rule_locked(
@@ -646,7 +747,7 @@ Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled
     const std::shared_ptr<IIoSignalService>& expected_service,
     std::span<const InterruptSourceId> sources, bool disabled) {
   std::lock_guard submit_lock(submission_mutex_);
-  std::lock_guard admission_lock(*admission_mutex_);
+  std::lock_guard admission_lock(admission_lock_);
   std::lock_guard lock(state_mutex_);
   if (expected_service != io_signal_service_)
     return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));
@@ -832,7 +933,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
                                ? &program_cycle_claim_run_->program_run_id
                                : nullptr;
     for (auto& [operation_id, operation] : active_operations_) {
-      if (terminal(operation->state.state)) continue;
+      if (operation->ended()) continue;
       for (auto& participant : operation->participants) {
         if (participant.ownership_transferred ||
             !global_io_rule_applies_locked(policy, participant.binding.value())) continue;
@@ -929,8 +1030,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
                    : watch_lost ? StopKind::kInterruptRule
                                 : StopKind::kRuleFailNode;
     // S6/S7 scope: the rule's selected participants (`everything`: the whole
-    // cell), each with the rule's prepared entry; a command sibling of the
-    // same operation keeps executing, as today.
+    // cell), each with the rule's prepared entry.
     request.selector =
         selection.everything ? StopSelectorKind::kCell : StopSelectorKind::kInterruptSelections;
     request.interrupt_selections = interrupt_selections;
@@ -1069,7 +1169,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
       return Result<void>::Err(global_rule_error("io_global_rule_response_membership_invalid"));
     previous = &selected;
     const auto* operation = find_active_operation_locked(selected.operation_id);
-    if (!operation || terminal(operation->state.state))
+    if (!operation || operation->ended())
       return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
     const auto participant = std::find_if(operation->participants.begin(), operation->participants.end(),
         [&](const auto& value) { return value.slot_owner.participant_id == selected.participant_id; });

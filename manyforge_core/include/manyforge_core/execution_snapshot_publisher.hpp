@@ -3,16 +3,16 @@
 #include <manyforge_core/types/execution_result.hpp>
 
 #include <cstdint>
-#include <mutex>
 
 namespace manyforge::core {
 
-/// Owns observer-facing execution snapshot storage and sequence assignment.
+/// Observer-facing execution snapshot storage and sequence assignment.
 ///
-/// ExecutionKernel remains responsible for lifecycle policy, correlation
-/// stamping, and live backend reads. This collaborator only owns the published
-/// snapshot cache so callers cannot reach through to its mutex or sequence
-/// counter.
+/// Not synchronized: its owner's lock guards it. The participant's state
+/// machine owns it, so a snapshot and the execution's fact, progress and
+/// final state change in one step under one lock (OD-444). ExecutionKernel
+/// remains responsible for lifecycle policy, correlation stamping, and live
+/// backend reads.
 class ExecutionSnapshotPublisher {
  public:
   /// Compact identity of a published snapshot, for callers that need the
@@ -27,10 +27,9 @@ class ExecutionSnapshotPublisher {
   PublishedIdentity publish(ExecutionSnapshot snapshot,
                             std::int64_t fallback_timestamp_ns);
 
-  ExecutionSnapshot latest() const;
+  const ExecutionSnapshot& latest() const noexcept { return published_snapshot_; }
 
  private:
-  mutable std::mutex mutex_;
   ExecutionSnapshot published_snapshot_;
   std::uint64_t next_sequence_number_ = 1;
 };

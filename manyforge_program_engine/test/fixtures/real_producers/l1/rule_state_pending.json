@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","fact":"rule_state","seq":6,"subject":{"rule_id":"part_lost"},"type":"fact","value":{"at_ns":109,"installed":true,"read_keys":["machine.ready"],"sequence":12,"state":"tripped"}}

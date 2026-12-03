@@ -1,0 +1,12 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "apply_recovery_action",
+  "request": {
+    "action_id": "retry_runtime_step",
+    "offer_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "offer_revision": 2,
+    "reason": "operator retry",
+    "request_key": "0123456789abcdef0123456789abcdef",
+    "source_label": "real_producer_fixture"
+  }
+}

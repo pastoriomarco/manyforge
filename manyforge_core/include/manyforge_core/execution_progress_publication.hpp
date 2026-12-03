@@ -54,8 +54,9 @@ enum class ExecutionProgressHazardClaimResult {
 };
 
 /// Scalar, latest-only execution-progress publication.
-/// Writers serialize on one leaf mutex; readers perform bounded atomic
-/// snapshots and never take that mutex. The publication owns no trajectory and
+/// Writers serialize on one leaf mutex; readers take lock-free atomic
+/// snapshots, never take that mutex and never wait for a writer; a read
+/// always returns a published cursor. The publication owns no trajectory and
 /// cannot infer authority: the backend constructor fixes source/profile for its
 /// lifetime.
 class ExecutionProgressPublication final {
@@ -134,9 +135,10 @@ class ExecutionProgressPublication final {
     bool valid = false;
     bool terminal = false;
   };
-  // One seqlock slot. The writer fills the slot readers are not directed to,
-  // then flips latest_slot_, so a reader overlapping one write still reads the
-  // previous complete cursor instead of failing closed.
+  // One seqlock slot. Publication S fills slot S % 2, the one readers are not
+  // directed to, then stores S in latest_sequence_, so a reader overlapping
+  // one write still reads the previous complete cursor; a reader whose slot
+  // was rewritten during its read retries (see acquire()).
   struct Slot {
     std::atomic<std::uint64_t> epoch{0};
     std::atomic<std::uint64_t> sequence{0};
@@ -167,7 +169,10 @@ class ExecutionProgressPublication final {
   std::uint64_t next_sequence_ = 1;
   Cursor current_;
   Slot slots_[2];
-  std::atomic<unsigned> latest_slot_{0};
+  // The latest stored publication's sequence; it names slot sequence % 2.
+  // The sequence counts every store and never resets, so a slot holds the
+  // publication a reader's load named exactly when their sequences are equal.
+  std::atomic<std::uint64_t> latest_sequence_{0};
 };
 
 }  // namespace manyforge::core

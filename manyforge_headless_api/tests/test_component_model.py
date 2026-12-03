@@ -7,7 +7,6 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -16,7 +15,6 @@ from manyforge_headless_api.component_model import (
     ComponentModel,
     enable_all_targets,
     group_action_order,
-    latch_summary,
     manual_operation_resident,
     prepare_all_targets,
     parse_component_model,
@@ -31,7 +29,7 @@ from manyforge_headless_api.control_state import (
     control_shell_fact_key,
 )
 from manyforge_headless_api.native import HeadlessApiError
-from manyforge_headless_api.program_runner_client import ProgramRunnerHttpClient
+from manyforge_headless_api.program_runner_client import ProgramRunnerClient
 from manyforge_headless_api.tests.test_app import (
     FakeCore,
     FakeExecution,
@@ -97,18 +95,19 @@ def test_parse_keeps_the_contract_field_names() -> None:
 def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
     stop = {"code": "estop", "message": "Emergency stop (C2)", "since_ns": 1,
             "vendor_code": "C2", "vendor_text": "Emergency input"}
-    owner = _state("machine", "prepared", stop=stop)
-    member = _state("robot", "prepared", owner_id="machine",
+    owner = _state("controller", "prepared", stop=stop)
+    member = _state("robot", "prepared", owner_id="controller",
                     reason={"code": "stopped_by_estop", "message": "Stopped by e-stop"})
     model = _model(component_states=[owner, member], cell_latch={
-        "latched": True, "causes": [{"component_id": "machine", "kind": "stop", "stop": stop}],
+        "latched": True, "causes": [{"component_id": "controller", "kind": "stop", "stop": stop}],
     })
     assert model.component_states[0]["stop"] == stop
-    assert "Emergency stop (C2)" in latch_summary(model.cell_latch)
     readiness = _ready(model)
+    assert any(row["code"] == "cell_latched" and "Emergency stop (C2)" in row["message"]
+               for row in readiness["blocked_reasons"])
     assert not readiness["can_execute"]
     assert any(row["code"] == "cell_latched" for row in readiness["blocked_reasons"])
-    assert any(row.get("component_id") == "machine" and row["code"] == "component_unhealthy"
+    assert any(row.get("component_id") == "controller" and row["code"] == "component_unhealthy"
                for row in readiness["blocked_reasons"])
 
 
@@ -123,16 +122,31 @@ def test_estop_precedes_simulation_paused_readiness_exemption() -> None:
 
 
 def test_stop_change_is_visible_to_component_event_deduplication() -> None:
-    before = {"component_state": [_state("machine", "prepared")]}
-    after = {"component_state": [_state("machine", "prepared", stop={
+    before = {"component_state": [_state("controller", "prepared")]}
+    after = {"component_state": [_state("controller", "prepared", stop={
         "code": "estop", "message": "E-stop (C2)", "since_ns": 1, "vendor_code": "C2",
     })]}
     assert control_shell_fact_key(before, "component_state") != control_shell_fact_key(after, "component_state")
 
 
+def test_component_stop_and_fault_carry_their_utc_time() -> None:
+    stop = {"code": "estop", "message": "E-stop", "since_ns": 1,
+            "since_utc_ns": "1795122990477663500"}
+    fault = {"code": "fault_process_exited", "message": "exited", "clearable": True,
+             "operator_action": "recover", "since_ns": 3, "since_utc_ns": 7,
+             "details": {"output_tail": "last line"}}
+    model = _model(component_states=[_state("robot", "fault", stop=stop, fault=fault)])
+    assert model.component_states[0]["stop"] == stop
+    assert model.component_states[0]["fault"] == fault
+
+
 @pytest.mark.parametrize("stop", [None, {}, {"code": "estop", "message": "x", "since_ns": True},
                                    {"code": "other", "message": "x", "since_ns": 1},
-                                   {"code": "estop", "message": "x", "since_ns": 1, "extra": 1}])
+                                   {"code": "estop", "message": "x", "since_ns": 1, "extra": 1},
+                                   {"code": "estop", "message": "x", "since_ns": 1,
+                                    "since_utc_ns": "01"},
+                                   {"code": "estop", "message": "x", "since_ns": 1,
+                                    "since_utc_ns": -1}])
 def test_malformed_component_stop_is_refused(stop: object) -> None:
     with pytest.raises(HeadlessApiError):
         _model(component_states=[_state("robot", stop=stop)])
@@ -158,7 +172,7 @@ def test_parse_refuses_a_malformed_reply(override: dict[str, Any]) -> None:
     assert refused.value.code == "execution_command_response_invalid"
 
 
-def _machine() -> list[dict[str, Any]]:
+def _robot_controller() -> list[dict[str, Any]]:
     """Cell order: an owner-less tool, a member listed before its owner, the
     owner, its second member."""
 
@@ -514,7 +528,7 @@ def test_manual_operation_resident_reads_the_control_state_rows() -> None:
 
 def test_a_program_bound_to_a_component_outside_the_cell_blocks_execute() -> None:
     status = {
-        "program_id": "pick", "executable": False,
+        "program_revision": "sha256:" + "a" * 64, "executable": False,
         "message": "The Program can't run in this Deployment",
         "non_executable": {"unresolved_targets": [
             {"target": {"component_id": "ur5e_robot", "command_target_id": "arm"}}]},
@@ -525,19 +539,24 @@ def test_a_program_bound_to_a_component_outside_the_cell_blocks_execute() -> Non
     assert readiness["blocked_reasons"] == [{
         "code": "program_not_executable",
         "message": "The Program can't run in this Deployment (ur5e_robot / arm)"}]
-    executable = {"program_id": "pick", "executable": True}
+    executable = {"program_revision": "sha256:" + "a" * 64, "executable": True}
     assert _ready(_model())["can_execute"] is True
     assert run_readiness(_model(), _cycle(), manual_operation_in_progress=False,
                          program_status=executable)["can_execute"] is True
 
 
 def test_latch_summary_counts_every_cause() -> None:
+    def summary(latch: dict[str, Any]) -> str:
+        (reason,) = _ready(_model(cell_latch=latch))["blocked_reasons"]
+        assert reason["code"] == "cell_latched"
+        return reason["message"]
+
     latch = {"latched": True, "causes": [
         {"component_id": "robot", "kind": "fault", "fault": _FAULT},
         {"component_id": "io", "kind": "offline"},
     ]}
-    assert latch_summary(latch) == "2 errors require attention · robot: Robot stopped itself"
-    assert latch_summary({"latched": True, "causes": [
+    assert summary(latch) == "2 errors require attention · robot: Robot stopped itself"
+    assert summary({"latched": True, "causes": [
         {"component_id": "io", "kind": "activity_unknown"}]}) == "io: activity unknown"
 
 
@@ -547,7 +566,7 @@ def test_enable_all_targets_prepared_components_in_cell_order() -> None:
 
 
 def test_enable_all_skips_owners_which_have_no_enable() -> None:
-    assert enable_all_targets(_machine()) == ["gripper", "lite6_arm", "lite6_controller_io"]
+    assert enable_all_targets(_robot_controller()) == ["gripper", "lite6_arm", "lite6_controller_io"]
 
 
 @pytest.mark.parametrize("action,expected", [
@@ -559,11 +578,11 @@ def test_enable_all_skips_owners_which_have_no_enable() -> None:
     ("enable", ["gripper", "lite6_arm", "lite6", "lite6_controller_io"]),
 ])
 def test_group_action_order_follows_owners_and_members(action: str, expected: list[str]) -> None:
-    assert group_action_order(_machine(), action) == expected
+    assert group_action_order(_robot_controller(), action) == expected
 
 
 def test_a_prepared_owner_does_not_block_execute_but_its_prepared_member_does() -> None:
-    states = _machine()
+    states = _robot_controller()
     for row in states:
         row["lifecycle"] = "enabled" if row["component_id"] != "lite6" else "prepared"
     assert _ready(_model(component_states=states))["can_execute"]
@@ -718,26 +737,32 @@ def test_component_reads_have_the_contract_shapes() -> None:
 
 
 def test_the_runners_readiness_is_answered_without_calling_the_runner() -> None:
-    requests: list[httpx.Request] = []
+    import manyforge_headless_py as core
 
-    def unreachable(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        raise httpx.ConnectError("connection refused", request=request)
+    requests: list[str] = []
 
-    raw = httpx.Client(base_url="http://runner.test", transport=httpx.MockTransport(unreachable))
+    class UnreachableLink:
+        def call(self, command, _request):
+            requests.append(command)
+            raise core.GatewayError(
+                "program_runner_unavailable", "connection refused", {}, "program_runner"
+            )
+
+        def subscribe_status(self):
+            raise core.GatewayError(
+                "program_runner_unavailable", "connection refused", {}, "program_runner"
+            )
+
     service = _service(
         FakeCore(), FakeManager(), _ModelExecution(_reply()),
-        program_runner=ProgramRunnerHttpClient("http://runner.test", client=raw),
+        program_runner=ProgramRunnerClient("/unused", link=UnreachableLink()),
     )
-    try:
-        with TestClient(create_app(service=service)) as client:
-            execute = client.post("/api/program/readiness", json=_RUNNER_READINESS)
-            resume = client.post("/api/program/readiness", json={
-                **_RUNNER_READINESS,
-                "program_cycle": {"state": "running", "resume_halt_allowed": True},
-            })
-    finally:
-        raw.close()
+    with TestClient(create_app(service=service)) as client:
+        execute = client.post("/api/program/readiness", json=_RUNNER_READINESS)
+        resume = client.post("/api/program/readiness", json={
+            **_RUNNER_READINESS,
+            "program_cycle": {"state": "running", "resume_halt_allowed": True},
+        })
     assert execute.status_code == 200 and execute.json()["can_execute"] is True
     assert resume.status_code == 200 and resume.json()["can_resume"] is True
     assert requests == []
@@ -855,7 +880,7 @@ def test_a_group_prepare_skips_the_members_of_an_owner_whose_prepare_failed() ->
     assert execution.actions == [("lite6", "prepare"), ("gripper", "prepare")]
 
 
-def test_a_group_enable_prepares_an_unprepared_target_and_its_machine_first() -> None:
+def test_a_group_enable_prepares_an_unprepared_target_and_its_robot_controller_first() -> None:
     # 2026-11-08: Enable all after a failed Load (e-stop) brings every member up.
     reply = _reply(component_states=[
         _state("lite6", "not_prepared"),
@@ -883,7 +908,7 @@ def test_a_group_enable_does_not_enable_a_target_whose_prepare_failed() -> None:
     assert execution.actions == [("lite6_arm", "prepare"), ("gripper", "enable")]
 
 
-def test_a_group_enable_recovers_a_stopped_machine_first_and_skips_its_members_if_that_fails() -> None:
+def test_a_group_enable_recovers_a_stopped_robot_controller_first_and_skips_its_members_if_that_fails() -> None:
     estop = {"code": "estop", "message": "E-stop", "vendor_code": "C2", "since_ns": 0}
     reply = _reply(component_states=[
         _state("lite6", "prepared", stop=estop),
@@ -904,7 +929,7 @@ def test_a_group_enable_recovers_a_stopped_machine_first_and_skips_its_members_i
     assert pressed.actions == [("lite6", "recover"), ("gripper", "enable")]
 
 
-def test_a_machine_recover_prepares_its_unprepared_members_after_it() -> None:
+def test_a_robot_controller_recover_prepares_its_unprepared_members_after_it() -> None:
     reply = _reply(component_states=[
         _state("lite6", "prepared"),
         _state("lite6_arm", "not_prepared", owner_id="lite6", role="arm"),
@@ -1205,3 +1230,22 @@ def test_latch_cause_carries_the_stop_unconfirmed_reason_unchanged() -> None:
     assert model.component_states[0]["reason"] == reason
     assert model.cell_latch["causes"][0]["reason"] == reason
     assert model.cell_latch["causes"][1]["reason"] is None
+
+
+def test_a_stop_since_beyond_2_53_arrives_as_decimal_text() -> None:
+    from manyforge_headless_api.component_model import _validate_stop
+
+    _validate_stop({"code": "estop", "message": "E-stop", "since_ns": "9007199254740993",
+                    "since_utc_ns": "1795514400000000000"})
+    for since in ("01", "-1", "1.5", -1, 1.5):
+        with pytest.raises(Exception):
+            _validate_stop({"code": "estop", "message": "E-stop", "since_ns": since})
+
+
+def test_recovery_stop_accepts_since_beyond_2_53_as_decimal_text() -> None:
+    from manyforge_headless_api.models import RecoveryStop
+
+    assert RecoveryStop(code="estop", message="E-stop", since_ns="9007199254740993").since_ns == (
+        "9007199254740993")
+    with pytest.raises(Exception):
+        RecoveryStop(code="estop", message="E-stop", since_ns="01")

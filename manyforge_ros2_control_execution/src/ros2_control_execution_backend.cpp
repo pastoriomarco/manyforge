@@ -1,6 +1,7 @@
 #include <manyforge_ros2_control_execution/ros2_control_execution_backend.hpp>
 #include <manyforge_ros2_control_execution/selected_ros_endpoint_facts.hpp>
 #include <manyforge_ros2_control_execution/detail/leaf_timing.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 #include <algorithm>
 #include <array>
@@ -258,8 +259,17 @@ struct Ros2ControlExecutionBackend::State {
     observation.phase = ExecutionGoalPhase::kTerminal;
     observation.result = ExecutionGoalResult::kEndedUnknown;
     observation.preempted_by.reset();
+    observation.controller_error_text.reset();
     if (!ready() || !terminal.result)
       return;
+    if (const auto &text = terminal.result->error_string; !text.empty()) {
+      // Bounded, cut on a UTF-8 boundary (History and the journal keep NFC text).
+      std::size_t size = std::min<std::size_t>(text.size(), 512U);
+      while (size < text.size() && size > 0U &&
+             (static_cast<unsigned char>(text[size]) & 0xC0U) == 0x80U)
+        --size;
+      observation.controller_error_text = text.substr(0, size);
+    }
     const int code = terminal.result->error_code;
     if (terminal.code == rclcpp_action::ResultCode::SUCCEEDED &&
         code == Action::Result::SUCCESSFUL)
@@ -386,12 +396,16 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   std::size_t retired_count = 0;
   bool loss_pending = false;
   std::size_t overflow_skips = 0;
+  bool readiness_changed = false;
   {
     std::lock_guard command_lock(state_->command_mutex);
     std::lock_guard facts_lock(state_->mutex);
     if (state_->closed ||
         readiness.binding_epoch != state_->config.binding_epoch)
       return;
+    readiness_changed = state_->readiness.controller_bound != readiness.controller_bound ||
+                        state_->readiness.controller_active != readiness.controller_active ||
+                        state_->readiness.hardware_active != readiness.hardware_active;
     state_->readiness = readiness;
     if (!state_->ready()) {
       state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
@@ -424,6 +438,9 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
       loss_pending = state_->loss_cancel_count != 0;
     }
   }
+  // OD-456: a readiness flag's transition is an input of the published
+  // Reset-position capability (F19); marked after both locks are released.
+  if (readiness_changed) core::PostExecutionFactMarks(core::kFactMarkResetCapability);
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -577,6 +594,9 @@ void Ros2ControlExecutionBackend::close_admission_impl(
     }
     state_->sample.reset();
   }
+  // OD-456: closing clears the readiness flags (F19's input); marked after
+  // the locks are released.
+  core::PostExecutionFactMarks(core::kFactMarkResetCapability);
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -1021,9 +1041,11 @@ Ros2ControlExecutionBackend::CancelImpl(
     if (!goal.handle)
       return uncertain("Cancel intent retained until goal acceptance; not sent yet");
     // One cancel per exact goal is in flight at a time: a repeat joins it
-    // without a second request. After its response a new cancel may be sent
-    // (for example, re-cancelling after a rejection).
-    if (attempt->attempted && !attempt->responded) return sent();
+    // without a second request. A prior exact ACK already satisfies the
+    // repeat, so it joins that cancel too. After a rejection or a non-exact
+    // reply a new cancel may be sent (for example, re-cancelling).
+    if (attempt->attempted && (!attempt->responded || attempt->acknowledged))
+      return sent();
     goal.cancel_sent = true;
     attempt->attempted = true;
     attempt->responded = false;

@@ -43,7 +43,7 @@ namespace {
 using roboplan_backend::ComponentAdapterContext;
 using roboplan_backend::ComponentAdapterRegistry;
 
-/// The machine's ros2_control lane: prepared, does nothing.
+/// The robot controller's ros2_control lane: prepared, does nothing.
 class StillLane final : public core::IComponentAdapter {
 public:
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override {
@@ -92,7 +92,7 @@ struct Host final {
   /// Every test declares its Host after loading the family: ROS is shut
   /// down here, before the family's library is unloaded, never at exit.
   ~Host() { rclcpp::shutdown(); }
-  /// A component's context on the real lane, with the machine's connection.
+  /// A component's context on the real lane, with the robot controller's connection.
   [[nodiscard]] ComponentAdapterContext Context(const std::string &id, std::string role,
                                                 const std::string &row) const {
     ComponentAdapterContext context{core::ControllableComponentId(id), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}};
@@ -139,13 +139,13 @@ TEST(XArmAdapterFamily, LoadsFromTheIndexAndRefusesWhatItCantUse) {
   no_lane.lane_adapter = nullptr;
   auto no_connection = host.Context("lite6_robot", "arm", std::string(kArmRow));
   no_connection.ros2_control = nullptr;
-  // A member without its owner's handle (an arm is always a machine's
-  // member), and a role the machine hasn't.
+  // A member without its owner's handle (an arm is always a robot controller's
+  // member), and a role the robot controller hasn't.
   auto orphan = host.Context("lite6_robot", "arm", std::string(kArmRow));
   auto ownerless = host.Context("lite6_robot", "", std::string(kArmRow));
   auto stranger = host.Context("lite6_robot_camera", "camera", std::string(kArmRow));
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  owner_context.machine_owner = true;
+  owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
   ASSERT_TRUE(owner.ok()) << owner.error().message;
   stranger.owner = owner.value().owner_handle;
@@ -165,7 +165,7 @@ TEST(XArmAdapterFamily, MakesTheOwnerAndItsMembers) {
   ASSERT_TRUE(loaded.ok()) << loaded.error().message;
   Host host;
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  owner_context.machine_owner = true;
+  owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
   ASSERT_TRUE(owner.ok()) << owner.error().message;
   ASSERT_NE(owner.value().owner_handle, nullptr);
@@ -204,7 +204,7 @@ TEST(XArmAdapterFamily, OwnerBackedFamilyRetiresAfterForeignRelease) {
       "xarm_family_owner_test", "/manyforge", 1U);
   transport->start();
   auto context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  context.machine_owner = true;
+  context.robot_controller_owner = true;
   context.node = transport->node();
   context.ros_entity_owner = transport;
   auto made = loaded.value().Make(context);
@@ -240,7 +240,7 @@ TEST(XArmAdapterFamily, FaultedOwnerRefusesEntityCreation) {
   ASSERT_TRUE(transport->notify_owner());
   ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
   auto context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  context.machine_owner = true;
+  context.robot_controller_owner = true;
   context.node = transport->node();
   context.ros_entity_owner = transport;
   try {
@@ -263,7 +263,7 @@ TEST(XArmAdapterFamily, SharedRebindRetainsOwnerAndMemberAdapters) {
   old_owner->start();
   new_owner->start();
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  owner_context.machine_owner = true;
+  owner_context.robot_controller_owner = true;
   owner_context.node = old_owner->node();
   owner_context.ros_entity_owner = old_owner;
   auto made = loaded.value().Make(owner_context);
@@ -327,7 +327,7 @@ TEST(XArmAdapterFamily, TheArmsHardwareSwitchUsesItsConnection) {
   ASSERT_TRUE(loaded.ok()) << loaded.error().message;
   Host host;
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
-  owner_context.machine_owner = true;
+  owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
   ASSERT_TRUE(owner.ok()) << owner.error().message;
   auto arm_context = host.Context("lite6_robot", "arm", std::string(kArmRow));

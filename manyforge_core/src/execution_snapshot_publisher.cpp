@@ -6,7 +6,6 @@ namespace manyforge::core {
 
 ExecutionSnapshotPublisher::PublishedIdentity ExecutionSnapshotPublisher::publish(
     ExecutionSnapshot snapshot, std::int64_t fallback_timestamp_ns) {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (snapshot.timestamp_ns == 0) {
     snapshot.timestamp_ns = fallback_timestamp_ns;
   }
@@ -16,11 +15,6 @@ ExecutionSnapshotPublisher::PublishedIdentity ExecutionSnapshotPublisher::publis
                            published_snapshot_.timestamp_ns,
                            published_snapshot_.execution_id,
                            published_snapshot_.state};
-}
-
-ExecutionSnapshot ExecutionSnapshotPublisher::latest() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return published_snapshot_;
 }
 
 }  // namespace manyforge::core

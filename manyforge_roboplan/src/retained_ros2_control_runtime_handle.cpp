@@ -27,6 +27,7 @@
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
 #include <manyforge_core/time/received_sample_age.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
@@ -36,6 +37,18 @@
 
 namespace manyforge::roboplan_backend {
 namespace {
+
+/// OD-456: the reset writer's subscription arriving or leaving changes the
+/// published Reset-position capability (F19 reads the subscription count).
+/// Its source marks it: the matched event, a ROS callback, makes one bounded
+/// append on the terminal marks mutex and holds no other lock.
+[[nodiscard]] rclcpp::PublisherOptions ResetWriterPublisherOptions() {
+  rclcpp::PublisherOptions options;
+  options.event_callbacks.matched_callback = [](rclcpp::MatchedInfo &) {
+    core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  };
+  return options;
+}
 
 std::uint64_t next_active_tcp_registration() {
   static std::atomic<std::uint64_t> registrations{0U};
@@ -89,15 +102,20 @@ allowed_until(const std::chrono::steady_clock::time_point now,
                   step_deadline.value_or(std::chrono::steady_clock::time_point::max()));
 }
 
-// One INFO line per sent controller-manager call with its
-// measured duration, so that per-call caps can be set from live data.
+// One line per sent controller-manager call with its measured duration, so
+// that per-call caps can be set from live data: DEBUG for an answered call,
+// INFO for one that got no answer (cancelled, timeout).
 void log_call(const rclcpp::Logger &logger, const char *call, const char *outcome,
               const std::chrono::steady_clock::time_point started) {
-  RCLCPP_INFO(logger, "manyforge_component_call call=%s outcome=%s duration_ms=%.1f", call,
-              outcome,
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                        started)
-                  .count());
+  const double duration_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
+          .count();
+  if (std::string_view(outcome) == "answered")
+    RCLCPP_DEBUG(logger, "manyforge_component_call call=%s outcome=%s duration_ms=%.1f", call,
+                 outcome, duration_ms);
+  else
+    RCLCPP_INFO(logger, "manyforge_component_call call=%s outcome=%s duration_ms=%.1f", call,
+                outcome, duration_ms);
 }
 
 // A prepare waits for its own endpoints (the controller manager reporting
@@ -672,7 +690,8 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
     if (reset) {
       stage->reset_publisher = stage->candidate->retain_entity(
           node->create_publisher<std_msgs::msg::Float64MultiArray>(
-              reset->commands_topic, rclcpp::QoS(1).reliable().durability_volatile()));
+              reset->commands_topic, rclcpp::QoS(1).reliable().durability_volatile(),
+              ResetWriterPublisherOptions()));
       if (reset->command_echo_topic)
         stage->reset_echo_subscription = stage->candidate->retain_entity(
             node->create_subscription<sensor_msgs::msg::JointState>(
@@ -1650,7 +1669,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindProcessOnly(
       (clock_owner && clock_owner.get() != &clock)) {
     cleanup();
     return reject<void>("ros2_control_process_only_binding_invalid",
-                        "A machine's process requires its controller manager, hardware and clock");
+                        "A robot controller's process requires its controller manager, hardware and clock");
   }
   // The no-arm state of a gripper-only binding, without a gripper: its
   // activity subscription observes the controller manager and the hardware.
@@ -2525,7 +2544,8 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
 
 void RetainedRos2ControlRuntimeHandle::InstallControllerProcessFaultSource(
     std::function<std::optional<std::string>()> source,
-    std::function<core::Result<std::optional<std::string>>()> health_source) {
+    std::function<core::Result<std::optional<std::string>>()> health_source,
+    std::function<std::string()> output_tail) {
   std::lock_guard lock(mutex_);
   if (start_attempted_ || process_fault_source_ || !source) {
     throw std::logic_error(
@@ -2533,6 +2553,7 @@ void RetainedRos2ControlRuntimeHandle::InstallControllerProcessFaultSource(
   }
   process_fault_source_ = std::move(source);
   process_health_source_ = std::move(health_source);
+  process_output_tail_ = std::move(output_tail);
 }
 
 void RetainedRos2ControlRuntimeHandle::InstallOwnerRecoveryHooks(
@@ -2668,12 +2689,14 @@ bool RetainedRos2ControlRuntimeHandle::ControllerLaunchExited() const {
 
 void RetainedRos2ControlRuntimeHandle::ReplaceControllerProcessFaultSource(
     std::function<std::optional<std::string>()> source,
-    std::function<core::Result<std::optional<std::string>>()> health_source) {
+    std::function<core::Result<std::optional<std::string>>()> health_source,
+    std::function<std::string()> output_tail) {
   std::lock_guard lock(mutex_);
   if (!process_fault_source_ || !source)
     throw std::logic_error("ROS controller process fault source replaces an installed one");
   process_fault_source_ = std::move(source);
   process_health_source_ = std::move(health_source);
+  process_output_tail_ = std::move(output_tail);
   process_diagnostic_incident_id_.clear();
   process_diagnostic_snapshot_.reset();
 }
@@ -2924,7 +2947,8 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
       arm_->reset_publisher =
           node->create_publisher<std_msgs::msg::Float64MultiArray>(
               reset_target->commands_topic,
-              rclcpp::QoS(1).reliable().durability_volatile());
+              rclcpp::QoS(1).reliable().durability_volatile(),
+              ResetWriterPublisherOptions());
     if (reset_target && reset_target->command_echo_topic) {
       // The hardware publishes its commands every cycle; a message without
       // every target joint is another robot's.
@@ -3032,22 +3056,33 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
           }
           self->ObserveActivity(activity, gripper_activity);
           if (reset_target) {
-            std::lock_guard lock(self->mutex_);
-            self->arm_->reset_writer_loaded = false;
-            self->arm_->reset_writer_active = false;
-            for (const auto &row : message->controllers) {
-              if (row.name != reset_target->controller_name)
-                continue;
-              self->arm_->reset_writer_loaded =
-                  row.state.id ==
-                      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                  row.state.id ==
-                      lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-              self->arm_->reset_writer_active =
-                  row.state.id ==
-                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+            bool writer_changed = false;
+            {
+              std::lock_guard lock(self->mutex_);
+              const bool was_loaded = self->arm_->reset_writer_loaded;
+              const bool was_active = self->arm_->reset_writer_active;
+              self->arm_->reset_writer_loaded = false;
+              self->arm_->reset_writer_active = false;
+              for (const auto &row : message->controllers) {
+                if (row.name != reset_target->controller_name)
+                  continue;
+                self->arm_->reset_writer_loaded =
+                    row.state.id ==
+                        lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+                    row.state.id ==
+                        lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+                self->arm_->reset_writer_active =
+                    row.state.id ==
+                    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+              }
+              writer_changed = was_loaded != self->arm_->reset_writer_loaded ||
+                               was_active != self->arm_->reset_writer_active;
+              self->reset_observation_wake_->notify();
             }
-            self->reset_observation_wake_->notify();
+            // OD-456: the reset writer's state is an F19 input; marked after
+            // the handle's lock (one bounded append, no other lock held).
+            if (writer_changed)
+              core::PostExecutionFactMarks(core::kFactMarkResetCapability);
           }
         },
         options);
@@ -4811,6 +4846,7 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     }
   }
   std::function<core::Result<std::optional<std::string>>()> process_health;
+  std::function<std::string()> process_output_tail;
   std::function<std::optional<std::string>()> guard_fault;
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
@@ -4826,6 +4862,7 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     if (!arm_ && !gripper_only_) return observation;
     clock = clock_;
     process_health = process_health_source_;
+    process_output_tail = process_output_tail_;
     recovery_marker = owner_recovery_marker_;
     recovery_qualified = owner_recovery_qualified_;
     pending_recovery_fault = owner_recovery_pending_fault_;
@@ -4882,6 +4919,9 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
       observation.process_fault = exited.error().message;
     else if (exited.value())
       observation.process_fault = *exited.value();
+    // Memory only, outside this handle's lock: the launch's own output lock.
+    if (observation.process_fault && process_output_tail)
+      observation.process_output_tail = process_output_tail();
   }
   if (guard_fault) observation.guard_fault = guard_fault();
   // A second publisher on the component's controller-manager or

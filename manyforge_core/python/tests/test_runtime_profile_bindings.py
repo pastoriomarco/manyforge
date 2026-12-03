@@ -98,7 +98,7 @@ def _runtime_graph(units, *, configuration=None):
         )
     return json.dumps(
         {
-            "api_version": "manyforge.cell_graph.v1",
+            "api_version": "manyforge.cell_graph.v2",
             "graph_revision": zero_digest,
             "cell_id": "python_runtime_graph",
             "runtime_units": runtime_units,

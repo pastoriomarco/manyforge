@@ -22,7 +22,7 @@ import pytest
 
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
 from manyforge_headless_api.component_model import enable_all_targets, owner_ids
-from manyforge_headless_api.execution import ExecutionCommandClient
+from manyforge_headless_api.process_tests.host_probe import HostProbe
 from manyforge_headless_api.models import OperationIntentRequest, TargetObservationQuery
 from manyforge_headless_api.process_tests.test_process_stack import (
     keep_failure_evidence,
@@ -40,6 +40,9 @@ from manyforge_headless_api.process_tests.test_process_stack import (
 )
 
 
+# The examples' model sources live in the repository (manyforge_example_models),
+# an allowed folder under the project path rule (OD-335).
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CELL_ID = "dual_robot_wall_cell"
 ADMISSION_FILENAME = f"canonical-empty-admission.{CELL_ID}.json"
 GROUPED_SCENARIO = "mock_dual_arm_shared_group"
@@ -51,6 +54,12 @@ LOAD_HTTP_TIMEOUT_SECONDS = 60.0
 # Near the wall the UR5e start keeps about 9 cm of clearance, while its
 # Program goal reaches about 6 cm through the wall.
 MOVED_UR5E_ROOT_POSITION_M = [-0.2, 0.68, 0.0]
+# With the wall removed, these two goals put both wrists at the same point
+# of the cell, about (0.00, 0.42, 0.40) m: link centre lines 3 mm apart.
+# Each goal is 0.4 m or more from the other robot's all-zero pose and from
+# its initial pose.
+PEER_CLASH_UR5E_GOAL_RAD = [-1.75, -1.34, 1.52, -1.63, -1.85, 0.0]
+PEER_CLASH_LITE6_GOAL_RAD = [1.57, 0.61, 1.83, 0.0, 0.0, 0.0]
 # The gripper component mounted on each arm (its own Mock launch).
 MOUNTED_GRIPPER = {"lite6_robot": "lite_gripper", "ur5e_robot": "robotiq_2f_85"}
 
@@ -244,7 +253,7 @@ def _disable_for_reload(stack: ProcessStack, component_id: str) -> None:
 def _wait_components_reached_requested_target(
     stack: ProcessStack, component_ids: list[str], timeout_seconds: float = 60.0
 ) -> None:
-    """Every activated component is enabled; a machine owner has no Enable
+    """Every activated component is enabled; a robot controller owner has no Enable
     and is ready when prepared."""
     with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
         owners = owner_ids(headless.components())
@@ -294,7 +303,7 @@ def observe_applied_activation_projection(
             assert prior_apply["state"] == "succeeded" and prior_apply["ok"] is True, predecessor
             assert prior_apply["candidate_projection_revision"] == prior_publication["projection_revision"], predecessor
             assert prior_program is not None, predecessor
-            for field in ("deployment_artifact_id", "deployment_revision", "program_binding_id"):
+            for field in ("deployment_revision", "program_binding_id"):
                 assert prior_apply["prepared_activation"][field] == prior_program[field], predecessor
         if prior_publication is not None and prior_publication["transaction"]["kind"] == "named_apply":
             assert prior_order is not None and prior_program is not None, predecessor
@@ -469,10 +478,6 @@ def _load_scenario(
         component_ids = _activate_loaded_components(stack)
         _wait_components_reached_requested_target(stack, component_ids)
         stack.wait_authoring_admission(expected_allowed=True)
-        deployment = composer.request("GET", "/api/deployment/workspace")
-        assert deployment["draft"]["document"]["deployment_artifact_id"] == (
-            "ur5e_lite6_wall"
-        )
         applied = composer.program_applied()
         assert applied["scenario_id"] == scenario_id
         return (
@@ -623,7 +628,7 @@ def _start_run(
 
 
 def _native_events(stack: ProcessStack) -> list[dict[str, Any]]:
-    native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=2.0)
+    native = HostProbe(stack.execution_run_root, timeout_seconds=2.0)
     result: list[dict[str, Any]] = []
     after = 0
     while True:
@@ -847,7 +852,6 @@ def test_repeated_project_activation_replaces_one_coherent_publication() -> None
                 stack, GROUPED_SCENARIO, scenario_path=scenario_path
             )
             assert applied["scenario_id"] == GROUPED_SCENARIO
-            assert applied["deployment_artifact_id"] == "ur5e_lite6_wall"
             assert applied["program_binding_id"]
             observed.append(
                 (
@@ -913,7 +917,7 @@ def _write_mixed_variants(
 ) -> dict[str, Path]:
     """Writes GROUPED variants: `single` keeps only lite6 and its Program
     branch (a Program may not reference a removed component), `solo` also adds
-    a target-scoped FK check, `replace`
+    a target-scoped FK pose read and a bounds check on it, `replace`
     changes only ur5e's controller input so lite6 is retained by the
     component delta, and `move` changes only ur5e's root pose, which is
     shared cell planning model rather than controller identity, so both
@@ -928,7 +932,7 @@ def _write_mixed_variants(
 
     examples = _required_path("MANYFORGE_EXAMPLE_SCENARIO_ROOT")
     source = examples / f"{GROUPED_SCENARIO}.scenario"
-    document, _ = load_scenario_artifact(str(source), allowed_roots=[str(examples)])
+    document, _ = load_scenario_artifact(str(source), allowed_roots=[str(examples), str(REPOSITORY_ROOT)])
     variants = stack.root / "mixed-scenarios"
     variants.mkdir()
     paths: dict[str, Path] = {}
@@ -938,7 +942,7 @@ def _write_mixed_variants(
         if kind == "isolation":
             source_project = examples / f"{ISOLATION_SCENARIO}.scenario"
             candidate, _ = load_scenario_artifact(
-                str(source_project), allowed_roots=[str(examples)]
+                str(source_project), allowed_roots=[str(examples), str(REPOSITORY_ROOT)]
             )
         # These variants qualify retention during a same-Scenario reload.
         # Their distinct paths/digests remain real independent source facts.
@@ -947,7 +951,7 @@ def _write_mixed_variants(
         candidate["name"] = GROUPED_SCENARIO
         components = candidate["deployment_draft"]["components"]
         if kind in ("single", "solo", "solo_cartesian"):
-            # The Lite 6 machine: its owner, arm and (deactivated) I/O members,
+            # The Lite 6 robot controller: its owner, arm and (deactivated) I/O members,
             # plus the gripper mounted on its arm (tools are components; an
             # attachment may not name a removed component).
             mounted = {row["child"]["component_id"]
@@ -971,15 +975,33 @@ def _write_mixed_variants(
                 ]
         if kind in ("solo", "solo_cartesian"):
             program = candidate["program_draft"]
-            # This maintained node has a real target-scoped FK requirement;
-            # its direct references also retain the exact base used below.
+            # The FK read has a real target-scoped requirement. It writes a
+            # declared pose key that the bounds check reads next, so both sit in
+            # a sequence: a parallel root would tick them together.
+            program["blackboard"] = {
+                "namespaces": [{"namespace_id": "check", "owner": "program"}],
+                "keys": [{"key": "check.lite6_base", "type": "stored_pose",
+                          "access": "read_write", "persistence": "run"}],
+            }
             program["forest"][0]["children"].append({
-                "instance_id": "lite6_fk_check", "node_id": "example.check_frame_height",
-                "parameters": {
-                    "target": {"component_id": "lite6_robot", "command_target_id": "arm"},
-                    "frame": {"component_id": "lite6_robot", "frame_id": "base"},
-                    "minimum_height_m": -1000.0, "maximum_height_m": 1000.0,
-                }, "children": [],
+                "instance_id": "lite6_fk_check", "node_id": "sequence", "parameters": {},
+                "children": [
+                    {"instance_id": "lite6_fk_pose", "node_id": "model.get_frame_pose",
+                     "parameters": {
+                         "target": {"component_id": "lite6_robot", "command_target_id": "arm"},
+                         "frame": {"component_id": "lite6_robot", "frame_id": "base"},
+                         "output_key": "check.lite6_base",
+                     }, "children": []},
+                    {"instance_id": "lite6_fk_bounds", "node_id": "geometry.check_pose_bounds",
+                     "value_sources": {
+                         "pose": {"kind": "blackboard_key", "reference": "check.lite6_base"},
+                     },
+                     "parameters": {
+                         "frame_ref": {"kind": "cell_frame"},
+                         "min_position_m": [-1000.0, -1000.0, -1000.0],
+                         "max_position_m": [1000.0, 1000.0, 1000.0],
+                     }, "children": []},
+                ],
             })
             if kind == "solo_cartesian":
                 motion = next(child for root in program["forest"] for child in root["children"]
@@ -1008,6 +1030,22 @@ def _write_mixed_variants(
         elif kind == "move":
             ur5e = next(row for row in components if row["component_id"] == "ur5e_robot")
             ur5e["root_pose_in_cell"]["position_m"] = list(MOVED_UR5E_ROOT_POSITION_M)
+        elif kind == "peer_clash":
+            # No wall; the UR5e moves first and stays, then the Lite 6 is sent
+            # to the place the UR5e occupies.
+            program = candidate["program_draft"]
+            program["scene"] = [row for row in program["scene"]
+                                if row["scene_resource_id"] != "separation_wall"]
+            root = program["forest"][0]
+            moves = {child["instance_id"]: child for child in root["children"]}
+            for instance_id, goal in (("ur5e_joint_motion", PEER_CLASH_UR5E_GOAL_RAD),
+                                      ("lite6_joint_motion", PEER_CLASH_LITE6_GOAL_RAD)):
+                for row, position_rad in zip(
+                        moves[instance_id]["parameters"]["goal"], goal, strict=True):
+                    row["position_rad"] = position_rad
+            root["node_id"] = "sequence"
+            root["parameters"] = {}
+            root["children"] = [moves["ur5e_joint_motion"], moves["lite6_joint_motion"]]
         elif kind == "replace":
             ur5e = next(row for row in components if row["component_id"] == "ur5e_robot")
             # Change only B's controller input; A must survive unchanged.
@@ -1027,7 +1065,7 @@ def _write_mixed_variants(
         )
         save_scenario_artifact(
             candidate, str(target),
-            allowed_roots=[str(examples), str(stack.root)],
+            allowed_roots=[str(examples), str(stack.root), str(REPOSITORY_ROOT)],
             overwrite=False, source_project_path=str(source_project),
         )
         paths[kind] = target
@@ -1121,11 +1159,63 @@ def test_retained_robot_plans_in_the_candidate_cell_planning_model() -> None:
         # (node catalog default 3, 1 s apart): four attempts, each refused by
         # the planner for the moved cell.
         assert len(ur5e_operations) == 4, ur5e_operations
-        native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+        native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
         for operation_id in ur5e_operations:
             evidence = json.dumps(native.read(operation_id), sort_keys=True)
             assert "native_goal_state_collision" in evidence, evidence
             assert "validation_collision" not in evidence, evidence
+
+
+def test_robot_is_refused_a_goal_inside_its_peers_actual_position() -> None:
+    # The UR5e moves its wrist into the shared zone and stays there. The
+    # Lite 6 is then sent to the same place. Its planner must see the UR5e
+    # where it actually is and refuse the goal; it must not plan against the
+    # UR5e's all-zero pose and move into it.
+    with _dual_robot_stack() as stack:
+        paths = _write_mixed_variants(stack, ("peer_clash",))
+        applied, source_document_digest = _load_scenario(
+            stack, GROUPED_SCENARIO, scenario_path=paths["peer_clash"]
+        )
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as client:
+            started = _start_run(
+                stack,
+                scenario_id=applied["scenario_id"],
+                source_document_digest=source_document_digest,
+                applied=applied,
+            )
+            program_run_id = started["capture"]["program_run_id"]
+            _wait_kernel_attention_reconciled(stack)
+            _start_motion(client, started, request_id="dual-robot.peer-clash.motion-start")
+            terminal = _wait_run_state(
+                client,
+                program_run_id,
+                {"succeeded", "failed", "intervention_required", "stopped"},
+            )
+        assert terminal["state"] != "succeeded", terminal
+
+        def accepted(events: list[dict[str, Any]], component_id: str) -> set[int]:
+            return {
+                event["operation_id"]
+                for event in events
+                if event["record_kind"] == "operation_accepted"
+                and _participant_target(event["payload"]["intent"]["participants"][0])
+                == (component_id, "arm")
+            }
+
+        # One UR5e move, which succeeds; four Lite 6 attempts (the node's
+        # three automatic retries), each refused by the planner.
+        events = _native_events_when(
+            stack, lambda events: len(accepted(events, "lite6_robot")) >= 4
+        )
+        assert len(accepted(events, "ur5e_robot")) == 1, events
+        lite6_operations = accepted(events, "lite6_robot")
+        assert len(lite6_operations) == 4, lite6_operations
+        native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
+        for operation_id in lite6_operations:
+            evidence = json.dumps(native.read(operation_id), sort_keys=True)
+            assert "native_goal_state_collision" in evidence, evidence
+            # The colliding body is a UR5e link or its gripper, not scenery.
+            assert any(name in evidence for name in ("wrist_", "forearm", "robotiq")), evidence
 
 
 def _kernel_attention_reconciled(
@@ -1199,7 +1289,7 @@ def test_survivor_moves_after_its_peer_is_removed_from_the_cell() -> None:
                            if row["target"] == {"component_id": "lite6_robot", "command_target_id": "arm"})
         assert any(row["capability_id"] == "model.kinematics.fk"
                    for row in arm_binding["capability_bindings"])
-        native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+        native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
         # The robot-role `tcp` frame alias is gone (CHANGELOG 0.2.0, Program
         # changes); the arm's target role declares only `base`.
         for frame_role in ("base",):
@@ -1265,8 +1355,8 @@ def test_mixed_apply_preserves_survivor_and_observations_during_publication() ->
     # empty, so the Lite 6 rows are rebuilt (new source epochs and sequences).
     # Every observation stays well-formed and each settled inventory is exact.
     # Owners and mounted grippers are components too (ARCHITECTURE.md
-    # "Machines: owners and members").
-    peer = {"ur5e_robot", "robotiq_2f_85"}
+    # "Robot controllers: owners and members").
+    peer = {"ur5e", "ur5e_robot", "robotiq_2f_85"}
     with _dual_robot_stack() as stack:
         _load_scenario(stack, GROUPED_SCENARIO)
         paths = _write_mixed_variants(stack, ("single", "replace"))
@@ -1300,7 +1390,7 @@ def test_mixed_apply_preserves_survivor_and_observations_during_publication() ->
         reader_started = threading.Event()
 
         def read_publications() -> int:
-            native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+            native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
             count = 0
             while not stop_reader.is_set():
                 # Use the production render projection without competing for
@@ -1319,7 +1409,7 @@ def test_mixed_apply_preserves_survivor_and_observations_during_publication() ->
             return count
 
         with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
-            native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+            native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
             initial_diagnostics = native.diagnostics()
             assert initial_diagnostics.get("ok") is True, initial_diagnostics
             initial_status = initial_diagnostics["status"]
@@ -1487,7 +1577,6 @@ def test_grouped_dual_robot_run_scales_stops_and_resumes() -> None:
             accepted = _operation_acceptances(stack, program_run_id)
             intents = [event["payload"]["intent"] for event in accepted]
             assert len({event["operation_id"] for event in accepted}) == 2
-            assert {intent["coordination_policy"] for intent in intents} == {"independent"}
             assert {
                 _participant_target(intent["participants"][0]) for intent in intents
             } == {("lite6_robot", "arm"), ("ur5e_robot", "arm")}
@@ -1570,7 +1659,7 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
             # authored motions active well past the former 1 s lease.
             _set_scale(composer, selector, 0.05, "r5.runner-loss.slow-active-motion")
             _wait_scale_applied(composer, selector, 0.05)
-            native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+            native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
             native_start = native.identity()["identity"]["application_start_id"]
             deadline = time.monotonic() + 20.0
             while True:
@@ -1701,7 +1790,7 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
             # requires Workbench restart. Fixture teardown owns process cleanup.
 
 
-def _executing_operation_ids(native: ExecutionCommandClient, operation_ids: set[int]) -> set[int]:
+def _executing_operation_ids(native: HostProbe, operation_ids: set[int]) -> set[int]:
     deadline = time.monotonic() + 20.0
     while True:
         executing = {operation_id for operation_id in operation_ids
@@ -1714,7 +1803,7 @@ def _executing_operation_ids(native: ExecutionCommandClient, operation_ids: set[
         time.sleep(0.01)
 
 
-def _wait_operations_stopped(native: ExecutionCommandClient, operation_ids: set[int]) -> None:
+def _wait_operations_stopped(native: HostProbe, operation_ids: set[int]) -> None:
     deadline = time.monotonic() + 20.0
     while True:
         states = {operation_id: native.read(operation_id)["operation"]["state"]
@@ -1751,7 +1840,7 @@ def test_a_frozen_manager_never_gates_a_users_stop() -> None:
                          for event in _operation_acceptances(stack, program_run_id)}
             _set_scale(composer, selector, 0.05, "frozen-manager.slow-motion")
             _wait_scale_applied(composer, selector, 0.05)
-            native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+            native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
             native_start = native.identity()["identity"]["application_start_id"]
             executing = _executing_operation_ids(native, first_ids)
             # Read before the freeze: the client holds the start it built
@@ -1955,7 +2044,7 @@ def _assert_stored_authoring_apply_without_linked_children(
         assert connection.execute(
             "SELECT schema_id,schema_version,cell_id FROM apply_journal_metadata WHERE singleton=1"
         ).fetchone() == (
-            "manyforge.internal.component-manager.apply-journal.h1a.v24", 24, stack.cell_id
+            "manyforge.internal.component-manager.apply-journal.v25", 25, stack.cell_id
         )
         key = (status["apply_id"], status["apply_generation"])
         rows = connection.execute(
@@ -2055,8 +2144,9 @@ def _strict_authoring_mock_apply(stack: ProcessStack, *, single: bool) -> None:
             states = _component_states(headless)
             for component in component_ids:
                 assert states[component]["lifecycle"] == "prepared", states[component]
-            # Every Applied component has a target row: machine owners and
-            # mounted grippers are components too (ARCHITECTURE.md "Machines", CHANGELOG
+            # Every Applied component has a target row: robot controller owners
+            # and mounted grippers are components too (ARCHITECTURE.md "Robot
+            # controllers: owners and members", CHANGELOG
             # 0.2.0 "Tools as components").
             applied_ids = {row["component_id"] for row in headless.components()}
             assert set(component_ids) <= applied_ids, applied_ids
@@ -2171,7 +2261,7 @@ def _deployment_apply_retention_case(stack: ProcessStack, kind: str) -> None:
     from manyforge_headless_api.tests.test_models import _planning_motion
 
     _load_scenario(stack, GROUPED_SCENARIO)
-    native = ExecutionCommandClient(stack.execution_run_root, timeout_seconds=5.0)
+    native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
     with HeadlessHttpClient(stack.base_url, timeout_seconds=30.0) as headless, HeadlessHttpClient(
         stack.composer_url, timeout_seconds=30.0
     ) as composer:
@@ -2208,7 +2298,7 @@ def _deployment_apply_retention_case(stack: ProcessStack, kind: str) -> None:
         intent = {
             "application_start_id": stack.application_start_id,
             "request_context": {"request_key": _request_key(), "source_label": "composer_ui"},
-            "program_id": manual["program_id"], "program_revision": manual["program_revision"],
+            "program_revision": manual["program_revision"],
             # Manual work names no Program run (it has none).
             "program_binding_id": manual["program_binding_id"],
             "expected_graph_revision": identity["graph_revision"],
@@ -2219,8 +2309,7 @@ def _deployment_apply_retention_case(stack: ProcessStack, kind: str) -> None:
                     "positions_rad": positions}) | {"base_frame": command["base_frame"],
                     "tcp_endpoint": {"kind": "current"}, "speed_profile": {"velocity_scale": 1.0,
                     "acceleration_scale": 1.0, "max_tcp_linear_speed_mps": None},
-                    "timeouts": {"planning_timeout_s": 2.0, "execution_timeout_s": 10.0}}}],
-            "coordination_policy": "independent"}
+                    "timeouts": {"planning_timeout_s": 2.0, "execution_timeout_s": 10.0}}}]}
         assert headless.preview_motion(intent)["preview_receipt"]["commit_eligible"] is True
 
         workspace = composer.request("GET", "/api/deployment/workspace")

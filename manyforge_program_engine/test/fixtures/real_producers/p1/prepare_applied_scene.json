@@ -1,0 +1,12 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "prepare_applied_scene",
+  "request": {
+    "clear_empty_scene": false,
+    "expected_admission_generation": 4,
+    "expected_applied_record_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "expected_publication_generation": null,
+    "request_key": "0123456789abcdef0123456789abcdef",
+    "source_label": "real_producer_fixture"
+  }
+}

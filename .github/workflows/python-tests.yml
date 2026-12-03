@@ -11,13 +11,11 @@ on:
     paths:
       - "manyforge_behavior/**"
       - "manyforge_operator/**"
-      - "manyforge_example_nodes/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"
       - "manyforge_assistant_bridge/**"
       - "manyforge_headless/**"
       - "manyforge_headless_api/**"
-      - "manyforge_program_runner/**"
       - "manyforge_core/**"
       - "manyforge_content_identity/**"
       - "manyforge_private_stream/**"
@@ -38,13 +36,11 @@ on:
     paths:
       - "manyforge_behavior/**"
       - "manyforge_operator/**"
-      - "manyforge_example_nodes/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"
       - "manyforge_assistant_bridge/**"
       - "manyforge_headless/**"
       - "manyforge_headless_api/**"
-      - "manyforge_program_runner/**"
       - "manyforge_core/**"
       - "manyforge_content_identity/**"
       - "manyforge_private_stream/**"
@@ -106,7 +102,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache pkg-config \
             libsqlite3-dev libssl-dev libexpat1-dev zlib1g-dev libyaml-dev \
-            libdouble-conversion-dev libutf8proc-dev
+            libdouble-conversion-dev libutf8proc-dev libassimp-dev
       # The deployment configure runs the node-environment check, which
       # imports the behavior package: install the test jobs' pin set.
       - uses: actions/setup-python@v5
@@ -117,7 +113,7 @@ jobs:
       - name: Install Python dependencies (dev-image pins)
         run: |
           python -m pip install \
-            pytest==9.0.3 pytest-xdist==3.8.0 numpy==2.3.5 py_trees==2.4.0 \
+            pytest==9.0.3 pytest-xdist==3.8.0 numpy==2.3.5 \
             pybind11==3.0.3 pyyaml==6.0.3 rfc8785==0.1.4 pillow==10.2.0 \
             trimesh==4.11.5 yourdfpy==0.0.60 fastapi==0.135.3 \
             "uvicorn[standard]==0.44.0" httpx==0.28.1 httpx2==2.12.0 \
@@ -174,9 +170,10 @@ jobs:
           - suite: headless_api
             binding: true
             pytest: -c pytest.ini --rootdir . -n auto manyforge_headless_api/tests
-          - suite: program_runner
+          # The model receiver (S2.6): its stateless model nodes and link loop.
+          - suite: model_receiver
             binding: true
-            pytest: -c pytest.ini --rootdir . -n auto manyforge_program_runner/tests
+            pytest: -c pytest.ini --rootdir . -n auto manyforge_model_receiver/tests
           - suite: composer
             binding: true
             pytest: -n auto manyforge_composer/tests
@@ -189,7 +186,7 @@ jobs:
             pytest: >-
               -c pytest.ini --rootdir .
               manyforge_operator/tests tests/test_source_identity.py
-              tests/test_benchmark.py tests/test_public_contract_entrypoint_reconciliation.py
+              tests/test_public_contract_entrypoint_reconciliation.py
               tests/test_regen.py
               tests/test_ros_qualification_helpers.py tests/test_grouped_gtest_runner.py
               tests/test_release_golden_workflow.py tests/test_test_all_script_contract.py
@@ -204,7 +201,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libsqlite3-dev libssl-dev libexpat1-dev zlib1g-dev libyaml-dev \
-            libdouble-conversion-dev libutf8proc-dev
+            libdouble-conversion-dev libutf8proc-dev libassimp-dev
       - name: Download the expression binding
         if: matrix.binding
         uses: actions/download-artifact@v4
@@ -219,7 +216,7 @@ jobs:
       - name: Install Python dependencies (dev-image pins)
         run: |
           python -m pip install \
-            pytest==9.0.3 pytest-xdist==3.8.0 numpy==2.3.5 py_trees==2.4.0 \
+            pytest==9.0.3 pytest-xdist==3.8.0 numpy==2.3.5 \
             pybind11==3.0.3 pyyaml==6.0.3 rfc8785==0.1.4 pillow==10.2.0 \
             trimesh==4.11.5 yourdfpy==0.0.60 fastapi==0.135.3 \
             "uvicorn[standard]==0.44.0" httpx==0.28.1 httpx2==2.12.0 \

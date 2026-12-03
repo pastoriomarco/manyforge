@@ -12,14 +12,9 @@ from manyforge_behavior.failure_details import (
     FailureRecord,
     NodeFailureOrigin,
     bounded_failure_details,
-    exception_failure_details,
     failure_origin,
     require_failure_details,
     require_failure_origin,
-)
-from manyforge_behavior.orchestration_values import (
-    NodeInputError,
-    input_failure_details,
 )
 
 
@@ -98,37 +93,6 @@ def test_the_canonical_json_bound_drops_entries_that_do_not_fit() -> None:
 )
 def test_nothing_carried_is_null(details: object) -> None:
     assert bounded_failure_details(details) is None
-
-
-def test_errors_carry_their_details_or_their_owner_response_details() -> None:
-    input_error = NodeInputError(
-        "blackboard key 'delay' has no value",
-        details=input_failure_details(
-            input_problem="missing",
-            path="duration_s",
-            source_kind="blackboard_key",
-            source_reference="delay",
-        ),
-    )
-    assert dict(exception_failure_details(input_error)) == {
-        "input_problem": "missing",
-        "path": "duration_s",
-        "source_kind": "blackboard_key",
-        "source_reference": "delay",
-    }
-
-    class _Rejected(RuntimeError):
-        response = {
-            "error": {
-                "code": "reference_unavailable",
-                "details": {"reason": "frame_missing", "trace": ["owner"]},
-            }
-        }
-
-    assert dict(exception_failure_details(_Rejected("refused"))) == {
-        "reason": "frame_missing"
-    }
-    assert exception_failure_details(RuntimeError("plain")) is None
 
 
 def test_origins_name_their_node_and_only_owners_name_an_api() -> None:

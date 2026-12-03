@@ -12,7 +12,9 @@
 #include <rclcpp/rclcpp.hpp>
 #include <simulation_interfaces/srv/get_simulation_state.hpp>
 #include <simulation_interfaces/srv/reset_simulation.hpp>
+#include <simulation_interfaces/srv/set_entity_state.hpp>
 #include <simulation_interfaces/srv/set_simulation_state.hpp>
+#include <simulation_interfaces/srv/step_simulation.hpp>
 #include <string>
 
 namespace manyforge::ros2_control_execution {
@@ -23,13 +25,18 @@ namespace manyforge::roboplan_backend {
 
 /// The simulator's `simulation_interfaces` services and timing, from the
 /// simulator component's lane row (`get_state_service`, `set_state_service`,
-/// `reset_service`, `response_timeout_s`, `state_poll_period_s`).
+/// `reset_service`, `response_timeout_s`, `state_poll_period_s`,
+/// `step_service`, `set_entity_state_service`). Without a step or entity
+/// service name there is no such client, and its request reads as the
+/// service not being available.
 struct SimulationServices final {
   std::string get_state;
   std::string set_state;
   std::string reset;
   std::chrono::nanoseconds response_timeout{};
   std::chrono::nanoseconds state_poll_period{};
+  std::string step{};
+  std::string set_entity_state{};
 };
 
 /// Reads SimulationServices from a lane row; throws std::invalid_argument
@@ -41,7 +48,11 @@ simulation_services_from_row(const ModelLaneRow &row);
 /// spins. Observed() comes from a GetSimulationState read every poll period
 /// (the standard publishes no state topic); a read unanswered within the
 /// response timeout, or a service that isn't there, reads as unreachable.
+/// Its clients, made once (and again at a ROS owner rebind), also serve the
+/// Program's requests (ISimulationRequests, OD-427) with the runner's
+/// simulator port's results.
 class RosSimulationControl final : public ISimulationControl,
+                                   public ISimulationRequests,
                                    public AdapterTransportConsumer {
 public:
   RosSimulationControl(
@@ -56,6 +67,12 @@ public:
                                    std::stop_token stop) override;
   [[nodiscard]] SimulationCall Reset(std::stop_token stop) override;
 
+  [[nodiscard]] SimulationRequestResult RequestReset() override;
+  [[nodiscard]] SimulationRequestResult RequestState(SimulationState state) override;
+  [[nodiscard]] SimulationRequestResult RequestStep(std::uint64_t steps) override;
+  [[nodiscard]] SimulationRequestResult RequestEntityState(
+      const SimulationEntityState &state) override;
+
   std::shared_ptr<void> Stage(const std::shared_ptr<Owner> &expected,
                               const std::shared_ptr<Owner> &replacement,
                               Gate active) override;
@@ -66,6 +83,8 @@ private:
   using GetState = simulation_interfaces::srv::GetSimulationState;
   using SetState = simulation_interfaces::srv::SetSimulationState;
   using ResetSimulation = simulation_interfaces::srv::ResetSimulation;
+  using StepSimulation = simulation_interfaces::srv::StepSimulation;
+  using SetEntityState = simulation_interfaces::srv::SetEntityState;
 
   struct State;
   struct Rebind;

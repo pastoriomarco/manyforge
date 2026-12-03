@@ -1438,7 +1438,7 @@ public:
   explicit DequeuedFailureNodeScriptScheduler(
       std::shared_ptr<core::ManualScheduler> manual)
       : manual_(std::move(manual)),
-        actual_(std::make_shared<SimpleScheduler>(SimpleSchedulerConfig{})),
+        actual_(std::make_shared<SimpleScheduler>()),
         completion(std::make_shared<Completion>()),
         entered(completion->entered.get_future()),
         completed(completion->completed.get_future()) {}

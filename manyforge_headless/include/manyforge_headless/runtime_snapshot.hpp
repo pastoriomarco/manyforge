@@ -110,6 +110,9 @@ public:
     bool viewer_changed{};
     /// The frame showed a new tick of the Manager's main loop.
     bool tick_advanced{};
+    /// A usable `scene_changes` value (OD-400), not mirrored:
+    /// `{application_start_id, records}` for History's recorder.
+    std::optional<manyforge::content_identity::CanonicalValue> scene_changes;
   };
 
   ManagerStatusMirror(std::string cell_id, std::int64_t manager_silence_ns,
@@ -136,6 +139,11 @@ public:
   /// while the Manager answers and both are current and valid.
   [[nodiscard]] std::optional<std::pair<std::string, std::string>>
   ViewerPoseSources() const;
+
+  /// The logical scene's active projection revision (canonical JSON) from
+  /// the section's last valid value, whatever its freshness; none before a
+  /// value or while it shows none (OD-378).
+  [[nodiscard]] std::optional<std::string> LogicalSceneActiveProjection() const;
 
 private:
   std::string cell_id_;
@@ -168,5 +176,21 @@ private:
   std::uint64_t projection_generation_{};
   std::string previous_semantic_digest_;
 };
+
+/// One section value as its owner holds it (the Manager's status board).
+struct OwnedSectionValue final {
+  std::uint64_t generation{};
+  std::int64_t observed_at_ns{};
+  manyforge::content_identity::CanonicalValue payload;
+};
+
+/// The runtime snapshot root the section owner itself reads (S1.10): the
+/// Manager's own `manager`, `logical_scene` and `scene_runtime` values in
+/// the shape HeadlessRuntimeSnapshot::root carries them, each present one
+/// fresh (it is the owner's current value), an absent one unavailable. Only
+/// `sections` is filled: the applied-Program projections read nothing else.
+[[nodiscard]] manyforge::content_identity::CanonicalValue OwnerRuntimeRoot(
+    std::uint64_t projection_generation,
+    const std::array<std::optional<OwnedSectionValue>, 3> &sections);
 
 } // namespace manyforge::headless

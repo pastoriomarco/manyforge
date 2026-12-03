@@ -81,22 +81,14 @@ capability(std::string_view name,
   return *selected;
 }
 
-// One closed-schema-qualified component type derived from its targets (an
-// I/O device's `io` targets; none for a machine owner).
+// One closed-schema-qualified component type derived from its shape (a
+// component type without its identity fields).
 ActivationPreparedIoType
-derived_type(const std::string &component_id, std::string_view tag,
-             Array target_rows,
-             const std::vector<QualifiedCapabilityDefinition> &selected_capabilities,
-             Value config) {
-  Value shape(Object{{"tags", Value(Array{Value(std::string(tag))})},
-                     {"model_roles", Value(Array{})},
-                     {"model_mounts", Value(Array{})},
-                     {"attachment_interfaces", Value(Array{})},
-                     {"command_targets", Value(std::move(target_rows))}});
-  const auto shape_digest = content_identity::framed_sha256(
-      "io-provider-component-shape", core::kComponentTypeApiVersion, shape);
-  const core::ComponentTypeId id("manyforge." + std::string(tag) + "." +
-                          shape_digest.substr(7U));
+derived_type_of_shape(const std::string &component_id, std::string_view tag,
+                      const Value &shape,
+                      const std::vector<QualifiedCapabilityDefinition> &selected_capabilities,
+                      Value config) {
+  const core::ComponentTypeId id(derived_component_type_id(tag, shape));
   auto document = with(
       with(with(shape, "api_version",
                 Value(std::string(core::kComponentTypeApiVersion))),
@@ -132,7 +124,51 @@ derived_type(const std::string &component_id, std::string_view tag,
                                                  selected_capabilities);
   return {component_id, std::move(type), bytes, std::move(config)};
 }
+
+// One component type derived from its targets (an I/O device's `io`
+// targets; none for a robot controller owner): model-free, never mounted.
+ActivationPreparedIoType
+derived_type(const std::string &component_id, std::string_view tag,
+             Array target_rows,
+             const std::vector<QualifiedCapabilityDefinition> &selected_capabilities,
+             Value config) {
+  return derived_type_of_shape(
+      component_id, tag,
+      Value(Object{{"tags", Value(Array{Value(std::string(tag))})},
+                   {"model_roles", Value(Array{})},
+                   {"model_mounts", Value(Array{})},
+                   {"attachment_interfaces", Value(Array{})},
+                   {"command_targets", Value(std::move(target_rows))}}),
+      selected_capabilities, std::move(config));
+}
 } // namespace
+
+std::string derived_component_type_id(std::string_view tag,
+                                      const CanonicalValue &shape) {
+  return "manyforge." + std::string(tag) + "." +
+         content_identity::framed_sha256("io-provider-component-shape",
+                                         core::kComponentTypeApiVersion, shape)
+             .substr(7U);
+}
+
+std::vector<ActivationPreparedIoType> prepare_activation_tool_types(
+    std::span<const ActivationComponentProfile> profiles,
+    std::span<const QualifiedCapabilityDefinition> capabilities) {
+  std::vector<ActivationPreparedIoType> result;
+  for (const auto &profile : profiles) {
+    if (!profile.generated_tool.has_value()) continue;
+    std::vector<QualifiedCapabilityDefinition> selected;
+    if (!profile.generated_tool->gripper_targets.empty())
+      for (const std::string_view name :
+           {"model.kinematics.fk", "model.limits.joint", "tool.gripper.command",
+            "tool.gripper.feedback"})
+        selected.push_back(capability(name, capabilities));
+    result.push_back(derived_type_of_shape(
+        profile.component_id, "tool",
+        generated_tool_type_shape(*profile.generated_tool), selected, Value()));
+  }
+  return result;
+}
 
 std::vector<ActivationPreparedIoType> prepare_activation_io_types(
     const ActivationDeploymentIntent &intent,
@@ -215,22 +251,22 @@ std::vector<ActivationPreparedIoType> prepare_activation_io_types(
 } // namespace manyforge::deployment::detail
 
 namespace manyforge::deployment::detail {
-std::vector<ActivationPreparedIoType> prepare_activation_machine_types(
+std::vector<ActivationPreparedIoType> prepare_activation_robot_controller_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
   if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("machine component profile join differs");
+    throw std::invalid_argument("robot controller component profile join differs");
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
-    if (profile.runtime_kind != ActivationRuntimeKind::kMachine)
+    if (profile.runtime_kind != ActivationRuntimeKind::kRobotController)
       continue;
     const auto &component = intent.components[index];
     // The owner's compiled row.
     Object row{{"controllable_component_id", Value(component.component_id)},
                {"lane", Value(*profile.lane)}};
     if (profile.lane_row)
-      row.emplace_back("machine_lane_row", Value(canonical_json(*profile.lane_row)));
+      row.emplace_back("robot_controller_lane_row", Value(canonical_json(*profile.lane_row)));
     if (profile.owner_device_address_ref)
       row.emplace_back("device_address_ref", *profile.owner_device_address_ref);
     if (const auto &arm = profile.deactivated_arm) {
@@ -242,8 +278,8 @@ std::vector<ActivationPreparedIoType> prepare_activation_machine_types(
       row.emplace_back("arm_joint_names", Value(std::move(joints)));
     }
     result.push_back(derived_type(
-        component.component_id, "machine", Array{}, {},
-        Value(Object{{"machines", Value(Array{Value(std::move(row))})}})));
+        component.component_id, "robot_controller", Array{}, {},
+        Value(Object{{"robot_controllers", Value(Array{Value(std::move(row))})}})));
   }
   return result;
 }
@@ -400,6 +436,31 @@ std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
                {"settings", Value(canonical_json(settings))}};
     result.push_back(derived_type(
         component.component_id, "assistant", Array{}, {},
+        Value(Object{{"sensors", Value(Array{Value(std::move(row))})}})));
+  }
+  return result;
+}
+
+std::vector<ActivationPreparedIoType> prepare_activation_simulator_types(
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> profiles) {
+  if (intent.components.size() != profiles.size())
+    throw std::invalid_argument("simulator component profile join differs");
+  std::vector<ActivationPreparedIoType> result;
+  for (std::size_t index = 0; index != profiles.size(); ++index) {
+    const auto &profile = profiles[index];
+    if (profile.runtime_kind != ActivationRuntimeKind::kSimulator)
+      continue;
+    const auto &component = intent.components[index];
+    if (!profile.lane_row)
+      throw std::logic_error("resolved simulator lost its lane row");
+    // Its adapter row is its model's lane row (services and timing); it has
+    // no settings of its own.
+    Object row{{"adapter_row", Value(canonical_json(*profile.lane_row))},
+               {"controllable_component_id", Value(component.component_id)},
+               {"settings", Value(std::string("{}"))}};
+    result.push_back(derived_type(
+        component.component_id, "simulator", Array{}, {},
         Value(Object{{"sensors", Value(Array{Value(std::move(row))})}})));
   }
   return result;

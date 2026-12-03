@@ -131,6 +131,14 @@ void register_prepared_activation_candidate_bindings(py::module_& module) {
         details["actual_api_version"] = py::str(format->actual_api_version);
         details["supported_api_version"] = py::str(format->supported_api_version);
       }
+      if (const auto& timing = exception.node_timing_unsupported()) {
+        details["node_id"] = py::str(timing->node_id);
+        details["instance_id"] = py::str(timing->instance_id);
+        details["timing"] = py::str(timing->timing);
+        py::list accepted;
+        for (const auto& value : timing->accepted) accepted.append(py::str(value));
+        details["accepted"] = std::move(accepted);
+      }
       instance.attr("details") = std::move(details);
       PyErr_SetObject(program_contract_error_type, instance.ptr());
     }

@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","fact":"system_value","seq":7,"subject":{"kind":"active_tcp","target":{"component_id":"arm"}},"type":"fact","value":{"entry":{"frame":{"component_id":"gripper","frame_id":"tcp"},"target":{"command_target_id":"arm","component_id":"arm"}},"registration_generation":7,"sequence":1}}

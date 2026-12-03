@@ -4,17 +4,34 @@
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
 
+struct Composition;
+
 int RunExecutionHostMain(int argc, char **argv);
+
+/// OD-456: derives an arm composition's reset-position runtime identity from
+/// its retained bundle, once, when the composition is built (Apply).
+void DeriveResetPositionRuntimeIdentity(Composition &arm);
+/// The static part of an arm's Reset-position capability: its reset target
+/// against the identity derived at build (never derived again here), the
+/// controller's joints and the target's positions; the typed refusal, or
+/// none.
+[[nodiscard]] std::optional<core::ErrorDTO> ResetPositionTargetRefusal(
+    const Composition &arm, const std::optional<MockResetPositionTarget> &target,
+    const std::vector<std::string> &controller_joint_names);
 
 /// `text` cut to at most `bytes` bytes on a UTF-8 character boundary.
 [[nodiscard]] inline std::string BoundedUtf8(const std::string_view text,
@@ -30,17 +47,40 @@ int RunExecutionHostMain(int argc, char **argv);
 /// Whether a replaced or removed component keeps
 /// the host Apply from going ahead. An `enabled` one does, unless its latest
 /// action is a failed Disable (the Apply's own, `apply_orchestration`), no
-/// action runs and it isn't moving: that one is stopped like a dead one.
+/// action runs and it isn't moving: that one is stopped like a dead one. A
+/// simulator (`sim_reset`) never does: `enabled` is the simulation playing,
+/// which an Apply leaves as it is (OD-427).
 [[nodiscard]] inline bool
 LeavingComponentRefusesApply(const manyforge::core::ComponentState &state) {
   using manyforge::core::ActionOutcome;
   using manyforge::core::ComponentAction;
+  if (std::find(state.capabilities.begin(), state.capabilities.end(),
+                manyforge::core::Capability::kSimReset) != state.capabilities.end())
+    return false;
   const bool disable_failed = state.last_action &&
                               state.last_action->action == ComponentAction::kDisable &&
                               state.last_action->outcome == ActionOutcome::kFailed;
   return state.lifecycle == manyforge::core::ComponentLifecycle::kEnabled &&
          !(disable_failed && !state.action &&
            state.activity != manyforge::core::ComponentActivity::kBusy);
+}
+
+/// OD-370 (B): the typed refusal of an Apply that would re-seal the kept
+/// `component_id` while its Kernel refuses the collision resource
+/// replacement (`kernel_refusal`, e.g. not Idle after a failed operation).
+/// Raised before any effect, so nothing changed.
+[[nodiscard]] inline manyforge::core::ErrorDTO
+KeptOwnerNotIdleApplyRefusal(const std::string &component_id,
+                             const manyforge::core::ErrorDTO &kernel_refusal) {
+  const auto reason = kernel_refusal.details.find("reason");
+  return {"apply_requires_idle_kept_component",
+          "Reset the Program before this Apply: " + component_id +
+              " still holds an operation.",
+          {{"component_id", component_id},
+           {"kernel_reason", reason != kernel_refusal.details.end()
+                                 ? reason->second
+                                 : kernel_refusal.code},
+           {"effect", "none"}}};
 }
 
 /// A component's site address that can't be resolved (no site settings file,

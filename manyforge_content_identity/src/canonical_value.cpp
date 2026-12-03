@@ -693,7 +693,7 @@ std::string canonical_json(const CanonicalValue &value) {
 }
 
 CanonicalValue parse_canonical_json(std::string_view input, CanonicalJsonParseLimits limits) {
-  if (limits.maximum_bytes == 0U || limits.maximum_bytes > kMaximumCanonicalJsonBytes ||
+  if (limits.maximum_bytes == 0U || limits.maximum_bytes > kMaximumArtifactMessageBytes ||
       limits.maximum_depth == 0U || limits.maximum_depth > kMaximumCanonicalJsonDepth ||
       limits.maximum_nodes == 0U || limits.maximum_nodes > kMaximumCanonicalJsonNodes) {
     throw CanonicalValueError("canonical JSON parse limits exceed the fixed library bounds");

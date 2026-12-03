@@ -1,0 +1,19 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "stage_manual_result",
+  "request": {
+    "body": {
+      "expected_run_revision": 9,
+      "node_attempt_id": 2,
+      "node_instance_id": "node_1",
+      "outcome": "succeeded",
+      "output": {
+        "operator_note": "verified"
+      },
+      "program_run_id": 7,
+      "request_key": "0123456789abcdef0123456789abcdef",
+      "source_label": "real_producer_fixture"
+    },
+    "program_run_id": 7
+  }
+}

@@ -29,39 +29,6 @@ namespace manyforge::roboplan_backend {
 // cell's Stop-qualified participants and resizes them at each Apply commit.
 inline constexpr std::size_t kNativeMaximumLiveStopParticipants = 64U;
 
-/// Linux scheduling request for one native scheduler role.
-///
-/// The default (no policy and no affinity) preserves inherited SCHED_OTHER
-/// behavior. A strict deployment profile marks its controller/safety/stop
-/// requests required so kernel construction fails before any callback can run
-/// when the OS rejects the requested resource contract.
-struct SchedulerWorkerOsConfig {
-  std::optional<int> policy;
-  int priority = 0;
-  std::vector<int> cpu_affinity;
-  bool required = false;
-  /// OD-59 (strict profile): touch a bounded part of the worker's stack
-  /// before it reports startup, so its pages are resident (and locked).
-  bool prefault_stack = false;
-
-  bool requested() const {
-    return policy.has_value() || !cpu_affinity.empty();
-  }
-};
-
-struct SimpleSchedulerConfig {
-  std::array<SchedulerWorkerOsConfig, core::kSchedulerPriorityCount> workers;
-  /// OD-59 (strict profile): before any worker starts, keep freed heap and
-  /// avoid mmap allocations (`mallopt`), then lock the process memory
-  /// (`mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`). A failure refuses
-  /// the scheduler's construction like a rejected worker profile.
-  bool lock_memory = false;
-
-  static SimpleSchedulerConfig from_environment();
-  static SimpleSchedulerConfig from_environment(
-      const std::map<std::string, std::string>& environment);
-};
-
 /// Wall clock using std::chrono::steady_clock.
 class WallClock final : public core::IClock {
  public:
@@ -80,7 +47,6 @@ class WallClock final : public core::IClock {
 class SimpleScheduler final : public core::IScheduler {
  public:
   SimpleScheduler();
-  explicit SimpleScheduler(SimpleSchedulerConfig config);
   ~SimpleScheduler() override;
 
   core::ScheduleHandle schedule(
@@ -134,11 +100,9 @@ class SimpleScheduler final : public core::IScheduler {
     std::uint64_t callback_exceptions = 0;
     core::SchedulerPriority priority = core::SchedulerPriority::Lifecycle;
     const char* thread_name = nullptr;
-    SchedulerWorkerOsConfig os_config;
     std::mutex startup_mutex;
     std::condition_variable startup_cv;
     bool startup_complete = false;
-    std::string startup_error;
 
     void worker_loop(std::stop_token st);
     /// Construction only: creates the thread and waits for its startup report.
@@ -167,12 +131,10 @@ class SimpleScheduler final : public core::IScheduler {
 };
 
 /// OD-217: one robot's own collision-check thread. Its RuntimeSafety lane
-/// gets the cell's RuntimeSafety OS profile (policy, priority, CPUs, stack
-/// prefault) and starts now, at composition, not at the robot's first motion;
-/// its other lanes are never used. A throwing check is contained by the cell
+/// starts now, at composition, not at the robot's first motion; its other
+/// lanes are never used. A throwing check is contained by the cell
 /// scheduler's installed sink, as on the cell's own lane.
 [[nodiscard]] std::shared_ptr<SimpleScheduler> make_runtime_collision_check_scheduler(
-    const SimpleSchedulerConfig &cell_config,
     std::shared_ptr<SimpleScheduler> cell_scheduler);
 
 }  // namespace manyforge::roboplan_backend

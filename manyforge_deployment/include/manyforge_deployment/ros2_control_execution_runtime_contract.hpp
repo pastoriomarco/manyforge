@@ -5,6 +5,7 @@
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 #include <manyforge_core/types/cell_graph.hpp>
+#include <manyforge_core/types/collision_rule.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_core/types/gripper.hpp>
 #include <manyforge_core/types/io_signal.hpp>
@@ -122,7 +123,7 @@ struct Configuration final {
     /// default on). Off: its vendor adapter keeps the controller's TCP offset
     /// at zero. Lanes without a vendor adapter ignore it.
     bool controller_tcp_offset_sync{core::kDefaultControllerTcpOffsetSync};
-    /// A machine's arm member names its owner and role; its
+    /// A robot controller's arm member names its owner and role; its
     /// `device_address_ref` is the owner's.
     std::optional<std::string> owner_component_id{};
     std::optional<std::string> member_role{};
@@ -148,12 +149,12 @@ struct Configuration final {
 
   /// One row per hosted controllable component, sorted by component.
   std::vector<ControllerProfile> controller_profiles;
-  /// One row per machine owner, sorted by
-  /// component. The owner has no targets; `machine_lane_row` is its machine
+  /// One row per robot controller owner, sorted by
+  /// component. The owner has no targets; `robot_controller_lane_row` is its robot controller
   /// model's `lanes.<lane>` row as canonical JSON (absent on a lane without
   /// one: the host's passive owner).
-  struct Machine final {
-    /// The machine's deactivated arm on a lane where the machine has a
+  struct RobotController final {
+    /// The robot controller's deactivated arm on a lane where the robot controller has a
     /// process: the owner runs that process itself (the arm's description,
     /// no arm controllers, hardware left inactive). `lane_row` is the arm
     /// model's `lanes.<lane>` row as canonical JSON, `model_family_id` its
@@ -168,13 +169,13 @@ struct Configuration final {
     };
     core::ControllableComponentId controllable_component_id;
     std::string lane;
-    std::optional<std::string> machine_lane_row{};
+    std::optional<std::string> robot_controller_lane_row{};
     std::optional<std::string> device_address_ref{};
     std::optional<DeactivatedArm> deactivated_arm{};
 
-    friend bool operator==(const Machine &, const Machine &) = default;
+    friend bool operator==(const RobotController &, const RobotController &) = default;
   };
-  std::vector<Machine> machines;
+  std::vector<RobotController> robot_controllers;
   /// One row per sensor component (`kind: sensor` model, runtime kind
   /// `sensor`, e.g. a point-cloud source), sorted by component. No targets,
   /// no lane. `adapter_row` is the model's one adapter row as canonical JSON;
@@ -266,10 +267,11 @@ struct Configuration final {
   std::optional<std::uint32_t> runtime_collision_lookahead_workers;
   std::optional<double> runtime_dynamic_body_max_age_cap_ms;
   std::optional<std::uint32_t> validation_collision_workers;
-  /// Collision clearance (m), the planner/validation collision-check
+  /// The cell's collision rules (the Deployment's `collision_rules`, the
+  /// first without selections), the planner/validation collision-check
   /// step (rad) and whether fresh plans get the pre-dispatch waypoint check;
   /// absent keeps the kernel defaults.
-  std::optional<double> collision_clearance_m;
+  std::optional<std::vector<core::CollisionRuleDTO>> collision_rules;
   std::optional<double> collision_check_step_rad;
   std::optional<bool> collision_check_fresh_plans;
 
@@ -345,8 +347,7 @@ struct Configuration final {
 [[nodiscard]] CanonicalValue empty_host_configuration();
 
 [[nodiscard]] CanonicalValue empty_host_deployment(
-    const core::CellId &cell_id, const CanonicalValue &runtime_profile_reference,
-    std::string_view deployment_id, std::string_view name);
+    const core::CellId &cell_id, const CanonicalValue &runtime_profile_reference);
 
 [[nodiscard]] Configuration
 require_configuration(const RetainedBundle &retained_bundle,

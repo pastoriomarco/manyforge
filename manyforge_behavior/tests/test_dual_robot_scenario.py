@@ -27,17 +27,21 @@ def test_dual_deployment_has_exact_models_and_placements() -> None:
     for path in SCENARIOS.values():
         deployment = load_strict_json_yaml(path / "deployment.yaml")
         rows = {row["component_id"]: row for row in deployment["components"]}
-        # The Lite 6 is a machine; its arm keeps the robot's id and
-        # its I/O members are deactivated (the scenario uses none).
+        # The Lite 6 and the UR5e are robot controllers; each arm keeps the
+        # robot's id and the I/O members are deactivated (the scenario uses none).
         assert {
             component: (row["component_profile_id"], row.get("owner"), row.get("active", True))
             for component, row in rows.items() if "model_source" not in row
         } == {
-            "lite6": ("ufactory.lite6_machine", None, True),
+            "lite6": ("ufactory.lite6_controller", None, True),
             "lite6_robot_controller_io": ("ufactory.lite6_controller_io", "lite6", False),
             "lite6_robot_tool_io": ("ufactory.lite6_tool_io", "lite6", False),
+            "ur5e": ("universal_robots.ur5e_controller", None, True),
+            "ur5e_robot_controller_io": ("universal_robots.ur5e_controller_io", "ur5e", False),
+            "ur5e_robot_tool_io": ("universal_robots.ur5e_tool_io", "ur5e", False),
         }
         assert (rows["lite6_robot"]["owner"], rows["lite6_robot"]["role"]) == ("lite6", "arm")
+        assert (rows["ur5e_robot"]["owner"], rows["ur5e_robot"]["role"]) == ("ur5e", "arm")
         components = {
             component: row for component, row in rows.items() if "model_source" in row}
         # Merge 6: each robot carries its own tool, mounted on its flange; a
@@ -119,7 +123,8 @@ def test_dual_deployment_has_exact_models_and_placements() -> None:
             and row["mount_frame"]
             and row["attach_frame"]
             and row["tcp_frame"]
-            and row["touch_links"]
+            # The grip body comes from the component type, not from the row.
+            and "touch_links" not in row
             for rows in grippers.values()
             for row in rows
         )
@@ -165,9 +170,7 @@ def test_program_variants_keep_one_noninteracting_wall_scenario() -> None:
             "ur5e_robot",
         }
 
-    assert loaded["grouped"].execution_group_policies == {
-        "robot_group": "independent"
-    }
+    assert loaded["grouped"].execution_group_ids == ("robot_group",)
     assert {
         tuple(child.execution_groups) for child in loaded["grouped"].tree.children
     } == {("robot_group",)}
@@ -183,10 +186,9 @@ def test_both_variants_are_registered_as_qualified_scenarios() -> None:
         manifest = load_strict_json_yaml(path / "scenario.yaml")
         assert manifest["scenario_id"] == SCENARIO_NAMES[variant]
         deployment = load_strict_json_yaml(path / "deployment.yaml")
-        assert deployment["api_version"] == "manyforge.deployment_intent.v2"
-        assert deployment["deployment_artifact_id"] == "ur5e_lite6_wall"
+        assert deployment["api_version"] == "manyforge.deployment_intent.v3"
         # Each robot's gripper is its own mounted component.
-        # The Lite 6 is a machine: its owner and every member.
+        # The Lite 6 and the UR5e are robot controllers: each owner and every member.
         assert {row["component_id"] for row in deployment["components"]} == {
             "lite6",
             "lite6_robot",
@@ -194,7 +196,10 @@ def test_both_variants_are_registered_as_qualified_scenarios() -> None:
             "lite6_robot_tool_io",
             "lite_gripper",
             "robotiq_2f_85",
+            "ur5e",
             "ur5e_robot",
+            "ur5e_robot_controller_io",
+            "ur5e_robot_tool_io",
         }
         # Scenario project v3 carries direct references and no assignment file.
         assert not (path / "assignment.yaml").exists()

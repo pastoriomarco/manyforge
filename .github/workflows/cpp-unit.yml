@@ -17,7 +17,6 @@ on:
       - "manyforge_component_manager/**"
       - "manyforge_deployment/**"
       - "manyforge_behavior/**"
-      - "manyforge_example_nodes/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
       - "tests/cpp/**"
@@ -33,7 +32,6 @@ on:
       - "manyforge_component_manager/**"
       - "manyforge_deployment/**"
       - "manyforge_behavior/**"
-      - "manyforge_example_nodes/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
       - "tests/cpp/**"
@@ -204,7 +202,7 @@ jobs:
           EXTRA_PIP: ${{ matrix.pip }}
         run: |
           # shellcheck disable=SC2086
-          python -m pip install pyyaml==6.0.3 rfc8785==0.1.4 py_trees==2.4.0 $EXTRA_PIP
+          python -m pip install pyyaml==6.0.3 rfc8785==0.1.4 $EXTRA_PIP
           if [[ -n "$EXTRA_PIP" ]]; then
             cmeel="$(python -c 'import site; print(site.getsitepackages()[0])')/cmeel.prefix"
             echo "CMAKE_PREFIX_PATH=$cmeel" >> "$GITHUB_ENV"

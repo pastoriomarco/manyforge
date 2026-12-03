@@ -166,6 +166,11 @@ public:
   [[nodiscard]] SetOutputResult SetOutput(std::string_view signal_name,
                                           std::variant<bool, double> value,
                                           std::stop_token stop) override;
+  /// OD-432: several Mock outputs, all checked before any is written, then
+  /// written together in memory. A provider whose writes are separate device
+  /// calls (ROS services) cannot apply them atomically and refuses.
+  [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
+                                           std::stop_token stop) override;
 
   // sim-plc / pose source: the exact supervised process serving this
   // component. Its typed exit fault (absent while it runs or after an ordered

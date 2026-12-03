@@ -20,6 +20,9 @@ struct ProgramExecutionSelectionRequestDTO final {
   RequestAttributionDTO attribution;
   // Individual hold release only; mutually exclusive with nonempty group_ids.
   std::optional<ProgramNodeInstanceId> node_instance_id{};
+  // Stop only, from the Program owner: the Program node whose own Stop this
+  // is (OD-342). The nodes it holds are attributed `stopped_by: program`.
+  std::optional<ProgramNodeInstanceId> stopped_by_node_instance_id{};
   friend bool operator==(const ProgramExecutionSelectionRequestDTO&,
                          const ProgramExecutionSelectionRequestDTO&) = default;
 };
@@ -38,9 +41,11 @@ struct ProgramNodeMotionAttentionCheckDTO final {
 };
 
 inline constexpr std::string_view kProgramExecutionScopeSchema =
-    "manyforge.program_execution_scope.v3";
+    "manyforge.program_execution_scope.v4";
+/// The selection Stop's reply. v4: no `widened_node_indices`. Requests keep
+/// `manyforge.program_execution_selection.v3`.
 inline constexpr std::string_view kProgramExecutionSelectionSchema =
-    "manyforge.program_execution_selection.v3";
+    "manyforge.program_execution_selection.v4";
 
 /// Node display state of the scope read (unchanged wire values). Only
 /// `kRunning`, `kReady` and `kHeld` are stored (`RunHoldState::node_hold`);
@@ -59,12 +64,29 @@ struct ProgramNodeHoldDTO final {
   ProgramNodeHoldStateDTO state;
 };
 
+/// A held node whose hold a Program node's own Stop set (OD-342,
+/// `stopped_by: program`): the held node and the requesting node, both as
+/// captured node indices.
+struct ProgramNodeProgramHoldDTO final {
+  std::uint32_t node_index;
+  std::uint32_t stopped_by_node_index;
+  friend bool operator==(const ProgramNodeProgramHoldDTO&,
+                         const ProgramNodeProgramHoldDTO&) = default;
+};
+
 enum class ProgramSelectionReleaseBlockReasonDTO : std::uint8_t {
   kCellMotionAdmissionClosed,
   kProgramRunAdmissionPending,
   kProgramHaltActive,
   /// A participant in the release scope is still stopping (C2).
-  kStopping
+  kStopping,
+  /// A Stop in the release scope ended uncontained: Recover or Reset (C3).
+  kStopUncontained,
+  /// An operation of the release scope is still resident: it needs its
+  /// recovery or retirement first (C3').
+  kOperationResident,
+  /// A manual operation is on a robot of the release scope (C4).
+  kManualOperationActive
 };
 
 [[nodiscard]] inline constexpr std::string_view program_selection_release_block_reason_token(
@@ -78,11 +100,17 @@ enum class ProgramSelectionReleaseBlockReasonDTO : std::uint8_t {
       return "program_halt_active";
     case ProgramSelectionReleaseBlockReasonDTO::kStopping:
       return "stopping";
+    case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
+      return "stop_uncontained";
+    case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
+      return "operation_resident";
+    case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
+      return "manual_operation_active";
   }
   return "selection_release_unavailable";
 }
 
-/// The scope read (`manyforge.program_execution_scope.v3`): one memory read
+/// The scope read (`manyforge.program_execution_scope.v4`): one memory read
 /// of the claimed run's hold state.
 struct ProgramExecutionScopeStateDTO final {
   CellAdmissionClaimGeneration claim_generation{0U};
@@ -95,6 +123,9 @@ struct ProgramExecutionScopeStateDTO final {
   std::optional<ProgramSelectionReleaseBlockReasonDTO> selection_release_block_reason{};
   /// A global rule's `hold` trip held the run (stopped_by: rule).
   std::optional<std::string> stopped_by_rule_id{};
+  /// Node-index ordered: the held nodes a Program node's own Stop holds
+  /// (stopped_by: program), until their release.
+  std::vector<ProgramNodeProgramHoldDTO> program_held_nodes{};
   RunFrozenLevel frozen{RunFrozenLevel::kNone};
   /// The event that froze the run; absent while not frozen.
   std::optional<StopEventId> frozen_by{};
@@ -139,8 +170,6 @@ struct ProgramExecutionSelectionAcceptedDTO final {
   /// current claim.
   std::optional<ProgramExecutionScopeStateDTO> state;
   std::vector<std::uint32_t> selected_node_indices;
-  /// The selection after the coordinated closure.
-  std::vector<std::uint32_t> widened_node_indices;
   StopAcceptedDTO stop;
 };
 

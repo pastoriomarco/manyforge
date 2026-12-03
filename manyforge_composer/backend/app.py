@@ -19,6 +19,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from manyforge_headless_api.client import (
+    REQUEST_ID_HEADER,
+    TRANSPORT_HEADER,
+    outbound_headers,
+)
 from manyforge_headless_api.execution_control import ExecutionControlClient
 from manyforge_headless_api.request_validation import request_validation_detail
 
@@ -32,6 +37,7 @@ from .routes_catalog import create_catalog_router
 from .routes_composer_settings import create_composer_settings_router
 from .routes_draft import create_draft_router
 from .routes_deployment_draft import create_deployment_draft_router
+from .routes_tool_parameters import create_tool_parameters_router
 from .routes_filesystem import create_filesystem_router
 from .routes_nodes import create_nodes_router
 from .routes_scenario_documents import create_scenario_document_router
@@ -99,7 +105,6 @@ _UNAVAILABLE_PAYLOAD = UnavailableResponse(
     detail=UnavailableDetail(
         code=RUNTIME_UNAVAILABLE_REASON_CODE,
         message=RUNTIME_UNAVAILABLE_MESSAGE,
-        restoration_gates=["N7", "L0", "P5", "I", "R", "T"],
     )
 ).detail.model_dump(by_alias=True)
 
@@ -298,16 +303,6 @@ def create_app(
 
     security = security or SecurityConfig()
     state.allowed_fs_roots = list(security.allowed_fs_roots)
-    state.allowed_program_write_roots = (
-        None
-        if security.allowed_program_write_roots is None
-        else list(security.allowed_program_write_roots)
-    )
-    state.allowed_deployment_write_roots = (
-        None
-        if security.allowed_deployment_write_roots is None
-        else list(security.allowed_deployment_write_roots)
-    )
 
     execution_controls = ExecutionControlClient(
         thread_name_prefix="manyforge_composer_control",
@@ -358,7 +353,6 @@ def create_app(
         "/api/program/discard",
         "/api/program/revert",
         "/api/program/runs",
-        "/api/program/save",
         "/api/program/validate",
         "/api/scenario-documents/",
     ):
@@ -404,6 +398,12 @@ def create_app(
         request_id = incoming_id or uuid.uuid4().hex[:16]
         request.state.request_id = request_id
         started_at = time.monotonic()
+        # Headless calls made while serving this request carry its id (and
+        # the MCP adapter's mark), so one command is followed across both.
+        forwarded = {REQUEST_ID_HEADER: request_id}
+        if request.headers.get(TRANSPORT_HEADER) == "mcp":
+            forwarded[TRANSPORT_HEADER] = "mcp"
+        headers_token = outbound_headers.set(forwarded)
         try:
             response: Response = await call_next(request)
         except (HTTPException, StarletteHTTPException) as exc:
@@ -432,6 +432,8 @@ def create_app(
                     "request_id": request_id,
                 },
             )
+        finally:
+            outbound_headers.reset(headers_token)
         duration_ms = (time.monotonic() - started_at) * 1000.0
         error_code = None
         error_details = None
@@ -539,7 +541,6 @@ def create_app(
                     "runtimeAvailability": {
                         "code": error.code,
                         "message": str(error),
-                        "restorationGates": [],
                     },
                     "timestamp": time.time(),
                 }
@@ -600,6 +601,10 @@ def create_app(
     app.include_router(
         create_deployment_draft_router(state),
         tags=["composer-deployment-draft"],
+    )
+    app.include_router(
+        create_tool_parameters_router(state),
+        tags=["composer-tool-parameters"],
     )
     app.include_router(
         create_scenario_document_router(state),

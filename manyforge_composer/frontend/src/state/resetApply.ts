@@ -54,6 +54,8 @@ export interface ResetApplyPlan {
   appliedRevision: string | null;
   /** Deployment only: the confirmed Preview's scope, sent with its Apply. */
   scope: Record<string, unknown> | null;
+  /** Deployment only: the confirmed Preview's collision rule changes, sent with its Apply. */
+  confirmedCollisionRuleIds?: string[];
 }
 
 export function resetApplyContext(plan: ResetApplyPlan): ResetApplyContext {
@@ -178,11 +180,6 @@ export function nextResetApplyStep(
             idle: { cycleGeneration: cycle.cycleGeneration }, sent: false,
           },
         };
-      }
-      if (cycle.state === 'recovery_required') {
-        const message = cycle.failure?.message;
-        return failed('reset', `Reset did not complete${typeof message === 'string' && message
-          ? `: ${message}` : ''}. Nothing was Applied.`);
       }
     } else if (cycle.cycleGeneration > phase.reset.cycleGeneration) {
       // Another request settled this cycle: never Apply on its Idle.

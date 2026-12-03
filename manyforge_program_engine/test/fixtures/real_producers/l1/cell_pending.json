@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","fact":"cell","seq":1,"subject":{},"type":"fact","value":{"admission_generation":5,"authoring_allowed":true,"cell_latch":{"causes":[],"latched":false},"component_states":[],"execution_blocks":[],"rule_holds":[],"runtime_faults":[]}}

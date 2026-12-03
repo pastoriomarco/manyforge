@@ -19,10 +19,10 @@ const entry: CatalogEntry = {
   childrenMax: 0,
   parameters: [],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: false, ownerApi: 'scene' },
-  runners: { py_trees: 'attach_v1' },
+  execution: { awaitsResult: true, cancellable: false, ownerApi: 'scene', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'attach_v1' },
   tags: [],
-  minProgramProfile: 'composable-cell-v1',
+  minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] },
   ownerContext: null,
   outcomes: {},
@@ -37,11 +37,9 @@ const node: ProgramTreeNode = {
 };
 
 const program: ProgramAuthoringDocument = {
-  api_version: 'manyforge.program.v3',
-  program_id: 'schema_editor',
-  program_profile: 'composable-cell-v1',
-  name: 'Schema editor',
-  catalog: { api_version: 'manyforge.node_catalog.v3', content_version: '3.0.0' },
+  api_version: 'manyforge.program.v5',
+  program_profile: 'manyforge-cell-v1',
+  catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.1.0' },
   schema_version: 'manyforge.composer_authoring_forest.v2',
   forest: [node],
   positions: {},

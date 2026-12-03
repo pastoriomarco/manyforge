@@ -1,6 +1,7 @@
 export type NodePresentationStatus =
   | 'idle'
   | 'running'
+  | 'stopping'
   | 'held'
   | 'success'
   | 'failure'

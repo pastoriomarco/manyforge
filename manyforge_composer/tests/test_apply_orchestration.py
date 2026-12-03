@@ -33,7 +33,10 @@ class _FakeCell:
         stalled: frozenset[str] = frozenset(),
         faults: dict[str, str] | None = None,
         faults_after_apply: dict[str, str] | None = None,
+        simulators: frozenset[str] = frozenset(),
     ) -> None:
+        # Components that declare `sim_reset` (a simulator, OD-427).
+        self.simulators = simulators
         # Components whose action never finishes: their owner stalls, so
         # they report the owner-stall fault with the action still running.
         self.stalled = stalled
@@ -73,6 +76,8 @@ class _FakeCell:
             row: dict[str, Any] = {"component_id": component_id, "lifecycle": lifecycle}
             if component_id in self.owners:
                 row["owner_id"] = self.owners[component_id]
+            if component_id in self.simulators:
+                row["capabilities"] = ["sim_reset"]
             if component_id in self.faults:
                 row["fault"] = {
                     "code": self.faults[component_id], "message": "exited",
@@ -148,6 +153,28 @@ def test_disable_only_enabled_leaving_components_then_apply_then_prepare() -> No
     # Removed components carry no `lifecycle_after` at all.
     removed = {row["component_id"]: row for row in result["components"]}["plc"]
     assert removed == {"component_id": "plc", "disposition": "remove"}
+
+
+def test_a_simulator_is_neither_disabled_nor_prepared_by_an_apply() -> None:
+    """OD-427, OD-413: a playing simulator that leaves is not paused (nor
+    refused as still enabled), and an arriving one is not prepared, so an
+    unreachable Isaac never fails a Load."""
+    cell = _FakeCell(
+        {"robot": "enabled", "isaac_sim": "enabled"},
+        _impact(robot="replace", isaac_sim="remove", sim="add"),
+        after_apply={"robot": "not_prepared", "isaac_sim": None, "sim": "offline"},
+        simulators=frozenset({"isaac_sim", "sim"}),
+    )
+    result = run_apply(cell)
+    assert cell.calls == [
+        ("preview",),
+        ("disable", "robot"),
+        ("apply",),
+        ("prepare", "robot"),
+    ]
+    assert result["outcome"] == "succeeded" and "error" not in result
+    rows = {row["component_id"]: row.get("lifecycle_after") for row in result["components"]}
+    assert rows["sim"] == "offline"
 
 
 def test_dead_or_faulted_components_are_removed_without_disable() -> None:
@@ -425,20 +452,20 @@ def test_a_restarted_component_whose_exit_is_shown_again_is_not_prepared() -> No
 def test_members_of_an_owner_whose_prepare_failed_are_not_attempted() -> None:
     cell = _FakeCell(
         {},
-        _impact(machine="add", arm="add", io="add", camera="add"),
+        _impact(controller="add", arm="add", io="add", camera="add"),
         after_apply={
-            "machine": "not_prepared", "arm": "not_prepared",
+            "controller": "not_prepared", "arm": "not_prepared",
             "io": "not_prepared", "camera": "not_prepared",
         },
-        owners={"arm": "machine", "io": "machine"},
-        fail={("machine", "prepare"): "fault_communication"},
+        owners={"arm": "controller", "io": "controller"},
+        fail={("controller", "prepare"): "fault_communication"},
     )
     result = run_apply(cell)
     assert cell.calls == [
-        ("preview",), ("apply",), ("prepare", "machine"), ("prepare", "camera"),
+        ("preview",), ("apply",), ("prepare", "controller"), ("prepare", "camera"),
     ]
     rows = {row["component_id"]: row for row in result["components"]}
-    assert rows["machine"]["error"]["code"] == "fault_communication"
+    assert rows["controller"]["error"]["code"] == "fault_communication"
     assert rows["arm"]["error"]["code"] == "owner_not_prepared"
     assert rows["io"]["error"]["code"] == "owner_not_prepared"
     assert "error" not in rows["camera"]
@@ -475,7 +502,6 @@ def test_preview_view_carries_the_impact_program_attachments_and_scope() -> None
             "detached_components": ["tray"],
             "program": {
                 "executable": False,
-                "program_id": "pick",
                 "program_revision": "sha256:" + "1" * 64,
                 "non_executable": {
                     "unresolved_targets": [reference],
@@ -496,25 +522,98 @@ def test_preview_view_carries_the_impact_program_attachments_and_scope() -> None
         "scope": scope,
         "program": {
             "executable": False,
-            "program_id": "pick",
             "unresolved_references": [reference],
             "affected_nodes": ["move_1"],
             "affected_execution_groups": ["main"],
         },
         "attachment_changed_components": ["gripper"],
         "detached_components": ["tray"],
+        "collision_rules": [],
+        "mesh_depth_reports": [],
     }
+
+
+_RULE_CHANGE = {
+    "rule_id": "pads_part",
+    "change": "added",
+    "now": {
+        "rule": {"rule_id": "pads_part", "a": [{"kind": "model_group", "component_id": "gripper",
+                                               "group": "fingers"}],
+                 "b": [{"kind": "attached_object", "component_id": "gripper"}],
+                 "contact": {"end_from_fraction": 0.8}},
+        "a": [{"kind": "link", "component_id": "gripper", "link": "left_pad"}],
+        "b": [{"kind": "attached_object", "component_id": "gripper"}],
+    },
+    "was": None,
+}
+
+
+_MESH_REPORT = {
+    "code": "mesh_not_closed",
+    "collision_rule_id": "pads_part",
+    "member": {"kind": "scene_object", "scene_resource_id": "endplate"},
+    "mesh_uri": "meshes/endplate.stl",
+}
+
+
+def test_preview_view_lists_the_mesh_depth_reports() -> None:
+    view = preview_view(
+        candidate_preview({"impact": {"components": [], "mesh_depth_reports": [_MESH_REPORT]}}),
+        {},
+    )
+    assert view["mesh_depth_reports"] == [_MESH_REPORT]
+    # A report needs no confirmation.
+    assert candidate_preview({"impact": {"mesh_depth_reports": [_MESH_REPORT]}}).collision_rule_ids() == []
+
+
+def test_preview_view_lists_the_collision_rule_changes() -> None:
+    view = preview_view(
+        candidate_preview({"impact": {"components": [], "collision_rules": [_RULE_CHANGE]}}), {}
+    )
+    assert view["collision_rules"] == [_RULE_CHANGE]
+
+
+class _RuleCell(_FakeCell):
+    def preview(self) -> Preview:
+        self.calls.append(("preview",))
+        return Preview(components=tuple(self.impact), collision_rules=(_RULE_CHANGE,))
+
+
+def test_an_unconfirmed_rule_change_ends_the_apply_before_any_step() -> None:
+    cell = _RuleCell({"robot": "enabled"}, _impact(robot="replace"))
+    result = run_apply(cell, confirmed_collision_rule_ids=[])
+    assert cell.calls == [("preview",)]
+    assert result["outcome"] == "failed" and result["components"] == []
+    assert result["error"]["code"] == "collision_rule_confirmation_required"
+    assert "pads_part" in result["error"]["message"]
+
+
+def test_confirmed_rule_changes_apply() -> None:
+    cell = _RuleCell(
+        {"robot": "enabled"}, _impact(robot="replace"), after_apply={"robot": "not_prepared"}
+    )
+    result = run_apply(cell, confirmed_collision_rule_ids=["pads_part"])
+    assert result["outcome"] == "succeeded"
+    assert ("apply",) in cell.calls
+
+
+def test_a_caller_that_is_the_confirmation_needs_no_rule_ids() -> None:
+    # A Scenario Load confirms the whole candidate itself.
+    cell = _RuleCell(
+        {"robot": "enabled"}, _impact(robot="replace"), after_apply={"robot": "not_prepared"}
+    )
+    assert run_apply(cell)["outcome"] == "succeeded"
 
 
 def test_an_executable_program_has_no_unresolved_references() -> None:
     view = preview_view(
         candidate_preview({"impact": {"components": [], "program": {
-            "executable": True, "program_id": "pick", "non_executable": None,
+            "executable": True, "non_executable": None,
         }}}),
         {},
     )
     assert view["program"] == {
-        "executable": True, "program_id": "pick", "unresolved_references": [],
+        "executable": True, "unresolved_references": [],
         "affected_nodes": [], "affected_execution_groups": [],
     }
 
@@ -523,10 +622,10 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
     # Cell order puts the members (lite6_robot*) after their owner (lite6)
     # only by chance of the ids; here the members sort first.
     cell = _FakeCell(
-        {"arm": "enabled", "io": "enabled", "machine": "prepared"},
-        _impact(arm="replace", io="replace", machine="replace"),
-        after_apply={"arm": "not_prepared", "io": "not_prepared", "machine": "not_prepared"},
-        owners={"arm": "machine", "io": "machine"},
+        {"arm": "enabled", "io": "enabled", "controller": "prepared"},
+        _impact(arm="replace", io="replace", controller="replace"),
+        after_apply={"arm": "not_prepared", "io": "not_prepared", "controller": "not_prepared"},
+        owners={"arm": "controller", "io": "controller"},
     )
     run_apply(cell)
     assert cell.calls == [
@@ -534,7 +633,7 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
         ("disable", "io"),  # members first, reverse cell order; the owner has no disable
         ("disable", "arm"),
         ("apply",),
-        ("prepare", "machine"),  # the owner before its members
+        ("prepare", "controller"),  # the owner before its members
         ("prepare", "arm"),
         ("prepare", "io"),
     ]
@@ -542,7 +641,7 @@ def test_owners_are_prepared_before_members_and_members_disabled_first() -> None
 
 def test_an_arm_launch_edit_prepares_the_rebuilt_owner_then_its_members() -> None:
     # An arm-only edit (e.g. its initial joint positions): the host rebuilds
-    # the machine with its arm, so the delta replaces the owner and, through
+    # the robot controller with its arm, so the delta replaces the owner and, through
     # it, every member; an unrelated component is retained and left alone.
     cell = _FakeCell(
         {"lite6": "prepared", "lite6_robot": "enabled", "lite6_controller_io": "enabled",
@@ -971,8 +1070,8 @@ def test_an_empty_cell_apply_returns_once_its_scene_clear_ended() -> None:
         {"apply_id": 1, "apply_generation": 1, "state": "succeeded"},  # earlier Apply
         None,
         {"apply_id": 1, "apply_generation": 2, "state": "pending"},
-        {"apply_id": 1, "apply_generation": 2, "state": "partial"},
         {"apply_id": 1, "apply_generation": 2, "state": "succeeded"},
+        {"apply_id": 1, "apply_generation": 2, "state": "pending"},
     )
     _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY)
     assert len(client.reads) == 1  # returned at the first ended clear
@@ -996,14 +1095,18 @@ def test_the_scene_clear_wait_ends_when_a_later_apply_replaced_its_status() -> N
     ("unknown", {}, False),
     ("succeeded", {"cause_code": "manager_command_unavailable"}, False),
 ])
-def test_scene_clear_cause_warning_does_not_change_wait(
+def test_scene_clear_cause_warning_is_logged(
     state: str, details: dict[str, Any], logged: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clear = {"apply_id": 1, "apply_generation": 2, "state": state,
-             "reason": {"details": details}}
+             "reason": {"code": f"scene_clear_{state}", "message": "m", "details": details}}
     client = _SceneClearClient(clear, {"apply_id": 1, "apply_generation": 2, "state": "pending"})
-    assert _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY) is None
+    if state == "unknown":
+        with pytest.raises(ApplyStepFailed):
+            _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY)
+    else:
+        assert _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY) is None
     assert len(client.reads) == 1
     messages = [record.getMessage() for record in caplog.records
                 if record.name == "manyforge_composer.backend.routes_deployment_draft"]
@@ -1014,6 +1117,25 @@ def test_scene_clear_cause_warning_does_not_change_wait(
         ]
     else:
         assert messages == []
+
+
+@pytest.mark.parametrize("state", ["failed", "partial", "unknown"])
+def test_a_scene_clear_that_did_not_succeed_fails_the_apply_typed(state: str) -> None:
+    # The New (and a Load's New) ends failed with the clear's own reason.
+    clear = {"apply_id": 1, "apply_generation": 2, "state": state, "remaining": ["wall"],
+             "reason": {"code": f"scene_clear_{state}", "message": "Some Scene objects remain",
+                        "details": {}}}
+    client = _SceneClearClient(clear)
+    with pytest.raises(ApplyStepFailed) as raised:
+        _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY)
+    assert raised.value.code == f"scene_clear_{state}"
+
+
+@pytest.mark.parametrize("state", ["succeeded", "superseded"])
+def test_a_scene_clear_that_succeeded_or_was_superseded_ends_the_wait(state: str) -> None:
+    client = _SceneClearClient({"apply_id": 1, "apply_generation": 2, "state": state,
+                                "remaining": [], "reason": None})
+    assert _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY) is None
 
 
 @pytest.mark.parametrize("result", [
@@ -1030,7 +1152,7 @@ def test_the_scene_clear_wait_has_no_time_limit() -> None:
     # wait follows it however long the clear takes.
     client = _SceneClearClient(
         *([{"apply_id": 1, "apply_generation": 2, "state": "pending"}] * 500),
-        {"apply_id": 1, "apply_generation": 2, "state": "failed"},
+        {"apply_id": 1, "apply_generation": 2, "state": "succeeded"},
         None,
     )
     _ports(client).wait_for_scene_clear(_ACCEPTED_EMPTY)

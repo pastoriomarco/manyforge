@@ -78,6 +78,9 @@ DecodeActionSpan(const CanonicalValue &value);
 
 [[nodiscard]] core::PublicRequestContextDTO
 DecodeRequestContext(const CanonicalValue &value);
+/// An I/O watch's `registration` (the `register_io_watch` reply's member).
+[[nodiscard]] core::IoWatchRegistrationDTO
+DecodeIoWatchRegistration(const CanonicalValue &value);
 
 [[nodiscard]] core::RequestAttributionDTO
 DecodeRequestAttribution(const CanonicalValue &value);
@@ -185,7 +188,6 @@ enum class CommandKind {
   kGetOperationRecovery,
   kApplyOperationRecovery,
   kReset,
-  kAcknowledgeCompleted,
   kStop,
   kStopProgramRun,
   kStopProgramSelection,
@@ -213,6 +215,7 @@ enum class CommandKind {
   kClearOutsideChange,
   /// One manual output write (`set_io_output`).
   kSetIoOutput,
+  kSetIoOutputs,
   kSetRuntimeScaleControl,
   kGetRuntimeScaleControl,
   /// Pick/place planning: accepted at once as a planning job, planned on the
@@ -251,6 +254,10 @@ enum class CommandLane {
 DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 
 [[nodiscard]] bool IsSubmissionOrdered(const CommandKind kind) noexcept;
+
+/// Motion preview and pick/place planning: their before-planning scene latch
+/// (a Manager round trip) runs first, with no lock held (OD-420 (A)).
+[[nodiscard]] bool LatchesSceneBeforePlanning(const CommandKind kind) noexcept;
 
 /// Ordinary projections that first read the live Scene revision from Manager.
 /// That round trip waits on Manager (for example during an Apply), so it runs
@@ -401,6 +408,8 @@ struct Command final {
   std::optional<core::IoSignalId> io_output_signal{};
   std::variant<bool, double> io_output_value{false};
   bool io_output_manual{};
+  /// `set_io_outputs` (OD-432): several outputs of one component, one write.
+  std::vector<std::pair<core::IoSignalId, std::variant<bool, double>>> io_outputs{};
   std::optional<core::RuntimeScaleControlRequestDTO> runtime_scale_control;
   std::optional<core::RuntimeScaleControlSelectorDTO>
       runtime_scale_control_selector;

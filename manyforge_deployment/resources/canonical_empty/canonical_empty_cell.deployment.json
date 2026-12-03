@@ -1,0 +1,18 @@
+{
+  "api_version": "manyforge.deployment.v1",
+  "capability_provider_bindings": [],
+  "catalogs": {
+    "records": []
+  },
+  "cell_id": "canonical_empty_cell",
+  "deployment_revision": "sha256:34740358926192e76474268c2771eedd99f5af2d80e5d57a80cd29f9b1c7e633",
+  "desired_control_configurations": [],
+  "graph": {
+    "component_attachments": [],
+    "control_bindings": [],
+    "control_domains": [],
+    "controllable_components": [],
+    "model_instances": [],
+    "runtime_units": []
+  }
+}

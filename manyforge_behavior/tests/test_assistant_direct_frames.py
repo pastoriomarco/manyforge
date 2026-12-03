@@ -6,7 +6,7 @@ import pytest
 from manyforge_behavior.assistant_program_port import (
     HeadlessProgramSceneSource, _json_schema, _validate_program_model_outputs,
 )
-from manyforge_behavior.nodes.model import ModelOutputValidationError
+from manyforge_behavior.model_output import ModelOutputValidationError
 
 
 def test_assistant_non_pose_output_requires_no_role_declarations_or_lookup():

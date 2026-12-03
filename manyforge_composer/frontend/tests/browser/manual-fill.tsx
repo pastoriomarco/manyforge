@@ -134,8 +134,8 @@ function entry(id: string, goalSchema: CatalogJsonSchema): CatalogEntry {
       parameter('goal', goalSchema, true),
     ],
     requiredCapabilities: [],
-    execution: { blocking: true, cancellable: true, ownerApi: 'program' },
-    runners: { py_trees: 'fixture' }, tags: [], minProgramProfile: 'composable-cell-v1',
+    execution: { awaitsResult: true, cancellable: true, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+    runners: { program_engine: 'fixture' }, tags: [], minProgramProfile: 'manyforge-cell-v1',
     blackboard: { reads: [], writes: [] }, ownerContext: null, outcomes: {}, eventFamily: null,
   };
 }
@@ -159,9 +159,9 @@ const jointNode: ProgramTreeNode = {
   },
 };
 const program: ProgramAuthoringDocument = {
-  api_version: 'manyforge.program.v3', program_id: 'manual_fill_fixture',
-  name: 'Manual fill visual fixture', program_profile: 'composable-cell-v1',
-  catalog: { api_version: 'manyforge.node_catalog.v3', content_version: 'fixture' },
+  api_version: 'manyforge.program.v5',
+  program_profile: 'manyforge-cell-v1',
+  catalog: { api_version: 'manyforge.node_catalog.v4', content_version: 'fixture' },
   schema_version: 'manyforge.composer_authoring_forest.v2',
   forest: [poseNode, jointNode], positions: {},
 };

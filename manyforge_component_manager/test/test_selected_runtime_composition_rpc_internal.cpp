@@ -52,8 +52,7 @@ InstalledInventoryRequest() {
           {ControllableComponentId("arm.1")},
           {ControllableComponentId("camera.1")},
           {ControlDomainId("camera.domain")},
-          HostApplyProgramSelection{ProgramId("program.1"),
-                                    ProgramRevision(std::string(kDigestTwo)),
+          HostApplyProgramSelection{ProgramRevision(std::string(kDigestTwo)),
                                     ProgramBindingId(std::string(kDigestThree))}};
 }
 
@@ -113,11 +112,10 @@ TEST(SelectedRuntimeCompositionRpcInternal, HostApplyRequestCarriesItsBoundProgr
   truncated_program.resize(truncated_program.size() - 1U);
   EXPECT_THROW((void)DecodeSelectedRuntimeCompositionRpcRequestVariant(truncated_program),
                std::invalid_argument);
-  for (auto field : {0, 1, 2}) {
+  for (auto field : {0, 1}) {
     auto empty = bound;
-    if (field == 0) empty.program->program_id = ProgramId("");
-    if (field == 1) empty.program->program_revision = ProgramRevision("");
-    if (field == 2) empty.program->program_binding_id = ProgramBindingId("");
+    if (field == 0) empty.program->program_revision = ProgramRevision("");
+    if (field == 1) empty.program->program_binding_id = ProgramBindingId("");
     EXPECT_FALSE(empty.valid());
     EXPECT_THROW((void)EncodeSelectedRuntimeCompositionRpcRequest(empty),
                  std::invalid_argument);
@@ -220,6 +218,31 @@ TEST(SelectedRuntimeCompositionRpcInternal, ComponentLaunchProcessesDrainedOnlyF
   auto local = drained;
   local.process_owner_kind = ManagerComponentProcessOwnerKindDTO::kPneumaticNoneLocal;
   EXPECT_FALSE(ComponentLaunchProcessesDrained(arm, {local}));
+}
+
+// An Apply that replaces or removes an Active component with a live launch
+// process is refused; a simulator (OD-427) never is: an Apply leaves it as it
+// is, and its `enabled` is the simulation playing (it has no launch process).
+TEST(SelectedRuntimeCompositionRpcInternal, LeavingActiveComponentRefusesApplyExceptASimulator) {
+  const auto component = [](std::string id, std::string type) {
+    return ControllableComponentDTO{ControllableComponentId(std::move(id)),
+                                    ComponentTypeId(std::move(type)),
+                                    ComponentTypeRevision(std::string(kDigestOne)),
+                                    {}, {}, std::nullopt};
+  };
+  const auto arm = component("arm", "ufactory.lite6");
+  const auto simulator = component("isaac_sim", "manyforge.simulator.0123abcd");
+  const ManagerComponentProcessOccurrenceDTO live{
+      arm.controllable_component_id, "launch", 42, ProcessPresenceState::kPresent,
+      ControllerLaunchCleanupState::kNotRequested};
+  EXPECT_TRUE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kActive, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kDisabled, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(arm, ComponentLifecycleStateDTO::kFaulted, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(simulator, ComponentLifecycleStateDTO::kActive, {live}));
+  EXPECT_FALSE(LeavingComponentRefusesApply(simulator, ComponentLifecycleStateDTO::kActive, {}));
+  // Only the derived simulator type prefix makes a simulator.
+  EXPECT_TRUE(LeavingComponentRefusesApply(component("arm", "manyforge.sensor.0123abcd"),
+                                           ComponentLifecycleStateDTO::kActive, {live}));
 }
 
 // Exact multiline identities captured from the mock controller launch producer.

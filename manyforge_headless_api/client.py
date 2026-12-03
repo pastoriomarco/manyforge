@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import deepcopy
 import hashlib
 import json
@@ -13,6 +14,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import httpx
 from websockets.sync.client import ClientConnection, connect as connect_websocket
 
+from .control_protocol import CONTROL_RECEIVED_MONOTONIC_NS_HEADER
 from .identity import format_request_key, http_request_key
 from .internal_http import INTERNAL_HTTP_CLIENT_LIMITS
 from .native import (
@@ -39,6 +41,17 @@ from .models import (
 
 
 MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
+# The caller's request id, carried to Headless so one command can be
+# followed across processes; and the transport an in-process caller (the
+# Composer MCP adapter) marks its requests with.
+REQUEST_ID_HEADER = "X-Request-ID"
+TRANSPORT_HEADER = "X-ManyForge-Transport"
+# Headers every request of this context carries (Composer sets them for the
+# request it serves). Starlette copies the context into a sync route's
+# worker thread; background threads and executor lanes start without it.
+outbound_headers: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "manyforge_headless_outbound_headers", default=None
+)
 _CONDITION_ID_PATTERN = re.compile(r"^condition-[0-9a-f]{24}$")
 _ASSISTANT_MODE_PATTERN = re.compile(r"^[a-z][a-z0-9.-]*$")
 _SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -46,10 +59,10 @@ _OBSERVATION_CREDIT_SCHEMA = "manyforge.execution_observation_credit.v2"
 _MAXIMUM_OBSERVATION_FRAME_BYTES = 4 * 1024 * 1024
 # Command calls (OD-214): runner commands, stored-value edits, control
 # commands, activation preparation and the Apply's Manager submissions answer
-# at acceptance and are followed through their published status. The
-# Runner's between-nodes Scene latch is answered once Headless's mirror shows
-# what it committed (OD-294), a wait with no time limit. Only the connection
-# is bounded; the wait for the reply is not.
+# at acceptance and are followed through their published status. A scene
+# commit is answered once Headless's mirror shows what it committed (OD-293),
+# a wait with no time limit. Only the connection is bounded; the wait for the
+# reply is not.
 _COMMAND_PATH = re.compile(
     r"^/api/(?:"
     r"program/runs(?:/[1-9][0-9]*/(?:motion-start|resume-motion|resume-halt"
@@ -58,9 +71,18 @@ _COMMAND_PATH = re.compile(
     r"|program/persistent-values(?:/reset|/clear)?"
     r"|control/commands|activation-preparations"
     r"|manager/apply(?:/release-for-new)?"
-    r"|scene/runtime-latch|scene/transactions"
+    r"|scene/transactions"
     r")$"
 )
+
+
+def _with_outbound_headers(
+    headers: Mapping[str, str] | None,
+) -> Mapping[str, str] | None:
+    """The context's outbound headers under the call's own."""
+
+    outbound = outbound_headers.get()
+    return headers if not outbound else {**outbound, **(headers or {})}
 
 
 class HeadlessClientError(RuntimeError):
@@ -318,7 +340,7 @@ class HeadlessHttpClient:
                 path,
                 params=params,
                 json=dict(body) if body is not None else None,
-                headers=headers,
+                headers=_with_outbound_headers(headers),
                 **timeout_override,
             ) as response:
                 chunks: list[bytes] = []
@@ -399,6 +421,7 @@ class HeadlessHttpClient:
         params: Sequence[tuple[str, str | int]] = (),
         body: Mapping[str, Any] | None = None,
         timeout_seconds: float | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         payload, status_code, maximum, _etag = self._request_payload(
             method,
@@ -406,6 +429,7 @@ class HeadlessHttpClient:
             params=params,
             body=body,
             timeout_seconds=timeout_seconds,
+            headers=headers,
         )
         value = self._decode_response(
             payload,
@@ -509,7 +533,9 @@ class HeadlessHttpClient:
         maximum_bytes: int,
     ) -> ViewerModelAsset:
         try:
-            with self._client.stream("GET", path, params=params) as response:
+            with self._client.stream(
+                "GET", path, params=params, headers=_with_outbound_headers(None)
+            ) as response:
                 chunks: list[bytes] = []
                 size = 0
                 for chunk in response.iter_bytes():
@@ -815,8 +841,8 @@ class HeadlessHttpClient:
             body=record,
         )
 
-    def record_program_diagnostic(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", "/api/program/diagnostics", body=record)
+    def record_program_node_attempts(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/program/node-attempts", body=batch)
 
     def lookup_component_frame(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/program/component-frame-lookup", body=body)
@@ -919,6 +945,15 @@ class HeadlessHttpClient:
         return self.request(
             "GET",
             f"{self._program_run_path(program_run_id)}/runtime-controls",
+            params=(("application_start_id", application_start_id),),
+        )
+
+    def program_runtime_blackboard_values(
+        self, program_run_id: int, *, application_start_id: str
+    ) -> dict[str, Any]:
+        return self.request(
+            "GET",
+            f"{self._program_run_path(program_run_id)}/blackboard-values",
             params=(("application_start_id", application_start_id),),
         )
 
@@ -1172,10 +1207,28 @@ class HeadlessHttpClient:
 
         return self.request("GET", "/api/control/state")
 
-    def submit_control_command(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Submit one strict public command envelope without adding semantics."""
+    def submit_control_command(
+        self,
+        body: Mapping[str, Any],
+        *,
+        received_monotonic_ns: int | None = None,
+    ) -> dict[str, Any]:
+        """Submit one strict public command envelope without adding semantics.
 
-        return self.request("POST", "/api/control/commands", body=body)
+        ``received_monotonic_ns``: when the caller (Composer, on the same
+        host) received the command; Headless ages its freshness to then.
+        """
+
+        return self.request(
+            "POST",
+            "/api/control/commands",
+            body=body,
+            headers=(
+                None
+                if received_monotonic_ns is None
+                else {CONTROL_RECEIVED_MONOTONIC_NS_HEADER: str(received_monotonic_ns)}
+            ),
+        )
 
     def execute(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/execution/operations", body=body)
@@ -1249,11 +1302,6 @@ class HeadlessHttpClient:
     ) -> dict[str, Any]:
         return self._operation_control(operation_id, "reset", body)
 
-    def acknowledge_completed_operation(
-        self, operation_id: int, body: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        return self._operation_control(operation_id, "acknowledge-completed", body)
-
     def stop_operations(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/execution/stops", body=body)
 
@@ -1316,15 +1364,6 @@ class HeadlessHttpClient:
 
     def commit_scene_transaction(self, body: Mapping[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/api/scene/transactions", body=body)
-
-    def scene_runtime_owner(self) -> dict[str, Any]:
-        return self.request("GET", "/api/scene/runtime-owner")
-
-    def latch_scene_runtime_between_nodes(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", "/api/scene/runtime-latch", body=body)
-
-    def scene_transaction_status(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        return self.request("POST", "/api/scene/transactions/status", body=body)
 
     def alarms(
         self,

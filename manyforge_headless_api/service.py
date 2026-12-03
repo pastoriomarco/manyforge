@@ -10,12 +10,15 @@ import logging
 import math
 from threading import Condition, Event, Lock, Thread
 import time
-from typing import Any, Callable, Final, Sequence
+from typing import Any, Callable, Final, Mapping, Sequence
 
 import rfc8785
 from starlette.responses import JSONResponse
 
+from manyforge_behavior.json_scalars import nonnegative_int64
 from manyforge_behavior.node_environment import build_node_environment
+from manyforge_behavior.model_source_capture import SceneMeshPathError, read_scene_mesh
+from manyforge_behavior.project_paths import ProjectPathRule
 from manyforge_behavior.skill_loader import default_skills_dir, load_skill_catalog
 
 from .assistant_instruments import (
@@ -24,10 +27,15 @@ from .assistant_instruments import (
     AssistantInstruments,
 )
 from .activity_history import (
+    CommandHistory,
     apply_record,
+    caller,
     component_action_record,
-    program_reset_record,
+    io_output_record,
     record_activity,
+    runner_reply_outcome,
+    scene_change_record,
+    with_caller,
 )
 from .client import MAX_HTTP_RESPONSE_BYTES
 from .execution import ExecutionPort
@@ -40,6 +48,7 @@ from .models import (
     ProgramReferenceValidationRequest,
     CallerAttributionRequest,
     ApplyOutcomeRequest,
+    ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
@@ -71,7 +80,6 @@ from .models import (
     RuntimeScaleControlRequest,
     RuntimeScaleControlSelectorRequest,
     SceneResourcePoseQuery,
-    SceneRuntimeLatchRequest,
     SceneTransactionRequest,
     SkillExpansionRequest,
     StopIntentRequest,
@@ -94,7 +102,7 @@ from .component_model import (
 )
 from .component_overview import ComponentOverviewFacts
 from .identity import RequestAdmission, parse_application_start_id
-from .native import HeadlessApiError, HeadlessCorePort, ViewerModelAsset
+from .native import HeadlessApiError, HeadlessCorePort, ViewerModelAsset, native_rule
 from .activation_preparer import _program_catalog
 from .apply_follower import CommittedApplyFollower
 from .program_runner_client import ProgramRunnerClientError, ProgramRunnerPort
@@ -109,7 +117,6 @@ from .program_binding_projection import (
 
 
 RUNTIME_SNAPSHOT_VERSION = "manyforge.headless_runtime_snapshot.v3"
-MANAGER_SOURCE_VERSION = "manyforge.manager_source.v2"
 PROGRAM_RUN_INDEX_VERSION = "manyforge.program_run_index.v3"
 PROGRAM_NODE_PREVIEW_INTENT_VERSION = (
     "manyforge.program_node_correction_preview_intent.v3"
@@ -123,7 +130,6 @@ PROGRAM_NODE_PREVIEW_CHECK = "trajectory_planned_and_collision_validated"
 _PROGRAM_NODE_PREVIEW_IDENTITY_KEYS = (
     "request_key",
     "program_run_id",
-    "program_id",
     "program_revision",
     "program_binding_id",
     "node_instance_id",
@@ -140,7 +146,7 @@ VOLATILE_MOTION_TRACE_MARGIN_BYTES = 1024
 VOLATILE_MOTION_TRACE_MAX_BYTES = 5 * 1024 * 1024
 # Below this remaining budget no useful trace fits; skip the native read.
 VOLATILE_MOTION_TRACE_MIN_ALLOWANCE_BYTES = 4096
-PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v5"
+PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v8"
 PROGRAM_RUN_CAPTURE_VERSION = "manyforge.program_run_capture.v3"
 SOURCE_MODEL_CONTEXT_VERSION = "manyforge.source_model_context.v1"
 ASSISTANT_MODE_CONTEXT_VERSION = "manyforge.assistant_mode_context.v1"
@@ -345,6 +351,176 @@ def _valid_run_halt(value: object) -> bool:
     )
 
 
+def _utc_ns(value: object) -> bool:
+    try:
+        nonnegative_int64(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_wait_value(value: object) -> bool:
+    """One running wait node's last read: `{kind, key?, value?,
+    component_id?, state?, observed_at_utc_ns?}`."""
+
+    if not isinstance(value, dict) or value.get("kind") not in {"key", "gripper"}:
+        return False
+    if not set(value) <= {"kind", "key", "value", "component_id", "state", "observed_at_utc_ns"}:
+        return False
+    shown = value.get("value")
+    return (
+        all(
+            _bounded_text(value[name], maximum_bytes=256)
+            for name in ("key", "component_id", "state")
+            if name in value
+        )
+        and (
+            shown is None
+            or isinstance(shown, (bool, int, float))
+            or (isinstance(shown, str) and len(shown.encode("utf-8")) <= 256)
+        )
+        and ("observed_at_utc_ns" not in value or _utc_ns(value["observed_at_utc_ns"]))
+    )
+
+
+def _valid_running_node_facts(projection: dict[str, Any]) -> bool:
+    """The run status's running nodes: since when each runs (at most 64)
+    and what each running wait last read (at most 32)."""
+
+    since = projection.get("node_running_since_utc_ns")
+    waits = projection.get("node_wait_values")
+    return (
+        isinstance(since, dict)
+        and len(since) <= 64
+        and all(
+            _bounded_text(instance_id, maximum_bytes=512) and _utc_ns(stamp)
+            for instance_id, stamp in since.items()
+        )
+        and isinstance(waits, dict)
+        and len(waits) <= 32
+        and all(
+            _bounded_text(instance_id, maximum_bytes=512) and _valid_wait_value(value)
+            for instance_id, value in waits.items()
+        )
+    )
+
+
+_LOOK_AHEAD_STOP_CODES = frozenset(
+    {
+        "blocking_node",
+        "later_motion_depends",
+        "parallel_boundary",
+        "reaction_scope",
+        "window_full",
+        "end_of_branch",
+    }
+)
+_NODE_TIMINGS = frozenset(
+    {"stop_here", "blocking", "in_flow", "decide_ahead", "confirm_at_blend"}
+)
+_LOOK_AHEAD_DEPENDS_ON = frozenset({"tool_or_scene", "end_position", "value"})
+_BLEND_REASON_CODES = frozenset(
+    {
+        "look_ahead_stopped",
+        "tree_not_there_yet",
+        "not_prepared_in_time",
+        "joined_path_in_collision",
+        "value_changed_too_late",
+        "speed_changed_before_commit",
+    }
+)
+
+
+def _optional_id(value: object) -> bool:
+    return value is None or _bounded_text(value, maximum_bytes=512)
+
+
+def _valid_look_ahead_entry(value: object) -> bool:
+    """`{robot: {component_id, command_target_id}, branch, stops_at, reason}`."""
+
+    if not isinstance(value, dict) or set(value) != {"robot", "branch", "stops_at", "reason"}:
+        return False
+    robot = value["robot"]
+    reason = value["reason"]
+    timings = reason.get("other_timings") if isinstance(reason, dict) else None
+    return (
+        isinstance(robot, dict)
+        and set(robot) == {"component_id", "command_target_id"}
+        and all(_bounded_text(robot[name], maximum_bytes=512) for name in robot)
+        and _bounded_text(value["branch"], maximum_bytes=512)
+        and _bounded_text(value["stops_at"], maximum_bytes=512)
+        and isinstance(reason, dict)
+        and set(reason) == {"code", "node_kind", "other_timings", "depends_on"}
+        and reason["code"] in _LOOK_AHEAD_STOP_CODES
+        and _optional_id(reason["node_kind"])
+        and (
+            timings is None
+            or (
+                isinstance(timings, list)
+                and len(timings) <= len(_NODE_TIMINGS)
+                and all(isinstance(t, str) and t in _NODE_TIMINGS for t in timings)
+            )
+        )
+        and (reason["depends_on"] is None or reason["depends_on"] in _LOOK_AHEAD_DEPENDS_ON)
+    )
+
+
+def _valid_blend_reason(value: object) -> bool:
+    """`{code, node_instance_id}` of a blend that will not happen."""
+
+    return (
+        isinstance(value, dict)
+        and set(value) == {"code", "node_instance_id"}
+        and isinstance(value["code"], str)
+        and value["code"] in _BLEND_REASON_CODES
+        and _optional_id(value["node_instance_id"])
+    )
+
+
+def _valid_motion_mark(value: object) -> bool:
+    """`{prepared: true, blend, last_blend_not_possible}` of one motion."""
+
+    if not isinstance(value, dict) or set(value) != {
+        "prepared", "blend", "last_blend_not_possible"
+    }:
+        return False
+    blend = value["blend"]
+    return (
+        value["prepared"] is True
+        and (
+            blend is None
+            or (
+                isinstance(blend, dict)
+                and set(blend) == {"status", "reason"}
+                and blend["status"] in {"ready", "will_stop_exactly"}
+                and _valid_blend_reason(blend["reason"])
+            )
+        )
+        and (
+            value["last_blend_not_possible"] is None
+            or _valid_blend_reason(value["last_blend_not_possible"])
+        )
+    )
+
+
+def _valid_look_ahead_facts(projection: dict[str, Any]) -> bool:
+    """The run status's look-ahead window and motion marks (display state)."""
+
+    look_ahead = projection.get("look_ahead")
+    marks = projection.get("motion_marks")
+    return (
+        isinstance(look_ahead, list)
+        and len(look_ahead) <= 4_096
+        and all(_valid_look_ahead_entry(entry) for entry in look_ahead)
+        and isinstance(marks, dict)
+        and len(marks) <= 100_000
+        and all(
+            _bounded_text(instance_id, maximum_bytes=512) and _valid_motion_mark(mark)
+            for instance_id, mark in marks.items()
+        )
+    )
+
+
 def _sha256_identity(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -398,7 +574,7 @@ def warm_builtin_node_environment() -> None:
     a CPU-second). Built lazily, it ran right after the first Apply on
     request threads, once per concurrent request (``lru_cache`` doesn't make
     concurrent first callers wait), holding the GIL for seconds while the
-    machines were prepared: the alarm-attention publisher and the
+    robot controllers were prepared: the alarm-attention publisher and the
     execution-socket clients then missed their deadlines. A build that fails
     here stays uncached, and the requests that need it report it as before.
     """
@@ -453,9 +629,27 @@ class TrustedAttribution:
     assurance: str = "unverified"
 
 
+# The refusals of the core's scene-commit cross-field rules (sent nothing).
+_SCENE_COMMIT_RULE_REFUSALS: Final = frozenset({"invalid_request", "authoring_not_ready"})
+
 # The end of an accepted empty Apply that a later one replaced before its
 # Scene clear began (OD-239).
 _EMPTY_APPLY_SUPERSEDED: Final = {"state": "superseded", "remaining": None, "reason": None}
+
+
+def _manager_refused_unread(response: Mapping[str, Any]) -> bool:
+    """The Manager's refusal of a scene command it could not read (its
+    request-validation refusal of the command itself): it decided no outcome
+    of the change, so none reaches its status stream (OD-400)."""
+
+    error = response.get("error")
+    return (
+        response.get("ok") is False
+        and "projection_status" not in response
+        and isinstance(error, Mapping)
+        and error.get("code") == "invalid_request"
+        and error.get("details") == {"command": "invalid"}
+    )
 
 
 class HeadlessService:
@@ -471,15 +665,25 @@ class HeadlessService:
         activation_preparer: Any | None = None,
         *,
         application_start_id: str,
+        scene_mesh_allowed_roots: Sequence[str] = (),
     ) -> None:
         # The one ``A`` check and the one Headless key minter (minter 5).
         self.admission = RequestAdmission(application_start_id)
         self.core = core
+        # One History row per operator command at its answer.
+        self.command_history = CommandHistory(core)
+        # The code of the last persistent-value reconciliation failure logged.
+        self._reconcile_failure_code: str | None = None
+        # The code of the last Program scene preparation failure logged.
+        self._scene_preparation_failure_code: str | None = None
         self.manager = manager
         self.execution = execution
         self.program_runner = program_runner
         self.cell_admission = cell_admission
         self.activation_preparer = activation_preparer
+        # The allowed folders of API scene-call meshes (MANYFORGE_FS_ROOTS).
+        # The project path rule over the allowed folders (OD-335).
+        self.project_paths = ProjectPathRule(scene_mesh_allowed_roots)
         # The motion-attention projection the Kernel acknowledged holding
         # (OperatorAlarmAttentionPublisher.kernel_held_attention); None in a
         # composition without the publisher.
@@ -753,15 +957,6 @@ class HeadlessService:
             request, trusted_principal_id=attribution.principal_id
         )
 
-    def execution_acknowledge_completed(
-        self,
-        request: OperationControlRequest,
-        attribution: TrustedAttribution,
-    ) -> dict[str, Any]:
-        return self._execution().acknowledge_completed(
-            request, trusted_principal_id=attribution.principal_id
-        )
-
     def execution_stop(
         self,
         request: StopIntentRequest,
@@ -863,10 +1058,10 @@ class HeadlessService:
                 raise self._action_refusal(response)
         except HeadlessApiError as refusal:
             # Never dispatched, so the host publishes no `last_action` for it.
-            record_activity(self.core, component_action_record(
+            record_activity(self.core, with_caller(component_action_record(
                 component_id, action, "refused",
                 {"code": refusal.code, "message": str(refusal)},
-            ))
+            )))
             raise
         return {"action": action}
 
@@ -884,16 +1079,16 @@ class HeadlessService:
         try:
             response = self._execution().component_recover_enable(component_id, confirmation)
         except HeadlessApiError as error:
-            record_activity(self.core, component_action_record(
+            record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "unknown",
                 {"code": error.code, "message": str(error)},
-            ))
+            )))
             raise
         if response.get("ok") is not True:
             refusal = self._action_refusal(response)
-            record_activity(self.core, component_action_record(
+            record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "refused", {"code": refusal.code, "message": str(refusal)},
-            ))
+            )))
             raise refusal
         accepted = response.get("accepted")
         if (not isinstance(accepted, dict) or accepted.get("component_id") != component_id
@@ -901,9 +1096,9 @@ class HeadlessService:
                 or type(accepted.get("started_at_ns")) is not int
                 or accepted["started_at_ns"] < 0):
             error = HeadlessApiError("execution_command_response_invalid", "recovery acceptance is malformed")
-            record_activity(self.core, component_action_record(
+            record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "unknown", {"code": error.code, "message": str(error)},
-            ))
+            )))
             raise error
         return accepted["started_at_ns"]
 
@@ -1025,9 +1220,9 @@ class HeadlessService:
         Order: `prepare` runs owners before their members, `disable`,
         `power_off` and `reboot` run members before their owner, anything
         else keeps cell order (`group_action_order`). `enable` first prepares
-        a target that isn't prepared (its machine first, when that isn't
-        prepared either) and recovers a target's machine that reports an
-        e-stop (the explicit clear), and a machine's `recover` then prepares its members
+        a target that isn't prepared (its robot controller first, when that isn't
+        prepared either) and recovers a target's robot controller that reports an
+        e-stop (the explicit clear), and a robot controller's `recover` then prepares its members
         that aren't prepared, so Enable all after an e-stop or a failed Load
         brings every component up. Each action is
         dispatched after the previous one finished (its `last_action`; the
@@ -1069,7 +1264,7 @@ class HeadlessService:
             owner = owner_of.get(component_id)
             if action == "enable" and owner is not None and owner in stopped \
                     and (owner, "recover") not in steps:
-                # Enable all is the explicit clear of a machine's latched
+                # Enable all is the explicit clear of a robot controller's latched
                 # e-stop error: its Recover first (refused typed while the
                 # e-stop stays, and then its members aren't tried).
                 steps.append((owner, "recover"))
@@ -1119,7 +1314,7 @@ class HeadlessService:
                     record_activity(self.core, component_action_record(
                         component_id, step_action, "refused",
                         {"code": "owner_not_prepared",
-                         "message": f"{component_id} wasn't tried: its machine "
+                         "message": f"{component_id} wasn't tried: its robot controller "
                          f"{owner_of[component_id]} didn't prepare or recover"},
                     ))
                     continue
@@ -1160,10 +1355,39 @@ class HeadlessService:
         return {"action": action}
 
     def set_io_output(self, signal_id: str, value: bool | float) -> dict[str, Any]:
-        response = self._execution().set_io_output(signal_id, value, origin="manual")
+        started_ns = time.monotonic_ns()
+        try:
+            response = self._execution().set_io_output(signal_id, value, origin="manual")
+        except HeadlessApiError as error:
+            self._record_io_output(signal_id, value, started_ns, "unknown", error)
+            raise
         if response.get("ok") is not True:
-            raise self._action_refusal(response)
-        return dict(response["result"])
+            refusal = self._action_refusal(response)
+            self._record_io_output(signal_id, value, started_ns, "refused", refusal)
+            raise refusal
+        result = dict(response["result"])
+        self._record_io_output(
+            signal_id, value, started_ns, result["outcome"], result.get("error")
+        )
+        return result
+
+    def _record_io_output(
+        self,
+        signal_id: str,
+        value: bool | float,
+        started_ns: int,
+        outcome: str,
+        error: HeadlessApiError | dict[str, Any] | None,
+    ) -> None:
+        """One manual output write into History, once it is answered."""
+
+        if isinstance(error, HeadlessApiError):
+            error = {"code": error.code, "message": str(error), "details": error.details}
+        record_activity(self.core, with_caller(io_output_record(signal_id, outcome, error, {
+            "value": value,
+            "origin": "manual",
+            "duration_ms": (time.monotonic_ns() - started_ns) / 1e6,
+        })))
 
     def execution_set_runtime_scale_control(
         self,
@@ -1179,15 +1403,18 @@ class HeadlessService:
     ) -> dict[str, Any]:
         return self._execution().get_runtime_scale_control(selector)
 
-    def runtime(self) -> dict[str, Any]:
+    def _runtime_snapshot(self) -> dict[str, Any]:
         snapshot = self.core.runtime_snapshot()
         if snapshot.get("schema_version") != RUNTIME_SNAPSHOT_VERSION:
             raise HeadlessApiError(
                 "headless_runtime_projection_invalid",
                 "runtime snapshot version is unsupported",
             )
+        return snapshot
+
+    def runtime(self) -> dict[str, Any]:
         # Headless-owned condition: available without querying Program Runner.
-        return {**snapshot, **self.initial_scene_status()}
+        return {**self._runtime_snapshot(), **self.initial_scene_status()}
 
     def component_overview_facts(
         self,
@@ -1260,83 +1487,17 @@ class HeadlessService:
     ) -> dict[str, Any]:
         return self.manager.resolve_scene_resources(request)
 
-    def _source_section(self, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        runtime = self.runtime()
-        sections = runtime.get("sections")
-        section = sections.get(name) if isinstance(sections, dict) else None
-        if not isinstance(section, dict):
-            raise HeadlessApiError(
-                "headless_runtime_projection_invalid",
-                f"runtime snapshot has no {name} source section",
-            )
-        payload = section.get("payload")
-        if not isinstance(payload, dict):
-            raise HeadlessApiError(
-                f"{name}_source_unavailable",
-                f"{name} source has no current or last-valid payload",
-            )
-        return runtime, section
-
-    @staticmethod
-    def _source_metadata(
-        runtime: dict[str, Any],
-        section: dict[str, Any],
-    ) -> dict[str, Any]:
-        return {
-            "projection_generation": runtime.get("projection_generation"),
-            "available": section.get("available"),
-            "freshness": section.get("freshness"),
-            "known_gaps": section.get("known_gaps"),
-            "receiver_age_ns": section.get("receiver_age_ns"),
-            "source_generation": section.get("source_generation"),
-            "source_owner_id": section.get("source_owner_id"),
-            "source_content_digest": section.get("source_content_digest"),
-        }
-
     def manager_status(self) -> dict[str, Any]:
-        runtime, section = self._source_section("manager")
-        payload = section["payload"]
-        if payload.get("api_version") != MANAGER_SOURCE_VERSION:
-            raise HeadlessApiError(
-                "manager_source_invalid",
-                "Manager source payload version is unsupported",
-            )
-        active = payload.get("active")
-        if not isinstance(active, dict) or not isinstance(
-            active.get("canonical_empty"), bool
-        ):
-            raise HeadlessApiError(
-                "manager_source_invalid",
-                "Manager source active.canonical_empty must be a boolean",
-            )
-        return {
-            "schema_version": "manyforge.manager_status_projection.v2",
-            "source": self._source_metadata(runtime, section),
-            "status": payload,
-        }
+        """The Manager's `manyforge.manager_status_projection.v2`, composed by
+        the Manager itself (S1.10, M3; its `manager_status` read)."""
+
+        return self.manager.run_start_read("manager_status")
 
     def manager_graph(self) -> dict[str, Any]:
-        status = self.manager_status()
-        active = status["status"].get("active")
-        graph = active.get("cell_graph") if isinstance(active, dict) else None
-        if not isinstance(graph, dict):
-            raise HeadlessApiError(
-                "manager_source_invalid",
-                "Manager source has no active graph",
-            )
-        projection = {
-            "schema_version": "manyforge.manager_graph_projection.v2",
-            "source": status["source"],
-            "graph_revision": active.get("graph_revision"),
-            "retained_bundle_id": active.get("retained_bundle_id"),
-            "cell_graph": graph,
-        }
-        # The Manager-derived simulator per ROS-hosted component.
-        if "component_simulator_dependencies" in active:
-            projection["component_simulator_dependencies"] = active[
-                "component_simulator_dependencies"
-            ]
-        return projection
+        """The Manager's `manyforge.manager_graph_projection.v2` (S1.10, M3;
+        its `manager_graph` read)."""
+
+        return self.manager.run_start_read("manager_graph")
 
     def manager_diff(self) -> dict[str, Any]:
         status = self.manager_status()
@@ -1358,7 +1519,7 @@ class HeadlessService:
         environment, skills = _build_skills()
         selected = self.core.node_environment_projection()
         if (
-            selected.get("schema_version") != "manyforge.node_environment_projection.v3"
+            selected.get("schema_version") != "manyforge.node_environment_projection.v4"
             or selected.get("environment_digest") != environment.environment_digest
         ):
             raise HeadlessApiError(
@@ -1402,7 +1563,7 @@ class HeadlessService:
         source = projection.get("source")
         if projection.get(
             "schema_version"
-        ) != "manyforge.node_environment_projection.v3" or not isinstance(source, dict):
+        ) != "manyforge.node_environment_projection.v4" or not isinstance(source, dict):
             raise HeadlessApiError(
                 "node_environment_projection_invalid",
                 "native core returned an unsupported node environment projection",
@@ -1440,169 +1601,35 @@ class HeadlessService:
                 return projection
             raise
         try:
+            # The applied selection's identities only (S1.10): the owner
+            # resolves the selection itself (node_availability_join.hpp).
             runner_projection = self.program_runner.node_availability(
-                {"applied": applied}
+                native_rule("node_availability_request", applied)
             )
         except ProgramRunnerClientError:
             # The immutable catalog remains authorable while the independent
             # Runner is absent or incompatible. Its existing unavailable
             # projection is already fail-closed and carries no false claim.
             return projection
-        if (
-            not isinstance(runner_projection, dict)
-            or set(runner_projection) != {"availability", "schema_version", "source"}
-            or runner_projection.get("schema_version")
-            != "manyforge.program_node_availability.v2"
-            or not isinstance(runner_projection.get("source"), dict)
-            or not isinstance(runner_projection.get("availability"), dict)
-        ):
-            raise HeadlessApiError(
-                "program_runner_response_invalid",
-                "Program runner returned an invalid node-availability projection",
-            )
-        runner_source = runner_projection["source"]
-        runner_availability = runner_projection["availability"]
-        applied_source = applied.get("source")
-        core_availability = projection.get("availability")
-        implementations = runner_availability.get("implementations")
-        core_implementations = (
-            core_availability.get("implementations")
-            if isinstance(core_availability, dict)
-            else None
-        )
-        source_without_digest = {
-            key: value
-            for key, value in runner_source.items()
-            if key != "content_digest"
-        }
+        # The join is the Manager's run-start check too: one C++
+        # implementation (node_availability_join.hpp, S1.10). The palette
+        # rows below are this read's own.
+        environment = _palette_environment()
         try:
-            expected_availability_digest = (
-                "sha256:"
-                + hashlib.sha256(
-                    rfc8785.dumps(
-                        {
-                            "availability": runner_availability,
-                            **source_without_digest,
-                        }
-                    )
-                ).hexdigest()
+            projected_rows = native_rule(
+                "join_node_availability",
+                projection,
+                runner_projection,
+                applied,
+                environment.environment_digest,
             )
-        except (rfc8785.CanonicalizationError, TypeError, ValueError):
-            expected_availability_digest = None
-        if (
-            set(runner_source)
-            != {
-                "admission_generation",
-                "applied_record_digest",
-                "content_digest",
-                "cycle_generation",
-                "graph_revision",
-                "node_environment_digest",
-                "owner_id",
-                "program_binding_id",
-                "program_id",
-                "program_revision",
-                "retained_bundle_id",
-                "scenario_id",
-            }
-            or runner_source.get("content_digest") != expected_availability_digest
-            or not isinstance(applied_source, dict)
-            or type(runner_source.get("admission_generation")) is not int
-            or type(runner_source.get("cycle_generation")) is not int
-            or runner_availability.get("schema_version")
-            != "manyforge.node_execution_availability.v1"
-            or not isinstance(implementations, list)
-            or not isinstance(core_implementations, list)
-            or len(implementations) != len(core_implementations)
-        ):
+        except (rfc8785.CanonicalizationError, TypeError, ValueError) as error:
             raise HeadlessApiError(
                 "program_runner_response_invalid",
                 "Program node availability does not identify the active environment",
-            )
-        stale_fields = {
-            field
-            for field, expected in (
-                ("graph_revision", projection.get("graph_revision")),
-                (
-                    "node_environment_digest",
-                    projection.get("environment_digest"),
-                ),
-                ("retained_bundle_id", projection.get("retained_bundle_id")),
-            )
-            if runner_source.get(field) != expected
-        }
-        stale_fields.update(
-            field
-            for field in (
-                "graph_revision",
-                "node_environment_digest",
-                "program_binding_id",
-                "program_id",
-                "program_revision",
-                "retained_bundle_id",
-                "scenario_id",
-            )
-            if runner_source.get(field) != applied.get(field)
-        )
-        if runner_source.get("applied_record_digest") != applied_source.get(
-            "record_digest"
-        ):
-            stale_fields.add("applied_record_digest")
-        if runner_availability.get("environment_digest") != projection.get(
-            "environment_digest"
-        ):
-            stale_fields.add("availability.environment_digest")
-        if runner_availability.get("program_binding_id") != runner_source.get(
-            "program_binding_id"
-        ):
-            stale_fields.add("availability.program_binding_id")
-        if stale_fields:
-            ordered_stale_fields = sorted(stale_fields)
-            raise HeadlessApiError(
-                "program_node_availability_stale",
-                "Program node availability has not reached the active environment: "
-                + ", ".join(ordered_stale_fields),
-                details={
-                    "mismatched_fields": ordered_stale_fields,
-                    "node_environment_digest": {
-                        "active": projection.get("environment_digest"),
-                        "applied": applied.get("node_environment_digest"),
-                        "runner": runner_source.get("node_environment_digest"),
-                    },
-                },
-            )
-        projected_rows: list[dict[str, Any]] = []
-        for runner_row, core_row in zip(implementations, core_implementations):
-            if (
-                not isinstance(runner_row, dict)
-                or not isinstance(core_row, dict)
-                or any(
-                    runner_row.get(field) != core_row.get(field)
-                    for field in (
-                        "adapter_build_qualified",
-                        "authoring_available",
-                        "engine_id",
-                        "executable_package_id",
-                        "implementation_id",
-                        "implementation_identity_resolved",
-                        "node_id",
-                        "restoration_gates",
-                    )
-                )
-            ):
-                raise HeadlessApiError(
-                    "program_runner_response_invalid",
-                    "Program node availability disagrees with the active registry",
-                )
-            projected_rows.append(
-                {field: runner_row[field] for field in core_row if field != "reasons"}
-            )
-        environment = _palette_environment()
-        if environment.environment_digest != projection["environment_digest"]:
-            raise HeadlessApiError(
-                "program_node_availability_stale",
-                "Installed palette catalog does not match the active environment",
-            )
+            ) from error
+        runner_availability = runner_projection["availability"]
+        core_availability = projection.get("availability")
         catalog = environment.catalog
         offer_set = set(offers)
         required_nodes = set(runner_availability["required_node_ids"])
@@ -1641,14 +1668,6 @@ class HeadlessService:
             "reason_codes": sorted(
                 set(runner_availability.get("reason_codes", [])) | palette_reasons
             ),
-            "restoration_gates": sorted(
-                {
-                    gate
-                    for row in projected_rows
-                    for gate in row.get("restoration_gates", [])
-                    if isinstance(gate, str)
-                }
-            ),
         }
         return projection
 
@@ -1673,7 +1692,7 @@ class HeadlessService:
             or not isinstance(context.get("node_environment"), dict)
             or not isinstance(context.get("source_model"), dict)
             or context["node_environment"].get("schema_version")
-            != "manyforge.node_environment_projection.v3"
+            != "manyforge.node_environment_projection.v4"
             or context["source_model"].get("schema_version")
             != "manyforge.source_model_projection.v4"
         ):
@@ -1703,7 +1722,7 @@ class HeadlessService:
             != ASSISTANT_MODE_PROJECTION_VERSION
             or context["assistant_mode"].get("mode") != mode_id
             or context["node_environment"].get("schema_version")
-            != "manyforge.node_environment_projection.v3"
+            != "manyforge.node_environment_projection.v4"
             or context["source_model"].get("schema_version")
             != "manyforge.source_model_projection.v4"
         ):
@@ -1715,8 +1734,30 @@ class HeadlessService:
         context["assistant_mode"] = _assistant_mode(context["assistant_mode"], offers)
         return context
 
+    def _applied_read(self, kind: str) -> dict[str, Any]:
+        """One of the Manager's applied reads with its artifacts put back
+        (S1.10): the Manager names the Program and its binding by identity;
+        each is read once by that identity from the content-addressed store
+        (within its declared artifact bound), and the frame facts are made
+        again from the identities they name, by the same capture."""
+
+        value = self.manager.run_start_read(kind)
+        for member, read, identity in (
+            ("program", "applied_program", "program_revision"),
+            ("program_binding", "applied_binding", "program_binding_id"),
+        ):
+            if isinstance(value.get(member), str):
+                value[member] = self.manager.run_start_read(
+                    read, {identity: value[member]}
+                )[member]
+        facts = value.get("program_frame_facts")
+        if isinstance(facts, dict) and set(facts) == {"identities"}:
+            value["program_frame_facts"] = self.core.program_frame_facts(facts["identities"])
+        return value
+
     def program_applied(self) -> dict[str, Any]:
-        projection = self.core.applied_program_selection()
+        # The Manager's own value (S1.10, M3): the one run start checks.
+        projection = self._applied_read("applied_selection")
         if not isinstance(projection, dict):
             raise HeadlessApiError(
                 "program_applied_selection_invalid",
@@ -1739,7 +1780,7 @@ class HeadlessService:
         unresolved references, and never a binding.
         """
 
-        projection = self.core.applied_program_status()
+        projection = self._applied_read("applied_status")
         if not isinstance(projection, dict):
             raise HeadlessApiError(
                 "program_applied_selection_invalid",
@@ -1751,7 +1792,6 @@ class HeadlessService:
         except ProgramBindingTransportError as error:
             raise HeadlessApiError("program_applied_selection_invalid", "native core returned an invalid Applied origin") from error
         expected_fields = {
-            "deployment_artifact_id",
             "deployment_revision",
             "executable",
             "graph_revision",
@@ -1759,7 +1799,6 @@ class HeadlessService:
             "non_executable",
             "program",
             "program_binding_id",
-            "program_id",
             "program_revision",
             "record_digest",
             "retained_bundle_id",
@@ -1772,22 +1811,19 @@ class HeadlessService:
             or type(executable) is not bool
             or (projection.get("program_binding_id") is None) is executable
             or (
-                projection.get("program_id") is None
+                projection.get("program_revision") is None
                 and (
-                    executable or projection.get("program_revision") is not None
+                    executable
                     or projection.get("non_executable") is not None
                     or projection.get("program") is not None
                 )
             )
             or (
-                projection.get("program_id") is not None
+                projection.get("program_revision") is not None
                 and (
                     (projection.get("non_executable") is None) is not executable
                     or (projection.get("program") is None) is not executable
                 )
-            )
-            or not _bounded_text(
-                projection.get("deployment_artifact_id"), maximum_bytes=256
             )
             or not isinstance(projection.get("deployment_revision"), str)
             or not _sha256_identity(projection["deployment_revision"])
@@ -1805,7 +1841,7 @@ class HeadlessService:
         Draft edits and Applies that never published are never part of it.
         """
 
-        projection = self.core.committed_scenario_activation()
+        projection = self._applied_read("committed_activation")
         try:
             return validate_committed_scenario_activation(projection)
         except (ProgramBindingTransportError, TypeError, ValueError) as error:
@@ -1831,15 +1867,22 @@ class HeadlessService:
         try:
             self._program_runner().reconcile_persistent_values()
         except (HeadlessApiError, ProgramRunnerClientError) as error:
-            logging.getLogger(__name__).warning(
-                "Program runner did not reconcile persistent values after a "
-                "committed Apply: %s: %s",
-                error.code,
-                error,
-            )
+            # Each status read of a committed Apply wakes this again: one
+            # line per run of the same failure.
+            if error.code != self._reconcile_failure_code:
+                self._reconcile_failure_code = error.code
+                logging.getLogger(__name__).warning(
+                    "Program runner did not reconcile persistent values after a "
+                    "committed Apply: %s: %s",
+                    error.code,
+                    error,
+                )
+        else:
+            self._reconcile_failure_code = None
         identity = None
         committed_key: tuple[int, int] | None = None
         dispatched = False
+        failure_code: str | None = None
         def mark_dispatched() -> None:
             nonlocal dispatched
             dispatched = True
@@ -1853,13 +1896,13 @@ class HeadlessService:
                         committed["record_digest"])
             applied = self.program_applied_status()
             if (committed["scene_initialization"] == "initialize"
-                and applied["program_id"] is None
+                and applied["program_revision"] is None
                 and applied["record_digest"] == identity[2]):
                 self._clear_empty_applied(identity)
                 return
             if (
                 committed["scene_initialization"] != "initialize"
-                or applied["program_id"] is None
+                or applied["program_revision"] is None
                 or applied["record_digest"] != committed["record_digest"]
             ):
                 # A committed empty Apply whose Applied Program does not
@@ -1922,11 +1965,17 @@ class HeadlessService:
             self._end_unstarted_empty_applies(committed_key, error)
             if identity is not None:
                 self._record_initial_scene_failure(identity, error, dispatched=dispatched)
-            logging.getLogger(__name__).warning(
-                "Program scene preparation after committed Apply failed: %s: %s",
-                error.code,
-                error,
-            )
+            # Each status read of a committed Apply wakes this again: one
+            # line per run of the same failure.
+            failure_code = error.code
+            if failure_code != self._scene_preparation_failure_code:
+                logging.getLogger(__name__).warning(
+                    "Program scene preparation after committed Apply failed: %s: %s",
+                    error.code,
+                    error,
+                )
+        finally:
+            self._scene_preparation_failure_code = failure_code
 
     def _notify_initial_scene(self) -> None:
         if self.initial_scene_observer is not None:
@@ -2072,7 +2121,9 @@ class HeadlessService:
                 )
                 runner = self._program_runner()  # no runner: nothing was sent
                 sent = True
+                disconnects = self._manager_status_disconnects_now()
                 response = runner.prepare_applied_scene(request.model_dump(mode="json"))
+                self._await_runner_scene_publication(disconnects)
                 result = self._scene_clear_result(response, identity[2])
         except Exception as error:
             refused_before_effect = isinstance(error, ProgramRunnerClientError) and error.code in {
@@ -2153,7 +2204,9 @@ class HeadlessService:
                     or publication.get("publication_generation") != request.expected_publication_generation):
                     raise HeadlessApiError("program_run_applied_selection_stale", "Canonical empty Scene changed before clearing")
                 sent = True
+                disconnects = self._manager_status_disconnects_now()
                 response = self._program_runner().prepare_applied_scene(request.model_dump(mode="json"))
+                self._await_runner_scene_publication(disconnects)
                 result = self._scene_clear_result(response, None)
             except Exception as error:
                 refused_before_effect = isinstance(error, ProgramRunnerClientError) and error.code in {
@@ -2223,9 +2276,16 @@ class HeadlessService:
             "details",
             # The Halt that froze the run (null unless halting or halted).
             "halt",
+            # Display state only: the look-ahead window and motion marks.
+            "look_ahead",
             "message",
+            "motion_marks",
+            # Memory only: since when each running node runs, what each
+            # running wait last read.
+            "node_running_since_utc_ns",
             "node_status_revision",
             "node_statuses",
+            "node_wait_values",
             "origin",
             "owner_id",
             "reason_code",
@@ -2242,7 +2302,6 @@ class HeadlessService:
             "node_policy_digest",
             "owner_identities",
             "program_binding_id",
-            "program_id",
             "program_revision",
             "program_run_id",
             "retained_bundle_id",
@@ -2276,6 +2335,8 @@ class HeadlessService:
             set(projection) - {"run_end"} != expected_fields | {"operation_failures"}
             or not _valid_run_end(projection.get("run_end"))
             or not _valid_run_halt(projection["halt"])
+            or not _valid_running_node_facts(projection)
+            or not _valid_look_ahead_facts(projection)
             or projection.get("schema_version") != PROGRAM_RUN_STATUS_VERSION
             or not _bounded_text(owner_id, maximum_bytes=512)
             or type(projection.get("run_revision")) is not int
@@ -2293,7 +2354,7 @@ class HeadlessService:
                 not _bounded_text(instance_id, maximum_bytes=512)
                 or not isinstance(status, str)
                 or status
-                not in {"idle", "running", "held", "success", "failure", "interrupted"}
+                not in {"idle", "running", "stopping", "held", "success", "failure", "interrupted"}
                 for instance_id, status in node_statuses.items()
             )
             or (
@@ -2309,7 +2370,6 @@ class HeadlessService:
             or type(capture.get("program_run_id")) is not int
             or not 1 <= capture["program_run_id"] <= 9_007_199_254_740_991
             or not _bounded_text(capture.get("scenario_id"), maximum_bytes=128)
-            or not _bounded_text(capture.get("program_id"), maximum_bytes=512)
             or any(
                 not _sha256_identity(capture.get(field_name))
                 for field_name in (
@@ -2444,31 +2504,12 @@ class HeadlessService:
         self,
         request: ProgramRunStartRequest,
     ) -> dict[str, Any]:
-        applied = self.program_applied()
-        source = applied.get("source")
-        if (
-            not isinstance(source, dict)
-            or source.get("record_digest") != request.expected_applied_record_digest
-            or applied.get("scenario_id") != request.scenario_id
-            or applied.get("source_document_digest")
-            != request.source_document_digest
-        ):
-            raise HeadlessApiError(
-                "program_run_applied_selection_stale",
-                "Applied Program changed before Run admission",
-            )
-        if applied.get("program_revision") != request.draft_program_revision:
-            raise HeadlessApiError(
-                "program_run_draft_applied_mismatch",
-                "authoritative Draft and Applied Program revisions differ",
-            )
-        # Verify the exact Applied/Runner/environment join before the effect.
-        # A transition may leave a well-formed older Runner offer briefly
-        # visible; rejecting it here keeps retry entirely pre-admission.
-        self.node_environment()
-        # The runner answers at acceptance (OD-214): the run it starts is
-        # read from the cycle status (`run`, `program_run_id`), and the
-        # command's end from its row (`runner_commands`).
+        # The Manager, the run owner (OD-416), checks the applied selection,
+        # the engine's node availability and their join before it relays
+        # the run start (S1.10); a refusal comes back with its code. The
+        # runner answers at acceptance (OD-214): the run it starts is read
+        # from the cycle status (`run`, `program_run_id`), and the command's
+        # end from its row (`runner_commands`).
         return self._runner_command(
             lambda runner: runner.start_run(request.model_dump(mode="json"))
         )
@@ -2492,6 +2533,7 @@ class HeadlessService:
             preparation_identity = self._current_apply_identity()
         except (HeadlessApiError, ProgramRunnerClientError):
             preparation_identity = None
+        disconnects = self._manager_status_disconnects_now()
         try:
             runner = self._program_runner()
             body = request.model_dump(mode="json")
@@ -2526,6 +2568,7 @@ class HeadlessService:
                 "program_runner_response_invalid",
                 "Program runner returned an invalid scene-preparation result",
             )
+        self._await_runner_scene_publication(disconnects)
         if (preparation_identity is not None
             and preparation_identity[2] == request.expected_applied_record_digest):
             self._clear_initial_scene_failure(preparation_identity)
@@ -2721,6 +2764,12 @@ class HeadlessService:
         except ProgramRunnerClientError as error:
             raise self._runner_error(error) from error
 
+    def program_runtime_blackboard_values(self, program_run_id: int) -> dict[str, Any]:
+        try:
+            return self._program_runner().runtime_blackboard_values(program_run_id)
+        except ProgramRunnerClientError as error:
+            raise self._runner_error(error) from error
+
     def program_node_correction_preview(
         self,
         program_run_id: int,
@@ -2836,7 +2885,6 @@ class HeadlessService:
             or not isinstance(target, dict)
             or intent.request_context.request_key != request.request_key
             or intent.program_run_id != program_run_id
-            or intent.program_id != request.program_id
             or intent.program_revision != request.program_revision
             or intent.program_binding_id != request.program_binding_id
             or intent.expected_retained_bundle_id != built["retained_bundle_id"]
@@ -2879,11 +2927,26 @@ class HeadlessService:
     def program_persistent_value_action(
         self, action: str, request: Any
     ) -> dict[str, Any]:
-        return self._runner_command(
-            lambda runner: runner.persistent_value_action(
-                action, request.model_dump(mode="json")
+        named = caller(request_key=request.request_key, source_label=request.source_label)
+        facts = {
+            "action": action,
+            "key": getattr(request, "key", None),
+            "program_run_id": getattr(request, "program_run_id", None),
+        }
+        try:
+            reply = self._runner_command(
+                lambda runner: runner.persistent_value_action(
+                    action, request.model_dump(mode="json")
+                )
             )
-        )
+        except HeadlessApiError as error:
+            self.command_history.finished("persistent_value_write", "refused", {
+                "code": error.code, "message": str(error), "details": error.details,
+            }, facts, named)
+            raise
+        outcome, error = runner_reply_outcome(reply)
+        self.command_history.finished("persistent_value_write", outcome, error, facts, named)
+        return reply
 
     def cycle_recovery_action(
         self, request: CycleRecoveryActionRequest
@@ -2978,7 +3041,9 @@ class HeadlessService:
         return _assistant_instruments().compose_index(projection)
 
     def scene(self) -> dict[str, Any]:
-        runtime = self.runtime()
+        # One native snapshot: the Scene read needs neither the initial-Scene
+        # condition nor the committed activation `runtime()` adds.
+        runtime = self._runtime_snapshot()
         sections = runtime["sections"]
         return {
             "schema_version": "manyforge.scene_projection.v2",
@@ -3020,46 +3085,79 @@ class HeadlessService:
                 held = None
         return {**snapshot, "kernel_attention": held}
 
+    def _record_acknowledge_refusal(
+        self,
+        command: str,
+        request: AcknowledgeAlarmRequest | AcknowledgeAllAlarmsRequest,
+        attribution: TrustedAttribution,
+        refusal: HeadlessApiError,
+        facts: dict[str, Any],
+    ) -> None:
+        """A refused acknowledgement into History (an accepted one is in the
+        alarm journal)."""
+
+        self.command_history.finished(command, "refused", {
+            "code": refusal.code, "message": str(refusal), "details": refusal.details,
+        }, facts, caller(
+            request_key=request.request_key,
+            source_label=request.source_label,
+            principal_id=attribution.principal_id,
+        ))
+
     def acknowledge_alarm(
         self,
         condition_id: str,
         request: AcknowledgeAlarmRequest,
         attribution: TrustedAttribution,
     ) -> dict[str, Any]:
-        return self.core.acknowledge_alarm(
-            condition_id=condition_id,
-            activation_id=request.activation_id,
-            expected_record_revision=request.expected_record_revision,
-            request_key=request.request_key,
-            source_label=request.source_label,
-            transport_kind="http",
-            adapter_id="manyforge.headless.http.v1",
-            assurance=attribution.assurance,
-            trusted_principal_id=attribution.principal_id,
-            reason=request.reason,
-            confirmed=request.confirmed,
-        )
+        try:
+            return self.core.acknowledge_alarm(
+                condition_id=condition_id,
+                activation_id=request.activation_id,
+                expected_record_revision=request.expected_record_revision,
+                request_key=request.request_key,
+                source_label=request.source_label,
+                transport_kind="http",
+                adapter_id="manyforge.headless.http.v1",
+                assurance=attribution.assurance,
+                trusted_principal_id=attribution.principal_id,
+                reason=request.reason,
+                confirmed=request.confirmed,
+            )
+        except HeadlessApiError as refusal:
+            self._record_acknowledge_refusal(
+                "alarm_acknowledge", request, attribution, refusal,
+                {"condition_id": condition_id, "activation_id": request.activation_id},
+            )
+            raise
 
     def acknowledge_all(
         self,
         request: AcknowledgeAllAlarmsRequest,
         attribution: TrustedAttribution,
     ) -> dict[str, Any]:
-        return self.core.acknowledge_all(
-            members=[
-                (item.condition_id, item.activation_id, item.record_revision)
-                for item in request.members
-            ],
-            expected_generation=request.expected_generation,
-            request_key=request.request_key,
-            source_label=request.source_label,
-            transport_kind="http",
-            adapter_id="manyforge.headless.http.v1",
-            assurance=attribution.assurance,
-            trusted_principal_id=attribution.principal_id,
-            reason=request.reason,
-            confirmed=request.confirmed,
-        )
+        try:
+            return self.core.acknowledge_all(
+                members=[
+                    (item.condition_id, item.activation_id, item.record_revision)
+                    for item in request.members
+                ],
+                expected_generation=request.expected_generation,
+                request_key=request.request_key,
+                source_label=request.source_label,
+                transport_kind="http",
+                adapter_id="manyforge.headless.http.v1",
+                assurance=attribution.assurance,
+                trusted_principal_id=attribution.principal_id,
+                reason=request.reason,
+                confirmed=request.confirmed,
+            )
+        except HeadlessApiError as refusal:
+            self._record_acknowledge_refusal(
+                "alarm_acknowledge_all", request, attribution, refusal,
+                {"members": len(request.members)},
+            )
+            raise
 
     def history(
         self,
@@ -3272,9 +3370,38 @@ class HeadlessService:
         """One Program Reset terminal into History (``activity_history``)."""
 
         body = request.model_dump(mode="json")
-        return self.core.record_activity(program_reset_record(
-            body["outcome"], body["error"], body["reset"]
+        # The record is built by the one C++ builder (history_records.hpp),
+        # the Manager's historian's for the engine's records (S1.10b).
+        return self.core.record_activity(native_rule(
+            "program_reset_activity_record",
+            {"error": body["error"], "outcome": body["outcome"], "reset": body["reset"]},
         ))
+
+    def record_program_node_attempts(
+        self, request: ProgramNodeAttemptBatchRequest
+    ) -> dict[str, Any]:
+        """Finished Program node attempts and Program run events into History,
+        one event each (the C++ builders of history_records.hpp), and
+        the Runner's losses since its last delivered batch as one
+        ``records_lost`` event."""
+
+        body = request.model_dump(mode="json")
+        # The records are built by the one C++ builders (history_records.hpp),
+        # the Manager's historian's for the engine's records (S1.10b).
+        recorded = sum(
+            record_activity(self.core, native_rule("node_attempt_activity_record", attempt))
+            for attempt in body["attempts"]
+        ) + sum(
+            record_activity(self.core, native_rule("run_event_activity_record", event))
+            for event in body["run_events"]
+        )
+        if body["lost_since_last_batch"] is not None:
+            record_activity(self.core, native_rule(
+                "records_lost_activity_record", body["lost_since_last_batch"]))
+        return {
+            "schema_version": "manyforge.program_node_attempt_record.v1",
+            "recorded": recorded,
+        }
 
     def manager_deployment_candidate_preview(
         self, request: ManagerDeploymentCandidatePreviewRequest
@@ -3289,8 +3416,6 @@ class HeadlessService:
         )
         if (
             prepared is None
-            or prepared.get("deployment_artifact_id")
-            != request.deployment_artifact_id
             or prepared.get("deployment_revision") != request.deployment_revision
             or prepared.get("retained_bundle_id")
             != request.candidate_retained_bundle_id
@@ -3396,6 +3521,7 @@ class HeadlessService:
                 captured_input_digest=request.captured_input_digest,
                 deployment=request.deployment,
                 model_source_closure=request.model_source_closure,
+                scene_mesh_closure=request.scene_mesh_closure,
                 program=request.program,
             )
         except HeadlessApiError as error:
@@ -3514,66 +3640,150 @@ class HeadlessService:
         request: SceneTransactionRequest,
         attribution: TrustedAttribution,
     ) -> dict[str, Any]:
-        authored = request.operation.kind in {
-            "add_object",
-            "upsert_object",
-            "remove_object",
-            "update_object_pose",
-            "set_collision_policy",
-        }
-        if request.program_node_evidence is not None:
-            if (
-                request.expected_admission_generation is None
-                or request.program_reset_scene_authorization is not None
-            ):
-                raise HeadlessApiError(
-                    "invalid_request",
-                    "runtime Scene transaction needs exact child admission",
+        # The core's scene commit refuses a transaction that breaks its
+        # cross-field rules before anything is sent or captured (an API add
+        # without its ordinary authorization captures no mesh); such a
+        # refusal changed nothing and records nothing.
+        started_ns = time.monotonic_ns()
+        try:
+            captured = self._api_scene_mesh_capture(request)
+            disconnects = self._manager_status_disconnects_now()
+            if captured is None:
+                response = self.manager.commit_scene_transaction(
+                    request,
+                    trusted_principal_id=attribution.principal_id,
+                    mesh_content_digest=None,
                 )
-        elif authored:
-            if (request.expected_admission_generation is None) == (
-                request.program_reset_scene_authorization is None
-            ):
-                raise HeadlessApiError(
-                    "authoring_not_ready",
-                    "authored-scene mutation requires exactly one ordinary "
-                    "or Program Reset authorization",
-                )
-        elif request.program_reset_scene_authorization is not None:
-            raise HeadlessApiError(
-                "invalid_request",
-                "runtime scene mutation cannot carry Program Reset authorization",
+            else:
+                # Store and commit are one step for content collection: the
+                # shared content writer hold spans both, so the stored mesh
+                # cannot be collected before the committed Scene names it.
+                value, uri = captured
+                assert self.activation_preparer is not None
+                with self.activation_preparer.content_writer_hold():
+                    response = self.manager.commit_scene_transaction(
+                        request,
+                        trusted_principal_id=attribution.principal_id,
+                        mesh_content_digest=self.activation_preparer.store_scene_mesh(
+                            value, resource_uri=uri
+                        ),
+                    )
+        except HeadlessApiError as error:
+            if error.code not in _SCENE_COMMIT_RULE_REFUSALS:
+                self._record_scene_change_failure(request, attribution, started_ns, "failed", {
+                    "code": error.code, "message": str(error), "details": error.details,
+                })
+            raise
+        if _manager_refused_unread(response):
+            self._record_scene_change_failure(
+                request, attribution, started_ns, "refused", response["error"]
             )
-        disconnects = self._manager_status_disconnects_now()
-        response = self.manager.commit_scene_transaction(
-            request,
-            trusted_principal_id=attribution.principal_id,
-        )
         if response.get("ok") is True:
             self._await_scene_publication(
                 response["committed_projection_revision"], disconnects
             )
         return response
 
-    def scene_runtime_owner(self) -> dict[str, Any]:
-        return self.manager.scene_runtime_owner()
+    def _record_scene_change_failure(
+        self,
+        request: SceneTransactionRequest,
+        attribution: TrustedAttribution,
+        started_ns: int,
+        outcome: str,
+        error: Mapping[str, Any],
+    ) -> None:
+        """A scene change without a Manager outcome into History, outside a
+        Program node attempt: ``failed`` (its mesh capture, the exchange, an
+        unreadable reply) or ``refused`` by the Manager before it could read
+        the command. Every outcome the Manager decided reaches History from
+        its status stream (OD-400); after a reply lost in transit both may
+        name one change."""
 
-    def scene_runtime_latch_between_nodes(
-        self, request: SceneRuntimeLatchRequest
-    ) -> dict[str, Any]:
-        """The Program Runner's between-nodes latch (OD-294): when it
-        committed observations, answered once the mirror shows its revision,
-        like a Scene commit (OD-293)."""
+        if request.program_node_evidence is not None:
+            return
+        operation = request.operation
+        context = request.request_context
+        record_activity(self.core, with_caller(scene_change_record(
+            operation.kind, outcome, error,
+            {
+                "scene_resource_id": getattr(operation, "scene_resource_id", None)
+                or getattr(operation, "expected_scene_resource_id", None),
+                "source_label": context.source_label,
+                "principal_id": attribution.principal_id,
+                "duration_ms": (time.monotonic_ns() - started_ns) / 1e6,
+                "scene_revision_id": None,
+                "manager_start_id": None,
+                "sequence": None,
+            },
+        ), source_label=context.source_label, principal_id=attribution.principal_id))
 
-        disconnects = self._manager_status_disconnects_now()
-        response = self.manager.latch_scene_runtime_between_nodes(request)
-        if response["committed_observation_count"] > 0:
-            self._await_scene_publication(response["projection_revision"], disconnects)
-        return response
+    def _api_scene_mesh_capture(
+        self, request: SceneTransactionRequest
+    ) -> tuple[bytes, str] | None:
+        """Capture the mesh of an object an API scene call adds (OD-335).
+
+        A Program node commit or a Program Reset re-commit sends no digest:
+        the Manager fills it from the active Apply's captured meshes; an add
+        without its ordinary authorization is refused by the commit's rules
+        before any capture. Any other add/upsert of a mesh object reads the
+        mesh once under the
+        scene-mesh path rule (relative to the active Apply's Scenario project
+        folder); the caller stores it content-addressed in the activation
+        store and commits it under one content writer hold. Returns the bytes
+        and the URI, or None when nothing is captured.
+        """
+
+        operation = request.operation
+        if (
+            request.program_node_evidence is not None
+            or request.program_reset_scene_authorization is not None
+            or request.expected_admission_generation is None
+            or operation.kind not in {"add_object", "upsert_object"}
+            or operation.shape.type != "mesh"
+        ):
+            return None
+        uri = operation.shape.mesh_resource_uri
+        if self.activation_preparer is None:
+            raise HeadlessApiError(
+                "scene_mesh_unavailable",
+                f"Scene mesh {uri!r} cannot be captured: activation "
+                "preparation is not configured",
+            )
+        try:
+            project_path = self.program_applied_status()["origin"]["project_path"]
+        except HeadlessApiError as error:
+            raise HeadlessApiError(
+                "scene_mesh_unavailable",
+                f"Scene mesh {uri!r} cannot be captured: no active Apply names "
+                "a Scenario project folder",
+            ) from error
+        try:
+            _path, value = read_scene_mesh(
+                uri,
+                project_folder=project_path,
+                paths=self.project_paths,
+            )
+        except SceneMeshPathError as error:
+            raise HeadlessApiError(error.code, str(error)) from error
+        return value, uri
 
     def _manager_status_disconnects_now(self) -> int:
         with self._manager_status:
             return self._manager_status_disconnects
+
+    def _await_runner_scene_publication(self, disconnects: int) -> None:
+        """Read-your-writes for the Program Runner's scene preparation or
+        clear (OD-293). The runner commits at the Manager and its reply names
+        no revision: the Manager's current revision, read after the reply,
+        covers what it committed, and the answer waits until the mirror shows
+        it (the exits of ``_await_scene_publication``). A refused or failed
+        read leaves no revision to wait for."""
+
+        try:
+            current = self.manager.scene_projection_revision()
+        except HeadlessApiError:
+            return
+        self._await_scene_publication(current, disconnects)
 
     def _await_scene_publication(self, committed: dict[str, Any], disconnects: int) -> None:
         """Read-your-writes for a committed scene (OD-293): return once the
@@ -3583,7 +3793,10 @@ class HeadlessService:
         or on shutdown. Tick silence does not end it: a commit that held the
         Manager's loop leaves the mirror "not answering" when its reply
         arrives, while the section frames, sent before the reply, still come.
-        No time limit: each mirror change wakes the check."""
+        No time limit: each mirror change wakes the check. The counter is read
+        before the mirror, so a change after the read wakes the wait. The
+        mirror is read lock-free (OD-378): its logical scene's last valid
+        value, whatever its freshness."""
 
         lineage = (
             committed["retained_bundle_id"],
@@ -3595,12 +3808,9 @@ class HeadlessService:
             with self._manager_status:
                 seen = self._manager_status_changes
                 gone = self._manager_status_disconnects != disconnects
-            section = self.core.runtime_snapshot()["sections"]["logical_scene"]
-            # Null before the Manager's bootstrap publication, or with no
+            # None before the Manager's bootstrap publication, or with no
             # value yet: not yet shown.
-            shown = ((section.get("payload") or {}).get("access") or {}).get(
-                "active_projection"
-            )
+            shown = self.core.logical_scene_active_projection()
             if shown is not None:
                 if (
                     shown["retained_bundle_id"],
@@ -3615,13 +3825,9 @@ class HeadlessService:
                     lambda: self._manager_status_changes != seen
                 )
 
-    def scene_transaction_status(
-        self, request: SceneTransactionRequest
-    ) -> dict[str, Any]:
-        return self.manager.scene_transaction_status(request)
-
     def health(self) -> dict[str, Any]:
-        runtime = self.runtime()
+        # `complete` and `reasons` only: one native snapshot.
+        runtime = self._runtime_snapshot()
         alarms = self.core.alarm_snapshot(limit=0, states=())
         historian = self.core.historian_health()
         try:

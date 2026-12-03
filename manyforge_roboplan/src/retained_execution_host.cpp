@@ -6,6 +6,7 @@
 #include <iostream>
 #include <iterator>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/program_frame_identity.hpp>
@@ -181,7 +182,8 @@ RetainedReferencePoseResolverProxy::resolve_scene_frame(
 }
 
 core::Result<core::ProjectionRevisionDTO>
-RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning() {
+RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning(
+    const std::span<const core::SceneResourceId> between_nodes_resources) {
   std::shared_ptr<core::IPlanningSceneSynchronizer> target;
   {
     std::lock_guard lock(mutex_);
@@ -192,7 +194,7 @@ RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning() {
         "planning_scene_synchronizer_target_missing",
         "retained planning-scene synchronizer has no active target", {}});
   }
-  return target->SynchronizeBeforePlanning();
+  return target->SynchronizeBeforePlanning(between_nodes_resources);
 }
 
 RetainedExecutionHost::~RetainedExecutionHost() {
@@ -643,8 +645,9 @@ readiness_for(const std::vector<core::RuntimeParticipantExecutionRegistration>
     const bool compare_frames = true) noexcept {
   const auto &left = primary.value();
   const auto &right = alias.value();
-  // Contact policies belong to the verified Program view, not the physical
-  // owner. Keep them on the alias while matching every physical identity below.
+  // The collision bodies of the Program's rules belong to the verified Program
+  // view, not the physical owner. Keep them on the alias while matching every
+  // physical identity below.
   return left.retained_bundle_id == right.retained_bundle_id &&
          left.graph_revision == right.graph_revision &&
          left.controllable_component_id == right.controllable_component_id &&
@@ -1147,9 +1150,12 @@ create_retained_execution_host_participants(
     // Preserve the refusal while identifying the guard that rejected the
     // inventory; process startup otherwise reports only the shared message.
     if (registration_count > core::kMaxOperationParticipants) {
-      std::cerr << "native control inventory guard: registration_count="
-                << registration_count << " exceeds participant limit="
-                << core::kMaxOperationParticipants << '\n';
+      core::LogLine(core::LogSeverity::kError,
+                    core::LogText("native control inventory guard: "
+                                  "registration_count=",
+                                  registration_count,
+                                  " exceeds participant limit=",
+                                  core::kMaxOperationParticipants));
     } else {
       const auto bad_owner = std::find_if(
           input.control_binding_representatives.begin(),
@@ -1158,10 +1164,12 @@ create_retained_execution_host_participants(
                    representative_owner_count(candidate) != 1U;
           });
       if (bad_owner != input.control_binding_representatives.end()) {
-        std::cerr << "native control inventory guard: representative binding="
-                  << bad_owner->value().control_path->control_binding_id.value()
-                  << " owner count=" << representative_owner_count(*bad_owner)
-                  << '\n';
+        core::LogLine(
+            core::LogSeverity::kError,
+            core::LogText(
+                "native control inventory guard: representative binding=",
+                bad_owner->value().control_path->control_binding_id.value(),
+                " owner count=", representative_owner_count(*bad_owner)));
       } else {
         const auto duplicate = std::adjacent_find(
             input.control_binding_representatives.begin(),
@@ -1171,11 +1179,15 @@ create_retained_execution_host_participants(
                      right.value().control_path->control_binding_id;
             });
         if (duplicate != input.control_binding_representatives.end()) {
-          std::cerr << "native control inventory guard: duplicate representative binding="
-                    << duplicate->value().control_path->control_binding_id.value()
-                    << '\n';
+          core::LogLine(
+              core::LogSeverity::kError,
+              core::LogText(
+                  "native control inventory guard: duplicate representative "
+                  "binding=",
+                  duplicate->value().control_path->control_binding_id.value()));
         } else if (!contains_exact_representative(input.motion_binding)) {
-          std::cerr << "native control inventory guard: motion representative is not exact and unique\n";
+          core::LogLine(core::LogSeverity::kError, "native control inventory guard: motion "
+                            "representative is not exact and unique");
         } else {
           const auto alias = std::find_if(
               input.motion_binding_aliases.begin(),
@@ -1183,13 +1195,14 @@ create_retained_execution_host_participants(
                 return !program_view_within_physical_owner(
                     input.motion_binding, candidate);
               });
-          std::cerr << "native control inventory guard: motion alias crosses or widens physical binding";
+          std::string line = "native control inventory guard: motion alias "
+                             "crosses or widens physical binding";
           if (alias != input.motion_binding_aliases.end() &&
               alias->value().control_path.has_value()) {
-            std::cerr << " binding="
-                      << alias->value().control_path->control_binding_id.value();
+            line += " binding=" +
+                    alias->value().control_path->control_binding_id.value();
           }
-          std::cerr << '\n';
+          core::LogLine(core::LogSeverity::kError, line);
         }
       }
     }
@@ -1203,7 +1216,6 @@ create_retained_execution_host_participants(
         *motion_value.control_path->runtime_scale_qualification;
     if (runtime_scale.acknowledgement_kind !=
             core::RuntimeScaleAcknowledgementKind::kAppliedState ||
-        runtime_scale.coordinated_barrier_id.has_value() ||
         runtime_scale.maximum_slew_per_second !=
             qualified_runtime_scale_slew_per_second()) {
       throw std::invalid_argument("native motion runtime-scale qualification "
@@ -1263,12 +1275,10 @@ create_retained_execution_host_participants(
 
   runtime->clock = shared_clock != nullptr ? std::move(shared_clock)
                                            : std::make_shared<WallClock>();
-  // OD-217: the cell profile the robot's own check thread copies.
-  const auto cell_scheduler_config = config.scheduler;
   runtime->scheduler =
       shared_scheduler != nullptr
           ? std::move(shared_scheduler)
-          : std::make_shared<SimpleScheduler>(std::move(config.scheduler));
+          : std::make_shared<SimpleScheduler>();
   runtime->cache = std::make_shared<core::TrajectoryCache>(config.cache);
   runtime->planner = std::move(input.planner);
 
@@ -1435,7 +1445,8 @@ create_retained_execution_host_participants(
                                    nullptr,
                                    runtime->planning_scene_synchronizer,
                                    make_runtime_collision_check_scheduler(
-                                       cell_scheduler_config, runtime->scheduler)};
+                                       runtime->scheduler),
+                                   input.cell_model_state};
   config.kernel.log_label =
       runtime->motion_binding.value().controllable_component_id.value();
   runtime->participant_engine = std::make_shared<core::ExecutionKernel>(
@@ -1804,6 +1815,9 @@ core::Result<void> reseal_retained_execution_host_for_apply(
     return fail("native_product_reseal_fence_changed",
                 "retained native owner lost its exact Apply fence");
   }
+  // The first differing physical fact names the cause in the refusal.
+  const auto physical_difference = retained_product_reseal_physical_owner_difference(
+      runtime.motion_binding, input.motion_binding);
   if (runtime.clock == nullptr || runtime.motion_state_channel == nullptr ||
       runtime.execution == nullptr || !runtime.rebind_motion_route ||
       runtime.participant_engine == nullptr ||
@@ -1812,10 +1826,11 @@ core::Result<void> reseal_retained_execution_host_for_apply(
       input.motion_binding.value().control_path == std::nullopt ||
       input.motion_binding.value().controllable_component_id !=
           runtime.motion_binding.value().controllable_component_id ||
-      !retained_bindings_preserve_physical_owner_after_product_reseal(
-          runtime.motion_binding, input.motion_binding)) {
+      !physical_difference.empty()) {
     return fail("native_product_reseal_physical_identity_changed",
-                "candidate product changes the retained component's physical controller identity");
+                "candidate product changes the retained component's physical controller identity" +
+                    (physical_difference.empty() ? std::string{}
+                                                 : " (" + std::string(physical_difference) + ")"));
   }
 
   const auto motion_status = runtime.participant_engine->get_status();
@@ -1958,6 +1973,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
   }
 
   runtime.motion_binding = std::move(input.motion_binding);
+  runtime.PublishMotionMeasuredSourceLocked();
   runtime.motion_binding_aliases = std::move(input.motion_binding_aliases);
   runtime.control_binding_representatives =
       std::move(input.control_binding_representatives);
@@ -2688,6 +2704,7 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
     prepared_measured_sources_.swap(candidate);
     if (prepared_measured_sources_)
       enable_prepared_measured_sources(*prepared_measured_sources_);
+    PublishMotionMeasuredSourceLocked();
     lock.unlock();
     if (!source_view)
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
@@ -2704,18 +2721,26 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
   }
 }
 
+void RetainedExecutionHost::PublishMotionMeasuredSourceLocked() {
+  const auto &motion = motion_binding.value();
+  motion_measured_source_.store(
+      std::make_shared<const MotionMeasuredSourceSnapshot>(
+          MotionMeasuredSourceSnapshot{motion.controllable_component_id,
+                                       motion.command_target_id,
+                                       prepared_measured_sources_}),
+      std::memory_order_release);
+}
+
 std::optional<core::RequiredRobotMeasuredStateSource>
 RetainedExecutionHost::TryReadMotionMeasuredSource() const {
-  const auto *root = cell_runtime_root != nullptr ? cell_runtime_root : this;
-  std::unique_lock lock(root->route_publication_mutex_, std::try_to_lock);
-  if (!lock.owns_lock() || !prepared_measured_sources_)
+  const auto snapshot = motion_measured_source_.load(std::memory_order_acquire);
+  if (!snapshot || !snapshot->sources)
     return std::nullopt;
-  const auto &motion = motion_binding.value();
-  for (const auto &source : prepared_measured_sources_->source_view.sources) {
+  for (const auto &source : snapshot->sources->source_view.sources) {
     const auto &query = source.descriptor.publication.query_context;
     if (source.reader &&
-        query.controllable_component_id == motion.controllable_component_id &&
-        query.command_target_id == motion.command_target_id)
+        query.controllable_component_id == snapshot->controllable_component_id &&
+        query.command_target_id == snapshot->command_target_id)
       return source;
   }
   return std::nullopt;
@@ -3122,6 +3147,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       if (prepared_measured_sources_)
         enable_prepared_measured_sources(*prepared_measured_sources_);
     }
+    PublishMotionMeasuredSourceLocked();
 
     return readback;
   } catch (const std::exception &exception) {

@@ -63,10 +63,8 @@ _ZERO_DIGEST = "sha256:" + ("0" * 64)
 _CANONICAL_EMPTY_INPUT = json.dumps(
     {
         "api_version": "manyforge.deployment.v1",
-        "deployment_artifact_id": "c1_build_authority",
         "deployment_revision": _ZERO_DIGEST,
-        "cell_id": "c1_build_authority_cell",
-        "name": "C1 build authority",
+        "cell_id": "canonical_empty_cell",
         "catalogs": {"records": []},
         "graph": {
             "runtime_units": [],
@@ -85,20 +83,18 @@ _CANONICAL_EMPTY_INPUT = json.dumps(
 _CANONICAL_EMPTY_NORMALIZED = (
     '{"api_version":"manyforge.deployment.v1",'
     '"capability_provider_bindings":[],"catalogs":{"records":[]},'
-    '"cell_id":"c1_build_authority_cell",'
-    '"deployment_artifact_id":"c1_build_authority",'
+    '"cell_id":"canonical_empty_cell",'
     '"deployment_revision":"sha256:'
-    '7b1480ba7bc20044f194dbbcc48f0f1d08fe16b469a46ca79b7c409419d11f2d",'
+    '34740358926192e76474268c2771eedd99f5af2d80e5d57a80cd29f9b1c7e633",'
     '"desired_control_configurations":[],"graph":'
     '{"component_attachments":[],"control_bindings":[],"control_domains":[],'
-    '"controllable_components":[],"model_instances":[],"runtime_units":[]},'
-    '"name":"C1 build authority"}'
+    '"controllable_components":[],"model_instances":[],"runtime_units":[]}}'
 )
 _EXPECTED_DEPLOYMENT_REVISION = (
-    "sha256:7b1480ba7bc20044f194dbbcc48f0f1d08fe16b469a46ca79b7c409419d11f2d"
+    "sha256:34740358926192e76474268c2771eedd99f5af2d80e5d57a80cd29f9b1c7e633"
 )
 _EXPECTED_GRAPH_REVISION = (
-    "sha256:e933b3c39ee2c8fe1e1f0f5c8133826d277e5664ff5448093624d5e348030704"
+    "sha256:5f0e8d52c30cd3d37694c834fca73d8f909f7b15b9a33736914ac83371d9c08e"
 )
 _MODEL_ASSET_SCHEMA_REVISION = (
     "sha256:397af1d5fbe5d2e83d442565c9096637a26595d63b5d8e03012e8f2d082fa0b6"
@@ -124,11 +120,8 @@ _EXPECTED_PROPERTIES: dict[str, tuple[str, ...]] = {
         "assistant_was_present",
         "catalog_records",
         "cell_id",
-        "deployment_artifact_id",
         "deployment_revision",
-        "description",
         "graph",
-        "name",
         "normalized_authored_canonical_json",
         "normalized_authored_graph_canonical_json",
     ),
@@ -292,6 +285,7 @@ _EXPECTED_ENUMS = {
         "kChainLink": 2,
         "kDirectJoint": 1,
         "kDirectLink": 0,
+        "kJointChildLink": 5,
         "kSubgroup": 4,
     },
     "UrdfCoordinateKind": {
@@ -994,7 +988,7 @@ def _write_case_evidence(
     global _EVIDENCE_ROOT_IDENTITY
     filename = f"{case_id}.json"
     payload = {
-        "schema_version": "manyforge.composable_cell_i2.direct_binding_case.v1",
+        "schema_version": "manyforge.direct_binding_case.v1",
         "case_id": case_id,
         "node_id": _NODE_PREFIX + case_id,
         "extension_sha256": _extension_sha256(),
@@ -1489,7 +1483,6 @@ def _compiler_observation(values: dict[str, Any]) -> dict[str, Any]:
     applicability = values["applicability"]
     compiler = values["compiler"]
     return {
-        "deployment_artifact_id": deployment.deployment_artifact_id.value,
         "deployment_revision": deployment.deployment_revision.value,
         "cell_id": graph.cell_id.value,
         "graph_revision": graph.graph_revision.value,
@@ -1520,9 +1513,8 @@ def _compiler_observation(values: dict[str, Any]) -> dict[str, Any]:
 
 def _expected_compiler_observation() -> dict[str, Any]:
     return {
-        "deployment_artifact_id": "c1_build_authority",
         "deployment_revision": _EXPECTED_DEPLOYMENT_REVISION,
-        "cell_id": "c1_build_authority_cell",
+        "cell_id": "canonical_empty_cell",
         "graph_revision": _EXPECTED_GRAPH_REVISION,
         "normalized_authored_canonical_json": _CANONICAL_EMPTY_NORMALIZED,
         "composition": {
@@ -2059,7 +2051,7 @@ def test_cpp_python_field_enum_default_ordering_and_error_parity() -> None:
     if actual_artifact_order != expected_artifact_order:
         _fail("Python source-artifact ordering differs from the frozen C++ ordering")
     parsed_invalid = _callable(module, "parse_strict_json_model_yaml")(
-        '{"api_version":"manyforge.cell_graph.v1"}'
+        '{"api_version":"manyforge.cell_graph.v2"}'
     )
     error_type = getattr(module, "CellGraphCodecError", None)
     if not isinstance(error_type, type) or not issubclass(error_type, ValueError):
@@ -2290,7 +2282,7 @@ def test_concurrent_pure_compiles_are_deterministic() -> None:
 def test_exception_translation_after_released_gil() -> None:
     module = _load_extension()
     parsed = _callable(module, "parse_strict_json_model_yaml")(
-        '{"api_version":"manyforge.cell_graph.v1"}'
+        '{"api_version":"manyforge.cell_graph.v2"}'
     )
     decode = _callable(module, "decode_cell_graph_candidate")
     error_type = getattr(module, "CellGraphCodecError", None)
@@ -2379,7 +2371,7 @@ def test_repeated_fresh_interpreter_import_use_and_clean_shutdown() -> None:
             observation = json.loads(result.stdout)
         except json.JSONDecodeError as error:
             _fail(f"fresh interpreter {index} did not emit exact JSON: {error}")
-        expected = {"module_file": str(extension), "module_origin": str(extension), "compiler_type": "CompilerQualifiedCellIr", "cell_id": "c1_build_authority_cell", "catalog_record_count": 0}
+        expected = {"module_file": str(extension), "module_origin": str(extension), "compiler_type": "CompilerQualifiedCellIr", "cell_id": "canonical_empty_cell", "catalog_record_count": 0}
         if observation != expected:
             _fail(f"fresh interpreter {index} use observation drifted: {observation}")
         runs.append({"index": index, "argv": argv[:5] + [str(extension), "<embedded-canonical-empty>"], "start_ns": start, "end_ns": end, "exit_status": result.returncode, "timed_out": timed_out, "stdout": observation, "stderr": result.stderr})
@@ -2402,7 +2394,7 @@ def test_generated_stub_inventory_and_documentation_parity() -> None:
     inventory = _strict_json(api_path)
     if set(inventory) != {"schema_version", "module", "framework", "python_abi", "exports"}:
         _fail("generated API inventory root keys drifted")
-    if inventory["schema_version"] != "manyforge.composable_cell_i2.binding_api_inventory.v1" or inventory["module"] != _MODULE_NAME or inventory["framework"] != "pybind11":
+    if inventory["schema_version"] != "manyforge.binding_api_inventory.v1" or inventory["module"] != _MODULE_NAME or inventory["framework"] != "pybind11":
         _fail("generated API inventory identity drifted")
     abi = inventory["python_abi"]
     expected_abi = {"implementation": platform.python_implementation(), "version": platform.python_version(), "soabi": sysconfig.get_config_var("SOABI"), "extension_suffix": sysconfig.get_config_var("EXT_SUFFIX"), "gil_disabled": False}

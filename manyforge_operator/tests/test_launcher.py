@@ -7,7 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 import signal
 import socket
+import threading
 import subprocess
+import sys
 
 from fastapi.testclient import TestClient
 import pytest
@@ -92,19 +94,22 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     config = _config(tmp_path)
     manager, processes = native_commands(config)
     assert manager.component_id == "manager"
-    # Headless, then the Program runner, then Composer after the first
-    # converged baseline; the Manager stops them in reverse (spec 3.3, 4.7).
+    # Headless, then the Program runner, then Composer and the model
+    # receiver (role model, S2.6, OD-416 D1) after the first converged
+    # baseline; the Manager stops them in reverse (spec 3.3, 4.7).
     assert [process.role for process in processes] == [
         "headless",
         "program_runner",
         "composer",
+        "model",
     ]
     assert [process.start for process in processes] == [
         "immediate",
         "immediate",
         "after_baseline",
+        "after_baseline",
     ]
-    headless, runner, composer = (_unwrapped(process) for process in processes)
+    headless, runner, composer, model = (_unwrapped(process) for process in processes)
     command = " ".join(manager.argv)
     assert "--canonical-empty-admission-filename canonical-empty-admission.json" in command
     assert manager.argv[manager.argv.index("--reconciliation-period-ms") + 1] == "500"
@@ -127,10 +132,20 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
         config.execution_run_root
     )
     assert "--port 9010" in " ".join(headless)
-    assert "--port 9011" in " ".join(runner)
-    assert runner[runner.index("--snapshot-url") + 1] == (
-        "http://127.0.0.1:9000/api/scene/snapshot/render"
+    # The Program engine (C++) serves its sockets in the Manager run root,
+    # installed beside the Manager; it addresses no HTTP URL (S2.5).
+    assert runner[0] == str(config.manager_executable.parent / "manyforge_program_engine")
+    assert "--port" not in runner
+    assert runner[runner.index("--manager-run-root") + 1] == str(
+        config.manager_run_root
     )
+    assert headless[headless.index("--program-runner-socket-root") + 1] == str(
+        config.manager_run_root
+    )
+    for dropped in ("--headless-url", "--snapshot-url", "--headless-timeout-s",
+                    "--simulation-control-config", "--program-socket-root"):
+        assert dropped not in runner
+    assert not any(argument.startswith("http") for argument in runner)
     expected_liveness = str(config.manager_run_root / "program-runner-liveness.sock")
     assert manager.argv[manager.argv.index("--program-runner-liveness-socket") + 1] == (
         expected_liveness
@@ -150,15 +165,26 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     # Process identities are roles plus the application-start identity, which
     # the Manager appends; no launcher-composed owner ids (spec 12).
     assert "--owner-id" not in headless and "--owner-id" not in runner
-    assert "--application-start-id" not in headless + runner + composer
+    assert "--application-start-id" not in headless + runner + composer + model
+    # The model receiver: the engine's model link and the audit in the
+    # Manager run root, the snapshot image from Composer (S2.6).
+    assert model[model.index("--manager-run-root") + 1] == str(config.manager_run_root)
+    assert model[model.index("--snapshot-url") + 1] == (
+        "http://127.0.0.1:9000/api/scene/snapshot/render"
+    )
+    assert processes[3].environment == {}
     assert "--port 9000" in " ".join(composer)
     assert "--assistant-bridge-url" not in composer
-    every_argv = (manager.argv, headless, runner, composer)
+    every_argv = (manager.argv, headless, runner, composer, model)
     assert not any("manyforge_assistant_bridge" in part for argv in every_argv for part in argv)
     assert all("--apply" not in argv and "--run" not in argv for argv in every_argv)
-    # Children inherit the Manager's environment; only Composer adds its own.
+    # Children inherit the Manager's environment; Headless and Composer read
+    # below the same allowed folders (OD-335).
     assert manager.environment["MANYFORGE_FS_ROOTS"] == str(config.install_root)
-    assert processes[0].environment == {} and processes[1].environment == {}
+    assert processes[0].environment == {
+        "MANYFORGE_FS_ROOTS": processes[2].environment["MANYFORGE_FS_ROOTS"]
+    }
+    assert processes[1].environment == {}
     # The Manager's execution host and its component processes (a point-cloud
     # source, the assistant's host and bridge) inherit both URLs.
     assert manager.environment["MANYFORGE_COMPOSER_URL"] == "http://127.0.0.1:9000"
@@ -166,10 +192,9 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     assert processes[2].environment == {
         "MANYFORGE_FS_ROOTS": (
             f"{config.source_root / 'examples'},"
+            f"{config.source_root / 'manyforge_example_models'},"
             f"{config.install_root},{config.program_workspace}"
         ),
-        "MANYFORGE_PROGRAM_WRITE_ROOTS": str(config.program_workspace),
-        "MANYFORGE_DEPLOYMENT_WRITE_ROOTS": str(config.program_workspace),
         # Composer settings are saved under data/composer/ (finding F1).
         "MANYFORGE_STATE_DIR": str(config.instance_root / "data"),
     }
@@ -205,7 +230,8 @@ def test_native_ordered_roots_make_examples_the_default_browse_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journald
 ):
     config = _config(tmp_path)
-    composer_environment = native_commands(config)[1][-1].environment
+    [composer] = [process for process in native_commands(config)[1] if process.role == "composer"]
+    composer_environment = composer.environment
     for name, value in composer_environment.items():
         monkeypatch.setenv(name, value)
 
@@ -456,8 +482,12 @@ def test_start_waits_on_the_manager_and_keeps_saved_data_across_clean_starts(
     document = json.loads(config.application_processes_document.read_text(encoding="utf-8"))
     assert document["api_version"] == "manyforge.application_processes.v1"
     assert [row["role"] for row in document["processes"]] == [
-        "headless", "program_runner", "composer"]
+        "headless", "program_runner", "composer", "model"]
     assert document["processes"][2]["start"] == "after_baseline"
+    # S2.6: the model receiver starts after the baseline, as Composer does.
+    assert document["processes"][3]["start"] == "after_baseline"
+    assert document["processes"][3]["argv"][-4:-2] == [
+        "--manager-run-root", str(config.manager_run_root)]
     for name in CURRENT_DIRECTORIES:
         assert (config.current_root / name).is_dir()
     # OD-216: the Manager's state reaches the Headless API over its status
@@ -511,6 +541,109 @@ def test_an_application_process_exit_ends_the_start_with_a_typed_failure(
     assert raised.value.status.state is LaunchInstanceState.STOPPED
     assert raised.value.status.last_failure.reason_code == "application_exited"
     assert "status 72" in raised.value.status.last_failure.detail
+
+
+def test_the_run_end_records_the_managers_application_end_and_signal(
+    tmp_path: Path, configuration_factory, monkeypatch, journald
+):
+    config, launcher, _spawned = _resident_launcher(
+        tmp_path, configuration_factory(), monkeypatch, [_Manager(-6), _Manager(0)]
+    )
+    end = {
+        "schema_version": "manyforge.application_end.v1",
+        "ended_by": "process_exit",
+        "process": {"role": "headless", "pid": 77, "exit_status": None, "signal": 11,
+                    "core_dumped": False},
+        "ended_at_wall": "2026-11-24T10:15:30.123Z",
+    }
+    original_wait = launcher._wait_on_manager
+
+    def wait_and_record(*args, **kwargs):
+        # The Manager writes its record before it exits.
+        (config.manager_run_root / "application-end.json").write_text(json.dumps(end))
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_wait_on_manager", wait_and_record)
+    with pytest.raises(LauncherError):
+        launcher.start()
+    first_run = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))
+    assert first_run["schema_version"] == "manyforge.workbench_session.v3"
+    assert first_run["application_end"] == end
+    assert first_run["manager_exit"] == {"exit_status": None, "signal": 6}
+    monkeypatch.setattr(launcher, "_wait_on_manager", original_wait)
+    launcher.start()
+    report = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))["previous_session"]
+    assert report["schema_version"] == "manyforge.workbench_previous_session.v4"
+    assert report["application_end"] == end
+    assert report["started_at_wall"] == first_run["started_at_wall"]
+
+
+def test_a_session_of_an_older_build_is_reported_as_archived_at_the_upgrade(
+    tmp_path: Path, configuration_factory, monkeypatch, journald
+):
+    config, launcher, _spawned = _resident_launcher(
+        tmp_path, configuration_factory(), monkeypatch, [_Manager(0), _Manager(0)]
+    )
+    launcher.start()
+    path = config.current_root / "session.json"
+    first_run = json.loads(path.read_text(encoding="utf-8"))
+    del first_run["application_end"], first_run["manager_exit"]
+    path.write_text(json.dumps(dict(first_run, schema_version="manyforge.workbench_session.v2")))
+    launcher.start()
+    report = json.loads(path.read_text(encoding="utf-8"))["previous_session"]
+    assert report["archive_relative_path"] == "previous-runs/" + report["session_id"]
+    assert report["archived_older_marker"] == "manyforge.workbench_session.v2"
+    assert report["shutdown"] == "unknown"
+    assert (" It ran an older build (marker manyforge.workbench_session.v2) and was archived to "
+            f"previous-runs/{report['session_id']} at the upgrade.") in report["message"]
+
+
+def test_native_python_processes_start_with_faulthandler_and_motion_traces_below_the_run(
+    tmp_path: Path, journald, monkeypatch
+):
+    monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
+    config = _config(tmp_path)
+    manager, processes = native_commands(config)
+    # The Python processes; the Program engine is C++ (S2.5, OD-416).
+    modules = {"headless": "manyforge_headless_api", "composer": "manyforge_composer",
+               "model": "manyforge_model_receiver"}
+    assert [process.role for process in processes if process.role not in modules] == [
+        "program_runner"
+    ]
+    for process in processes:
+        if process.role not in modules:
+            continue
+        argv = _unwrapped(process)
+        assert argv[1:5] == ("-X", "faulthandler", "-m", modules[process.role])
+    # The execution host writes the traces and Headless reads them: both
+    # inherit the Manager's environment.
+    assert manager.environment["MANYFORGE_MOTION_TRACE_DIR"] == str(
+        config.current_root / "motion-traces")
+    monkeypatch.setenv("MANYFORGE_MOTION_TRACE_DIR", "")
+    assert native_commands(config)[0].environment["MANYFORGE_MOTION_TRACE_DIR"] == ""
+
+
+def test_the_launcher_starts_the_manager_with_core_dumps_off(tmp_path: Path):
+    from manyforge_operator.application_processes import parent_death_preexec
+
+    completed = subprocess.run(
+        ["/bin/sh", "-c", "ulimit -c"], capture_output=True, text=True, check=True,
+        preexec_fn=parent_death_preexec())
+    assert completed.stdout == "0\n"
+
+
+def test_the_launcher_starts_the_manager_with_the_site_core_dump_limit(tmp_path: Path):
+    import resource
+    from manyforge_operator.application_processes import parent_death_preexec
+
+    limit = 1_048_576
+    _soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    completed = subprocess.run(
+        [sys.executable, "-c", "import resource; print(*resource.getrlimit(resource.RLIMIT_CORE))"],
+        capture_output=True, text=True, check=True, preexec_fn=parent_death_preexec(limit))
+    # Only the soft value changes, and never above the hard limit.
+    expected = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+    assert completed.stdout == f"{expected} {hard}\n"
 
 
 def test_a_signal_to_the_resident_launcher_asks_the_manager_to_stop(
@@ -581,6 +714,7 @@ def test_an_incomplete_stop_is_unknown_and_reported_at_the_next_start(
         "its log names the step")
     first_run = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))
     assert first_run["disposition"] == "stopped" and first_run["shutdown"] == "unknown"
+    assert first_run["manager_exit"] == {"exit_status": MANAGER_STOP_INCOMPLETE, "signal": None}
 
     assert launcher.start().last_failure is None
     second_run = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))
@@ -707,7 +841,8 @@ def test_native_commands_bind_explicit_cell_admission_and_static_inputs(tmp_path
 
     assert "canonical-empty-admission.lite6.json" in manager.argv
     assert "lite6_pick_place_cell" in processes[0].argv
-    assert processes[-1].argv[-2:] == ("--static-dir", str(static_dir))
+    [composer] = [process for process in processes if process.role == "composer"]
+    assert composer.argv[-2:] == ("--static-dir", str(static_dir))
 
 
 @pytest.mark.parametrize(
@@ -730,7 +865,7 @@ def test_native_commands_pass_explicit_composer_static_dir(tmp_path: Path, journ
     static_dir.mkdir()
     (static_dir / "index.html").write_text("<html></html>\n", encoding="utf-8")
     config = replace(_config(tmp_path), composer_static_dir=static_dir)
-    composer = native_commands(config)[1][-1]
+    [composer] = [process for process in native_commands(config)[1] if process.role == "composer"]
     assert composer.argv[-2:] == ("--static-dir", str(static_dir))
 
 
@@ -847,6 +982,34 @@ def test_state_store_rejects_a_symlink_status_record_without_following_it(
     assert outside.read_text(encoding="utf-8") == "unchanged\n"
 
 
+def test_state_store_refuses_an_earlier_record_format_with_guidance(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    CellInstanceLayout.open_or_create(
+        cell_id=config.cell_id,
+        cell_root=config.instance_root,
+        install_root=config.install_root,
+    )
+    store = _StateStore(
+        root=config.instance_root / "operator",
+        lock_root=config.instance_root / "operator",
+    )
+    earlier = '{"schema_version":"manyforge.native_operator_instance.v2"}\n'
+    store.record_path.write_text(earlier, encoding="utf-8")
+    store.record_path.chmod(0o600)
+
+    with pytest.raises(LauncherError) as raised:
+        store.read()
+
+    assert raised.value.code == "status_record_invalid"
+    message = str(raised.value)
+    assert "manyforge.native_operator_instance.v2" in message
+    assert "not read or converted" in message
+    assert "new instance" in message
+    assert store.record_path.read_text(encoding="utf-8") == earlier
+
+
 def test_state_store_lock_never_recreates_a_missing_typed_run_root(
     tmp_path: Path,
 ) -> None:
@@ -945,11 +1108,12 @@ def test_readiness_uses_local_bind_addresses_for_publicly_advertised_stack(
 
     def response(url: str):
         urls.append(url)
-        if ":9011/" in url:
-            return {"started": True, "closed": False, "owner_id": "program"}
         return {"status": "ready", "headless_projection_ready": True, "owner_id": "owner"}
 
     launcher._response = response
+    launcher._program_runner_health = lambda: {
+        "started": True, "closed": False, "owner_id": "program"
+    }
     ready, rows, reason = launcher._readiness(configuration_factory())
 
     assert ready is True
@@ -958,9 +1122,64 @@ def test_readiness_uses_local_bind_addresses_for_publicly_advertised_stack(
     assert [row.component_id for row in rows] == ["headless", "program_runner", "composer"]
     assert urls == [
         "http://127.0.0.1:9010/api/health",
-        "http://127.0.0.1:9011/api/program/health",
         "http://127.0.0.1:9000/api/health",
     ]
+
+
+def test_readiness_reads_the_program_runner_over_its_command_socket(tmp_path: Path):
+    import manyforge_headless_py as core
+
+    launcher = NativeLauncher(_config(tmp_path))
+    root = launcher.config.manager_run_root
+    root.mkdir(parents=True, mode=0o700)
+    with pytest.raises(ValueError, match="program_runner_unavailable"):
+        launcher._program_runner_health()
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
+    server.start()
+    try:
+        answer = threading.Thread(
+            target=lambda: server.reply(
+                *(lambda token, request: (
+                    token,
+                    {"ok": True, "value": {"started": True, "closed": False,
+                                           "seen": request}},
+                ))(*server.next(10.0))
+            )
+        )
+        answer.start()
+        assert launcher._program_runner_health() == {
+            "started": True,
+            "closed": False,
+            "seen": {"command": "health", "request": {}},
+        }
+        answer.join()
+    finally:
+        server.close()
+
+
+def test_the_program_runner_probe_ends_within_its_two_seconds(tmp_path: Path):
+    """As the former HTTP probe (2 s): a runner that never answers is
+    unavailable, not a readiness read that waits on."""
+
+    import time
+
+    import manyforge_headless_py as core
+
+    launcher = NativeLauncher(_config(tmp_path))
+    root = launcher.config.manager_run_root
+    root.mkdir(parents=True, mode=0o700)
+    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
+    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
+    server.start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(ValueError, match="program_runner_unavailable"):
+            launcher._program_runner_health()
+        assert 2.0 <= time.monotonic() - started < 10.0
+        assert server.next(10.0) is not None
+    finally:
+        server.close()
 
 
 @pytest.mark.parametrize("cat_present,socket_present", [(False, True), (True, False)])

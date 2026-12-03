@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ioEmptyOmits, ioSignalChoices, ioTimeoutHint, ioUnsupportedChoices } from './ioAuthoring';
+import {
+  ioEmptyOmits, ioSignalChoices, ioTimeoutHint, ioUnsupportedChoices, outputWriteRowProblems, outputWriteRows,
+} from './ioAuthoring';
 
 const signal = (signal_name: string, direction: 'input' | 'output', ambiguous = false) => ({
   reference: { component_id: 'robot', signal_name }, value_type: 'bool', direction, ambiguous,
@@ -33,5 +35,22 @@ describe('io node authoring', () => {
     expect(ioEmptyOmits('logic.wait', 'timeout_s')).toBe(false);
     expect(ioTimeoutHint({ type: 'number', minimum: 0.01, maximum: 3600 }))
       .toContain('0.01–3600 s');
+  });
+  it('offers Set outputs the output signals only', () => {
+    const choices = ioSignalChoices('io.set_outputs', [signal('DI0', 'input'), signal('DO1', 'output')])!;
+    expect(choices.map((choice) => choice.disabled ?? false)).toEqual([true, false]);
+    expect(choices[0].reason).toBe('This node requires an output signal.');
+  });
+  it('refuses Set outputs rows on another device and an output named twice', () => {
+    const rows = outputWriteRows([
+      { signal: { component_id: 'bank', signal_name: 'clamp' }, value: true },
+      { signal: { component_id: 'cell', signal_name: 'lamp' }, value: false },
+      { signal: { component_id: 'bank', signal_name: 'clamp' }, value: false },
+      { signal: { component_id: 'bank', signal_name: 'lamp' }, value: true },
+    ]);
+    const problems = outputWriteRowProblems(rows);
+    expect([...problems.keys()]).toEqual([1, 2]);
+    expect(problems.get(1)).toMatch(/^io_outputs_several_devices: output cell\/lamp is not on bank/);
+    expect(problems.get(2)).toBe('io_output_named_twice: output bank/clamp is named twice.');
   });
 });

@@ -271,6 +271,8 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
 Result<bool> ResourceAddressedExecutionKernel::confirm_prepared_command_no_effect(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
     const std::uint64_t preparation_id) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   OperationCommitGuard commit(*this, operation_id);
   IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
   OperationRevision revision(0U);
@@ -343,8 +345,7 @@ Result<bool> ResourceAddressedExecutionKernel::confirm_prepared_command_no_effec
 }
 
 Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_preparations(
-    const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* failing_engine,
-    std::optional<ErrorDTO> failure) {
+    const OperationNumber& operation_id, const ErrorDTO& failure) {
   struct Target final {
     IResolvedParticipantExecutionEngine* engine{};
     IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
@@ -357,29 +358,18 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
   {
     std::lock_guard lock(state_mutex_);
     auto* operation = find_active_operation_locked(operation_id);
-    if (!operation ||
-        (operation->intent.coordination_policy != OperationCoordinationPolicy::kCoordinatedAll &&
-         !(failure && !failing_engine)) || operation->pending_control ||
-        operation->recovery_effect_in_flight || operation->coordinated_cancellation_in_flight)
+    if (!operation || operation->pending_control || operation->recovery_effect_in_flight ||
+        operation->pre_dispatch_cancellation_in_flight)
       return Result<void>::Ok();
-    if (operation->coordinated_dispatch_barrier_released)
-      return failure ? reject<void>("preparation failure arrived after coordinated release",
-                                   "coordinated_pre_dispatch_barrier_race", ErrorCode::kInvariantViolation)
-                     : Result<void>::Ok();
-    const bool stopped_before_barrier = std::any_of(operation->participants.begin(),
-        operation->participants.end(), [](const auto& row) { return row.stop_owns_reconciliation(); });
-    const bool cancellation_pending = std::any_of(operation->participants.begin(),
-        operation->participants.end(), [](const auto& row) { return row.stop_cancelled_pre_dispatch; });
-    if (!stopped_before_barrier && !cancellation_pending && !failure) return Result<void>::Ok();
+    if (operation->dispatch_barrier_released)
+      return reject<void>("preparation failure arrived after the dispatch release",
+                          "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
     for (auto& participant : operation->participants) {
       if (participant.stop_owns_reconciliation()) continue;
-      if (failure && (!failing_engine || participant.engine == failing_engine))
-        participant.last_subordinate_error = failure;
-      // Coordinated precommit remains all-or-nothing. No ordinary member may
-      // dispatch after a sibling lost that barrier to moving containment.
+      participant.last_subordinate_error = failure;
       if (participant.prepared_dispatch_released || participant.dispatch_effect_in_flight)
-        return reject<void>("unreleased coordinated barrier has a dispatched member",
-                            "coordinated_pre_dispatch_barrier_race", ErrorCode::kInvariantViolation);
+        return reject<void>("an unreleased dispatch barrier has a dispatched participant",
+                            "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
       participant.stop_cancelled_pre_dispatch = true;
       const auto row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
           [&](const auto& value) { return value.participant_id == participant.slot_owner.participant_id; });
@@ -434,8 +424,7 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
 }
 
 Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
-    const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* failing_engine,
-    ErrorDTO failure) {
+    const OperationNumber& operation_id, ErrorDTO failure) {
   struct Cancellation final {
     IResolvedPreparedParticipantExecutionEngine* engine{};
     OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
@@ -443,30 +432,12 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   };
   std::vector<Cancellation> cancellations;
   std::vector<ResourceSlotReservationOwnerDTO> reservation_rows;
-  const bool admission_refusal = failing_engine == nullptr;
-  enum class FailureRoute { kDone, kOrdinary, kCoordinated };
-  const auto failure_route_locked = [&](ActiveOperation* operation) {
-    if (operation == nullptr ||
-        (!admission_refusal &&
-         operation->intent.coordination_policy != OperationCoordinationPolicy::kCoordinatedAll))
-      return FailureRoute::kDone;
-    if (!operation->state.stop_event_id) return FailureRoute::kCoordinated;
-    const auto* failing = operation->participant_for(failing_engine);
-    if (admission_refusal || (failing && !failing->stop_owns_reconciliation())) {
-      // This decision belongs to EACH locked ownership check. Stop can win
-      // while an ordinary failure is waiting for its commit gate.
-      return FailureRoute::kOrdinary;
-    }
-    if (auto* participant = operation->participant_for(failing_engine))
-      participant->last_subordinate_error = failure;
-    // Wake every stopping participant of the operation on its Stop lane.
-    for (const auto& participant : operation->participants) {
-      if (const auto token = stopping_participant_token(participant)) {
-        stop_control_executor_->ArmDeadline(*token, clock_.now());
-        stop_control_executor_->Publish(*token);
-      }
-    }
-    return FailureRoute::kDone;
+  enum class FailureRoute { kDone, kOrdinary, kWhole };
+  const auto failure_route_locked = [&](const ActiveOperation* operation) {
+    if (operation == nullptr) return FailureRoute::kDone;
+    // This decision belongs to EACH locked ownership check. Stop can win
+    // while the refusal is waiting for its commit gate.
+    return operation->state.stop_event_id ? FailureRoute::kOrdinary : FailureRoute::kWhole;
   };
   FailureRoute route;
   {
@@ -476,7 +447,7 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   }
   if (route == FailureRoute::kDone) return Result<void>::Ok();
   if (route == FailureRoute::kOrdinary)
-    return discard_uncommitted_ordinary_preparations(operation_id, failing_engine, failure);
+    return discard_uncommitted_ordinary_preparations(operation_id, failure);
   {
     OperationCommitGuard commit(*this, operation_id);
     std::unique_lock state_lock(state_mutex_);
@@ -486,7 +457,7 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
     if (route == FailureRoute::kOrdinary) {
       state_lock.unlock();
       commit.release();
-      return discard_uncommitted_ordinary_preparations(operation_id, failing_engine, failure);
+      return discard_uncommitted_ordinary_preparations(operation_id, failure);
     }
     if (std::all_of(
             operation->participants.begin(), operation->participants.end(),
@@ -494,48 +465,30 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
       // This operation's abort already owns cancellation and final cleanup.
       return Result<void>::Ok();
     }
-    if (operation->coordinated_dispatch_barrier_released ||
+    if (operation->dispatch_barrier_released ||
         std::any_of(
             operation->participants.begin(), operation->participants.end(),
             [](const auto& participant) { return participant.prepared_dispatch_released; })) {
-      return reject<void>("pre-dispatch failure raced the coordinated dispatch barrier",
-                          "coordinated_pre_dispatch_barrier_race", ErrorCode::kInvariantViolation);
+      return reject<void>("pre-dispatch failure raced the dispatch barrier",
+                          "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
     }
 
     cancellations.reserve(operation->participants.size());
     reservation_rows.reserve(operation->participants.size());
-    operation->coordinated_cancellation_in_flight = true;
+    operation->pre_dispatch_cancellation_in_flight = true;
     for (auto& participant : operation->participants) {
       participant.stop_cancelled_pre_dispatch = true;
-      if (admission_refusal || participant.engine == failing_engine) {
-        participant.last_subordinate_error = failure;
-      }
+      participant.last_subordinate_error = failure;
       if (participant.prepared_motion_engine != nullptr && participant.subordinate_id != 0U) {
         cancellations.push_back(Cancellation{participant.prepared_motion_engine,
                                              participant.payload_kind, participant.subordinate_id});
       }
       reservation_rows.push_back({participant.slot_owner, participant.resources});
     }
-    for (auto& row : operation->state.participants) {
-      const auto participant = std::find_if(
-          operation->participants.begin(), operation->participants.end(), [&](const auto& current) {
-            return current.slot_owner.participant_id == row.participant_id;
-          });
-      const bool failed =
-          participant != operation->participants.end() && participant->engine == failing_engine;
-      // An admission refusal applies to every participant alike and takes
-      // the same no-effect failure outcome as a failed preparation.
-      row.state = failed || admission_refusal ? OperationStateKind::kInterventionRequired
-                                              : OperationStateKind::kCancelledPreDispatch;
-      row.progress = 0.0;
-      row.terminal_error =
-          failed || admission_refusal ? std::optional(failure) : std::nullopt;
-    }
-    operation->state.state = OperationStateKind::kInterventionRequired;
-    operation->state.updated_at_ns = clock_.now();
-    stamp_operation_capture_locked(*operation, operation->state);
-    // No row in this section: the stream learns it from memory.
-    note_operation_change_locked();
+    // Nothing is published here: the refusal's end becomes visible only in
+    // the section below that retires it, so a reader that sees the end can
+    // move the robot at once (OD-258). Until then the Kernel treats it as
+    // ended (`ActiveOperation::ended`).
   }
 
   std::optional<ErrorDTO> cancellation_failure;
@@ -550,18 +503,26 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   OperationCommitGuard commit(*this, operation_id);
   std::unique_lock state_lock(state_mutex_);
   auto* operation = find_active_operation_locked(operation_id);
-  if (operation != nullptr) {
-    operation->coordinated_cancellation_in_flight = false;
-  }
   if (operation == nullptr) return Result<void>::Ok();
+  operation->pre_dispatch_cancellation_in_flight = false;
   if (operation->state.stop_event_id) {
-    // Stop may also arrive while the original coordinated abort's provider
-    // cancellations are out. Finish only the ordinary rows through their
-    // actual owner proof/slot transition; moving rows remain Stop-owned.
+    // Stop may also arrive while the refusal's provider cancellations are
+    // out. Finish only the ordinary rows through their actual owner
+    // proof/slot transition; moving rows remain Stop-owned.
     state_lock.unlock();
     commit.release();
-    return discard_uncommitted_ordinary_preparations(operation_id, failing_engine, failure);
+    return discard_uncommitted_ordinary_preparations(operation_id, failure);
   }
+  // An admission refusal takes the same no-effect failure outcome as a
+  // failed preparation.
+  for (auto& row : operation->state.participants) {
+    row.state = OperationStateKind::kInterventionRequired;
+    row.progress = 0.0;
+    row.terminal_error = failure;
+  }
+  operation->state.state = OperationStateKind::kInterventionRequired;
+  operation->state.updated_at_ns = clock_.now();
+  stamp_operation_capture_locked(*operation, operation->state);
   if (cancellation_failure.has_value()) {
     for (auto& row : operation->state.participants) {
       if (row.state == OperationStateKind::kCancelledPreDispatch) {
@@ -580,15 +541,19 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   }
   auto captured = operation->state;
   auto durable = record_operation_state_locked(captured, nullptr,
-      cancellation_failure.has_value() ? "coordinated_prepare_cancel_failed"
-      : admission_refusal              ? "admission_refused_before_dispatch"
-                                       : "coordinated_prepare_failed_before_dispatch");
+      cancellation_failure.has_value() ? "admission_refused_cancel_failed"
+                                       : "admission_refused_before_dispatch");
   if (!durable.ok()) {
     return Result<void>::Err(durable.error());
   }
   if (!durable.value()) return Result<void>::Ok();
   operation->state = std::move(captured);
-  if (operation->dispatch_effect_in_flight() || operation->reconciliation_in_flight() ||
+  // A reconcile pass's claim is no borrow: before dispatch the pass only
+  // advances the preparation, whose own borrow is counted below, and it reads
+  // the operation again by id afterwards. Counting it kept a refusal the pass
+  // itself found (or overlapped) resident, and the robot's next move was
+  // refused `participant_engine_busy` (OD-258).
+  if (operation->dispatch_effect_in_flight() ||
       std::any_of(operation->participants.begin(), operation->participants.end(),
                   [](const auto& participant) {
                     return participant.preparation_borrow_in_flight();
@@ -623,6 +588,8 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
 
 Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   struct Target final {
     IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
     IResolvedParticipantExecutionEngine* engine{};
@@ -644,8 +611,8 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
         operation->recovery_effect_in_flight || participant->prepared_motion_engine == nullptr ||
         participant->subordinate_id == 0U || participant->prepared_dispatch_released ||
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
-        operation->coordinated_dispatch_barrier_released ||
-        (terminal(operation->state.state) && !operation->state.stop_event_id.has_value())) {
+        operation->dispatch_barrier_released ||
+        (operation->ended() && !operation->state.stop_event_id.has_value())) {
       return Result<void>::Ok();
     }
     if (!operation->pending_motion_takeover.empty() && operation->state.preemption &&
@@ -715,20 +682,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     if (stop_owns_terminal) {
       return Result<void>::Ok();
     }
-    bool coordinated = false;
-    {
-      std::lock_guard state_lock(state_mutex_);
-      const auto* operation = find_active_operation_locked(operation_id);
-      coordinated = operation != nullptr && operation->intent.coordination_policy ==
-                                                OperationCoordinationPolicy::kCoordinatedAll;
-    }
-    if (!coordinated) {
-      return apply_subordinate_state(
-          operation_id, target->engine, target->subordinate_id,
-          cancelled ? OperationStateKind::kStopped : OperationStateKind::kInterventionRequired, 0.0,
-          cancelled ? std::optional<ErrorDTO>{} : std::optional(failure));
-    }
-    return fail_pre_dispatch(operation_id, target->engine, failure);
+    return apply_subordinate_state(
+        operation_id, target->engine, target->subordinate_id,
+        cancelled ? OperationStateKind::kStopped : OperationStateKind::kInterventionRequired, 0.0,
+        cancelled ? std::optional<ErrorDTO>{} : std::optional(failure));
   }
 
   if (!snapshot.value().participant || !snapshot.value().backend_prepare_result ||
@@ -858,6 +815,8 @@ void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellation
 Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
     std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   struct DispatchTarget final {
     OperationParticipantId participant_id;
     OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
@@ -910,28 +869,12 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       participant->prepared_advance_in_flight = false;
       return Result<void>::Ok();
     }
-    if (operation->intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll &&
-        !operation->coordinated_dispatch_barrier_released &&
-        std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.stop_owns_reconciliation(); })) {
-      participant->prepared_advance_in_flight = false;
-      state_lock.unlock();
-      commit.release();
-      return discard_uncommitted_ordinary_preparations(operation_id);
-    }
     fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
     if (participant->stop_owns_reconciliation() && operation->state.stop_event_id.has_value()) {
       stop_wakeup = stopping_participant_token(*participant);
       if (stop_wakeup) stop_control_executor_->ArmDeadline(*stop_wakeup, clock_.now());
-    } else if (participant->stop_cancelled_pre_dispatch &&
-               operation->intent.coordination_policy ==
-                   OperationCoordinationPolicy::kCoordinatedAll &&
-               terminal(operation->state.state)) {
-      // The coordinated abort already owns cancellation. A late prepared
-      // read is not permission to cancel or dispatch the participant again.
-      return Result<void>::Ok();
     } else if (participant->slot_state != ResourceSlotState::kReserved ||
-               participant->stop_cancelled_pre_dispatch || terminal(operation->state.state)) {
+               participant->stop_cancelled_pre_dispatch || operation->ended()) {
       cancel_instead = true;
       non_motion_cancel = participant->non_motion_transaction();
       // The read's borrow continues through disposal of its prepared product.
@@ -952,231 +895,193 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
                             "operation_participant_state_missing", ErrorCode::kInvariantViolation);
       }
       state_row->state = OperationStateKind::kPrepared;
-      prepared_state.state = aggregate_participant_state(prepared_state.participants);
+      prepared_state.state = OperationStateKind::kPrepared;
       prepared_state.updated_at_ns = clock_.now();
-
-      const bool all_prepared = std::all_of(
-          operation->participants.begin(), operation->participants.end(),
-          [](const auto& candidate) { return candidate.prepared_participant.has_value(); });
-      if (!all_prepared) {
-        auto durable = record_operation_state_locked(prepared_state,
-                                                     operation->runtime_scale_status.has_value()
-                                                         ? &*operation->runtime_scale_status
-                                                         : nullptr,
-                                                     "coordinated_participant_prepared_waiting");
-        if (!durable.ok()) {
-          return Result<void>::Err(durable.error());
+      std::vector<PreparedMotionDiagnosticsDTO> motion_diagnostics;
+      motion_diagnostics.reserve(operation->participants.size());
+      for (const auto& candidate : operation->participants) {
+        if (candidate.payload_kind != OperationParticipantPayloadKind::kMotion) {
+          continue;
         }
-        if (!durable.value()) {
-          participant = operation->participant_for(engine);
-          if (participant) participant->prepared_advance_in_flight = false;
-          state_lock.unlock();
-          commit.release();
-          return discard_uncommitted_ordinary_preparations(operation_id);
+        if (!candidate.prepared_participant.has_value()) {
+          return reject<void>("prepared barrier lost one motion participant product",
+                              "prepared_motion_product_missing", ErrorCode::kInvariantViolation);
         }
-        operation->state = std::move(prepared_state);
-      } else {
-        prepared_state.state = OperationStateKind::kPrepared;
-        for (auto& row : prepared_state.participants) {
-          row.state = OperationStateKind::kPrepared;
+        auto diagnostic = prepared_motion_diagnostics(*candidate.prepared_participant);
+        if (!diagnostic.ok()) {
+          return Result<void>::Err(diagnostic.error());
         }
-        prepared_state.updated_at_ns = clock_.now();
-        std::vector<PreparedMotionDiagnosticsDTO> motion_diagnostics;
-        motion_diagnostics.reserve(operation->participants.size());
-        for (const auto& candidate : operation->participants) {
-          if (candidate.payload_kind != OperationParticipantPayloadKind::kMotion) {
-            continue;
-          }
-          if (!candidate.prepared_participant.has_value()) {
-            return reject<void>("prepared barrier lost one motion participant product",
-                                "prepared_motion_product_missing", ErrorCode::kInvariantViolation);
-          }
-          auto diagnostic = prepared_motion_diagnostics(*candidate.prepared_participant);
-          if (!diagnostic.ok()) {
-            return Result<void>::Err(diagnostic.error());
-          }
-          motion_diagnostics.push_back(std::move(diagnostic.value()));
-        }
-        std::sort(motion_diagnostics.begin(), motion_diagnostics.end(),
-                  [](const auto& left, const auto& right) {
-                    return left.participant_id < right.participant_id;
-                  });
-        auto durable = record_operation_state_locked(prepared_state,
-            operation->runtime_scale_status.has_value() ? &*operation->runtime_scale_status
-                                                        : nullptr,
-            operation->participants.size() == 1U ? (operation->participants.front().payload_kind ==
-                                                            OperationParticipantPayloadKind::kMotion
-                                                        ? "subordinate_motion_prepared"
-                                                        : "subordinate_command_prepared")
-                                                 : "coordinated_prepare_barrier_complete",
-            motion_diagnostics);
-        if (!durable.ok()) {
-          return Result<void>::Err(durable.error());
-        }
-        if (!durable.value()) {
-          participant = operation->participant_for(engine);
-          if (participant) participant->prepared_advance_in_flight = false;
-          state_lock.unlock();
-          commit.release();
-          return discard_uncommitted_ordinary_preparations(operation_id);
-        }
-        fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
-        const auto cancelled_command = std::find_if(operation->participants.begin(),
-            operation->participants.end(), [](const auto& candidate) {
-              return candidate.non_motion_transaction() && candidate.stop_cancelled_pre_dispatch;
-            });
-        if (cancelled_command != operation->participants.end()) {
-          auto* prepared_engine = cancelled_command->prepared_motion_engine;
-          auto* cancelled_engine = cancelled_command->engine;
-          const auto cancelled_id = cancelled_command->preparation_id;
-          const auto resident = operation->commit_mutex;
-          const bool own_cancel_claim = !cancelled_command->prepared_advance_in_flight;
-          cancelled_command->prepared_advance_in_flight = true;
-          state_lock.unlock();
-          commit.release();
-          const ScopeExit release_cancel([&] {
-            if (!own_cancel_claim) return;
-            std::lock_guard lock(state_mutex_);
-            auto* current = find_active_operation_locked(operation_id);
-            auto* row = current ? current->participant_for(cancelled_engine) : nullptr;
-            if (row && current->commit_mutex == resident && row->preparation_id == cancelled_id) {
-              row->prepared_advance_in_flight = false;
-              settle_completed_control_locked(operation_id);
-              wake_stop_after_preparation_borrow_locked(operation_id);
-            }
+        motion_diagnostics.push_back(std::move(diagnostic.value()));
+      }
+      std::sort(motion_diagnostics.begin(), motion_diagnostics.end(),
+                [](const auto& left, const auto& right) {
+                  return left.participant_id < right.participant_id;
+                });
+      auto durable = record_operation_state_locked(prepared_state,
+          operation->runtime_scale_status.has_value() ? &*operation->runtime_scale_status
+                                                      : nullptr,
+          participant->payload_kind == OperationParticipantPayloadKind::kMotion
+              ? "subordinate_motion_prepared"
+              : "subordinate_command_prepared",
+          motion_diagnostics);
+      if (!durable.ok()) {
+        return Result<void>::Err(durable.error());
+      }
+      if (!durable.value()) {
+        participant = operation->participant_for(engine);
+        if (participant) participant->prepared_advance_in_flight = false;
+        return Result<void>::Ok();
+      }
+      fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
+      const auto cancelled_command = std::find_if(operation->participants.begin(),
+          operation->participants.end(), [](const auto& candidate) {
+            return candidate.non_motion_transaction() && candidate.stop_cancelled_pre_dispatch;
           });
-          const auto cancelled = prepared_engine->CancelPreparedCapabilityCommand(cancelled_id);
-          if (!cancelled.ok()) return cancelled;
-          const auto proof = confirm_prepared_command_no_effect(operation_id, cancelled_engine, cancelled_id);
-          if (!proof.ok()) return Result<void>::Ok();
-          if (!proof.value()) return Result<void>::Ok();
-          return apply_subordinate_state(operation_id, cancelled_engine, cancelled_id,
-              OperationStateKind::kCancelledPreDispatch, 0.0, std::nullopt);
-        }
-        // Final pre-dispatch recheck. The
-        // prepared-state write above released state_mutex_, so attention is
-        // evaluated only here, in the same lock hold that transitions the
-        // slots and releases dispatch: an alarm published or a projection
-        // aged out at any earlier instant is observed. Dispatch none; the
-        // shared pre-dispatch path cancels every prepared participant. Every
-        // refusal here ends this advance's borrow first, so the failure is
-        // not kept resident behind it (OD-258).
-        const auto refuse_before_dispatch = [&](ErrorDTO refusal) {
-          participant = operation->participant_for(engine);
-          if (participant != nullptr) participant->prepared_advance_in_flight = false;
-          state_lock.unlock();
-          commit.release();
-          return fail_pre_dispatch(operation_id, nullptr, std::move(refusal));
-        };
-        if (!operation->manual) {
-          if (auto refusal = operator_alarm_attention_refusal_locked(
-                  operation_resources(operation->participants))) {
-            operation->state = std::move(prepared_state);
-            return refuse_before_dispatch(std::move(*refusal));
+      if (cancelled_command != operation->participants.end()) {
+        auto* prepared_engine = cancelled_command->prepared_motion_engine;
+        auto* cancelled_engine = cancelled_command->engine;
+        const auto cancelled_id = cancelled_command->preparation_id;
+        const auto resident = operation->commit_mutex;
+        const bool own_cancel_claim = !cancelled_command->prepared_advance_in_flight;
+        cancelled_command->prepared_advance_in_flight = true;
+        state_lock.unlock();
+        commit.release();
+        const ScopeExit release_cancel([&] {
+          if (!own_cancel_claim) return;
+          std::lock_guard lock(state_mutex_);
+          auto* current = find_active_operation_locked(operation_id);
+          auto* row = current ? current->participant_for(cancelled_engine) : nullptr;
+          if (row && current->commit_mutex == resident && row->preparation_id == cancelled_id) {
+            row->prepared_advance_in_flight = false;
+            settle_completed_control_locked(operation_id);
+            wake_stop_after_preparation_borrow_locked(operation_id);
           }
+        });
+        const auto cancelled = prepared_engine->CancelPreparedCapabilityCommand(cancelled_id);
+        if (!cancelled.ok()) return cancelled;
+        const auto proof = confirm_prepared_command_no_effect(operation_id, cancelled_engine, cancelled_id);
+        if (!proof.ok()) return Result<void>::Ok();
+        if (!proof.value()) return Result<void>::Ok();
+        return apply_subordinate_state(operation_id, cancelled_engine, cancelled_id,
+            OperationStateKind::kCancelledPreDispatch, 0.0, std::nullopt);
+      }
+      // Final pre-dispatch recheck. The
+      // prepared-state write above released state_mutex_, so attention is
+      // evaluated only here, in the same lock hold that transitions the
+      // slots and releases dispatch: an alarm published or a projection
+      // aged out at any earlier instant is observed. Dispatch none; the
+      // shared pre-dispatch path cancels every prepared participant. Every
+      // refusal here ends this advance's borrow first, so the failure is
+      // not kept resident behind it (OD-258).
+      const auto refuse_before_dispatch = [&](ErrorDTO refusal) {
+        participant = operation->participant_for(engine);
+        if (participant != nullptr) participant->prepared_advance_in_flight = false;
+        state_lock.unlock();
+        commit.release();
+        return fail_pre_dispatch(operation_id, std::move(refusal));
+      };
+      if (!operation->manual) {
+        if (auto refusal = operator_alarm_attention_refusal_locked(
+                operation_resources(operation->participants))) {
+          operation->state = std::move(prepared_state);
+          return refuse_before_dispatch(std::move(*refusal));
         }
+      }
 
-        // Interrupt evaluation is paused while the cell is latched.
-        if (global_io_rule_catalog_ && !cell_latched_locked()) {
-          const auto evaluated = global_io_rule_service_->EvaluateRules();
-          if (!evaluated.ok()) return evaluated;
-          const auto qualified = arm_pending_global_io_rules_locked();
-          if (!qualified.ok()) return qualified;
-          for (const auto& candidate : operation->participants) {
-            if (const auto refusal =
-                    global_io_rule_command_refusal_locked(candidate.binding.value(), operation)) {
-              return refuse_before_dispatch(*refusal);
-            }
-          }
-        }
-        const auto armed = arm_io_rules_locked(*operation);
-        if (!armed.ok()) {
-          const auto retired = retire_io_rules_locked(*operation);
-          if (!retired.ok()) {
-            return retired;
-          }
-          return refuse_before_dispatch(armed.error());
-        }
-        auto response = process_io_rule_evidence_locked(io_stop_handoff, &operation_id);
-        if (response.ok())
-          response = process_global_io_rule_evidence_locked(io_stop_handoff, &operation_id);
-        if (!response.ok()) {
-          return response;
-        }
-        if (operation->state.stop_event_id) return Result<void>::Ok();
+      // Interrupt evaluation is paused while the cell is latched.
+      if (global_io_rule_catalog_ && !cell_latched_locked()) {
+        const auto evaluated = global_io_rule_service_->EvaluateRules();
+        if (!evaluated.ok()) return evaluated;
+        const auto qualified = arm_pending_global_io_rules_locked();
+        if (!qualified.ok()) return qualified;
         for (const auto& candidate : operation->participants) {
-          if (const auto refusal = global_io_rule_command_refusal_locked(candidate.binding.value(), operation)) {
+          if (const auto refusal =
+                  global_io_rule_command_refusal_locked(candidate.binding.value(), operation)) {
             return refuse_before_dispatch(*refusal);
           }
         }
-        // The durable Prepared copy predates arm/evidence evaluation. Preserve
-        // those freshly owned outcomes for the same exact participant rows.
-        if (!std::equal(prepared_state.participants.begin(),
-                        prepared_state.participants.end(),
-                        operation->state.participants.begin(),
-                        operation->state.participants.end(),
-                        [](const auto &prepared, const auto &current) {
-                          return prepared.participant_id ==
-                                 current.participant_id;
-                        })) {
-          return reject<void>(
-              "prepared rule outcomes lost their exact participant rows",
-              "io_rule_participant_state_mismatch",
-              ErrorCode::kInvariantViolation);
-        }
-        std::vector<ResourceSlotReservationOwnerDTO> rows;
-        rows.reserve(operation->participants.size());
-        for (const auto& candidate : operation->participants) {
-          rows.push_back({candidate.slot_owner, candidate.resources});
-        }
-        std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) {
-          return std::tie(left.owner.operation_id, left.owner.participant_id) <
-                 std::tie(right.owner.operation_id, right.owner.participant_id);
-        });
-        auto transitioned =
-            operation->participants.size() == 1U
-                ? resource_slots_->transition(operation->participants.front().slot_owner,
-                                              operation->participants.front().resources,
-                                              ResourceSlotState::kDispatched)
-                : resource_slots_->transition_batch(rows, ResourceSlotState::kDispatched);
-        if (!transitioned.ok()) {
-          return transitioned;
-        }
-        for (std::size_t index = 0U; index < prepared_state.participants.size(); ++index)
-          prepared_state.participants[index].io_rule_outcomes =
-              std::move(operation->state.participants[index].io_rule_outcomes);
-        operation->state = std::move(prepared_state);
-        operation->coordinated_dispatch_barrier_released = true;
-        dispatch_targets.reserve(operation->participants.size());
-        for (auto& candidate : operation->participants) {
-          if (!candidate.prepared_participant.has_value() ||
-              candidate.prepared_motion_engine == nullptr || candidate.subordinate_id == 0U) {
-            return reject<void>("complete prepared barrier lost one participant product",
-                                "coordinated_prepared_product_missing",
-                                ErrorCode::kInvariantViolation);
-          }
-          const auto public_row =
-              std::find_if(operation->state.participants.begin(),
-                           operation->state.participants.end(), [&](const auto& row) {
-                             return row.participant_id == candidate.slot_owner.participant_id;
-                           });
-          if (public_row == operation->state.participants.end()) {
-            return reject<void>("complete prepared barrier lost one public participant row",
-                                "operation_participant_state_missing",
-                                ErrorCode::kInvariantViolation);
-          }
-          candidate.slot_state = ResourceSlotState::kDispatched;
-          dispatch_targets.push_back(DispatchTarget{
-              candidate.slot_owner.participant_id, candidate.payload_kind,
-              candidate.prepared_motion_engine, candidate.engine, candidate.subordinate_id,
-              candidate.prepared_participant->prepared_contract_digest,
-              public_row->command_id});
-        }
-        std::sort(dispatch_targets.begin(), dispatch_targets.end(),
-                  [](const auto& left, const auto& right) {
-                    return left.participant_id < right.participant_id;
-                  });
       }
+      const auto armed = arm_io_rules_locked(*operation);
+      if (!armed.ok()) {
+        const auto retired = retire_io_rules_locked(*operation);
+        if (!retired.ok()) {
+          return retired;
+        }
+        return refuse_before_dispatch(armed.error());
+      }
+      auto response = process_io_rule_evidence_locked(io_stop_handoff, &operation_id);
+      if (response.ok())
+        response = process_global_io_rule_evidence_locked(io_stop_handoff, &operation_id);
+      if (!response.ok()) {
+        return response;
+      }
+      // A Stop that touched the operation settles it, except a pneumatic
+      // logical record (OD-446): its Stop only stamped it (no fence, it
+      // completes by itself), so nothing else would ever dispatch or end it.
+      if (operation->state.stop_event_id &&
+          !std::all_of(operation->participants.begin(), operation->participants.end(),
+                       [](const auto& row) { return row.pneumatic_logical_record(); }))
+        return Result<void>::Ok();
+      for (const auto& candidate : operation->participants) {
+        if (const auto refusal = global_io_rule_command_refusal_locked(candidate.binding.value(), operation)) {
+          return refuse_before_dispatch(*refusal);
+        }
+      }
+      // The durable Prepared copy predates arm/evidence evaluation. Preserve
+      // those freshly owned outcomes for the same exact participant rows.
+      if (!std::equal(prepared_state.participants.begin(),
+                      prepared_state.participants.end(),
+                      operation->state.participants.begin(),
+                      operation->state.participants.end(),
+                      [](const auto &prepared, const auto &current) {
+                        return prepared.participant_id ==
+                               current.participant_id;
+                      })) {
+        return reject<void>(
+            "prepared rule outcomes lost their exact participant rows",
+            "io_rule_participant_state_mismatch",
+            ErrorCode::kInvariantViolation);
+      }
+      auto transitioned = resource_slots_->transition(operation->participants.front().slot_owner,
+                                                      operation->participants.front().resources,
+                                                      ResourceSlotState::kDispatched);
+      if (!transitioned.ok()) {
+        return transitioned;
+      }
+      for (std::size_t index = 0U; index < prepared_state.participants.size(); ++index)
+        prepared_state.participants[index].io_rule_outcomes =
+            std::move(operation->state.participants[index].io_rule_outcomes);
+      operation->state = std::move(prepared_state);
+      operation->dispatch_barrier_released = true;
+      dispatch_targets.reserve(operation->participants.size());
+      for (auto& candidate : operation->participants) {
+        if (!candidate.prepared_participant.has_value() ||
+            candidate.prepared_motion_engine == nullptr || candidate.subordinate_id == 0U) {
+          return reject<void>("the released prepared participant lost its product",
+                              "released_prepared_product_missing",
+                              ErrorCode::kInvariantViolation);
+        }
+        const auto public_row =
+            std::find_if(operation->state.participants.begin(),
+                         operation->state.participants.end(), [&](const auto& row) {
+                           return row.participant_id == candidate.slot_owner.participant_id;
+                         });
+        if (public_row == operation->state.participants.end()) {
+          return reject<void>("complete prepared barrier lost one public participant row",
+                              "operation_participant_state_missing",
+                              ErrorCode::kInvariantViolation);
+        }
+        candidate.slot_state = ResourceSlotState::kDispatched;
+        dispatch_targets.push_back(DispatchTarget{
+            candidate.slot_owner.participant_id, candidate.payload_kind,
+            candidate.prepared_motion_engine, candidate.engine, candidate.subordinate_id,
+            candidate.prepared_participant->prepared_contract_digest,
+            public_row->command_id});
+      }
+      std::sort(dispatch_targets.begin(), dispatch_targets.end(),
+                [](const auto& left, const auto& right) {
+                  return left.participant_id < right.participant_id;
+                });
     }
   }
 
@@ -1215,7 +1120,6 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         OperationStateKind::kCancelledPreDispatch, 0.0, std::nullopt);
   }
 
-  std::vector<OperationParticipantId> attempted_participants;
   for (const auto& dispatch_target : dispatch_targets) {
     struct AdmissionStop final {
       RequestKey key;
@@ -1252,7 +1156,19 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           global_dispatch_refusal = global_io_rule_command_refusal_locked(participant->binding.value(), operation);
         }
       }
-      if (!global_dispatch_refusal) {
+      if (global_dispatch_refusal) {
+        // OD-426: nothing was sent. Undo this advance's own release (the slot
+        // leaves Dispatched for Terminal) and end its borrow, so the refusal
+        // below ends the operation with no effect, as at the barrier.
+        const auto ended = resource_slots_->transition(participant->slot_owner,
+                                                       participant->resources,
+                                                       ResourceSlotState::kTerminal);
+        if (!ended.ok()) return ended;
+        participant->slot_state = ResourceSlotState::kTerminal;
+        operation->dispatch_barrier_released = false;
+        if (auto* advancing = operation->participant_for(engine))
+          advancing->prepared_advance_in_flight = false;
+      } else {
         fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
         cancelled_before_provider = participant->non_motion_transaction() &&
                                     participant->stop_cancelled_pre_dispatch;
@@ -1269,8 +1185,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           cancelled_before_provider = true;
         } else if (admission_closed || handover_stale) {
           // Reuse exact Stop settlement for an admitted operation whose final
-          // dispatch lost to a cell fault. Unreleased products are cancelled;
-          // any already-released coordinated participant is physically stopped.
+          // dispatch lost to a cell fault. Its unreleased product is cancelled.
           admission_stop = AdmissionStop{
               owned_kernel_request_key(operation->admission_closed_stop_key),
               StopOperationTargetDTO{operation_id, operation->state.operation_revision},
@@ -1278,13 +1193,14 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         } else if (!cancelled_before_provider) {
           participant->prepared_dispatch_released = true;
           participant->dispatch_effect_in_flight = true;
-          attempted_participants.push_back(dispatch_target.participant_id);
         }
       }
     }
 
+    // The refused request was not sent: its typed refusal ends the
+    // operation, its prepared product is cancelled and its resources freed.
     if (global_dispatch_refusal)
-      return fail_pre_dispatch(operation_id, dispatch_target.engine, *global_dispatch_refusal);
+      return fail_pre_dispatch(operation_id, std::move(*global_dispatch_refusal));
     if (admission_stop.has_value()) {
       // Never refused (§5.3): the operation's participants are stopped.
       (void)submit_stop(internal_operation_stop(
@@ -1367,6 +1283,12 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           operation == nullptr ? nullptr : operation->participant_for(dispatch_target.engine);
       if (participant != nullptr && participant->subordinate_id == dispatch_target.preparation_id) {
         participant->dispatch_effect_in_flight = false;
+        // A settlement refused while the dispatch was in flight
+        // (`operation_effect_in_flight`) may be sent again now: the
+        // section's unlock raises the change signal its waiters follow.
+        state_mutex_.owe_change_signal();
+        // OD-450: a completion held back by this dispatch is retired now.
+        note_completed_retirement_locked(*operation);
         if (participant->deferred_stop_settlement.has_value()) {
           deferred_settlement = std::move(participant->deferred_stop_settlement);
           participant->deferred_stop_settlement.reset();
@@ -1518,140 +1440,19 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       auto failed = apply_subordinate_state(operation_id, dispatch_target.engine,
           dispatch_target.preparation_id, OperationStateKind::kFailed, 0.0, dispatched.error());
       if (!failed.ok()) return failed;
-      continue;  // Ordinary final Failure, not coordinated containment/fault.
+      continue;  // Ordinary final Failure.
     }
-    if (dispatch_targets.size() == 1U) {
-      return apply_subordinate_state(
-          operation_id, dispatch_target.engine, dispatch_target.preparation_id,
-          OperationStateKind::kInterventionRequired, 0.0, dispatched.error());
-    }
-
-    const ErrorDTO partial_failure{
-        std::string(to_string(ErrorCode::kExecutionRejected)),
-        "coordinated dispatch failed after the barrier released physical work",
-        {{"reason", "operation_partial_dispatch"},
-         {"backend_reason", dispatched.error().details.contains("reason")
-                                ? dispatched.error().details.at("reason")
-                                : dispatched.error().code}}};
-    std::vector<CancellationTarget> cancellations;
-    std::vector<OperationParticipantId> undispatched_participants;
-    std::optional<OperationStateDTO> partial_state;
-    RequestKey partial_stop_key;
-    {
-      std::lock_guard state_lock(state_mutex_);
-      auto* operation = find_active_operation_locked(operation_id);
-      if (operation == nullptr || operation->state.stop_event_id.has_value()) {
-        return Result<void>::Ok();
-      }
-      for (auto& candidate : operation->participants) {
-        const bool attempted =
-            std::find(attempted_participants.begin(), attempted_participants.end(),
-                      candidate.slot_owner.participant_id) != attempted_participants.end();
-        auto state_row =
-            std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
-                         [&](const auto& row) {
-                           return row.participant_id == candidate.slot_owner.participant_id;
-                         });
-        if (state_row == operation->state.participants.end()) {
-          continue;
-        }
-        if (attempted) {
-          state_row->state = OperationStateKind::kDispatching;
-          if (candidate.slot_owner.participant_id == dispatch_target.participant_id) {
-            state_row->terminal_error = partial_failure;
-          }
-          continue;
-        }
-        candidate.stop_cancelled_pre_dispatch = true;
-        state_row->state = OperationStateKind::kCancelledPreDispatch;
-        state_row->terminal_error.reset();
-        undispatched_participants.push_back(candidate.slot_owner.participant_id);
-        if (candidate.prepared_motion_engine != nullptr && candidate.subordinate_id != 0U) {
-          cancellations.push_back(CancellationTarget{
-              candidate.prepared_motion_engine, candidate.payload_kind, candidate.subordinate_id});
-        }
-      }
-      operation->state.state = OperationStateKind::kDispatching;
-      operation->state.updated_at_ns = clock_.now();
-      operation->coordinated_cancellation_in_flight = !cancellations.empty();
-      partial_state = operation->state;
-      post_operation_state_locked(*operation,
-                                  JournalOperationState{*partial_state, std::nullopt,
-                                                        "operation_partial_dispatch", {}},
-                                  "operation_partial_dispatch");
-      partial_stop_key = owned_kernel_request_key(operation->partial_dispatch_stop_key);
-    }
-    std::sort(attempted_participants.begin(), attempted_participants.end());
-    // S13: exactly the released participants are stopped; the undispatched
-    // ones are cancelled below by the operation's own failure path. Built
-    // before the Stop takes the Kernel lock.
-    std::vector<StopParticipantRef> released;
-    released.reserve(attempted_participants.size());
-    for (const auto& id : attempted_participants)
-      released.push_back(StopParticipantRef{id.operation_id, id.ordinal - 1U});
-    StopRequest containment;
-    containment.request_key = partial_stop_key;
-    containment.kind = StopKind::kPartialDispatch;
-    containment.selector = StopSelectorKind::kParticipants;
-    containment.participants = released;
-    containment.source_label = "kernel.partial_dispatch";
-    containment.reason = "operation_partial_dispatch";
-    containment.attribution_rank = StopAttribution{StopAttributionClass::kOperator, 0, 0U};
-    (void)submit_stop(containment);
-
-    if (!undispatched_participants.empty()) {
-      std::lock_guard state_lock(state_mutex_);
-      // Stop advances every participant owner revision, including siblings
-      // outside its containment scope. Resolve the captured identities now.
-      std::vector<ResourceSlotReservationOwnerDTO> undispatched_rows;
-      if (const auto* operation = find_active_operation_locked(operation_id)) {
-        for (const auto& id : undispatched_participants) {
-          const auto participant = std::find_if(
-              operation->participants.begin(), operation->participants.end(),
-              [&](const auto& row) { return row.slot_owner.participant_id == id; });
-          if (participant != operation->participants.end())
-            undispatched_rows.push_back({participant->slot_owner, participant->resources});
-        }
-      }
-      std::sort(undispatched_rows.begin(), undispatched_rows.end(),
-                [](const auto& left, const auto& right) {
-                  return std::tie(left.owner.operation_id, left.owner.participant_id) <
-                         std::tie(right.owner.operation_id, right.owner.participant_id);
-                });
-      auto terminalized = undispatched_rows.size() == undispatched_participants.size()
-          ? resource_slots_->transition_batch(undispatched_rows, ResourceSlotState::kTerminal)
-          : reject<void>("partial dispatch cancellation lost its participant owner",
-                         "operation_participant_state_missing", ErrorCode::kInvariantViolation);
-      auto released = terminalized.ok() ? resource_slots_->release_batch(undispatched_rows)
-                                        : Result<void>::Err(terminalized.error());
-      if (auto* operation = find_active_operation_locked(operation_id);
-          released.ok() && operation != nullptr) {
-        for (auto& candidate : operation->participants) {
-          if (std::find(attempted_participants.begin(), attempted_participants.end(),
-                        candidate.slot_owner.participant_id) == attempted_participants.end()) {
-            candidate.slot_state = ResourceSlotState::kTerminal;
-          }
-        }
-      }
-    }
-    for (const auto& cancellation : cancellations) {
-      static_cast<void>(cancel_prepared_participant(
-          *cancellation.prepared_engine, cancellation.payload_kind, cancellation.preparation_id));
-    }
-    {
-      std::lock_guard state_lock(state_mutex_);
-      auto* operation = find_active_operation_locked(operation_id);
-      if (operation == nullptr) return Result<void>::Ok();
-      operation->coordinated_cancellation_in_flight = false;
-      settle_completed_control_locked(operation_id);
-    }
-    return Result<void>::Ok();
+    return apply_subordinate_state(
+        operation_id, dispatch_target.engine, dispatch_target.preparation_id,
+        OperationStateKind::kInterventionRequired, 0.0, dispatched.error());
   }
   return Result<void>::Ok();
 }
 
 Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_command(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   std::optional<std::uint64_t> cancelled_preparation;
   IResolvedPreparedParticipantExecutionEngine* cancelled_engine{};
   std::shared_ptr<std::mutex> cancelled_resident;
@@ -1721,8 +1522,8 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
         operation->recovery_effect_in_flight || participant->prepared_motion_engine == nullptr ||
         participant->subordinate_id == 0U || participant->prepared_dispatch_released ||
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
-        operation->coordinated_dispatch_barrier_released ||
-        (terminal(operation->state.state) && !operation->state.stop_event_id.has_value())) {
+        operation->dispatch_barrier_released ||
+        (operation->ended() && !operation->state.stop_event_id.has_value())) {
       return Result<void>::Ok();
     }
     const auto state_row =
@@ -1774,7 +1575,6 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
                   : "prepared command failed before dispatch",
         cancelled ? "prepared_command_cancelled_pre_dispatch" : "prepared_command_prepare_failed"));
     bool stop_owns_terminal = false;
-    bool coordinated = false;
     {
       std::lock_guard state_lock(state_mutex_);
       auto* operation = find_active_operation_locked(operation_id);
@@ -1784,8 +1584,6 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
         participant->prepared_advance_in_flight = false;
         participant->last_subordinate_error = failure;
         stop_owns_terminal = participant->stop_owns_reconciliation();
-        coordinated =
-            operation->intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll;
         if (stop_owns_terminal) {
           settle_completed_control_locked(operation_id);
           wake_stop_after_preparation_borrow_locked(operation_id);
@@ -1794,9 +1592,6 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
     }
     if (stop_owns_terminal) {
       return Result<void>::Ok();
-    }
-    if (coordinated) {
-      return fail_pre_dispatch(operation_id, target->engine, failure);
     }
     const bool pneumatic =
         target->readiness &&
@@ -1843,7 +1638,10 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
     bool* durable_applied, std::optional<std::uint64_t> exact_gripper_preparation,
     std::optional<std::uint64_t> exact_gripper_generation,
     std::optional<CommandTargetId> exact_gripper_target) {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   if (durable_applied) *durable_applied = false;
+  std::optional<ParticipantFinalStateDTO> final_state;
   {
     std::lock_guard state_lock(state_mutex_);
     auto* operation = find_active_operation_locked(operation_id);
@@ -1851,7 +1649,6 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
     if (participant != nullptr && participant->stop_owns_reconciliation()) {
       // The participant's Stop attempt owns its terminal. A
       // synchronous Stop callback must never wait behind the ordinary gate.
-      // Unaffected siblings of a partial Stop still follow the ordinary path.
       if (terminal_error.has_value() && participant->subordinate_id == subordinate_id)
         participant->last_subordinate_error = terminal_error;
       return Result<void>::Ok();
@@ -1924,6 +1721,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       const auto current = engine->get_status();
       if (current.execution_id != subordinate_id) return Result<void>::Ok();
       terminal_fact = current.fact;
+      final_state = current.final_state;
       const auto observed = participant_operation_state(current);
       if (observed != state) terminal_error.reset();
       state = observed;
@@ -1944,7 +1742,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   auto* active_participant =
       active_operation == nullptr ? nullptr : active_operation->participant_for(engine);
   if (active_participant == nullptr || active_operation->recovery_effect_in_flight ||
-      active_operation->coordinated_cancellation_in_flight) {
+      active_operation->pre_dispatch_cancellation_in_flight) {
     return Result<void>::Ok();
   }
   if (exact_gripper_preparation &&
@@ -2041,7 +1839,6 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       participant.state == OperationStateKind::kFailed && participant.terminal_error &&
       participant.terminal_error->details.contains("pneumatic_transaction_final") &&
       participant.terminal_error->details.at("pneumatic_transaction_final") == "true") {
-    // Finality is per owner row even while a coordinated sibling is active.
     // Late provider Success cannot rewrite the first terminal transaction.
     return Result<void>::Ok();
   }
@@ -2183,6 +1980,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   observed_participant.state = state;
   observed_participant.progress = bounded_progress;
   observed_participant.terminal_fact = std::move(terminal_fact);
+  // D27: kept once known (the motion's stop pose).
+  if (final_state) observed_participant.final_state = std::move(final_state);
   if (terminal(state)) {
     observed_participant.terminal_error = std::move(terminal_error);
   }
@@ -2231,6 +2030,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   }
   active_operation->state = std::move(observed_state);
   if (durable_applied) *durable_applied = true;
+  // OD-450: the controller reported the completion: the Kernel settles it.
+  note_completed_retirement_locked(*active_operation);
   state_lock.unlock();
   if (journaled_gripper_owner_loss) {
     // Only the applied owner-loss fact authorizes retiring this command.
@@ -2270,6 +2071,22 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     }
     if (stop_wakeup.has_value()) stop_control_executor_->Publish(*stop_wakeup);
     return;
+  }
+  if (event.type == KernelEventType::kRecoveryAssessmentChanged) {
+    // OD-396: the participant published a changed recovery assessment (e.g.
+    // at "terminal_cleanup_completed"). Each active operation it serves owes
+    // a new publication of its own assessment, which the event stream's
+    // reader makes; the unlock raises the change signal. The event then
+    // takes its ordinary path below.
+    std::lock_guard state_lock(state_mutex_);
+    bool owed = false;
+    for (auto& [id, operation] : active_operations_) {
+      static_cast<void>(id);
+      if (operation->participant_for(engine) == nullptr) continue;
+      ++operation->recovery_assessment_inputs_changed;
+      owed = true;
+    }
+    if (owed) state_mutex_.owe_change_signal();
   }
   std::optional<OperationNumber> pending_owner;
   {
@@ -2323,7 +2140,7 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
       auto* operation =
           operation_id.has_value() ? find_active_operation_locked(*operation_id) : nullptr;
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
-      if (operation != nullptr && participant != nullptr && !terminal(operation->state.state)) {
+      if (operation != nullptr && participant != nullptr && !operation->ended()) {
         auto collision_details = event.details;
         // Lost or stale measured robot state, and (OD-217) collision checks
         // that did not run in time, stop motion through the same containment,
@@ -2419,7 +2236,7 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
       auto* operation =
           operation_id.has_value() ? find_active_operation_locked(*operation_id) : nullptr;
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
-      if (operation != nullptr && participant != nullptr && !terminal(operation->state.state) &&
+      if (operation != nullptr && participant != nullptr && !operation->ended() &&
           !operation->state.stop_event_id.has_value()) {
         hold_stop = OperationStop{
             owned_kernel_request_key(participant->zero_speed_hold_stop_key,
@@ -2508,7 +2325,6 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
   std::optional<OperationNumber> operation_id;
   std::optional<StopControlWorkToken> stop_wakeup;
   bool aggregate_stop_owns_terminal = false;
-  std::optional<ErrorDTO> coordinated_pre_dispatch_failure;
   {
     std::lock_guard state_lock(state_mutex_);
     operation_id = find_event_operation_locked(engine, event.execution_id, subscription_id);
@@ -2528,23 +2344,6 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
         stop_control_executor_->ArmDeadline(deferred.stop_token, clock_.now());
       }
       return;
-    }
-    if (operation != nullptr && terminal(state) && state != OperationStateKind::kCompleted &&
-        operation->intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll &&
-        !operation->state.stop_event_id.has_value() &&
-        !operation->coordinated_dispatch_barrier_released &&
-        std::none_of(
-            operation->participants.begin(), operation->participants.end(),
-            [](const auto& participant) { return participant.prepared_dispatch_released; })) {
-      const auto* participant = operation->participant_for(engine);
-      coordinated_pre_dispatch_failure =
-          event.error.has_value() ? event.error : participant->last_subordinate_error;
-      if (!coordinated_pre_dispatch_failure.has_value()) {
-        coordinated_pre_dispatch_failure =
-            error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "coordinated participant terminated before dispatch",
-                  "coordinated_pre_dispatch_terminal_failure");
-      }
     }
     const auto* stop_participant =
         operation == nullptr ? nullptr : operation->participant_for(engine);
@@ -2571,13 +2370,6 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     // wake-up/evidence fact, not a competing operation transition.
     return;
   }
-  if (coordinated_pre_dispatch_failure.has_value()) {
-    // The execution owner's terminal event is decisive even if its private
-    // prepared-session cleanup follows that event. An earlier error alone
-    // was not decisive. Reuse the abort claim, including recursive callbacks.
-    (void)fail_pre_dispatch(*operation_id, engine, std::move(*coordinated_pre_dispatch_failure));
-    return;
-  }
   if (!operation_id.has_value()) {
     return;
   }
@@ -2586,6 +2378,8 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
 }
 
 Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
+  // OD-450: completions this call recorded or released are retired after its locks.
+  const ScopeExit retire_completed([this] { retire_completed_operations(); });
   std::vector<OperationNumber> takeover_owners;
   // OD-149: speed steps the speed-scale thread left pending (busy commit
   // guard) or failures it left to record. Empty: no further work.
@@ -2620,20 +2414,6 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
     bool cancelled_preparation_pending{};
     std::optional<ControlBindingId> runtime_scale_control_binding_id;
   };
-  std::vector<OperationNumber> interrupted_barriers;
-  {
-    std::lock_guard lock(state_mutex_);
-    for (const auto& [id, operation] : active_operations_)
-      if (operation->intent.coordination_policy == OperationCoordinationPolicy::kCoordinatedAll &&
-          !operation->coordinated_dispatch_barrier_released &&
-          std::any_of(operation->participants.begin(), operation->participants.end(),
-              [](const auto& row) { return row.stop_owns_reconciliation() || row.stop_cancelled_pre_dispatch; }))
-        interrupted_barriers.push_back(id);
-  }
-  for (const auto& id : interrupted_barriers) {
-    const auto discarded = discard_uncommitted_ordinary_preparations(id);
-    if (!discarded.ok()) return discarded;
-  }
   std::vector<ReconcileTarget> targets;
   {
     std::lock_guard state_lock(state_mutex_);
@@ -2646,7 +2426,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
       // subordinate I/O.
       if (operation->pending_control.has_value() ||
           operation->recovery_effect_in_flight ||
-          operation->coordinated_cancellation_in_flight) {
+          operation->pre_dispatch_cancellation_in_flight) {
         continue;
       }
       for (auto& participant : operation->participants) {
@@ -2704,7 +2484,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
       if (!applied.ok() || !dispatch_released) {
         // Preparation is effect-free. Do not reinterpret the subordinate's
         // private Planning/Validating state as public execution progress while
-        // the owner still holds the coordinated dispatch barrier.
+        // the owner still holds the dispatch barrier.
       } else {
         applied = apply_subordinate_state(target.operation_id, target.engine, target.subordinate_id,
                                           target.public_state, 0.0, std::nullopt, true);

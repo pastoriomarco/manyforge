@@ -19,11 +19,14 @@ import time
 from typing import Any, Sequence
 
 # `docker exec` does not inherit shell exports made by the container
-# entrypoint. Keep this tool and every service it starts self-contained.
+# entrypoint. Keep this tool and every service it starts self-contained: the
+# source roots are those of the tree this script belongs to (/workspace in
+# the workbench and the image).
+_TREE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SOURCE_ROOTS = (
-    "/workspace",
-    "/workspace/manyforge_behavior",
-    "/workspace/manyforge_ros",
+    _TREE,
+    os.path.join(_TREE, "manyforge_behavior"),
+    os.path.join(_TREE, "manyforge_ros"),
 )
 for _source_root in _SOURCE_ROOTS:
     if _source_root not in sys.path:
@@ -40,6 +43,10 @@ from manyforge_operator.application_processes import (
     parent_death_preexec,
     request_manager_shutdown,
     write_document as write_application_processes,
+)
+from manyforge_operator.filesystem_roots import (
+    filesystem_roots_value,
+    launch_filesystem_roots,
 )
 from scripts.lib.export_retention import create_host_ros_log_session, run_session
 from scripts.lib.workbench_session import Session
@@ -70,7 +77,6 @@ RELEASE_CXX_FLAGS = "-O3 -DNDEBUG -g"
 SERVED_PYTHON_PACKAGES = (
     "manyforge_behavior/manyforge_behavior",
     "manyforge_headless_api",
-    "manyforge_program_runner",
     "manyforge_composer/backend",
     "manyforge_assistant_bridge",
     "manyforge_ros",
@@ -78,7 +84,7 @@ SERVED_PYTHON_PACKAGES = (
 BOOTSTRAP_ROOT = CACHE_ROOT / "repository-bootstrap-package"
 # Installation configuration, independent of the optional startup project.
 # Preserve the existing workbench identity; never mint one per Load or restart.
-WORKBENCH_CELL_ID = "c1_build_authority_cell"
+WORKBENCH_CELL_ID = "canonical_empty_cell"
 BOOTSTRAP_ADMISSION = f"canonical-empty-admission.{WORKBENCH_CELL_ID}.json"
 ACTIVATION_PREPARER = (
     DEPLOYMENT_AUTHORING_BUILD / "manyforge_prepare_activation"
@@ -87,6 +93,9 @@ CANONICAL_EMPTY_GENERATOR = (
     DEPLOYMENT_AUTHORING_BUILD / "manyforge_generate_canonical_empty_package"
 )
 MANAGER_BINARY = HEADLESS_BUILD / "manyforge_manager_daemon"
+# The Program engine, built in the same graph and placed beside the Manager
+# (contract 1; S2.5); started by the Manager under the role program_runner.
+PROGRAM_ENGINE_BINARY = HEADLESS_BUILD / "manyforge_program_engine"
 NODE_CATALOG = WORKSPACE / "manyforge_behavior/resources/node_catalog.yaml"
 NODE_ENVIRONMENT_MANIFEST = (
     WORKSPACE / "manyforge_behavior/resources/node_environment_manifest.yaml"
@@ -114,7 +123,7 @@ class NativeBuildMissingError(WorkbenchError):
     """serve found a native artifact the separate build step must produce."""
 
 
-def _project_scenario_id(raw_path: str, *, allowed_root: Path) -> str:
+def _project_scenario_id(raw_path: str, *, allowed_roots: Sequence[Path]) -> str:
     """Read only the bounded project identity needed by launcher status."""
 
     from manyforge_behavior.canonical_artifact import (
@@ -122,13 +131,13 @@ def _project_scenario_id(raw_path: str, *, allowed_root: Path) -> str:
         load_strict_json_yaml,
     )
 
-    root = allowed_root.resolve(strict=True)
+    roots = [root.resolve(strict=True) for root in allowed_roots]
     candidate = Path(raw_path).expanduser()
     project = candidate.resolve(strict=True)
     if (
         candidate.is_symlink()
         or not project.is_dir()
-        or not project.is_relative_to(root)
+        or not any(project.is_relative_to(root) for root in roots)
     ):
         raise WorkbenchError("Scenario project is outside the workbench project root")
     manifest = project / "scenario.yaml"
@@ -165,11 +174,41 @@ def _json(value: Any) -> str:
     return json.dumps(value, allow_nan=False, indent=2, sort_keys=True)
 
 
-def _composer_filesystem_roots(artifact_root: Path) -> str:
-    """Keep examples available alongside folders mounted by the launcher."""
+def _project_roots(artifact_root: Path) -> list[Path]:
+    """The examples and the project folders the launcher mounted."""
 
     extra_roots = os.environ.get("MANYFORGE_DEV_PROJECT_ROOTS", "")
-    return f"{artifact_root},{extra_roots}" if extra_roots else str(artifact_root)
+    return [artifact_root, *(Path(root) for root in extra_roots.split(",") if root)]
+
+
+def _read_filesystem_roots(artifact_root: Path) -> tuple[Path, ...]:
+    """The folders Composer and Headless read below (MANYFORGE_FS_ROOTS).
+
+    The examples (Composer's default browse folder), the mounted project
+    folders and the workbench folder, which holds ManyForge's own content:
+    the examples' shipped model sources (OD-335).
+    """
+
+    return launch_filesystem_roots(*_project_roots(artifact_root), WORKSPACE)
+
+
+def _container_project_path(raw_path: str) -> str:
+    """A host path under a mounted project folder, as this container sees it.
+
+    The launcher mounts each site-settings project folder and records the
+    host and container paths (MANYFORGE_PROJECT_ROOT_MAPPINGS); any other
+    path is already a container path (for example examples/<name>.scenario).
+    """
+
+    if not os.path.isabs(raw_path):
+        return raw_path
+    path = os.path.normpath(raw_path)
+    for mapping in json.loads(os.environ.get("MANYFORGE_PROJECT_ROOT_MAPPINGS") or "[]"):
+        host = os.path.normpath(mapping["hostPath"])
+        if os.path.commonpath((host, path)) == host:
+            return os.path.normpath(
+                os.path.join(mapping["containerPath"], os.path.relpath(path, host)))
+    return raw_path
 
 
 def _run(
@@ -226,6 +265,7 @@ def _pybind11_cmake_dir() -> str:
 
 def _current_backend() -> Path:
     _built_file(MANAGER_BINARY, "current Manager", executable=True)
+    _built_file(PROGRAM_ENGINE_BINARY, "current Program engine", executable=True)
     return _built_extension(HEADLESS_BUILD, "manyforge_headless_py", "current Headless Python extension")
 
 
@@ -293,6 +333,7 @@ def _ensure_current_ros_backend() -> tuple[Path, Path]:
         "manyforge_ros2_control_execution_host",
         "manyforge_roboplan_candidate_worker",
         "manyforge_manager_daemon",
+        "manyforge_program_engine",
         "manyforge_headless_py",
         "manyforge_core_py",
     )
@@ -454,30 +495,52 @@ def _ensure_repository_bootstrap_package() -> Path:
 
 
 def _capture_ros_bootstrap_project(
-    project_path: str, *, allowed_root: Path
+    project_path: str,
+    *,
+    allowed_roots: Sequence[Path],
+    read_roots: Sequence[Path] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Capture the intended first Load through the ordinary authoring owners."""
+    """Capture the intended first Load through the ordinary authoring owners.
+
+    The project must lie in ``allowed_roots`` (the startup project folders);
+    its model sources and scene meshes follow the project path rule over
+    ``read_roots`` (by default the workbench folder and ``allowed_roots``),
+    the folders Composer and Headless read below."""
 
     from manyforge_behavior.model_source_capture import (
         ModelSourceCaptureError,
+        SceneMeshPathError,
         capture_deployment_model_sources,
+        capture_program_scene_meshes,
     )
     from manyforge_behavior.node_environment import build_node_environment
+    from manyforge_behavior.project_paths import ProjectPathRule
     from manyforge_composer.backend.authoring_forest import (
         AuthoringForestError,
         derive_candidate,
         validate_invariants,
     )
-    from manyforge_composer.backend.deployment_intent import MODEL_FREE_RUNTIME_KINDS
+    from manyforge_composer.backend.deployment_intent import (
+        MODEL_FREE_RUNTIME_KINDS,
+        SIMULATOR_RUNTIME_KIND,
+    )
     from manyforge_composer.backend.scenario_artifacts import (
         ScenarioArtifactError,
         capture_scenario_artifact,
     )
     from manyforge_composer.backend.state import canonical_project_path
 
+    readable = (
+        list(launch_filesystem_roots(*allowed_roots, WORKSPACE))
+        if read_roots is None
+        else list(read_roots)
+    )
+    paths = ProjectPathRule(readable)
     try:
         scenario, source_path, source_digest = capture_scenario_artifact(
-            project_path, allowed_roots=[str(allowed_root)]
+            project_path,
+            allowed_roots=[str(root) for root in allowed_roots],
+            read_roots=[str(root) for root in readable],
         )
         deployment = scenario["deployment_draft"]
         runtime_kinds = {
@@ -485,16 +548,17 @@ def _capture_ros_bootstrap_project(
             for component in (deployment or {}).get("components", [])
             if "runtime_kind" in component.get("configuration", {})
         }
-        # Model-free components (I/O providers, pose sources, AI models) run
-        # inside the same ROS execution host. The activation preparer remains
-        # the real gate; this only refuses what ROS startup cannot run.
+        # Model-free components (I/O providers, pose sources, AI models) and a
+        # simulator (OD-427) run inside the same ROS execution host. The
+        # activation preparer remains the real gate; this only refuses what
+        # ROS startup cannot run.
         if "ros2_control" not in runtime_kinds or not runtime_kinds <= (
-            {"ros2_control"} | MODEL_FREE_RUNTIME_KINDS
+            {"ros2_control", SIMULATOR_RUNTIME_KIND} | MODEL_FREE_RUNTIME_KINDS
         ):
             raise WorkbenchError(
                 "ROS startup requires an intended first Scenario with a "
                 "ros2_control execution component and otherwise only I/O "
-                "provider, pose source or AI model components"
+                "provider, pose source, AI model or simulator components"
             )
         catalog = build_node_environment().catalog
         authoring = scenario["program_draft"]
@@ -507,17 +571,29 @@ def _capture_ros_bootstrap_project(
             raise WorkbenchError(
                 "intended first ROS Scenario has an incomplete authored Program"
             )
+        project = canonical_project_path(source_path)
+        program_document = program.to_dict() if program is not None else None
         captured = {
             "scenario_id": scenario["scenario_id"],
-            "project_path": canonical_project_path(source_path),
+            "project_path": project,
             "source_document_digest": source_digest,
             "deployment": deployment,
             "model_source_closure": capture_deployment_model_sources(
-                deployment, project_root=Path(source_path)
+                deployment, project_root=Path(source_path), paths=paths
             ),
-            "program": program.to_dict() if program is not None else None,
+            "program": program_document,
+            "scene_mesh_closure": capture_program_scene_meshes(
+                program_document,
+                project_folder=project,
+                paths=paths,
+            ),
         }
-    except (ScenarioArtifactError, AuthoringForestError, ModelSourceCaptureError) as error:
+    except (
+        ScenarioArtifactError,
+        AuthoringForestError,
+        ModelSourceCaptureError,
+        SceneMeshPathError,
+    ) as error:
         raise WorkbenchError(str(error)) from error
     return captured, source_path
 
@@ -696,14 +772,35 @@ def _operator_manager_ready(manager: dict[str, Any]) -> bool:
             and source.get("known_gaps") == [] and payload.get("manager_ready") is True)
 
 
-def query_operator_status(*, headless_port: int, runner_port: int,
-                          composer_port: int) -> dict[str, Any]:
-    """Read real owner payloads; timing is never a readiness predicate."""
+def _program_runner_health() -> dict[str, Any]:
+    """The runner's health over its command socket in the Manager run root."""
+
+    if str(HEADLESS_BUILD) not in sys.path:
+        sys.path.insert(0, str(HEADLESS_BUILD))
+    from manyforge_headless_api.program_runner_client import (
+        ProgramRunnerClient,
+        ProgramRunnerClientError,
+    )
+
+    try:
+        return ProgramRunnerClient(
+            STATE_ROOT / "current/manager-run", timeout_seconds=1.0
+        ).health()
+    except ProgramRunnerClientError as error:
+        raise WorkbenchError(f"{error.code}: {error}") from error
+
+
+def query_operator_status(*, headless_port: int,
+                          composer_port: int, scenario_id: str | None = None) -> dict[str, Any]:
+    """Read real owner payloads; timing is never a readiness predicate.
+
+    With a Scenario named (the prebuilt image's `run --project`), ready also
+    requires it to be the current, ready Scenario, as `query_status` reads it.
+    """
     with HeadlessHttpClient(f"http://127.0.0.1:{headless_port}", timeout_seconds=1.0) as client:
         headless = client.health()
         manager = client.manager_status()
-    with HeadlessHttpClient(f"http://127.0.0.1:{runner_port}", timeout_seconds=1.0) as client:
-        runner = client.request("GET", "/api/program/health")
+    runner = _program_runner_health()
     with HeadlessHttpClient(f"http://127.0.0.1:{composer_port}", timeout_seconds=1.0) as client:
         composer = client.health()
     if not all(isinstance(row, dict) for row in (manager, headless, runner, composer)):
@@ -717,8 +814,12 @@ def query_operator_status(*, headless_port: int, runner_port: int,
         timing = json.loads((STATE_ROOT / "current/workbench-startup-timing.json").read_text())
     except (OSError, ValueError):
         timing = None
-    return {"ready": ready, "manager": manager, "headless": headless,
-            "program_runner": runner, "composer": composer, "timing": timing}
+    result = {"ready": ready, "manager": manager, "headless": headless,
+              "program_runner": runner, "composer": composer, "timing": timing}
+    if scenario_id is not None:
+        scenario = query_status(scenario_id=scenario_id, composer_port=composer_port)
+        result.update(ready=ready and scenario.get("ready") is True, scenario=scenario)
+    return result
 
 
 class Workbench:
@@ -727,7 +828,6 @@ class Workbench:
         *,
         project_path: str | None,
         headless_port: int,
-        runner_port: int,
         composer_port: int,
         frontend_port: int,
         artifact_root: Path | None = None,
@@ -738,7 +838,6 @@ class Workbench:
         canonical_empty_admission_filename: str | None = None,
         composer_static_dir: Path | None = None,
         composer_bind_host: str = "127.0.0.1",
-        simulation_control_config: Path | None = None,
         site_settings: Path | None = None,
         package_aggregate_digest: str | None = None,
         operator_instance_id: str | None = None,
@@ -747,7 +846,6 @@ class Workbench:
     ) -> None:
         self.project_path = project_path
         self.headless_port = headless_port
-        self.runner_port = runner_port
         self.composer_port = composer_port
         self.frontend_port = frontend_port
         self.artifact_root = artifact_root or WORKSPACE / "examples"
@@ -758,7 +856,6 @@ class Workbench:
         self.operator_admission = canonical_empty_admission_filename
         self.composer_static_dir = composer_static_dir
         self.composer_bind_host = composer_bind_host
-        self.simulation_control_config = simulation_control_config
         self.site_settings = site_settings
         self.package_aggregate_digest = package_aggregate_digest
         self.operator_instance_id = operator_instance_id
@@ -782,6 +879,8 @@ class Workbench:
                     "(MANYFORGE_DEV_SITE_SETTINGS) and unset the variable")
         # The disk limits: the site settings file's, or the defaults.
         self.disk_limits = run_session.read_site_disk_limits(site_settings)
+        # Soft core-file limit of the Manager (site `core_dumps`; 0 when off).
+        self.core_dump_limit_bytes = run_session.read_site_core_dump_limit(site_settings)
         self.runtime_root = STATE_ROOT / "current"
 
     def _paths(self) -> dict[str, Path]:
@@ -807,6 +906,8 @@ class Workbench:
     def _composer_command(self, base_url: str) -> list[str]:
         command = [
             sys.executable,
+            "-X",
+            "faulthandler",
             "-m",
             "manyforge_composer",
             "--host",
@@ -826,13 +927,6 @@ class Workbench:
 
     def _runtime_targets(self) -> tuple[Path, ...]:
         return _current_ros_backend(_ros_backend_environment())
-
-    def _simulation_control_arguments(self) -> tuple[str, ...]:
-        if not self.ros2_control:
-            return ()
-        config = self.simulation_control_config or WORKSPACE / "manyforge_ros_bringup/config/isaac_program_simulation_site.json"
-        _regular_file(config, "Isaac Program simulation site configuration")
-        return ("--simulation-control-config", str(config))
 
     def _site_manager_arguments(self) -> tuple[str, ...]:
         # Machine facts only (manyforge.site.v2); the Manager validates the file.
@@ -859,6 +953,10 @@ class Workbench:
             if package_aggregate_sha256(self.operator_install_root) != self.package_aggregate_digest:
                 raise WorkbenchError("qualified operator package aggregate mismatch")
             _regular_file(self.operator_install_root / self.operator_admission, "qualified operator admission")
+        # Composer serves the built GUI, without Vite, in operator mode and
+        # whenever a built frontend is named (the prebuilt manyforge image).
+        built_gui = operator_mode or self.composer_static_dir is not None
+        if built_gui:
             # The build step built FRONTEND_DIST unless a static dir is given.
             _regular_file((self.composer_static_dir or FRONTEND_DIST) / "index.html",
                           "built Composer frontend")
@@ -867,16 +965,15 @@ class Workbench:
             intended_project = self.bootstrap_project_path or self.project_path
             if intended_project is not None:
                 ros_capture, source_path = _capture_ros_bootstrap_project(
-                    intended_project, allowed_root=self.artifact_root
+                    intended_project, allowed_roots=_project_roots(self.artifact_root)
                 )
                 if self.project_path is not None:
                     self.project_path = source_path
                     self.scenario_id = ros_capture["scenario_id"]
         for port in (
             self.headless_port,
-            self.runner_port,
             self.composer_port,
-            *((self.frontend_port,) if not operator_mode else ()),
+            *((self.frontend_port,) if not built_gui else ()),
         ):
             if not _port_available(port):
                 raise WorkbenchError(
@@ -912,7 +1009,7 @@ class Workbench:
         os.environ["PYTHONPATH"] = (
             f"{HEADLESS_BUILD}:{CORE_PYTHON_BUILD}:{os.environ.get('PYTHONPATH', '')}"
         )
-        if not operator_mode:
+        if not built_gui:
             _ensure_frontend_dependencies()
         paths = self._paths()
         readiness_started = time.monotonic()
@@ -921,6 +1018,9 @@ class Workbench:
         manager = installed / "manyforge_manager_daemon"
         shutil.copy2(MANAGER_BINARY, manager)
         _regular_file(manager, "installed Manager", executable=True)
+        program_engine = installed / "manyforge_program_engine"
+        shutil.copy2(PROGRAM_ENGINE_BINARY, program_engine)
+        _regular_file(program_engine, "installed Program engine", executable=True)
         _stage_runtime_targets(current_runtime_targets, installed)
         manager_socket = paths["manager_run"] / "manager-command.sock"
         runner_socket = paths["manager_run"] / "program-runner-liveness.sock"
@@ -928,7 +1028,7 @@ class Workbench:
         _remove_stale_socket(runner_socket, "Program runner liveness socket")
         if ros_capture is not None:
             current_capture, _ = _capture_ros_bootstrap_project(
-                source_path, allowed_root=self.artifact_root
+                source_path, allowed_roots=_project_roots(self.artifact_root)
             )
             if current_capture != ros_capture:
                 raise WorkbenchError(
@@ -951,19 +1051,22 @@ class Workbench:
                 f"http://127.0.0.1:{self.frontend_port}"
             ),
         }
-        composer_roots = _composer_filesystem_roots(self.artifact_root)
-        composer_environment["MANYFORGE_FS_ROOTS"] = composer_roots
-        composer_environment["MANYFORGE_PROGRAM_WRITE_ROOTS"] = composer_roots
-        composer_environment["MANYFORGE_DEPLOYMENT_WRITE_ROOTS"] = composer_roots
+        read_roots = filesystem_roots_value(_read_filesystem_roots(self.artifact_root))
+        composer_environment["MANYFORGE_FS_ROOTS"] = read_roots
         # The Manager starts, watches and stops every application process
         # (spec 3.3, S3); none depends on another being up first. Composer
         # starts after the Manager's first converged baseline, so a --project
-        # Load meets a ready Manager (4.7). Composer owns only process-lifetime
+        # Load meets a ready Manager (4.7), and waits for Headless to listen
+        # before it loads or serves (OD-332). Composer owns only process-lifetime
         # Draft state; its installation settings persist under the inherited
         # MANYFORGE_STATE_DIR (composer/).
         processes = [
+            # -X faulthandler: a fatal signal writes every thread's Python
+            # traceback to the process's output, then the default termination.
             ApplicationProcess("headless", (
                 sys.executable,
+                "-X",
+                "faulthandler",
                 "-m",
                 "manyforge_headless_api",
                 "serve",
@@ -1000,25 +1103,26 @@ class Workbench:
                 "2000",
                 "--manager-timeout-s",
                 "15",
-                "--program-runner-url",
-                f"http://127.0.0.1:{self.runner_port}",
+                "--program-runner-socket-root",
+                str(paths["manager_run"]),
                 "--activation-preparer",
                 str(activation_preparer),
                 "--activation-preparer-capability-root",
                 str(WORKSPACE),
                 "--activation-preparer-activation-root",
                 str(paths["artifacts"]),
-            )),
+            ), {"MANYFORGE_FS_ROOTS": read_roots}),
+            # The Program engine (C++, no HTTP), started after the baseline
+            # (as Composer is): the execution host then serves L1 and the
+            # Manager L2, which the engine connects to at its start.
+            # Its sockets are in the
+            # Manager run root and its run-start reads come from the Manager
+            # (contract 1, O13, O21); the simulator nodes are the execution
+            # host's element and the model calls the model receiver's (S2.6).
             ApplicationProcess("program_runner", (
-                sys.executable,
-                "-m",
-                "manyforge_program_runner",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.runner_port),
-                "--headless-url",
-                base_url,
+                str(program_engine),
+                "--manager-run-root",
+                str(paths["manager_run"]),
                 "--execution-run-root",
                 str(paths["execution_run"]),
                 "--cycle-journal-path",
@@ -1029,18 +1133,32 @@ class Workbench:
                 cell_id,
                 "--persistent-key-register-directory",
                 str(_persistent_key_register_directory()),
-                "--snapshot-url",
-                f"http://127.0.0.1:{self.composer_port}/api/scene/snapshot/render",
-                *self._simulation_control_arguments(),
-            )),
+            ), {}, START_AFTER_BASELINE),
             ApplicationProcess(
                 "composer",
                 tuple(self._composer_command(base_url)),
                 composer_environment,
                 START_AFTER_BASELINE,
             ),
+            # The model receiver (role model, S2.6, OD-416 D1): serves the
+            # engine's model nodes on model-receiver.sock (L3) in the Manager
+            # run root, commits each model attempt's audit on
+            # manager-history.sock, reads the scene from the Manager (its
+            # owner reads) and the snapshot image from Composer. Started
+            # after the baseline, as Composer is.
+            ApplicationProcess("model", (
+                sys.executable,
+                "-X",
+                "faulthandler",
+                "-m",
+                "manyforge_model_receiver",
+                "--manager-run-root",
+                str(paths["manager_run"]),
+                "--snapshot-url",
+                f"http://127.0.0.1:{self.composer_port}/api/scene/snapshot/render",
+            ), {}, START_AFTER_BASELINE),
         ]
-        if not operator_mode:
+        if not built_gui:
             # Vite is development tooling, not an application process: the
             # list holds only the three roles of contract 1.1. This launcher
             # starts it once Composer is ready and keeps it as its own child.
@@ -1073,18 +1191,22 @@ class Workbench:
                 str(paths["execution_state"]),
                 "--execution-run-root",
                 str(paths["execution_run"]),
-                "--logical-scene-database",
-                str(self.runtime_root / "logical-scene.sqlite3"),
                 "--canonical-empty-admission-filename",
                 bootstrap_admission,
                 "--program-runner-liveness-socket",
                 str(runner_socket),
                 "--application-processes",
                 str(process_list),
-                # Development value only: relative Program scene meshes such
-                # as examples/<name>/meshes/*.obj resolve below the checkout.
-                "--scene-asset-root",
-                str(WORKSPACE),
+                # The run-start reads and check (S1.10), as Headless reads them.
+                "--artifact-root",
+                str(paths["artifacts"]),
+                "--node-catalog-path",
+                str(self.node_catalog_path),
+                "--node-environment-manifest-path",
+                str(NODE_ENVIRONMENT_MANIFEST),
+                # History is the Manager's (S1.10b): its store's directory.
+                "--historian-directory",
+                str(history_directory),
             ) + self._site_manager_arguments(),
             # The execution host and its component processes inherit them: a
             # point-cloud source sends its clouds to this Composer; the
@@ -1094,7 +1216,7 @@ class Workbench:
                 "MANYFORGE_HEADLESS_API_URL": base_url,
             },
         )
-        self._operator_mode = operator_mode
+        self._built_gui = built_gui
         self._timing = timing
         self._timing_path = timing_path
         self._readiness_started = readiness_started
@@ -1131,10 +1253,10 @@ class Workbench:
         if self._ready_reported:
             return
         try:
-            if self._operator_mode:
+            if self._built_gui:
                 if not query_operator_status(headless_port=self.headless_port,
-                                             runner_port=self.runner_port,
-                                             composer_port=self.composer_port)["ready"]:
+                                             composer_port=self.composer_port,
+                                             scenario_id=self.scenario_id)["ready"]:
                     return
                 self._timing["readiness_elapsed_seconds"] = time.monotonic() - self._readiness_started
                 self._timing_path.write_text(_json(self._timing) + "\n", encoding="utf-8")
@@ -1178,7 +1300,7 @@ class Workbench:
         self.manager = subprocess.Popen(
             command,
             env={**os.environ, **environment},
-            preexec_fn=parent_death_preexec(),
+            preexec_fn=parent_death_preexec(self.core_dump_limit_bytes),
         )
 
     def _stop_manager(self) -> bool:
@@ -1235,7 +1357,9 @@ class Workbench:
         verified = self._stop_vite() and verified
         if self.session is not None:
             try:
-                self.session.stopped(verified=verified)
+                self.session.stopped(
+                    verified=verified,
+                    manager_returncode=None if self.manager is None else self.manager.returncode)
             finally:
                 self.session.close()
                 self.session = None
@@ -1288,7 +1412,6 @@ def _parser() -> argparse.ArgumentParser:
         projects = command.add_mutually_exclusive_group()
         projects.add_argument("--project")
         command.add_argument("--headless-port", type=int, default=9010)
-        command.add_argument("--runner-port", type=int, default=9011)
         command.add_argument("--composer-port", type=int, default=9020)
         command.add_argument("--frontend-port", type=int, default=3000)
         command.add_argument("--operator-runtime", action="store_true")
@@ -1303,9 +1426,9 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--node-catalog-path", type=Path)
             command.add_argument("--alarm-catalog-path", type=Path)
             command.add_argument("--canonical-empty-admission-filename")
-            command.add_argument("--composer-static-dir", type=Path)
+            command.add_argument("--composer-static-dir", type=Path,
+                                 help="built frontend Composer serves; no Vite runs")
             command.add_argument("--composer-bind-host", default="127.0.0.1")
-            command.add_argument("--simulation-control-config", type=Path)
             command.add_argument("--site-settings", type=Path)
             command.add_argument("--package-aggregate-sha256")
     return parser
@@ -1317,34 +1440,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "build":
             build_native(frontend=args.frontend)
             return 0
-        if args.command == "status" and args.operator_runtime:
-            result = query_operator_status(headless_port=args.headless_port,
-                                           runner_port=args.runner_port,
-                                           composer_port=args.composer_port)
-            print(_json(result))
-            return 0 if result["ready"] else 69
+        project = _container_project_path(args.project) if args.project else None
         if args.command == "status":
             scenario_id = None
-            if args.project is not None:
+            if project is not None:
                 try:
                     scenario_id = _project_scenario_id(
-                        args.project,
-                        allowed_root=WORKSPACE / "examples",
+                        project,
+                        allowed_roots=_project_roots(WORKSPACE / "examples"),
                     )
                 except (OSError, ValueError) as error:
                     raise WorkbenchError(str(error)) from error
-            result = query_status(
-                scenario_id=scenario_id,
-                composer_port=args.composer_port,
-            )
+            if args.operator_runtime:
+                result = query_operator_status(headless_port=args.headless_port,
+                                               composer_port=args.composer_port,
+                                               scenario_id=scenario_id)
+            else:
+                result = query_status(
+                    scenario_id=scenario_id,
+                    composer_port=args.composer_port,
+                )
             print(_json(result))
             return 0 if result["ready"] else 69
         if args.operator_runtime != (args.operator_install_root is not None):
             raise WorkbenchError("operator runtime requires its qualified install root and explicit startup mode")
         Workbench(
-            project_path=args.project,
+            project_path=project,
             headless_port=args.headless_port,
-            runner_port=args.runner_port,
             composer_port=args.composer_port,
             frontend_port=args.frontend_port,
             bootstrap_project_path=args.bootstrap_project,
@@ -1353,7 +1475,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             canonical_empty_admission_filename=args.canonical_empty_admission_filename,
             composer_static_dir=args.composer_static_dir,
             composer_bind_host=args.composer_bind_host,
-            simulation_control_config=args.simulation_control_config,
             site_settings=args.site_settings,
             package_aggregate_digest=args.package_aggregate_sha256,
             operator_instance_id=args.operator_instance_id,

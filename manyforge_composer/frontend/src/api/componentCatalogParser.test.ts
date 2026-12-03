@@ -9,7 +9,7 @@ const entry = {
   componentProfileId: 'io_device_v0',
   modelFamilyId: null,
   tags: [],
-  lane: 'manyforge-only',
+  lane: 'mock',
   description: null,
   sources: ['examples/mock_lite6_pneumatic_pick_and_place.scenario'],
   components: [{ component_id: 'gripper_io', component_profile_id: 'io_device_v0', target_settings: {}, configuration: {} }],
@@ -32,14 +32,14 @@ const catalog = {
 
 describe('component catalog parser', () => {
   it('reads the closed catalog shape', () => {
-    expect(parseComponentCatalog(catalog)).toEqual({ ...catalog, machines: [] });
+    expect(parseComponentCatalog(catalog)).toEqual({ ...catalog, robotControllers: [] });
   });
 
-  it('reads a machine entry (owner + member slots) apart from the component entries', () => {
-    const machine = {
-      kind: 'machine', model_id: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
+  it('reads a robot controller entry (owner + member slots) apart from the component entries', () => {
+    const robotController = {
+      kind: 'robot_controller', model_id: 'ufactory.lite6_controller', title: 'UFACTORY Lite 6', lanes: ['mock', 'real'],
       default_owner_id: 'lite6',
-      owner_row: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_machine', configuration: {} },
+      owner_row: { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', configuration: {} },
       members: [
         { role: 'arm', model_id: 'ufactory.lite6', title: 'Arm',
           row: { component_id: 'lite6_arm', component_profile_id: 'ufactory.lite6',
@@ -48,25 +48,25 @@ describe('component catalog parser', () => {
           row: { component_id: 'lite6_controller_io', component_profile_id: 'ufactory.lite6_controller_io' } },
       ],
     };
-    const parsed = parseComponentCatalog({ ...catalog, entries: [machine, entry] });
+    const parsed = parseComponentCatalog({ ...catalog, entries: [robotController, entry] });
     expect(parsed.entries).toEqual([entry]);
-    expect(parsed.machines).toEqual([{
-      modelId: 'ufactory.lite6_machine', title: 'UFactory Lite 6', lanes: ['mock', 'real'],
-      defaultOwnerId: 'lite6', ownerRow: machine.owner_row,
+    expect(parsed.robotControllers).toEqual([{
+      modelId: 'ufactory.lite6_controller', title: 'UFACTORY Lite 6', lanes: ['mock', 'real'],
+      defaultOwnerId: 'lite6', ownerRow: robotController.owner_row,
       members: [
-        { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm', row: machine.members[0].row },
+        { role: 'arm', modelId: 'ufactory.lite6', title: 'Arm', row: robotController.members[0].row },
         { role: 'controller_io', modelId: 'ufactory.lite6_controller_io', title: 'Controller I/O',
-          row: machine.members[1].row },
+          row: robotController.members[1].row },
       ],
     }]);
-    const withoutDefault = Object.fromEntries(Object.entries(machine).filter(([key]) => key !== 'default_owner_id'));
+    const withoutDefault = Object.fromEntries(Object.entries(robotController).filter(([key]) => key !== 'default_owner_id'));
     expect(() => parseComponentCatalog({ ...catalog, entries: [withoutDefault] })).toThrow('entries[0]');
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine, members: [{ role: 'arm' }] }] }))
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController, members: [{ role: 'arm' }] }] }))
       .toThrow('members[0]');
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine, extra: 1 }] })).toThrow('entries[0]');
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController, extra: 1 }] })).toThrow('entries[0]');
     // No member is required; a `required_on_lanes` key is refused.
-    const [arm, io] = machine.members;
-    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...machine,
+    const [arm, io] = robotController.members;
+    expect(() => parseComponentCatalog({ ...catalog, entries: [{ ...robotController,
       members: [{ ...arm, required_on_lanes: ['real'] }, io] }] })).toThrow('members[0]');
   });
 
@@ -102,6 +102,31 @@ describe('component catalog parser', () => {
       ...catalog,
       componentProfiles: { hand_v0: { ...catalog.componentProfiles.hand_v0, frameTargets: [{ commandTargetId: 'gripper' }] } },
     })).toThrow('frameTargets[0]');
+  });
+
+  it('reads the collision bodies of each target with its TCP contact bodies and grip body', () => {
+    const bodies = [{
+      commandTargetId: 'gripper', collisionBodyRoleIds: ['gripper_collision', 'gripper_fingers'],
+      tcpContactBodyRoleIds: { tcp: ['gripper_fingers'] }, gripBodyRoleId: 'gripper_collision',
+    }, {
+      commandTargetId: 'probe', collisionBodyRoleIds: ['tip'], tcpContactBodyRoleIds: {}, gripBodyRoleId: null,
+    }];
+    const parsed = parseComponentCatalog({
+      ...catalog,
+      componentProfiles: { hand_v0: { ...catalog.componentProfiles.hand_v0, collisionBodyTargets: bodies } },
+    });
+    expect(parsed.componentProfiles.hand_v0.collisionBodyTargets).toEqual(bodies);
+    expect(parseComponentCatalog(catalog).componentProfiles.hand_v0).not.toHaveProperty('collisionBodyTargets');
+    for (const invalid of [
+      { commandTargetId: 'gripper', collisionBodyRoleIds: ['gripper_collision'] },
+      { ...bodies[0], tcpContactBodyRoleIds: { tcp: 'gripper_fingers' } },
+      { ...bodies[0], gripBodyRoleId: 1 },
+    ]) {
+      expect(() => parseComponentCatalog({
+        ...catalog,
+        componentProfiles: { hand_v0: { ...catalog.componentProfiles.hand_v0, collisionBodyTargets: [invalid] } },
+      })).toThrow('collisionBodyTargets[0]');
+    }
   });
 
   it('reads the motion capability fact when known', () => {

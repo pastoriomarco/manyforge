@@ -4,16 +4,16 @@
     "deployment_present": true,
     "program_present": true
   },
-  "description": "Mock Lite6 signal moves: search_trip scripts probe_contact false then true after 1000 ms -> signal_trip/success; search_no_trip scripts edge_sensor false with no change and completes without trip -> no_signal_trip (default success); probe_no_trip descends slowly (TCP up to 10 mm/s, endpoint gripper/tcp) to a requested goal 1 mm past the probe_block top, so the fingertips touch the block; probe_contact_policy allows contact only for the endpoint bodies against probe_block in the last 20% of the motion (up to 2 mm); it scripts edge_sensor false with no change and completes without a trip (on_no_signal success) -> no_signal_trip. end_rest withdraws from the probe_block contact under withdrawal_contact_policy (same endpoint/block pair, 2 mm initial cap, decreasing penetration, separation required, no recontact). The node_outcome keys are checked.",
+  "description": "Mock Lite6 signal moves: search_trip scripts probe_contact false then true after 1000 ms -> signal_trip/success; search_no_trip scripts edge_sensor false with no change and completes without trip -> no_signal_trip (default success); probe_no_trip descends slowly (TCP up to 10 mm/s, endpoint gripper/tcp) to a requested goal 1 mm past the probe_block top, so the fingertips touch the block; the collision rule probe_contact_policy lets the TCP's contact bodies touch probe_block only in the last 20% of the move (up to 2 mm deep); it scripts edge_sensor false with no change and completes without a trip (on_no_signal success) -> no_signal_trip. end_rest withdraws from the probe_block contact under the release rule withdrawal_contact_policy (same pair: at most 2 mm deep at the start, getting shallower, apart by the end, no new contact). The node_outcome keys are checked.",
   "members": {
-    "deployment.yaml": "sha256:8dc00190d6ed11e1215e27c621a41b0fe74ad16380abc1079df715c2f707d97f",
-    "program.yaml": "sha256:4ba2386c9d0303f32f778f9af44c3816089802a0a90001247242b4a9099528b2"
+    "deployment.yaml": "sha256:0fc535fff32e2a28f7e65e161f4c18e2a9b0b7b39f7b3d8d0b7cf805cf686dca",
+    "program.yaml": "sha256:c6af54d3d4c7131f3972efa33017d6f13908dee0a3ffcacade3c1a738f3541b1"
   },
   "name": "mock_lite6_signal_moves",
   "saved_status": {
-    "checked_content_digest": "sha256:4452541be09ff25df97285a94f5d9566005eb3928baf48434e6d2f3e08ea897c",
+    "checked_content_digest": "sha256:e7da460a07eb8b0b50337e74d55998b840b9a470de213c2d7d650352058ec4e5",
     "last_known_status": "unknown",
-    "manyforge_version": "0.3.1"
+    "manyforge_version": "0.4.0"
   },
   "scenario_id": "mock_lite6_signal_moves",
   "source_snapshot": {

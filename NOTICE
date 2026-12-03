@@ -176,8 +176,7 @@ that their installed products do not, verbatim, in
 
 ### Python (installed in the image's application environment)
 FastAPI (MIT), Uvicorn (BSD-3-Clause), HTTPX (BSD-3-Clause),
-websockets (BSD-3-Clause), MCP Python SDK (MIT), py_trees (BSD-3-Clause,
-Copyright (c) 2020 Daniel Stonier), pybind11 (BSD-3-Clause),
+websockets (BSD-3-Clause), MCP Python SDK (MIT), pybind11 (BSD-3-Clause),
 nanobind (BSD-3-Clause), NumPy (BSD-3-Clause), PyYAML (MIT),
 rfc8785 (Apache-2.0), Pillow (HPND), trimesh (MIT), yourdfpy (MIT).
 

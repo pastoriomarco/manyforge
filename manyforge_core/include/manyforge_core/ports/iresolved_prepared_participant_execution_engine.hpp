@@ -170,7 +170,7 @@ struct ResolvedPreparedCapabilityCommandSnapshotDTO final {
 };
 
 /// Two-phase subordinate motion engine used by the addressed Kernel's
-/// coordinated prepare-all barrier. Prepare performs planning, validation, and
+/// prepared dispatch barrier. Prepare performs planning, validation, and
 /// backend Prepare asynchronously but cannot dispatch physical motion.
 class IResolvedPreparedParticipantExecutionEngine {
  public:
@@ -183,7 +183,7 @@ class IResolvedPreparedParticipantExecutionEngine {
       std::uint64_t execution_id) const = 0;
 
   /// Release one exact prepared participant after the owner has observed that
-  /// every coordinated participant is prepared. Digest disagreement and
+  /// it is prepared. Digest disagreement and
   /// repeated or stale identities fail before backend dispatch.
   virtual Result<void> DispatchPreparedMotion(std::uint64_t execution_id,
                                               const ContentDigest& prepared_contract_digest) = 0;

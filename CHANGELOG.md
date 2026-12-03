@@ -7,6 +7,1282 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.4.0 – 2026-12-03
+
+ManyForge 0.4.0 replaces the Python Program runner with a C++ run engine built
+on the industrial execution model. A node is one action with one result,
+effects keep their place in the tree, loops are paced and the run moves on
+events only. Stops, Halts and Resets follow one Stop model, which a live
+matrix of 50 cells checks before each release.
+
+Measured against 0.3.1 on the same machines (Mock lane, p50, laptop / NVIDIA
+Thor / Jetson Orin):
+
+| Step | 0.3.1 | 0.4.0 |
+|------|-------|-------|
+| Input edge to the next action | 461 / 481 / 498 ms | 30 / 60 / 91 ms |
+| First request of a branch | 438 / 499 / 516 ms | 30 / 61 / 92 ms |
+| Speed scale change | 27.5 / 60 / 103 ms | 11.5 / 12 / 14 ms |
+| Motion | 116 / 265 / 310 ms | 114 / 248 / 295 ms |
+
+Stop latency is unchanged on Thor and the Orin. On a laptop with the
+powersave CPU governor it is about 3 ms slower (34 against 31 ms): the
+event-driven engine leaves the CPU idle between events, so it wakes from a
+deeper idle state. No work was added.
+
+Validated on an x86 laptop, NVIDIA Thor and Jetson Orin (JetPack 7.2) in the
+Mock lane; the Isaac lane and the Real lane (Lite 6 on Thor) were checked by
+the maintainer.
+
+Upgrading: Load refuses a Scenario saved with 0.3.x and offers **Upgrade and
+load**: after a confirmation that lists the conversions, it converts the
+Scenario folder in place (Program v5, Deployment intent v3, one name and
+description, the renamed Program profile, no lane labels; see Breaking changes
+and Renamed), keeps the original next to it as
+`<name>.scenario.before-0.4.0-<UTC date and time>` and loads the result. Over
+the API: `GET /api/scenario-documents/upgrade` lists the conversions a
+Scenario needs, `POST /api/scenario-documents/upgrade` runs them. A part that
+cannot be converted is named (`scenario_upgrade_conversion_failed`) and
+nothing changes. For batch use the scripts remain:
+`python3 scripts/convert_scenario_od46.py <Scenario folder>`, then
+`python3 scripts/convert_scenarios_od369.py <Scenario folder>`; the last step,
+Program v4 to v5, is done only by Upgrade and load.
+
+### Breaking changes
+
+- **Execution host command formats.** The execution host's commands are
+  `manyforge.execution_command.v5` and its replies
+  `manyforge.execution_command_response.v7` (component `fault` and `stop`
+  carry `since_utc_ns`, a fault its `details`); cell admission keeps
+  `manyforge.execution_command_response.v5`. An I/O watch request is
+  `manyforge.io_watch_request.v4`, with `trigger`: `level` (met while the
+  value holds) or `edge` (met at the first change to it after registration).
+  The host serves the Program engine's requests on the engine link: motion,
+  servo and pneumatic gripper (`gripper_command`, one request) and I/O
+  requests, watches on inputs and rule states, rules, published values,
+  planning jobs and the run scope (`open_run`, `close_run`, `cancel` by
+  request id); a request it does not serve yet is refused
+  `engine_request_not_available`. A request of an older version is refused
+  with guidance, not converted.
+- **The Program engine's process formats.** The Program runner's role
+  (`program_runner`) is the C++ Program engine `manyforge_program_engine`,
+  started by the Manager from beside its own executable; it addresses no HTTP
+  URL (its `--headless-url`, `--snapshot-url`, `--simulation-control-config`
+  and tick options are gone; `--program-socket-root` is `--manager-run-root`).
+  Its liveness answers are `manyforge.program_runner_liveness.v3` (status
+  `manyforge.program_runner_liveness_status.v3`): the cycle state
+  `recovery_required` and the fault `program_tick_worker_failed` are gone,
+  the engine's internal error is the fault `program_engine_internal_error`
+  (it fences every command until ManyForge restarts), and every answer
+  carries `engine_progress {counter, work_pending}`, from which the Manager
+  flags an engine that has work waiting but makes no progress for 5 s
+  (`program_engine_silent`: new run commands are refused, also after it
+  answers again until a Reset is accepted; reads still pass; running motions
+  continue; Stop always works). The Manager's run-start reads add
+  `applied_program {program_revision}`, `applied_binding
+  {program_binding_id}` and `retained_model_map {retained_bundle_id}` (the
+  active bundle's model-map artifact with its content digest, from which the
+  engine derives the Program frame facts). Its health is
+  `manyforge.program_runner_health.v3`, without the three availability
+  members of ports it no longer has. Its History records go to the Manager on
+  the new records socket `program-records.sock`, as
+  `manyforge.program_records_stream.v1` frames, each carrying one record:
+  `manyforge.program_node_attempt_batch.v4` (an attempt also carries
+  `caused_by`, `ended_by` and `triggers`; outcomes
+  `stopped_by_earlier_failure` and `not_started`, the latter with its cause
+  as its `error`), the forensic captures, and the new
+  `manyforge.program_reset_outcome.v1` (one per Reset, the former
+  `POST /api/execution/history/program-reset-outcomes` body). New error codes:
+  `program_engine_internal_error`, `program_engine_silent`.
+- **Coordinated multi-robot motion removed (OD-420).** An operation names
+  exactly one participant; `coordination_policy` is gone from the operation
+  request (REST, MCP, execution host), the operation state and the operation
+  journal (`manyforge.operation_journal_record.v11`, journal schema 24). The
+  Stop kind `partial_dispatch` is gone. The selection Stop's reply is
+  `manyforge.program_execution_selection.v4`, without `widened_node_indices`.
+- **Cell graph `manyforge.cell_graph.v2`.** The runtime-scale route
+  qualification has no `coordinated_barrier_id` (OD-426); a v1 cell graph is
+  refused.
+- **Program format v5 and node catalog v4.** Programs are
+  `manyforge.program.v5` and the node catalog is `manyforge.node_catalog.v4`
+  with content `5.0.0`; Load refuses a v4 Program
+  (`program_format_unsupported`) and offers Upgrade and load, which writes v5
+  with every new setting at its default, so the Program behaves as before,
+  and drops a motion group's `execution_policy: independent`; a synchronized
+  group policy is refused (`program_execution_policy_unsupported`). New in the
+  format, not acted on yet: a node's optional `timing` (`stop_here`,
+  `blocking`, `in_flow`, `decide_ahead`, `confirm_at_blend`, each kind
+  accepting the values its catalog entry lists; a value it does not accept is
+  refused with `node_timing_unsupported`; omitted means the kind's default),
+  the motion parameters `blend_zone_m` and `triggers` and the output key
+  `stop_pose_key` of Move until signal and Probe search, and the Program
+  settings `look_ahead_motions` (0 to 5, default 2) and
+  `min_background_cycle_s` (1 ms to 1 s, default 10 ms). In the catalog,
+  `execution.blocking` is renamed `execution.awaits_result` (not aliased),
+  `execution` gains `timing {accepted, default}` and `later_motions_depend`,
+  and the runner key `runners.py_trees` is `runners.program_engine`.
+- **Program execution groups.** A group definition under `execution_groups`
+  is an empty mapping: the `execution_policy` member and the never-supported
+  synchronized policies (`common_start`, `common_start_and_finish`,
+  `sync_offset_traj`) are gone (OD-426). Motion groups still select Run, Stop
+  and Resume.
+- **Run or Resume for several groups while some run.** A Run or Resume for
+  all robots (or several groups) leaves the groups whose motion is running
+  undisturbed and resumes only the held or stopped ones; when every selected
+  group is already running it succeeds and changes nothing. Run or Resume of
+  one running group alone is still refused.
+- **Observability formats.** The session marker is
+  `manyforge.workbench_session.v3` (with `application_end` and
+  `manager_exit`), the session selection `…selection.v3`, and the
+  previous-run report `manyforge.workbench_previous_session.v4` (adds
+  `application_end`, `archived_older_marker`, `started_at_wall`,
+  `reported_at_wall`); an older marker is reported with an unknown shutdown,
+  its format in `archived_older_marker`, and the previous-session alarm says
+  the session came from an older build and names its archive. After an upgrade the development
+  workbench's `start` archives a stopped session of the older marker format
+  by itself (into `previous-runs/`) and says so; one whose container may still
+  run is refused with `development_workbench_session_marker_outdated`.
+  History retention is `manyforge.historian_retention.v4` (three partitions, each with its own
+  `record_byte_limit`). The Program-cycle journal (`program-cycle.sqlite3`) is schema 13 (was 12):
+  without the acquire checkpoint, the Reset's release intent and effect claim and the reconciliation
+  latch, with request keys as text; the previous-run report reports the outcome of a session
+  with an older (schema 12 or earlier) journal as unknown. The control WebSocket is
+  `manyforge.execution_control.v6` (v6 because its `shell.program_cycle` carries the control state
+  v5 below): in `component_state` and `cell_latch` a
+  component's `fault` and `stop` carry `since_utc_ns`, a fault its `details`
+  (a launch fault's `output_tail`); `GET /api/components` returns the same
+  rows (a plain list without a format version). History's activity records are
+  `manyforge.activity_event.v2` (`program_reset_finished` requires
+  `reset_stored_values`; this unreleased v2 also carries the new
+  `scene_change_finished` facts, with `manager_start_id` and `sequence`).
+  The Program run status is `manyforge.program_run_status.v8` (`node_running_since_utc_ns`,
+  `node_wait_values`, the node status `stopping`, and the look-ahead cursor data `look_ahead` and
+  `motion_marks`, empty until the look-ahead runs), inside the Program
+  control state `manyforge.program_control_state.v6`, which no longer has the
+  cycle state `recovery_required`; `GET /api/control/state` is
+  `manyforge.execution_control_projection.v3`, without its `recovery_required`
+  flag. The Program engine's status stream is
+  `manyforge.program_status_stream.v2` and its command replies
+  `manyforge.program_command_response.v2` (both carry the bumped control
+  state or run status).
+- **Launcher formats.** The Program runner no longer has an HTTP port (9011);
+  Headless and the launcher reach it over local sockets, so a launch
+  configuration lists two endpoints (`composer`, `headless`). The formats are
+  `manyforge.operator_launch_contract.v3`,
+  `manyforge.operator_launch_configuration.v2`,
+  `manyforge.launch_instance_status.v3`,
+  `manyforge.operator_command_result.v3` and the launch record
+  `manyforge.native_operator_instance.v3`. A launch record in an earlier
+  format is refused with guidance (`status_record_invalid`), not converted:
+  stop that instance with the version that started it, then use a new
+  instance. *Integrators:* accept the new ids from `--json`.
+- **A Scenario has one name and one description.** A Scenario is named by its
+  folder (`<name>.scenario`) and described in its `scenario.yaml`. The Program
+  no longer has a `program_id`, `name` or `description`, and the Deployment no
+  longer has a `deployment_artifact_id`, `name` or `description`; the Program
+  settings no longer edit a name or description. What is applied is identified
+  by the Scenario and the content revisions (`deployment_revision`,
+  `program_revision`, retained bundle, graph revision): `program_id` and
+  `deployment_artifact_id` are gone from the Apply, run, operation and status
+  payloads too. Loading a Scenario that still has these fields is refused
+  (`scenario_document_dropped_fields`); Upgrade and load, or
+  `python3 scripts/convert_scenarios_od369.py <Scenario folder>`, removes them
+  and updates `scenario.yaml`. The separate Program and Deployment saves
+  (`POST /api/program/save`, `/api/program/save-as`, `/api/deployment/save`,
+  `/api/deployment/save-as`, their assistant tool actions and the
+  `MANYFORGE_PROGRAM_WRITE_ROOTS`/`MANYFORGE_DEPLOYMENT_WRITE_ROOTS` settings)
+  are removed: Save and Save as save the whole Scenario, and the assistant
+  saves with `manyforge_scenario` `save`. A Manager Apply journal of an
+  earlier version is refused; start with a fresh journal.
+- **Collision rules replace clearance settings, contact policies and support
+  contacts.** How close two parts may come, and which may touch, is now set in
+  one place: a list of collision rules, each holding the pairs of its two
+  selections with one value, `clearance_m`, `contact` (optional
+  `max_penetration_m`; `end_from_fraction`, 0.8 when left out, 0 for the
+  whole move) or `release`. Cell rules
+  are in the Deployment (`collision_rules`, the **Collision rules** section of
+  the Deployment editor); move rules are the `collision_rules` parameter of
+  the five motion nodes and, with a leg per rule, of Plan pick sequence and
+  Plan place sequence. Removed: the robots' `collision_clearance_m` (now the
+  Deployment's first rule, still 1 mm by default and still for robot against
+  Scene object pairs only), the motion nodes' `clearance_m`,
+  `contact_policy_id` and `contact_scene_resource_id`, the Program's
+  `contact_policies` (`manyforge.contact_policy.v1`) with their editor and
+  assistant tools, and Scene objects' `support_contacts` with their card. The
+  attach node's `touch_bodies`, SRDF disabled pairs and attachment
+  `collision_exclusions` are unchanged. No node requires a rule any more:
+  Plan pick sequence and Probe search take a contact rule only when the
+  Scenario wants the contact. A pick allows no contact by itself: without a
+  contact rule on the descend leg the gripper may not touch the object.
+  - **Holder contacts are per move.** A carried object's contact with its
+    support was allowed for every move while it was carried; it is now a
+    `release` rule on the lift and a `contact` rule on the last place move,
+    and the moves in between keep the normal clearance to the support.
+  - **One depth code.** `contact_penetration_exceeded` (rule, pair, depth,
+    limit) replaces `grasp_contact_penetration_exceeded` and
+    `contact_penetration_exceeds_policy`, and `contact_rule_violation`
+    replaces `contact_policy_violation`. A clearance refusal names its rule
+    (`collision_rule_id`). The execution history filters by
+    `rule_id` instead of `contact_policy_id`; its file is now
+    `history.v10.sqlite3`, and an earlier History file stays on disk unopened.
+  - **TCP contact bodies.** A descriptor's `tcps` row and a custom TCP can
+    list `contact_bodies`. Without the key a gripper's TCP takes its pads,
+    else its fingers, and a passive tool's TCP none.
+  - **Grip body.** A gripper descriptor's `gripper.touch_links` and the
+    Deployment gripper row's `touch_links` are replaced by one collision body
+    named in the descriptor, `gripper.grip_body`.
+  - **File formats.** Program `manyforge.program.v4`, Deployment
+    `manyforge.deployment_intent.v3`, Program Binding
+    `manyforge.program_binding.v4`, node catalog content 4.0.0. Older files
+    are refused. Load offers **Upgrade and load** (see Upgrading); for a
+    single Program file or batch use,
+    `python3 scripts/convert_scenario_od46.py path/to/my.scenario`. The script
+    rewrites `program.yaml` and `deployment.yaml` together, prints what it
+    changed, and names what it cannot convert. The bundled examples are
+    converted.
+  - **Picking links and model groups.** A cell rule can select an SRDF group
+    of a component's model (`model_group`). The rule table lists the cell
+    model's links and planning groups of the chosen component instead of
+    taking typed names.
+  - **Preview and confirm.** The Deployment Preview lists the collision rules
+    an Apply adds, removes or changes, with the members of both selections
+    before and after. Confirming the Preview confirms them; an Apply request
+    without the rule ids (`confirmed_collision_rule_ids`) ends with
+    `collision_rule_confirmation_required`. Two cell rules that hold the same
+    pair are refused by the Preview and the Apply (`collision_rules_overlap`).
+
+  See [Collision rules](docs/authoring/COLLISION_RULES.md) and
+  [TCPs](docs/authoring/TCPS.md#contact-bodies).
+
+- **Fixed and static bodies form one collision class.** The effective
+  collision policy lists `static_body_ids` (sorted, unique) instead of
+  `allowed_static_static_pairs`: two static bodies (cell-fixed Scene object
+  shapes and static component bodies) are never checked against each other,
+  with the same meaning as before. The policy format is
+  `manyforge.collision_policy.v3`, and a `SetCollisionPolicy` request carries
+  `static_body_ids`. A large cell no longer builds a pair list that grows
+  with the square of its fixed objects.
+- **The scene store is in memory only.** `logical-scene.sqlite3` and the
+  Manager option `--logical-scene-database` are gone; the previous-session
+  report has no scene family (see Observability formats; a pending v2 report
+  is still accepted). A scene larger than the status stream can publish is
+  refused at commit with `scene_too_large`.
+- **Stale Resume and Execute refusals carry their own code.** A Run or Resume
+  prepared before the Program hold changed is refused
+  `program_selection_revision_stale`, and an Execute after a Halt
+  `program_halt_release_stale` (both HTTP 409), instead of
+  `invalid_state_transition`; the reason in the details is unchanged.
+- **Removed error codes:** `kinematic_receiver_time_skew_exceeded` (see
+  Changed), `native_projection_effective_policy_mismatch`,
+  `manager_scene_runtime_transport_invalid`, the separate-save codes
+  `program_saved_baseline_not_adopted` and
+  `deployment_saved_baseline_not_adopted`, and the contact-policy,
+  support-contact and contact-grasp codes replaced by the collision rules
+  (for example `invalid_contact_policy`, `unknown_contact_policy_id`,
+  `penetration_exceeds_policy`, `support_contact_reference_exists`,
+  `motion_clearance_invalid`), `program_runtime_retry_count_exhausted` (the
+  engine's retry counts never reach the bound it guarded) and
+  `program_run_context_unavailable` (a motion preview without the run is
+  refused `program_run_not_found`). Renamed codes are listed under Renamed.
+- **Removed Headless routes:** `GET /api/scene/runtime-owner`,
+  `POST /api/scene/runtime-latch` and `POST /api/scene/transactions/status`;
+  the Program runner reads and latches the scene at the Manager directly.
+  The Manager commands are `manyforge.manager_command.v5`
+  (`scene_owner_read` takes optional `scene_resource_ids`, the rows to read;
+  a scene transaction's `request_context` may name the HTTP request and its
+  transport for History; the result lookup `scene_transaction_status` is
+  removed, so a lost scene-commit reply is an unknown outcome and the Program
+  node fails without sending it again; the run-start reads `applied_selection`,
+  `applied_status`, `committed_activation`, `manager_graph`, `manager_status`,
+  `cell_latch`, `node_environment` and `run_readiness` are added, answered as
+  `{read, value}`); an earlier command is refused. The replies stay
+  `manyforge.manager_command_response.v3`.
+- **Composer `/health` drops `restorationGates`.** The `restorationGates` /
+  `restoration_gates` field is removed from Composer `/health`, its 503 reply
+  and the node-environment data (it carried only placeholder values). The
+  node-environment projection is `manyforge.node_environment_projection.v4`
+  and the Program runner's node availability
+  `manyforge.node_execution_availability.v2`.
+- **Save writes only what is applied** (Save Scenario, Save Scenario as, and
+  the Program and Deployment Save into the open Scenario), so every saved
+  Scenario loads again. With Draft edits that are not applied, Save asks once
+  and writes the applied state; the Drafts keep the edits. Over the API the
+  request needs `confirmUnappliedExcluded: true`, else it is refused with
+  `scenario_save_unapplied_edits`. Such a save records the Scenario as
+  `ready`.
+- **Scenario lane labels removed** (file format change). The Program's
+  `compatibility.lanes` and the Deployment's `compatibility.lane` are gone,
+  with the **Supported lanes** checkboxes in Program settings; a Program or
+  Deployment that still names them is refused (Load of a saved Scenario with
+  `scenario_document_dropped_fields`). Upgrade and load, or
+  `scripts/convert_scenarios_od369.py`, removes them. Each
+  component's own lane is the only lane, and one Scenario may mix lanes.
+  Component-catalog entries from example Scenarios now carry their row's own
+  lane.
+- **Model sources and scene meshes only from allowed folders.** A Deployment
+  model source (`urdf`, `srdf`, `package_roots`) or a Program scene mesh
+  outside the allowed folders (the checkout, `examples/`, the site
+  `project_folders`) is now refused, naming the path and the allowed folders;
+  the Manager option `--scene-asset-root` is removed. See "Scene meshes from
+  any project folder" under Changed.
+- **Machines are now robot controllers (OD-462)** (file format change). The
+  component kind `machine` is `robot_controller`, and its descriptors are in
+  `components/robot_controller/`. The profile ids `ufactory.lite6_machine` and
+  `ufactory.uf850_machine` are `ufactory.lite6_controller` and
+  `ufactory.uf850_controller`. A new one is created with
+  `scripts/manyforge component new robot_controller <vendor>.<name>`. Owners
+  and members work as before: the robot controller holds the connection, the
+  driver process, the controller errors and power; the arm and the I/O banks
+  are its members, run on its lane, go offline with it, and Recover is on the
+  robot controller. A Scenario saved with 0.3.x is converted by Upgrade and
+  load: the old ids become the new ones, and a UR arm without its robot
+  controller gets the robot controller and I/O rows (see "UR arms have a
+  robot controller" under Changed). **Not converted:** a Scenario saved with
+  a 0.4.0 development build before this change (Deployment intent v3 with the
+  old ids). Load refuses it, and Upgrade and load does not offer to convert
+  it. Editing the ids by hand is not enough, because the Scenario's
+  `scenario.yaml` records the content digest of each file. Build it again: a
+  Scenario made by a script, by running the script again; otherwise with New,
+  adding the robots again under **Robots**, and copying the Program over. *Integrators:* the Composer component
+  catalog (`GET /api/deployment/component-catalog`) lists these entries with
+  kind `robot_controller` instead of `machine`; use the new kind and ids in
+  descriptors and Deployments. The error code
+  `deployment_machine_part_without_machine` is now
+  `deployment_robot_controller_part_without_robot_controller`.
+
+### Added
+
+- **The model receiver, a new application process (role `model`).** The
+  Program's AI model steps (Query model, Build and Validate scene selection)
+  run in their own Python process, `python -m manyforge_model_receiver`,
+  which the Manager starts after the cell's first baseline, as it starts
+  Composer. It serves the Program engine on `model-receiver.sock` (L3, in the
+  Manager run root) through the C++ engine link (binding
+  `manyforge_headless_py.ModelReceiverLink`), reads the scene from the
+  Manager, takes the snapshot image from Composer, and commits each model
+  attempt's audit record to the Manager's History before it answers. Every
+  request carries its captured contract, so the process keeps no state
+  between requests. The steps behave as before: parse retry, confidence
+  gate, the authored failure policy, the snapshot image, the audit and the
+  author's `timeout_s`. The engine connects to it at the first Run whose
+  Program has an AI model step; if it cannot, that Run is refused
+  `model_receiver_unavailable`. New codes: `model_receiver_unavailable`,
+  `model_receiver_socket_unavailable`, `model_receiver_request_invalid`,
+  `model_receiver_request_oversized`, `model_receiver_response_invalid`,
+  `model_receiver_response_oversized`.
+- **The engine link, new format `manyforge.engine_link.v1`.** The execution
+  host listens on `execution-engine.sock` and the Manager on
+  `manager-engine.sock` (each in its run root) for one kept, ordered
+  connection from the Program engine: canonical JSON frames with request ids
+  and receiver sequence numbers, a hello that names the role and the
+  application start, and the continuation packets of the Program sockets.
+  A closed link is a component fault, with the new codes
+  `execution_owner_connection_lost`, `manager_connection_lost` and
+  `model_receiver_connection_lost`; nothing is re-sent. The Manager serves
+  the scene element on it (scene commits and the scene reads, in arrival
+  order) and pushes the scene revision fact `scene_revision` on every scene
+  change, before the result of the engine's own commit. The one-shot
+  sockets are unchanged, except
+  that a Manager client that connects and sends nothing no longer holds up
+  other clients.
+- **Observability.**
+  - A crash of the Manager, the execution host or a candidate worker prints
+    the fatal signal and a backtrace before the process ends as before;
+    Python processes print every thread's traceback (`faulthandler`). Core
+    files are off by default; the site setting `core_dumps: {enabled,
+    max_bytes}` (`manyforge.site.v2`) allows them up to `max_bytes` each,
+    where and how long they are kept is the host's `kernel.core_pattern`.
+  - One JSON line format for the Manager, the execution host, Headless, the
+    Program runner and Composer (UTC `timestamp`, `level`, `process`, `pid`);
+    Headless and the runner take `--log-level` (default INFO).
+  - The Manager records how the application ended
+    (`application-end.json`: a process exit with its exit status or signal and
+    core dumped, a stop request, or a Manager failure, and the time); the
+    previous-run report and its alarm name them.
+  - History records operator commands and refusals (`command_finished`),
+    manual output writes (`io_output_written`), Program run start, end and
+    audit events, lost records (`historian_records_lost`), one clock anchor per
+    start, and captured motion traces (`motion_trace_captured`: a failed
+    operation or an escalated Stop writes the trace automatically). Records
+    name their caller (`request_id`, transport `http`/`ws`/`mcp`). Program
+    node attempts have their own retention budget.
+  - Refusals, the ones the Program runner receives included, carry their
+    typed code and details (for example the age and limit of an expired
+    control); a launch fault carries the process's last output lines; a fault
+    and a component stop carry `since_utc_ns`.
+  - A start that finds the previous container removed without its console
+    output says so (`previous container <id> was removed without console
+    evidence`) and continues; a start whose container exits or is not ready
+    prints its last 200 console lines with Docker's times.
+  - `python -m manyforge_headless_api history export` and
+    `./manyforge collect [--list]`; evidence captures have timestamps and are
+    kept to the newest 10.
+  - Composer: History shows local time with milliseconds (the date on each
+    row, the full UTC time in the tooltip); times are stored and exported in
+    UTC. Also the recorded event with Copy, Set filter, Follow and a run
+    timeline; recent notices; waiting conditions (see below). A fault's start,
+    a failure capture and a recent notice show local time the same way.
+- **Springs.** A contact rule with `max_compression_step_m` is a spring: the
+  pair may press in up to `max_penetration_m` (the stroke), and the overlap
+  may grow by at most the step limit between samples, checked at most 1 mm of
+  tool travel apart (`contact_compression_step_exceeded`); it may shrink
+  freely. A Tool's `spring_slider` declares its stroke, trip depth, optional
+  release depth and step limit, and with `swept_space: true` adds a
+  collision body over everything the slider reaches. The slider is a frame of
+  the tool: an object attached to it is carried by the slider. A move rule
+  that names the slider (`spring_slider`, with `b`) takes its numbers from
+  the slider and treats the slider and its carried objects as one spring,
+  compressed by their deepest overlap. An `attached_object` selection may
+  name the carrying body (`collision_body_role_id`). The viewer draws a
+  pressed part shifted back by its live compression, a slider together with
+  its carried objects (display only). See [Collision rules](docs/authoring/COLLISION_RULES.md#springs).
+- **Mock inputs from geometry.** An I/O member row's `mock_inputs` makes an
+  input follow the cell on Mock and Isaac, for example a holder sensor that is
+  true while a carried tube is pressed into a part deeper than a trip depth;
+  on Real the physical input is read, so a Program uses one signal on every
+  lane. A row may name a Tool's spring slider instead (`spring_slider`, with
+  `b`): the input then follows the slider's trip and release depths, for the
+  slider and the objects it carries. See [Mock inputs from geometry](docs/authoring/ADDING_A_COMPONENT.md#mock-inputs-from-geometry).
+- **Depth between two meshes.** Where a depth is checked (a contact rule's
+  `max_penetration_m` and `max_compression_step_m`, a Mock input's
+  `trip_depth_m`) and both parts are triangle meshes, the depth is how far one
+  mesh is inside the other, measured from its vertices; it used to be the
+  overlap of the deepest two triangles and read far too low. Both meshes must
+  be closed surfaces (`mesh_not_closed`, listed in the Deployment Preview);
+  the precision follows the triangulation. See [Depth between two meshes](docs/authoring/COLLISION_RULES.md#depth-between-two-meshes).
+- **Robots see each other.** Planning, pre-dispatch validation, the runtime
+  monitor and the look-ahead use the other robots' measured positions, every
+  gripper's fingers and every carried object; a stale or missing peer follows
+  the stream-stale rule.
+- **Waiting conditions are shown.** While a Program waits for a key value, an
+  input or a gripper state, the viewer's Activity row lists each condition,
+  its current value, how long it has waited and the nodes waiting on it. An
+  open operator question shows as a warning with one button per answer.
+- **A Scenario's default 3D view.** Viewer settings → Default view saves the
+  camera; Load and Reset camera go to it.
+- **Program reference status on the Program tab:** a dot, green when every
+  reference resolves, red with the count of issues, grey when unknown; it
+  opens the list.
+- **Tools made from parameters.** The Tool model (`manyforge.tool`) makes a
+  tool without a controller of its own from its parameters: a body, chains of
+  fixed elements leading to its tool ends (jaw pairs, spring sliders, probe
+  tips) and its TCPs, each belonging to a tool end or the body. The
+  parameters live inline in the Deployment row (or in a parameter file it
+  names) and are edited on the tool's component page (Body, Chains, TCPs,
+  Wiring, Mass) with a 3D preview and Export. Each jaw pair is a gripper
+  target; the Deployment holds only its wiring (valve outputs, optional
+  sensors). An Apply that leaves the tool unchanged keeps it running.
+  Mesh paths follow the project path rule, as Scene meshes do: relative to
+  the Scenario folder (or to the parameter file's folder) or absolute, `..`
+  allowed, inside an allowed folder; a mesh picker writes them. Load keeps
+  the meshes' content with the model and writes nothing into the project.
+  Export names the meshes where they are, or copies them into the export
+  folder.
+  [Adding a component](docs/authoring/ADDING_A_COMPONENT.md#a-tool-from-its-parameters).
+- **Current key values in the Keys panel.** The viewer's **Keys** panel
+  lists every declared key of the run with its type and current value
+  (poses compact), re-read while the panel is open whenever the run's state
+  or a node's status changes; *No run is active* without a run. A value
+  beyond the diagnostic bounds shows *too large to show*. New read-only
+  `GET /api/program/runs/{program_run_id}/blackboard-values?application_start_id=<id>`
+  (`manyforge.program_runtime_blackboard_values.v1`), on Headless and
+  Composer. See [Blackboard keys](docs/authoring/BLACKBOARD_KEYS.md).
+- **A project's own passive tool.** One generic passive tool,
+  `manyforge.passive_tool`: a mount frame and a TCP frame only, no joints,
+  groups, gripper or controller, so it names no lane and runs on every lane
+  (Mock, Isaac, Real) on the host's generic adapter. A project supplies its
+  own URDF (no SRDF needed), meshes and TCP through the component's
+  `model_source`: its tool folder is the package `passive_tool` (mesh URIs
+  `package://passive_tool/...`),
+  and the tool's mass and centre of mass come from the URDF's `<inertial>`
+  elements (none is 0 kg) into the robot's payload, on Real the controller's
+  TCP payload. It mounts on a robot's `flange` like every tool. Add component
+  offers it with a neutral placeholder model; the Components page shows its
+  lane as "Every lane". A tool descriptor without a `gripper` section is
+  passive and declares `lanes: {}`; a model folder named after its
+  `model.package_name` is its own package. See
+  [Adding a component](docs/authoring/ADDING_A_COMPONENT.md#a-projects-own-passive-tool).
+- **Motion group state keys.** Every motion group of a Program (each
+  execution group a node names, and `all`) has a read-only system key
+  `motion_group_state.<group>` holding the group's state as the Motion panel
+  shows it: `ready` (waiting for Run), `running`, `stopping`, `held`
+  (stopped), `mixed`, `faulted` or `unavailable` (no current Run). Program
+  logic can now test whether a robot is stopped. `motion_group_state` is a
+  reserved name, like `node_outcome` and `interrupt_state`. A Halt now shows
+  every group in the Motion panel and the key as Stopping, then Stopped
+  (before, the groups showed no state while halted). See
+  [Blackboard keys](docs/authoring/BLACKBOARD_KEYS.md#motion-group-state).
+- **Linear pose moves.** Move to pose, Move until signal and Probe search take
+  `motion_type: joint | linear` (default `joint`, existing Programs unchanged).
+  `linear` moves the tool on the strict straight line from the move's start
+  pose to the goal, planned as a Cartesian path with no joint-space fallback,
+  with Follow Cartesian path's step, timing and angular settings; interrupt
+  rules work in both modes. A linear move joins a still-moving robot when its
+  connector is proven within the joint limits and the move's tolerances of the
+  line, and otherwise the robot stops first. A Follow Cartesian path that
+  would take over a still-moving robot is refused at once
+  (`cartesian_path_moving_takeover_refused`) and the running move continues;
+  before, it was attempted and always failed. See
+  [RoboPlan adapter notes](docs/reference/ROBOPLAN_ADAPTER_NOTES.md#cartesian-paths).
+- **I/O banks: a PLC as an I/O device.** A device with up to 64 digital
+  inputs and 64 outputs per bank, such as a PLC, is an owner-less model-form
+  I/O device on the new `ros_io_bank` adapter family: state and command on
+  `/<component_id>/io_bank/state` and `/command` (new package
+  `manyforge_io_interfaces`, 200 Hz by default). One command in flight per
+  bank: writes that arrive meanwhile go out merged in the next command
+  (`uint8[64]` OFF/ON/KEEP, one write per output, order kept). The device
+  decides it in its state (`applied_seq`, `applied_result`, `device_code`,
+  `refused[64]`): each caller gets its own outcome, a refused output
+  `io_output_source_rejected`; no decision within 40 device cycles, a stale
+  stream or a device restart is `io_output_acceptance_unknown` for every
+  write in the command; outputs read back with
+  `manyforge_write` and `outside` sources, as the xArm's. A shipped generic
+  model `manyforge.io_bank_64x64` (`I0`-`I63`, `Q0`-`Q63`) is offered by Add
+  component; Mock and Isaac lanes use the host's Mock I/O. `sim_plc` gains a
+  bank mode (`mode: bank`) with test switches. The xArm's I/O read-back now
+  runs on the same shared bank tracker, unchanged. See
+  [I/O banks](docs/authoring/IO_BANKS.md), with a ROXSIE example.
+- **A prebuilt ManyForge image.** GitHub builds the complete application
+  (native programs, Python modules, the built GUI) for amd64 and arm64 on the
+  release's ROS image and publishes it as
+  `ghcr.io/pastoriomarco/manyforge:<VERSION>`. A user needs only Docker,
+  Python 3, the image and their Scenario folders: copy the launcher kit out
+  of the image and `./manyforge run [--project <folder>]` starts it with
+  nothing to compile and Composer serving the GUI at port 9000;
+  `./manyforge status`, `logs` and `stop` inspect and stop it. Its programs
+  ship without debug information (about 0.15 GB on top of the ROS image
+  instead of 2.4 GB); a source checkout of the same version builds them with
+  it (TROUBLESHOOTING, "Debug information for a crash"). `./manyforge`
+  reads product variable names (`MANYFORGE_SITE_SETTINGS`,
+  `MANYFORGE_DATA_DIR`, `MANYFORGE_RUNTIME_STATE_ROOT`,
+  `MANYFORGE_CONTAINER_NAME`, `MANYFORGE_START_TIMEOUT_SECONDS`); it runs as
+  the container `manyforge` with its data under `.manyforge/` in the launcher
+  folder, and it and the development workbench refuse to run at the same
+  time, whatever their container names. Developing
+  keeps the ROS image with the source checkout (`pull`, then `start`). The
+  image records its source commit and ROS image digest, with build
+  provenance; the licence files of the frontend's npm packages are in it,
+  described in `THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md`.
+- **Release images publish themselves.** Pushing a `vX.Y.Z` tag runs the ROS
+  image workflow (which only adds the version tag when its inputs are
+  unchanged); its success builds and publishes the ManyForge image of that
+  tagged commit. Both refuse a tag other than `v<VERSION>` on the commit built.
+- **`./scripts/compose-dev.sh logs`** shows the workbench container's log,
+  passing its options to `docker logs`.
+- **Ask operator node** (`operator.request_choice`, category Recovery): asks
+  the operator a question (`message`, `severity`) with 2 to 8 answers, each
+  with the node result it gives; the chosen `option_id` can go to an
+  `output_key`. Only its branch waits; the tree keeps running, and several
+  questions can be open at once. `hold_motion` stops the named motion groups
+  (or all) at node start like the operator's Stop; they stay stopped until
+  Run. The question shows in the Program run panel with the recovery offers
+  and is answered there or through `POST /api/cycle/recovery-actions`; it has
+  no time limit and is recorded in History. A failure answer fails the node
+  with `operator_choice_failed`. See
+  [Interrupts](docs/authoring/INTERRUPTS.md#asking-the-operator-from-the-program).
+- **Stop motion groups node** (`motion.stop_groups`, category Recovery): stops
+  the listed motion groups (or all) like the operator's Stop and succeeds once
+  the Stop completed; the groups stay stopped until Run. A Stop that ends
+  uncontained fails it with `motion_group_stop_failed`.
+- **Tools without a robot.** Add component → Tool offers **Not mounted yet**
+  under **Mount on** (also when no robot has a free flange): the tool row is
+  added without an attachment row and without a root pose, and is mounted
+  later, or unmounted again, with **Mounted on** on its page. Only a tool may
+  be unmounted. Preview and Apply refuse while a tool is unmounted
+  (`deployment_tool_unmounted`, naming the tool). See
+  [Unmounted tools and Replace tool](docs/authoring/ADDING_A_COMPONENT.md#unmounted-tools-and-replace-tool).
+- **Replace tool.** **Replace with…** on a mounted tool's page swaps it for
+  another tool of the Draft in one Draft edit: the new tool takes over the
+  mount, every reference to the old tool in the Deployment and Program Drafts
+  names the new one, and the old tool leaves. The page then lists the command
+  targets, frames and collision bodies those references name that the new
+  tool does not declare, to fix before Apply
+  (`POST /api/deployment/draft/components/replace-tool`).
+- **Node attempts and scene changes in History.** History records one
+  `program_node_attempt_finished` event per finished Program node attempt
+  (node instance, node type, run, attempt, start time, duration, result with
+  its typed error, and for a scene node the scene operation and object), and
+  one `scene_change_finished` event per scene change made outside a Program
+  node, whoever made it (Composer, the assistant, MCP, any HTTP caller, the
+  Program runner's own scene preparation and clears, the execution host):
+  the operation, object, caller, the Manager's commit time, result and
+  committed scene revision. Headless records them from the Manager's status
+  stream (`manyforge.manager_status_stream.v2`, new `scene_changes`
+  section); changes it could not read in time are one lost-records event.
+  A run's node timeline and its scene changes can be read afterwards. Node
+  attempt events have their own History retention budget (see Observability
+  formats). See
+  [History](docs/operations/OBSERVABILITY.md).
+
+### Changed
+
+- **Every arm is under Robots in Add component (OD-462).** The Machine kind
+  is gone. Adding a Lite 6, UF850 or UR adds the arm with its robot
+  controller and I/O. The Components page shows the owner as the arm's robot
+  controller ("<id> · robot controller"), with its **Arm and I/O**. **Remove
+  robot from Draft** removes the robot controller, the arm and its I/O; the
+  arm or an I/O bank alone can only be deactivated. The word "machine" is no
+  longer used for it in Composer and the documentation.
+
+- **UR arms have a robot controller (OD-462).** The UR10e and UR5e are robot
+  controllers like the UFACTORY arms: `universal_robots.ur10e_controller` and
+  `universal_robots.ur5e_controller`, with the members arm, control-box I/O
+  (`..._controller_io`) and tool I/O (`..._tool_io`), on Mock and Isaac. The
+  UR examples are converted; their arm keeps its component id.
+
+- **A released Program failure hold acknowledges its alarm (OD-457).** When
+  Retry, Continue, a recovery action, a manual result or Reset releases a hold,
+  the same command acknowledges its `manyforge.program.operation_failure`
+  activation, and History records that command's caller. The Program cycle
+  status gains `failure_releases`, the holds operator commands released, newest
+  first, at most 8. The Program-failure observation is
+  `manyforge.program_failure_condition.v3`, with `resolved_by`.
+
+- **Node statuses after a Stop (OD-458).** Every node of a run, the root and
+  control nodes included, shows its own status. When a loop or retry runs its
+  body again, the nodes inside show idle until they run in that pass. After a
+  Program Stop, nodes that had finished keep their result instead of showing
+  idle.
+
+- **Program runs go through the Manager.** Run start, Resume and every other
+  Program command and read reach the Program runner through the Manager
+  (`manager-run.sock`), and the Program status through
+  `manager-run-status.sock`; the Manager is their only client of the runner's
+  sockets. Before it relays a run start the Manager checks the applied
+  Program and the runner's node availability, as Headless did: the refusal
+  codes are unchanged and name the producer `manager`. Stop still goes
+  straight from Headless to the execution host. The REST, WebSocket and MCP
+  interfaces are unchanged. The Manager takes `--artifact-root`,
+  `--node-catalog-path` and `--node-environment-manifest-path` (both
+  launchers pass them). Headless's applied-Program, committed-activation,
+  Manager status and graph and run-readiness reads are the Manager's own
+  (same shapes). A Manager reply larger than one packet is sent as
+  continuation packets, up to 16 MiB.
+- **History is kept by the Manager.** The Manager owns the History store
+  (`--historian-directory`; the file stays `history/history.v<N>.sqlite3`)
+  and serves it on `manager-history.sock`: Headless's records, History
+  queries, History health and the disk signals of the disk check go there,
+  and the Program engine's records reach it from its records socket. The
+  History routes are unchanged; a large History reply comes from the Manager
+  in pages and is answered whole, as before. History records are
+  `manyforge.activity_event.v4`: a Program node attempt also carries
+  `caused_by`, `ended_by` and `triggers` (v3), and its outcome may be
+  `stopped_by_earlier_failure` (v3) or `not_started`, with its cause as its
+  `error` (v4). Events already stored keep the version they were recorded
+  with and read as before.
+- **Execution event stream v5 (`manyforge.execution_event_stream.v5`).** Each
+  resident operation in `state.operations.resident` also carries
+  `recovery_assessment`: null before the operation's recovery assessment was
+  first published, else `{assessment_revision, status, reason_code}`. When a
+  participant's assessment changes (for example when a Stop's cleanup ends)
+  the stream pushes the new one, so a Resume that waits for the Stop to settle
+  continues without reading it. A reader of v4 refuses the v5 frames.
+- **Busy refusals answer HTTP 503.** Headless answers a refusal whose code
+  ends in `_busy` (for example `execution_submission_lane_busy`) with 503,
+  "try again", instead of 500, and so does `apply_in_progress`; the two busy
+  codes that mean a conflict with another operation stay 409.
+- **Program steps are faster.** The Program runner no longer calls Headless
+  over HTTP: a C++ core in the runner (Headless uses the same one) sends each
+  effect over local sockets, scene reads, commits and the between-node latch
+  to the Manager, motion, gripper, I/O, value and rule requests to the
+  execution host. These calls no longer run on the Program tick, and an
+  owner's answer, or a change of an operation or planning job the run waits
+  for, wakes the run at once instead of at its next 10 ms tick. A Scene node
+  reads only its own object from the Manager, and a run's first frame-pose
+  read uses the run's sealed sources instead of reading the Program files
+  again. A scene change itself does less work: the
+  static-body class rule above, one validation and one digest per commit,
+  fewer Manager-to-host calls (the scene owner no longer holds its lock across
+  them; a concurrent change is refused as `stale_revision`), pose-only updates
+  without a policy projection, and a publication wait that reads only the
+  committed revision; GUI and API scene reads skip a second refresh whose
+  result was discarded. Results are unchanged: a refusal reaches the node with
+  its typed code and details, a value write returns the execution host's
+  result, and Resume, replanning, Retry and Continue after a Stop of one robot
+  work as before. The Program's own Stop nodes never wait behind the run's
+  other requests: they are sent at once and withdraw the motion and gripper
+  starts the run queued before them.
+- **Reset stored values is its own Reset option.** **Reload initial scene**
+  now reloads only the Scene and keeps stored values. The new option
+  **Reset stored values to their initial values** (off by default,
+  independent of the other options) returns every persistent key to
+  `initial:`; its confirmation lists the values it resets, and the resets are
+  recorded in the stored-value edits as before. *Integrators:* the Reset
+  request (`POST /api/program/cycle/reset`, control command `program_reset`)
+  takes `reset_stored_values` (default `false`), and the cycle status's
+  `reset_options` and History's `program_reset_finished` record carry it. A
+  client that relied on Reload initial scene to reset stored values sends
+  `reset_stored_values: true`.
+- **A component fault stops every robot in motion.** When any component
+  (robot, tool or I/O device) enters a fault while motion runs, every moving
+  robot stops with its fault Stop profile, as for a runtime collision, in
+  addition to the cell latch. The Stop has kind `component_fault`; the
+  stopped move ends with the error `component_fault` naming the component,
+  and its node fails or holds for the operator per its recovery policy.
+  Before, the fault only latched the cell. An e-stop, an offline component
+  and a simulation that is not playing are unchanged.
+- **A runtime-collision Stop can be retried.** A move whose collision Stop
+  was contained cleanly ends Stopped, with Retry (a new plan from where the
+  robot stopped) and Continue; automatic retries follow the node's recovery
+  policy. Robots added in the Composer get the fault Stop profile
+  `soft_on_path`.
+- **Readings of several robots are not refused for arriving apart.** A goal
+  in the frame of an object another robot holds no longer fails when the two
+  robots' states were received more than 10 ms apart (a busy machine);
+  each source's own freshness check stays.
+- **A command's age is measured when it arrives.** The 750 ms freshness of a
+  control command now ends when the backend receives it, so a busy backend
+  no longer refuses it as outdated; the message says to send it again.
+- **Program Reset retires a motion preparation that failed before it
+  started**, and Apply checks that the kept components' kernels are idle
+  before any effect (`apply_requires_idle_kept_component`).
+- **Attach accepts the frames and bodies of a tool mounted on the arm** (for
+  example a spring slider), with the arm as the target.
+- **The top bar shows the Scenario's name**, with the shown document and
+  folder in its tooltip.
+- **Keys panel:** a stored key offers Edit value, Edit initial (opens its
+  declaration) and Reset to initial. The panels over the 3D viewer are
+  semi-transparent.
+- **Collision geometry comes from the model.** A model-bearing component's
+  collision links that no named body covers form its `default_collision` body;
+  an unbound default contributes nothing.
+- **The runtime blackboard editor moved to the viewer's Keys panel** (with the
+  stored values); Program run details keep the audit.
+- **Scene meshes from any project folder reach collision checks and the
+  planner.** Apply (Load, Program Apply, Revert) stores a copy of every Program
+  scene mesh in the activation, named by its content, as it does for model
+  sources; the Program keeps its paths. The collision checks and the planner
+  read only that copy, so a mesh in a mounted project folder works like one in
+  `examples/`, and absolute and relative paths behave the same. An object added
+  later by a Scene call has its mesh stored when it is added. One path rule,
+  in the viewer, Load, Apply and Export, for scene meshes and for Deployment
+  model sources (`urdf`, `srdf`, `package_roots`): relative to the Scenario
+  project folder, or absolute, inside an allowed folder (the checkout,
+  `examples/`, the site `project_folders`; anything outside is refused, see
+  Breaking changes); no URI scheme in a mesh path, no current-directory
+  fallback. The planner worker keeps running across projections whose scene
+  content is unchanged. A re-Apply uses the current file content
+  (`scene_mesh_content_changed` is gone). The bundled examples' mesh paths are
+  now project-relative. Formats: activation preparation request v5, prepared
+  activation v8, planner worker protocol 17. See
+  [Paths inside a project](docs/operations/DEVELOPMENT_WORKBENCH.md#paths-inside-a-project).
+- **Component descriptors are `manyforge.component_package.v2`** (file
+  format change). Version 2 adds an optional `index` per signal of a
+  model-form I/O device and leaves its `lanes.real` keys other than
+  `adapter` and `input_maximum_age_ms` to its adapter family, which checks
+  them at Apply (the xArm family its `bank`). A `v1` descriptor is still
+  read as before; new and shipped descriptors are `v2`.
+- **Install options renumbered**: 1 runs the prebuilt image, 2 pulls the ROS
+  image and builds from the checkout, 3 builds the ROS image from source, 4 is
+  the operator launcher.
+- **A named built frontend runs without Vite.** `dev-workbench.py serve
+  --composer-static-dir` now serves only that build from Composer, as operator
+  mode does.
+- **`start --project` also accepts a project in a project folder**, by its
+  absolute host path, besides `examples/`.
+- **`node_outcome.<node>` is `none` again at each new attempt** of the node
+  (tree entry, operator Retry, a hold release, automatic retry); it still
+  changes to the outcome when the node ends. Before, it kept the previous
+  outcome until the node ended again.
+- **A node whose start a Stop held shows not started.** When a Stop, Stop
+  all or Halt held a node's start before it was admitted (or the node waited
+  because the simulation was not playing), History records that attempt as
+  `not_started` when the hold ends: when the node starts again (its real
+  request is then the next attempt), or when the run ends by Program Stop or
+  Reset. The attempt runs from when the Program reached the node to the end
+  of its hold, and its `error` names the cause (the Stop's fence with its
+  `hold_revision`, or `simulation_not_playing`); nothing was sent for it.
+  Before, History listed it `stopped` at the moment its start was held.
+  When the run ends by Program Stop or Reset, the run status shows such a
+  node not started (`idle`) and records no Stop outcome for it; before, it
+  showed held. After a Halt, Execute still starts such a node again.
+- **A Halt records the end of a node its Parallel ended.** When a Parallel
+  ends a running node and a Halt lands before the node's Stop is confirmed,
+  the node now shows stopped and its operation is closed during the Halt;
+  the Parallel goes on only after Execute. Before, the node showed running
+  until Execute.
+- **Runtime controls and recovery actions carry operator questions**
+  (interface change).
+  `manyforge.program_runtime_control_projection` is v11 (was v10): it adds
+  `operator_questions` (new `manyforge.program_operator_question.v1`), and
+  each `execution_selections.groups[]` row adds `stopped_by` (`program` or
+  `null`) and `stopped_by_node_instance_id`.
+  `CycleRecoveryActionRequest.action_id` is now any identifier (a lower-case
+  letter, then lower-case letters, digits, `_`, `.`, `-`; at most 128 bytes)
+  instead of a closed list; the runner checks it against the offer.
+  The Kernel records who stopped them: `manyforge.program_execution_scope` is
+  v4 (was v3) and adds `program_held_nodes`, `[held node index, requesting
+  node index]` pairs for the holds a Program node's own Stop raised (cleared
+  by their Run or Resume); a `stop_program_selection` request from the
+  Program runner may name `stopped_by_node_instance_id`. The group rows'
+  `stopped_by` comes from there.
+- **ROS file logging is off.** No ROS node ManyForge launches writes log
+  files of its own; only the ROS 2 launch framework's `launch.log` stays.
+  Console output and `/rosout` are unchanged. See
+  [Development workbench](docs/operations/DEVELOPMENT_WORKBENCH.md#reference).
+- **Motion traces in the run's folder.** The operator launcher sets
+  `MANYFORGE_MOTION_TRACE_DIR` to `<instance>/current/motion-traces` by
+  default, up to 64 MiB of trace files per run. See the
+  [Operator runbook](docs/operations/MANYFORGE_OPERATOR_RUNBOOK.md).
+- **Program keys navigator.** In the Program tab, key rows use the full width
+  and show the key's type and value (`type: <type> - value: <value>`), a
+  search box filters the keys, a namespace group shows its keys' names
+  without the namespace, and the namespace headers stay pinned while the list
+  scrolls.
+- **Manager replies up to 400 KiB.** Headless and the Program runner accept
+  every Manager reply up to the Manager's one bound, 400 KiB (the largest
+  scene plus its envelope); before, Headless refused a reply over 64 KiB
+  (`manager_command_response_invalid`), for example the read of a large
+  scene. A reply that would be larger is the Manager's own
+  `manager_command_response_oversized` refusal.
+
+### Renamed
+
+Names that carried internal milestone codes are renamed. There are no
+aliases: an old name is unknown, and an old environment variable is ignored.
+
+- **Program profile** `composable-cell-v1` is now `manyforge-cell-v1`
+  (`program_profile`, the node catalog's `min_program_profile`, skills'
+  `compatible_profiles`; `composable-cell-v2` is now `manyforge-cell-v2`). A
+  Scenario saved with the old profile is refused
+  (`scenario_program_profile_renamed`); Upgrade and load, or
+  `python3 scripts/convert_scenarios_od369.py <Scenario folder | Program file>`,
+  converts it and recomputes the digests and `program_revision`.
+- **Error codes:**
+  - `i6_command_schema_unsupported` → `gripper_command_schema_unsupported`
+  - `i6_gripper_command_scope_unsupported` → `gripper_command_scope_unsupported`
+  - `i6_motion_model_group_cardinality_invalid` → `motion_model_group_cardinality_invalid`
+  - `i6_preview_capability_command_invalid` → `preview_capability_command_invalid`
+  - `i6_preview_primary_motion_invalid` → `preview_primary_motion_invalid`
+  - `i6_preview_single_participant_only` → `preview_single_participant_only`
+  - `composable_cell_runtime_unavailable` → `runtime_unavailable`
+  - `composable_cell_snapshot_client_unavailable` → `snapshot_client_unavailable`
+  - `composable_cell_<name>` → `<name>` for `action_span_authoring_unavailable`,
+    `blackboard_output_binding_unavailable`, `cycle_manager_unavailable`,
+    `cycle_recovery_owner_unavailable`, `deployment_artifact_unavailable`,
+    `geometry_node_unavailable`, `logic_node_binding_unavailable`,
+    `model_node_unavailable`, `motion_node_unavailable`,
+    `motion_scoped_node_unavailable`, `motion_transaction_owner_unavailable`,
+    `recovery_node_unavailable`, `runtime_pause_owner_unavailable`,
+    `runtime_resource_binding_unavailable`, `simulation_node_unavailable`;
+    and, outside the catalog, `kernel_client_binding_unavailable`,
+    `program_runtime_unavailable`, `runtime_adapter`,
+    `lite6_deployment_authority_unavailable`,
+    `lite6_product_smoke_unavailable`, `lite6_commissioning_unavailable`,
+    `collision_lookup_probe_requires_docker`,
+    `collision_lookup_probe_missing_build`.
+  - `program_runner_http_error` → `program_engine_request_invalid` (the
+    Program engine's answer to a malformed request, with the decode reason;
+    still HTTP 500)
+
+  History records written before keep their old codes as text.
+- **Runtime snapshot** `scope.blind_spots`: `program_execution_pending_i6`,
+  `component_lifecycle_pending_i7`, `kernel_stop_pending_i8`,
+  `isaac_pending_i9`, `real_robot_pending_i10` and
+  `tools_and_grippers_pending_i11` are now `program_execution`,
+  `component_lifecycle`, `kernel_stop`, `isaac`, `real_robot` and
+  `tools_and_grippers`.
+- **Environment variables** of `scripts/run-realtime-qualification.sh`:
+  `MANYFORGE_RT6_REQUESTED_CPU_AFFINITY`, `MANYFORGE_RT6_REQUESTED_MLOCK` and
+  `MANYFORGE_RT6_REQUESTED_SCHED_POLICY` are now
+  `MANYFORGE_REALTIME_REQUESTED_CPU_AFFINITY`,
+  `MANYFORGE_REALTIME_REQUESTED_MLOCK` and
+  `MANYFORGE_REALTIME_REQUESTED_SCHED_POLICY`; its evidence format
+  `manyforge.rt6_qualification.v1` is `manyforge.realtime_qualification.v1`,
+  its default lane `rt6-local` is `realtime-local` and its source
+  `rt6-realtime-qualification` is `realtime-qualification`.
+- **Execution host ids:** `manyforge_i6_execution_host` →
+  `manyforge_execution_host`, `manyforge_i6_execution_host_worker` →
+  `manyforge_execution_host_worker`, `manyforge_i6_native_gripper_host` →
+  `manyforge_native_gripper_host`, collision publisher `i6-execution-host` →
+  `execution-host`, active control configurations `active.i6.native.arm` →
+  `active.native.arm`, `active.i6.native.gripper` → `active.native.gripper`,
+  `active.i6.manager_native` → `active.manager_native`.
+- **Session stores and journals** (in a fresh `current/` every start; nothing
+  to convert): `manyforge.internal.active-bundle-publication-store.i4.v4` →
+  `manyforge.internal.active-bundle-publication-store.v4`,
+  `manyforge.internal.component-manager.bootstrap-journal.i4.v2` →
+  `manyforge.internal.component-manager.bootstrap-journal.v2`,
+  `manyforge.internal.component-manager.apply-journal.h1a.v25` →
+  `manyforge.internal.component-manager.apply-journal.v25`,
+  `manyforge.internal.execution.operation-journal.o1.5.v23` →
+  `manyforge.internal.execution.operation-journal.v23`, and the Apply journal
+  digest domains `manyforge.component-manager-private-selected-bundle.ua4.v2`,
+  `manyforge.component-manager-fence-release-intent.ua4.v2` and
+  `manyforge.component-manager-terminal-outcome.ua4.v4` (now without `.ua4`).
+- **Build, ledger and test formats:** `manyforge.composable_cell.e1.external_delta_ledger.v1`
+  → `manyforge.external_delta_ledger.v1`;
+  `manyforge.composable_cell_i2.binding_api_inventory.v1` →
+  `manyforge.binding_api_inventory.v1`;
+  `manyforge.composable_cell_i2.direct_binding_case.v1` →
+  `manyforge.direct_binding_case.v1`;
+  `manyforge.i3.retained-consumer-fixture.v3` →
+  `manyforge.retained-consumer-fixture.v3`;
+  `manyforge.i6.native-execution-fixture.v2` →
+  `manyforge.native-execution-fixture.v2`;
+  `manyforge.i6.retained_model_lookup_perf.v1` →
+  `manyforge.retained_model_lookup_perf.v1`; build manifest key
+  `i3_retention_subset` → `retention_subset`; planner portability mapping
+  `implementation_changes_in_rp5_6` → `implementation_changes` and status
+  `temporarily_unavailable_composable_cell_rebuild` →
+  `temporarily_unavailable_runtime_rebuild`; ledger source ids
+  `roboplan_0_7_0_ua1_foundation` → `roboplan_0_7_0_foundation`,
+  `toppra_0_6_10_ua1_dependency` → `toppra_0_6_10_dependency`,
+  `xarm_composable_cell_current` → `xarm_current`.
+- **Canonical-empty cell:** the cell id `c1_build_authority_cell` (also the
+  development workbench's cell and `canonical-empty-admission.<cell>.json`) is
+  `canonical_empty_cell`, and
+  `manyforge_deployment/resources/canonical_empty/c1_build_authority.deployment.json`
+  is `canonical_empty_cell.deployment.json`.
+- **Scripts:** `scripts/lib/composable-cell-runtime-availability.sh` is
+  `scripts/lib/runtime-availability.sh` (`manyforge_fail_runtime_unavailable`,
+  `MANYFORGE_RUNTIME_UNAVAILABLE_REASON_CODE`,
+  `MANYFORGE_RUNTIME_UNAVAILABLE_MESSAGE`).
+
+### Removed
+
+- **The completion acknowledgement is removed (OD-450).** The route
+  `POST /api/execution/operations/{id}/acknowledge-completed`, the control
+  kind `operation_acknowledge_completed` and the execution host's
+  `acknowledge_completed` command (and the engine link request of that name)
+  are gone: the Kernel retires every completed operation itself. Request
+  key part 9 stays reserved.
+- **The build-time node example is removed (`example.check_frame_height`,
+  OD-402).** Its package `manyforge_example_nodes`, the extension selection
+  and qualification code only it used, and its error code
+  `frame_height_outside_range` are gone. Program nodes are built in only.
+  The non-operative example folder `examples/external_nodes/` (OD-406) is
+  removed too.
+- **The simulation-control site file options are removed.** The development
+  workbench's `--simulation-control-config` (and `MANYFORGE_DEV_SIMULATION_CONTROL_CONFIG`
+  for `compose-dev.sh`), the operator launcher's `--simulation-control-config`
+  (`standard`) and `--remote-simulation-control-config` (`isaac`), and the file
+  `manyforge_ros_bringup/config/isaac_program_simulation_site.json` are gone:
+  nothing read them since the Program engine replaced the Python runner (the
+  simulator is part of the execution host). Remove them from launch commands:
+  either option is now refused as unknown; the environment variable is ignored.
+- **The unused strict real-time profile is removed, with its setting
+  `MANYFORGE_RT_RESOURCE_PROFILE` and the scheduler settings only it read.**
+  Nothing changes for the normal profile; the setting is now ignored.
+- **The Program forensic capture is removed (OD-455).** Nothing produced
+  `manyforge.program_diagnostic.v5` since the Program engine replaced the
+  Python runner: the route `POST /api/program/diagnostics`, the engine's
+  forensic delivery and History's reader of that format are gone; the
+  flight recorder (see Fixed) replaces it. On P4 such a record is refused as
+  an unknown record (`program_records_frame_invalid`). The error code
+  `program_diagnostic_invalid` and the behaviour module
+  `manyforge_behavior.program_diagnostics` are gone too. History no longer
+  knows the format: a development History folder written by an earlier
+  0.4.0 build that holds such rows is cleared, not read (no released version
+  wrote History format 10). `GET /api/program/diagnostics/health`
+  is `manyforge.program_diagnostic_health.v3`: its top-level delivery
+  members describe the engine's standalone records (Program Reset outcomes,
+  node counts, flight recorders) in place of the forensic captures;
+  `node_attempts` is unchanged.
+
+### Fixed
+
+- **A failed move no longer gets an extra Stop at Reset or Load.** When a
+  move had already failed on its own (for example the controller aborted it
+  on a path tolerance), the Reset or Load that followed stopped it again.
+  That Stop had nothing to stop, but it showed as "Stop n escalated" with a
+  motion trace, and the same failure sometimes raised
+  `manyforge.motion.execution_fault` on top of its Program failure alarm,
+  depending on timing. A Stop now leaves such a failed move alone: its
+  effect is already known (OD-463).
+- **A runtime collision counts one occurrence per Stop.** Its alarm showed
+  two occurrences for one collision, because the stopping and stopped states
+  of the same Stop each counted (OD-463).
+- **A Reset with both Reload initial scene and Reset robot position.** The
+  robot-position step was refused `program_reset_effects_not_settled` because
+  the stopped run's operations stayed open until the end of the Reset. The
+  Reset now closes the run on the execution host before its scene and
+  position steps; each option alone was not affected.
+- **Reset robot position failing at random on a two-arm Mock cell.** About
+  one Reset in two left an arm without its trajectory controller and the
+  cycle at "Robot position unknown after a failed position reset". The
+  arm's measured-state source read as missing whenever another reader held
+  the cell's route lock at that moment (the observation of both arms
+  rebuilds on every controller switch). The source is now read from a
+  published snapshot without that lock.
+- **New or Load away from an Isaac Scenario while the simulation plays.**
+  The Manager refused it `apply_requires_inactive_component` because the
+  simulator component was enabled; only stopping the simulation got past it.
+  An Apply now leaves a simulator as it is in the Manager too, as the
+  Composer and the execution host already did (OD-427).
+- **An Apply while an Isaac pose source moves objects no longer leaves the
+  cell stuck.** A pose update that reached the execution host while it was
+  busy with an Apply step was refused before it was sent, but counted as an
+  unknown change to the scene: the scene closed, the Apply ended `unknown`
+  (`configuration_preservation_failed`), and every New and Load was refused
+  until ManyForge restarted. Such a refusal now counts as no change.
+- **A refused Program key write is titled as one.** Its warning said
+  "Program Run, Stop, or Reset failed"; key writes, manual results,
+  recovery actions and motion Stop or Resume now each have their own title.
+- **A refused node `timing` names the authored value.** The refusal of a
+  timing a node kind does not accept showed the value as `''` on some
+  platforms (x86); it now names it.
+- **A move a rule refused before it was sent no longer blocks the robot's
+  next move.** When a rule refused a prepared move just as the Kernel's
+  periodic check found it, the refused operation stayed open until Reset,
+  and the robot's next move (for example a Fallback's recovery move) was
+  refused `participant_engine_busy`. The refusal now ends the operation at
+  once, and its end becomes visible only together with the robot being
+  free, so a move sent right after it is admitted.
+- **An incremental build after an update that deletes files.** The
+  development workbench's ROS overlay build no longer stops on links to
+  source files that were deleted since the last build; it removes them
+  from the build tree first.
+- A global I/O rule that holds at the final send check no longer leaves the
+  move stuck Prepared with its robot blocked: the move ends with its typed
+  `rule_holds` refusal, nothing is sent and the robot is free (OD-426).
+- **Apply status while a successful Apply is still settling.** Apply status
+  already answered `pending` then, but still showed the finished Apply's phase
+  and last progress; both now describe the Apply that is still settling.
+- **A scene request too large for the execution host is refused,**
+  `native_projection_rpc_bound_exceeded`, instead of ending the execution
+  host and the application.
+- **The look-ahead checks the other robots where they are now.** It had been
+  checking with the path only, without the peers' live positions.
+- **The runtime collision look-ahead no longer briefly reads an older
+  trajectory progress.** Rarely, while progress updates arrived quickly, one
+  read could return a newer position and the next an older one.
+- **Reference validation works for a Deployment that relies on defaults**
+  (it reported "unavailable" for such a Draft).
+- **Viewer:** a group stopped by a Program node no longer stretches the Motion
+  panel over its neighbour; scene meshes without normals or material are
+  shaded like primitives.
+- **Export of a Deployment with `package://` model resources.** Export
+  refused every such Scenario ("invalid transfer shape"); it now copies the
+  resources into the exported project, which loads and activates on its own.
+- **New empties the Scene again.** Since 0.3.0 each New removed only one
+  object from the Scene: the Program Runner's check of each removal's receipt
+  expected the wrong request key, so the clear stopped after the first object
+  and reported nothing. The 3D view also kept the previous Scenario's
+  objects, with "Applied robot model unavailable": Composer and the GUI
+  refused the empty cell's robot-model data (also seen with a Deployment of
+  only I/O devices). Revert was offered right after New with nothing to
+  revert.
+- **No spurious collision Stop from a busy progress cursor.** A reader of the
+  motion progress cursor gave up after three attempts overlapped by writes
+  and reported the cursor invalid; the collision lookahead then Stopped an
+  active motion as a collision, and a take-over could be refused. A read now
+  retries until it gets a published cursor (retries only while writes
+  complete during it); seen live and in the TSan nightly.
+- **A Scene clear that fails is shown:** New ends failed with *Scene clear
+  failed*, *Scene partly cleared* or *Scene clear outcome unknown*, and a Load
+  stops at its New.
+- **An Apply reports success only once the cell takes the next request.** An
+  Apply was reported `succeeded` while the Manager still held its Apply
+  claim, so a request in that short window was refused `authoring_not_ready`
+  (for example the Scene clear of a Load right after another Apply). Apply
+  status and its replay now answer `pending` until the claim is released.
+- **xArm: Enable after an e-stop works the first time, and the control loop
+  no longer stalls.** The vendor hardware plugin switched every controller off
+  and on by itself from its control loop at each change of the robot's
+  readiness, blocking the loop for about 1 s each time, racing ManyForge's
+  Enable ("already active") and switching the trajectory controller on without
+  an Enable. Its requests now go to a stand-in in the execution host that
+  answers at once without effect, and ManyForge switches the controllers
+  itself: off when a status report shows the robot not ready (e-stop, error,
+  takeover), on only at Enable. The 3 s wait for the plugin's cycle at Enable
+  and after a TCP offset is gone; during a TCP offset in a Program the
+  controllers stay on. The vendor driver is unchanged.
+- **A Stop during the xArm's wait for a status report after a re-arm or a TCP
+  offset** now ends with `component_action_interrupted_by_stop`.
+- **E-stop warning:** a pressed e-stop shows as a warning notice with a link to
+  Components.
+- **Operator hold texts corrected** (behaviour unchanged). Without
+  intervention a node failure goes to the node's parent (a Fallback can catch
+  it); only an uncaught failure ends the run. Retry and Continue release the
+  hold's own motion groups (with `intervention_stop_scope: all`, also the
+  groups no other hold owns), not all motion. The Reset offered with a held
+  node is the Program's Reset, which ends the run. `intervention_stop_scope`
+  is now documented.
+- **Two busy refusals have catalog entries.** The execution host's refusals
+  `execution_submission_lane_busy` and `execution_scene_read_lane_busy` were
+  sent without catalog wording; both codes now have their catalog entries.
+- **A speed change no longer waits for an Apply or a component recovery.**
+  During an Apply it is refused at once, `apply_in_progress` (no motion runs
+  then), and the Motion panel's Velocity slider is disabled with the reason.
+  While a transport recovery or a driver restart reconfigures the cell, the
+  change is taken at once (latest value wins), and a speed change being
+  applied can no longer make an Apply fail. A speed change sent on the
+  execution host's ordinary command socket is refused
+  `execution_ordinary_command_unsupported`; it belongs on the control socket.
+- **The speed you set survives an Apply that rebuilds a robot.** A rebuilt
+  robot's next motion had started at 100%; it now starts at the speed set
+  before the Apply. A robot removed from the cell forgets its speed setting.
+- **A Stop during a motion's acceptance no longer ends in a false component
+  fault.** When the motion's cancel was already confirmed, the Stop sent it a
+  second time and then waited for a confirmation that never came; it now
+  uses the confirmation it already has.
+- **A failed Parallel names the failure that ended it.** With two held
+  failures in one Parallel, Continue on one of them fails the Parallel; the
+  run's reason and its History record now name that node, not the other one,
+  and the other node's held failure and its offer end with the Parallel.
+- **Running-since and wait read times are exact.** The run status's
+  nanosecond times when a node started running and when a wait last read its
+  value were rounded to about 256 ns; they are now sent exactly, like the
+  other UTC times.
+- **A held failure a Parallel ends is resolved like Continue.** When a
+  Parallel fails while another of its nodes holds a failure, that node's
+  failed operation is now closed and only its own motion groups are
+  released, as Continue does; the next motion on those groups runs. Before,
+  its offer ended but its groups stayed stopped. A failed manual result now
+  names its node as the run's reason, like Continue.
+- **Composer names a stopped robot one way.** A node or group a Stop has
+  stopped shows "Stopped" everywhere (before: "Waiting for Run" on the
+  canvas, "Stopped" in the Motion panel), and its hint says to press
+  Resume. A halted run shows "Halted" (before: "Stopped"), and a run that is
+  over shows "Ended · stopped", "Ended · succeeded" or "Ended · failed". A
+  group's Stop button keeps the label Stop (disabled) once the group is
+  stopped. "Waiting for Run" now means only a group not started yet.
+- **A node shows Stopping until its Stop is recorded.** A node whose motion
+  or gripper command a Stop is ending shows the new node status `stopping`
+  (Composer: a dashed border in the held colour, "Stopping") from the
+  Stop's acceptance until its stopped operation is reported, then held;
+  its group shows Stopping and offers no Resume
+  (`selected_motion_is_stopping`) meanwhile. Before, the node showed
+  running and Resume was offered before the Stop was recorded.
+- **A timer, wait or question a Program Stop or Reset ends is
+  interrupted.** History records such an attempt `interrupted` with
+  `program_node_interrupted`, like a motion or an I/O wait; before, it was
+  `stopped` with no error. An attempt a Stop, Stop all or Halt held, and
+  that runs again on Resume, stays `stopped`.
+- **A Stop fence's refusal is typed.** A start or scene edit refused by a
+  Stop fence arrives with the fence's own code
+  (`program_node_stop_fence_active`, `program_run_stop_fence_active`) and
+  the Stop's `hold_revision`; the node is not started, for a motion too
+  (before, a motion failed `owner_request_failed`).
+- **Resume and Reset work on a stopped servo gripper.** After a Stop all or
+  Halt that stopped a servo gripper's command (for example the Robotiq
+  2F-85), Resume was refused `execution_command_invalid` (the gripper
+  element served no recovery or Reset of its operation); the gripper's
+  operation is now recovered and reset as a robot's.
+- **A pneumatic gripper a Stop holds is held.** A pneumatic gripper command
+  that a Stop, Stop all or Halt ends shows Stopping, then held (before:
+  interrupted, or still running while halted); History records that
+  attempt `stopped` when it runs again on Resume (before: `interrupted`).
+  Once its valves are written, the gripper's position record is admitted
+  under a Stop, Stop all or Halt and completes, and the node succeeds while
+  held; before, a Stop just before the record failed the node
+  `program_node_stop_fence_active` and the run failed. A Stop or
+  Halt landing while the gripper's position record was being prepared no
+  longer leaves that record waiting forever (the node stayed running and a
+  Reset never ended the run); the record completes, as decided for a
+  command whose valves were written.
+- **A node that completes as a Halt lands shows its result.** A servo or
+  pneumatic gripper command (or a motion) that completed by itself while
+  the run was halting showed Stopping, or Running, until Execute, and the
+  Halt never settled; it now shows its real result at once.
+- **A Stop of a motion whose planning just failed no longer latches the
+  cell.** When a Stop landed while the Kernel's reconcile pass was still
+  finishing the motion's failed planning (nothing was sent), the Stop took
+  the motion as possibly moving, could not confirm it at rest and latched
+  the robot "Stop unconfirmed"; every later Start was refused
+  `cell_latched`. Such a motion now has nothing for the Stop to contain.
+- **A gripper command a Stop all or Halt ends no longer fails the run.** The
+  execution host could send a command's `interrupted` result ahead of the
+  fact that its node was held, when the Stop landed while it was reading its
+  facts; the Program then took the interruption as the node's failure and the
+  run failed. The result now always follows the fact that shows the Stop.
+- **Continue is offered after a Stop all or Halt during a failure hold.**
+  On the Mock lane, a Stop all or Halt while a node held its failure left
+  Continue and Retry disabled (`failure_pause_containment_unconfirmed`)
+  although the containment had been confirmed; the offer now updates.
+- **Execute after a Halt keeps its History record.** Each Execute after a
+  Halt lost its run event (`History lost 1 records
+  (activity_record_invalid)`): the event named its run twice. The
+  `halt_resumed` event of the runtime controls no longer repeats
+  `program_run_id`.
+- **The next motion on a robot is no longer refused busy.** The Kernel
+  now retires every completed operation itself, as it already did for manual
+  moves and the pneumatic gripper's position record: once the controller has
+  reported the completion and nothing is in flight, it frees the robot, with
+  no request from the Program and no added wait. A following motion on the
+  same robot can no longer meet the previous operation still resident and
+  fail `participant_engine_busy`. History keeps the operation's acknowledged
+  event, now with a Kernel source. A servo or pneumatic gripper node succeeds
+  on its command's result; a later cleanup failure leaves that operation
+  intervention-required, as for motions. A cleanup refused only for now
+  (for example while the controller still publishes its result) is retried
+  on the operation's next change (OD-450).
+- **An admission for another group no longer blocks Resume.** Resume of a
+  set of groups is refused `program_run_admission_pending` only while a
+  node of those groups is being admitted; before, any admission in the run
+  blocked it. The Resume offer follows the same rule (OD-451).
+- **History answers while it is writing.** History reads (the event list,
+  summaries, export, details, failure captures and value lists) use their
+  own read-only connection to the History file and no longer wait for the
+  writer: a query answers from the last committed records even while a
+  write or a checkpoint is held up by a slow disk. Before, every read waited
+  for the writer's disk work, up to the API's timeout (OD-454).
+- **An idle robot clears "stop unconfirmed" on its own.** After a Stop that
+  was not confirmed at rest, the execution host passes the robot's next
+  state report to the Kernel even when nothing changed, so a robot that was
+  already idle clears the mark, and the latch, with its controller's own
+  idle report. Before, the latch stayed until the robot's state changed
+  (OD-452).
+- **A waiting node reacts within a few milliseconds of its input.** The
+  execution host now sends the engine only the facts whose source changed,
+  in the order the changes were made: an input that meets a Wait for input
+  reaches the engine without first reading every other fact. Before, every
+  change re-read all facts, and the Reset-position capability alone took
+  5 to 15 ms per read, so a wait ended 14 to 19 ms after its input on the
+  laptop (C4). The Reset-position capability no longer reads the arm's live
+  joint sample to say "available"; the move back still checks it and
+  refuses with `reset_position_raw_source_unavailable` (OD-456).
+  Cell-admission changes (claims, route recovery, Manager liveness), the
+  journal's queue-full level, a repeated internal fault and the disk
+  refusal of the Reset's move back are marked at their source, and every
+  mark is posted after the Kernel's locks are released; this fixes the
+  startup Scenario refused `authoring_not_ready` after an Apply.
+- **Tight loops no longer flood History; History keeps what debugging
+  needs (OD-455).** A Program loop of instant nodes wrote one History row per
+  attempt, about 1,100 rows a second on Thor and the Orin, which filled
+  History's queue and raised the disk Halt (OD-215). Now the successful
+  attempts of an instant node (Timer, Check condition, Set value, Check
+  value: a catalog kind whose `execution.owner_api` is `orchestration.clock`,
+  or `orchestration.blackboard` without an awaited result) and its failed
+  checks are counted per node in `manyforge.program_node_counts.v1`
+  (History event `program_node_counts`, kept with the node attempts): one
+  row per run every 5 s while such nodes run, one at the run's end and one at
+  each flight-recorder save, each with the node's succeeded and failed counts
+  and its first and last time in the window (a window with more than 512
+  such nodes is split in parts). Every other attempt keeps its
+  `program_node_attempt_finished` row: motions, gripper, I/O writes, Set TCP,
+  scene nodes, waits, and every interrupted, stopped, preempted or not
+  started attempt. The engine also keeps each run's last 200 attempts,
+  instant ones included, in memory and saves them as
+  `manyforge.program_flight_recorder.v1` (History event
+  `program_flight_recorder`, WARN, important) when the run fails, takes a
+  failure pause, is touched by a Stop or Halt (once per Stop event) or the
+  cell latches, with the window and totals of the counts at that instant
+  (their nodes are in the count rows saved with it, so its size does not
+  grow with the Program); History opens a failure capture on it, so the
+  rows before it stay protected. History shows a count row's nodes as a table, and a
+  flight-recorder capture's trigger, attempts and counts in the failure
+  captures panel.
+
+### Known issues
+
+- **A Program key write sent as the run changes is refused.** A write names
+  the run revision the Composer last showed; when a hold changes in the same
+  instant (for example as robots start), the write is refused
+  `program_runtime_control_stale` and nothing is written. Write the value
+  again.
+- **History count rows in very fast loops.** A 5 s count window drops count
+  rows (counted and logged) only when more than about 8,000 different instant
+  nodes run in it.
+- **Network card resets on NVIDIA Thor.** Thor's Realtek `r8126` network card
+  occasionally resets (link down for about 3 s). With a real robot connected
+  through it, the robot's joint, I/O and status streams stop for those seconds,
+  and ManyForge raises component faults that block motion. Candidate checks:
+  the cable and switch port, then a newer `r8126` driver.
+- **The rare stock `ros2_control_node` freeze** at Load teardown (0.2.0) is
+  still open, with no root cause recorded.
+
 ## 0.3.1 – 2026-11-19
 
 ### Added
@@ -2246,7 +3522,7 @@ safety system ([Safety](README.md#safety)).
   controller errors, power) with members (arm, controller I/O, tool I/O). A
   UFACTORY robot is always placed as a machine; members can be deactivated
   (`active: false`), not removed. See
-  [Machines](docs/reference/ARCHITECTURE.md#machines-owners-and-members).
+  [Machines](docs/reference/ARCHITECTURE.md#robot-controllers-owners-and-members).
 - **Derived cell latch.** The cell latches only when a component is in fault,
   offline or of unknown activity after a Stop, or faults while something
   executes; it clears by itself when every component is healthy and idle.

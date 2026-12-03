@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v2",
+  "api_version": "manyforge.deployment_intent.v3",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -13,8 +13,13 @@
       }
     }
   ],
+  "collision_rules": [
+    {
+      "clearance_m": 0.001,
+      "rule_id": "everything"
+    }
+  ],
   "compatibility": {
-    "lane": "isaac-sim",
     "provides": [
       "robotiq_2f_140_gripper",
       "ros2_control",
@@ -100,6 +105,22 @@
       "target_settings": {}
     },
     {
+      "component_id": "isaac_sim",
+      "component_profile_id": "nvidia.isaac_sim",
+      "configuration": {
+        "runtime_configuration": {},
+        "runtime_kind": "simulator"
+      },
+      "lane": "isaac",
+      "target_settings": {}
+    },
+    {
+      "component_id": "isaac_ur10e_assistant",
+      "component_profile_id": "universal_robots.ur10e_controller",
+      "configuration": {},
+      "lane": "isaac"
+    },
+    {
       "component_id": "isaac_ur10e_assistant_robot",
       "component_profile_id": "universal_robots.ur10e",
       "configuration": {
@@ -148,7 +169,6 @@
         "runtime_kind": "ros2_control"
       },
       "frame_prefix": "",
-      "lane": "isaac",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {
@@ -162,6 +182,8 @@
           "project_path": "../../manyforge_example_models/models/ur10e/ur10e.urdf"
         }
       },
+      "owner": "isaac_ur10e_assistant",
+      "role": "arm",
       "root_pose_in_cell": {
         "orientation_xyzw": [
           0.0,
@@ -220,6 +242,20 @@
       }
     },
     {
+      "active": false,
+      "component_id": "isaac_ur10e_assistant_robot_controller_io",
+      "component_profile_id": "universal_robots.ur10e_controller_io",
+      "owner": "isaac_ur10e_assistant",
+      "role": "controller_io"
+    },
+    {
+      "active": false,
+      "component_id": "isaac_ur10e_assistant_robot_tool_io",
+      "component_profile_id": "universal_robots.ur10e_tool_io",
+      "owner": "isaac_ur10e_assistant",
+      "role": "tool_io"
+    },
+    {
       "component_id": "robotiq_2f_140",
       "component_profile_id": "robotiq.robotiq_2f_140",
       "configuration": {
@@ -251,20 +287,7 @@
               "mount_frame": "robotiq_2f_140_mount",
               "open_state_ref": "open",
               "output_mode": "commanded",
-              "tcp_frame": "grasp_frame",
-              "touch_links": [
-                "left_inner_finger",
-                "left_inner_finger_pad",
-                "left_inner_knuckle",
-                "left_outer_finger",
-                "left_outer_knuckle",
-                "right_inner_finger",
-                "right_inner_finger_pad",
-                "right_inner_knuckle",
-                "right_outer_finger",
-                "right_outer_knuckle",
-                "robotiq_base_link"
-              ]
+              "tcp_frame": "grasp_frame"
             }
           ]
         },
@@ -288,9 +311,6 @@
       "target_settings": {}
     }
   ],
-  "deployment_artifact_id": "isaac_manipulator_scene_light_assistant",
-  "description": "Isaac UR10e light-scene deployment with the assistant scene-authoring overlay; simulator changes stay operator-approved.",
-  "name": "isaac_manipulator_scene_light_assistant",
   "policies": {
     "component_streams": [
       {

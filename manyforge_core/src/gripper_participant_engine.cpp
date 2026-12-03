@@ -937,7 +937,7 @@ GripperParticipantEngine::settle_addressed_participant_stop(
   }
   if (request.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
       command_session) {
-    std::lock_guard session_lock(command_session->mutex);
+    std::unique_lock session_lock(command_session->mutex);
     const auto& participant = command_session->authority.participant;
     const auto& stage = containment.request;
     // The addressed handoff names this resident preparation/session. Backend
@@ -1035,7 +1035,26 @@ GripperParticipantEngine::settle_addressed_participant_stop(
         stage.operation_id,         stage.participant_id,
         stage.controller_goal_id,
         std::move(assessment)};
-    return Result<AddressedParticipantStopSettlementDTO>::Ok(*command_session->stop_settlement);
+    auto settled = *command_session->stop_settlement;
+    session_lock.unlock();
+    // D17, B §2: the published assessment changed (the Stop's settlement is
+    // what `get_recovery_assessment` now returns), raised as the motion
+    // engine raises it (`ExecutionKernel::publish_recovery_assessment_locked`)
+    // so the Kernel owes the operation's publication and the facts push it.
+    // After the unlock: the Kernel's handler takes its own state lock.
+    KernelEvent event;
+    event.type = KernelEventType::kRecoveryAssessmentChanged;
+    event.execution_id = request.execution_id;
+    event.timestamp_ns = clock_.now();
+    event.from_state = ExecutionState::kStopped;
+    event.to_state = ExecutionState::kStopped;
+    event.details = {
+        {"trigger", "addressed_participant_stop_settled"},
+        {"assessment_revision",
+         std::to_string(settled.recovery_assessment.assessment_revision)},
+        {"stop_event_id", std::to_string(stop_event_id.value())}};
+    emit_event(std::move(event));
+    return Result<AddressedParticipantStopSettlementDTO>::Ok(std::move(settled));
   }
   if (request.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
     return Result<AddressedParticipantStopSettlementDTO>::Err(

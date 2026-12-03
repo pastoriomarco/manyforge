@@ -11,6 +11,7 @@ import {
   acknowledgeActions,
   alarmWarningNotices,
   composerWarningNotices,
+  estopWarningNotices,
   locallyAcknowledgedWarnings,
   resetReachedIdle,
   viewerConditionWarning,
@@ -29,8 +30,19 @@ describe('warnings: what blocks nothing stays until acknowledged', () => {
     }], dismiss);
     expect(notice).toMatchObject({ severity: 'warning', title: 'Program Run, Stop, or Reset failed' });
     expect(labels(notice)).toEqual(['Acknowledge']);
+    expect(notice?.details).toBeUndefined();
     notice?.actions?.[0]?.run();
     expect(dismiss).toHaveBeenCalledWith('composer.program_runtime:3');
+  });
+
+  it('shows the typed code of a Composer request failure in the notice detail', () => {
+    const [notice] = composerWarningNotices([{
+      id: 'composer.program_runtime:4', title: 'Program Run, Stop, or Reset failed',
+      message: 'Run failed. The Program run started and then failed.', code: 'program_run_started_then_failed',
+      active: true, acknowledgementRequired: true, severity: 'warning',
+    }], vi.fn());
+    expect(notice?.message).toBe('Run failed. The Program run started and then failed.');
+    expect(notice?.details).toBe('Code: program_run_started_then_failed');
   });
 
   it('keeps a stopped Apply until acknowledged, then stops following it', () => {
@@ -133,5 +145,34 @@ describe('warnings: what blocks nothing stays until acknowledged', () => {
     expect(resetReachedIdle(undefined, 'idle_after_reset')).toBe(false);
     expect(resetReachedIdle('idle_after_reset', 'idle_after_reset')).toBe(false);
     expect(resetReachedIdle('idle_after_reset', 'running')).toBe(false);
+  });
+});
+
+describe('e-stop: an amber notice while the cell latch reports it', () => {
+  const stopCause = {
+    component_id: 'lite6', kind: 'stop' as const,
+    stop: { code: 'estop' as const, message: 'Emergency stop reported by the robot controller', vendor_code: 'C2', since_ns: 1 },
+  };
+
+  it('shows each e-stopped robot controller with Open Components and no Acknowledge', () => {
+    const open = vi.fn();
+    const notices = estopWarningNotices({
+      latched: true,
+      causes: [stopCause, { component_id: 'gripper', kind: 'offline' }],
+    }, open);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      id: 'estop.lite6', severity: 'warning', domain: 'recovery', title: 'E-stop: lite6',
+      message: 'Emergency stop reported by the robot controller (C2)',
+    });
+    expect(labels(notices[0])).toEqual(['Open Components']);
+    expect(acknowledgeActions(notices)).toEqual([]);
+    notices[0]?.actions?.[0]?.run();
+    expect(open).toHaveBeenCalledOnce();
+  });
+
+  it('is gone when the latch no longer reports the e-stop', () => {
+    expect(estopWarningNotices({ latched: false, causes: [] }, vi.fn())).toEqual([]);
+    expect(estopWarningNotices(null, vi.fn())).toEqual([]);
   });
 });

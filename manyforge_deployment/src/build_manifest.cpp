@@ -62,9 +62,9 @@ constexpr std::string_view kExecutablePackageApiVersion =
 constexpr std::string_view kExecutablePackageIdentityDomain =
     "executable-package-content";
 constexpr std::string_view kBuiltinCatalogApiVersion =
-    "manyforge.node_catalog.v3";
+    "manyforge.node_catalog.v4";
 constexpr std::string_view kBuiltinCatalogId = "manyforge_builtin";
-constexpr std::string_view kBuiltinCatalogContentVersion = "3.0.0";
+constexpr std::string_view kBuiltinCatalogContentVersion = "5.1.0";
 constexpr std::string_view kPythonSourcePackageFormat =
     "manyforge.python-source-package.v1";
 constexpr std::string_view kCompositionNamingScheme =
@@ -292,12 +292,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
                  byte == '_' || byte == '.';
         });
   }
-  constexpr std::string_view kExtensionPrefix = "node-extension-descriptor:";
-  if (value.starts_with(kExtensionPrefix)) {
-    return is_portable_identifier(value.substr(kExtensionPrefix.size()));
-  }
-  return value == "python-project:manyforge_behavior" ||
-         value == "python-project:manyforge_example_nodes";
+  return value == "python-project:manyforge_behavior";
 }
 
 [[nodiscard]] CanonicalValue with_replaced_member(const CanonicalValue &value,
@@ -738,7 +733,7 @@ compiler_contract_candidate(std::string_view own_digest) {
       {"compiler_contract_digest", CanonicalValue(std::string(own_digest))},
       {"supported_apis", CanonicalValue(sorted_text_values({
                              "manyforge.capability_definition.v1",
-                             "manyforge.cell_graph.v1",
+                             "manyforge.cell_graph.v2",
                              "manyforge.closed_schema.v1",
                              "manyforge.component_type.v1",
                              "manyforge.control_interface_contract.v1",
@@ -823,9 +818,7 @@ compiler_contract_candidate(std::string_view own_digest) {
                                            "runtime_profile",
                                            "stop_evidence_policy",
                                        }))},
-           {"unqualified_catalog_kinds", CanonicalValue(sorted_text_values({
-                                             "contact_policy",
-                                         }))},
+           {"unqualified_catalog_kinds", CanonicalValue(sorted_text_values({}))},
            {"assistant",
             CanonicalValue(
                 "absent-empty-or-closed-audit-prompt-endpoint-provider-mode-"
@@ -835,8 +828,8 @@ compiler_contract_candidate(std::string_view own_digest) {
                 "closed-stop-stage-parameters-and-commissioned-interfaces;"
                 "other-policy-tables-empty")},
            {"compatibility",
-            CanonicalValue("closed-lane-provides-tags-metadata")},
-           {"i3_retention_subset",
+            CanonicalValue("closed-provides-tags-metadata")},
+           {"retention_subset",
             CanonicalValue(
                 "passive-or-one-bounded-controllable-component-or-exact-"
                 "ros2-control-execution-host")},
@@ -1051,7 +1044,7 @@ void require_node_environment_shape(const CanonicalValue &candidate) {
                                   "node_environment_manifest.catalog"),
                    "node_environment_manifest.catalog.content_version") !=
           kBuiltinCatalogContentVersion) {
-    fail("node-environment manifest does not select the frozen v3 catalog");
+    fail("node-environment manifest does not select the frozen v4 catalog");
   }
   (void)require_digest(require_member(catalog, "catalog_digest",
                                       "node_environment_manifest.catalog"),
@@ -1592,11 +1585,11 @@ void require_compiler_contract_nested_shapes(
   require_exact_fields(accepted,
                        {"deployment_api_version", "qualified_catalog_kinds",
                         "unqualified_catalog_kinds", "assistant", "policies",
-                        "compatibility", "i3_retention_subset"},
+                        "compatibility", "retention_subset"},
                        "compiler_contract_manifest.accepted_deployment_subset");
   for (const std::string_view name :
        {"deployment_api_version", "assistant", "policies", "compatibility",
-        "i3_retention_subset"}) {
+        "retention_subset"}) {
     (void)require_text(
         require_member(accepted, name,
                        "compiler_contract_manifest."
@@ -1612,7 +1605,9 @@ void require_compiler_contract_nested_shapes(
                        "accepted_deployment_subset"),
         std::string("compiler_contract_manifest.accepted_deployment_subset.") +
             std::string(name),
-        detail::kMaximumCompilerContractRows);
+        detail::kMaximumCompilerContractRows,
+        // Every catalog kind of the accepted subset is qualified today.
+        name == "unqualified_catalog_kinds");
   }
 
   const auto &retained =

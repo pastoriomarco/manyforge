@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <manyforge_core/journal_record.hpp>
+#include <manyforge_core/kernel_mutex.hpp>
 #include <manyforge_core/ports/i_manager_liveness_observation_port.hpp>
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/ports/ioperation_journal.hpp>
@@ -69,10 +70,10 @@ class KernelCellAdmissionOwner final : public IKernelCellAdmissionPort,
 
    private:
     friend class KernelCellAdmissionOwner;
-    ProgramBlackboardAdmissionGuard(std::unique_lock<std::mutex> lock, ProgramCycleStatusDTO cycle,
+    ProgramBlackboardAdmissionGuard(std::unique_lock<KernelStateMutex> lock, ProgramCycleStatusDTO cycle,
                                     RetainedBundleId bundle)
         : lock_(std::move(lock)), cycle_(std::move(cycle)), bundle_(std::move(bundle)) {}
-    std::unique_lock<std::mutex> lock_;
+    std::unique_lock<KernelStateMutex> lock_;
     ProgramCycleStatusDTO cycle_;
     RetainedBundleId bundle_;
   };
@@ -92,9 +93,9 @@ class KernelCellAdmissionOwner final : public IKernelCellAdmissionPort,
 
    private:
     friend class KernelCellAdmissionOwner;
-    ManagedProductAdmissionGuard(std::unique_lock<std::mutex> lock, RetainedBundleId bundle)
+    ManagedProductAdmissionGuard(std::unique_lock<KernelStateMutex> lock, RetainedBundleId bundle)
         : lock_(std::move(lock)), bundle_(std::move(bundle)) {}
-    std::unique_lock<std::mutex> lock_;
+    std::unique_lock<KernelStateMutex> lock_;
     RetainedBundleId bundle_;
   };
   [[nodiscard]] Result<ManagedProductAdmissionGuard> AcquireManagedProductAdmission() const;
@@ -211,6 +212,8 @@ class KernelCellAdmissionOwner final : public IKernelCellAdmissionPort,
   [[nodiscard]] const Entry* ParentCycleLocked(const CellAdmissionClaimIntentDTO& intent) const;
   [[nodiscard]] bool HasUnsettledChildrenLocked(CellAdmissionClaimGeneration parent) const;
   [[nodiscard]] Result<void> AdvanceGenerationLocked();
+  /// Advances the admission generation and owes F8's mark (OD-456).
+  void NextGenerationLocked() noexcept;
 
   struct ManagerLivenessRow final {
     RequiredManagerLivenessReceiverDTO receiver;
@@ -231,8 +234,10 @@ class KernelCellAdmissionOwner final : public IKernelCellAdmissionPort,
   // mutex_ is held: bounded state -> signals invalidation only, with no owner
   // reentry, journal/host I/O or Stop dispatch.
   std::function<Result<void>(std::shared_ptr<IIoSignalService>*)> required_health_loss_observer_;
-  mutable std::mutex mutex_;
-  mutable std::mutex liveness_transition_mutex_;
+  /// Kernel mutexes (OD-456): a section owes F8's mark at `mutex_`; it is
+  /// posted after the thread's outermost Kernel unlock.
+  mutable KernelStateMutex mutex_;
+  mutable KernelMutex<std::mutex> liveness_transition_mutex_;
   CellAdmissionReadinessSnapshotDTO readiness_;
   bool route_recovery_pending_{};
   std::optional<ManagerLivenessRequiredSetDTO> manager_liveness_required_set_;

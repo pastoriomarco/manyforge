@@ -27,7 +27,8 @@ export type ApplicationRole =
   | 'composer_snapshot'
   | 'manual_operation_owner'
   | 'intervention_or_recovery_owner'
-  | 'pose_source';
+  | 'pose_source'
+  | 'model';
 
 const APPLICATION_START_ID = /^[0-9a-f]{16}$/;
 const REQUEST_KEY = /^[0-9a-f]{32}$/;

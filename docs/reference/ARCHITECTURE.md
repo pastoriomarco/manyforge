@@ -49,7 +49,7 @@ when any of them exits:
 
 | Process | Started as | Port | Role |
 | --- | --- | --- | --- |
-| Program runner | `python -m manyforge_program_runner` (started by the Manager) | 9011 | Program cycle: tree ticking, Run/Reset, cycle journal |
+| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset, cycle journal; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
 | Headless API | `python -m manyforge_headless_api serve` (started by the Manager) | 9010 | REST/WebSocket over the owners: components, cell latch, readiness, I/O, cycle, history, alarms |
 | Manager | `manyforge_manager_daemon` | (local sockets) | The application's one supervisor: mints the application start identity, starts and stops the other processes and the execution host; Apply journal and convergence |
 | Execution host | `manyforge_ros2_control_execution_host` (started by the Manager) | — | Kernel, planner, collision, component adapters and their processes (`ros2_control.launch.py`, drivers, bridges, the AI assistant's host and bridge) |
@@ -72,17 +72,17 @@ container, on the same machine or the LAN, and is reached over ROS 2.
 | `manyforge_scene`                         | C++20            | Logical-scene owner: canonical-empty bootstrap, Apply handoff, scene transactions.                                                                                                                                         |
 | `manyforge_persistence`                   | C++20            | Shared SQLite preflight primitives for the durable owners.                                                                                                                                                                 |
 | `manyforge_headless_api`                  | Python/FastAPI   | Bounded REST/WebSocket projection and one execution-control ingress over the owners; component states, cell latch, Run readiness and I/O. It owns transport freshness and delivery, not runtime, Program, scene, alarm, or robot semantics. |
-| `manyforge_program_runner`                | Python/FastAPI   | Program-cycle owner for one application start: exact Applied capture, tree construction/ticking, backend-owned Resetting/allowed commands, current-state idempotence, and Reset orchestration.                            |
+| `manyforge_program_engine`                | C++20            | Program-cycle owner for one application start: exact Applied capture, tree construction/ticking, backend-owned Resetting/allowed commands, current-state idempotence, and Reset orchestration.                            |
 | `manyforge_core/python`                   | pybind11         | Bindings exposing the kernel to Python (poll-based; no C++→Python callbacks).                                                                                                                                               |
 | `manyforge_collision`                     | C++20            | Planner-neutral collision-world/query implementation behind ManyForge collision ports.                                                                                                                                      |
 | `manyforge_roboplan`                      | C++ + pybind11   | The execution host: RoboPlan planning adapter and candidate worker, kernel composition, the ros2_control component adapter, the adapter registry, launch artifacts (`controller_launch_artifacts`) and the Mock, simulation and point-cloud adapter families. |
 | `manyforge_ros2_control_execution`        | C++20/ROS 2      | Controller execution backend: FollowJointTrajectory and gripper commands, feedback/settling, bounded stop/reset; the Mock lane folder (`lane/`).                                                                            |
-| `manyforge_xarm_control`                  | C++20/ROS 2      | xArm vendor adapter family (xArm 5/6/7, Lite 6, UF850): machine owner, arm and I/O members, launch contribution; vendor folder `vendor/`.                                                                                  |
+| `manyforge_xarm_control`                  | C++20/ROS 2      | xArm vendor adapter family (xArm 5/6/7, Lite 6, UF850): robot controller owner, arm and I/O members, launch contribution; vendor folder `vendor/`.                                                                                  |
 | `manyforge_isaac_adapter`                 | C++20/ROS 2      | Isaac Sim lane adapter family: lane folder `lane/`, launch contribution, topic-based ros2_control settings, gripper bridges.                                                                                               |
-| `manyforge_behavior`                      | Python           | Node catalog/environment plus Program validation, tree, admission, scheduling, and focused client mechanisms hosted by the independent runner; it does not own robot effects.                                               |
+| `manyforge_behavior`                      | Python           | Node catalog/environment, the Program format and its validation, and the model request contract the model receiver uses; it runs no Program and owns no robot effects.                                                      |
 | `manyforge_composer`                      | FastAPI + React  | Structural/operator shell, Draft authoring, server-side Apply/Load/New, transparent control/viewer proxies, and backend-state presentation. It owns no execution lifecycle.                                                 |
 | `manyforge_ros` / `manyforge_ros_bringup` | C++/Python       | ROS utilities (simulation control over `simulation_interfaces`, standard controller/gripper surfaces) and launch files (`ros2_control.launch.py`, pose source, point-cloud source, AI model, AI assistant host, simulated PLC, Isaac gripper). |
-| `manyforge_example_models`                | data             | Component packages (`component.yaml`, URDF/SRDF, meshes, lane rows) for the included robots and tools; machine models in `components/`.                                                                                    |
+| `manyforge_example_models`                | data             | Component packages (`component.yaml`, URDF/SRDF, meshes, lane rows) for the included robots and tools; robot controller models in `components/`.                                                                                    |
 | `manyforge_assistant_bridge`              | Python           | AI tab model loop against the Deployment's `ai_model` endpoint, strict active-mode enforcement, Draft/read callback routing, cancellation/reconciliation, conversation history, and redacted audit. It owns no runtime effects or catalog truth. |
 
 ### Layers
@@ -138,6 +138,24 @@ authority. Planner-native and collision-engine scenes are revision-bound
 projections; neither is a second logical source of truth. Observed object poses
 are separate measured facts and change the authoritative scene only through a
 configured pose-source policy.
+
+A Scene commit is checked, validated and digested once by the scene owner in
+the Manager. Each native projection then gets one preflight call (its health
+and, unless the change only moves an object, the candidate's effective
+collision policy) and one apply call, and applies the owner's change without
+validating the scene again. The owner records the change before it asks for
+authoring admission. It holds its lock only while it reads or writes its own
+state, never during these calls or the authoring-admission calls, so reads stay
+answered meanwhile and show the previous revision until the commit ends; the
+Apply steps that change the Scene's maintenance state wait for it. A commit
+that finds the Scene changed by another request since it was checked, or
+another commit still in progress, is refused with `stale_revision`; nothing is
+merged.
+
+The scene owner holds the Scene in memory only: nothing of it is written to
+disk, and every Manager start begins with an empty Scene. A commit whose
+resulting scene would encode larger than 384 KiB is refused with
+`scene_too_large` and changes nothing.
 
 Each Apply carries a Scene choice: `initialize` (reset the logical scene and
 seed it from the authored Program/Deployment) or `preserve` (keep it). Load
@@ -240,8 +258,8 @@ functions; external plant safety remains independent.
   waypoint — a swapped-in motion planner does not get to self-certify its
   trajectories as collision-free. Bounded, explicitly-configured contact
   (e.g. a gripper finger touching the object it is about to grasp) is allowed
-  only through a named contact policy — never by relaxing general collision
-  checking. The retained model initializes self-collision pairs before SRDF
+  only through a collision rule that names the two parts — never by relaxing
+  general collision checking. The retained model initializes self-collision pairs before SRDF
   exclusions; prepared queries retain logical-body and selected-group filters,
   including cross-branch mimic dependencies. Cold loading rejects more than
   1024 retained collision geometries before Pinocchio's quadratic index
@@ -249,7 +267,7 @@ functions; external plant safety remains independent.
   of 160 logical bodies, 2048 active pairs and 256 joints, or qualify arbitrary
   mesh size and cold-load time.
 - **The independent Program runner owns orchestration and run identity.** It
-  hosts the validated Behavior tree/node mechanisms, captures one immutable
+  runs the validated Program tree, captures one immutable
   Program/Binding selection, sequences nodes, and mints the `ProgramRunId` that
   correlates downstream operations. The kernel consumes that attribution; it
   never invents the Program run. Recovery remains an owner-issued Headless/
@@ -279,31 +297,39 @@ Collision protection is dual-layered and configurable:
   dispatched: the planner checks its own paths (edges, start, goal and
   shortcuts, with the clearance below), and pre-dispatch validation checks
   the waypoints of every cached trajectory, of every fresh one whose move has
-  an active contact policy (support contacts or a contact grasp, whose pairs
-  the planner switches off), and of every other fresh one unless the robot's
+  a contact or release rule (the planner switches those pairs off), and of
+  every other fresh one unless the robot's
   Deployment turns `collision_check_fresh_plans` off. A trajectory that fails
   is never sent to the robot.
 - **Runtime monitoring** re-checks the lane-selected authoritative execution
   state periodically during execution and faults on a policy violation.
 
-Pre-dispatch validation and the planner keep a **collision clearance**
-(Deployment `collision_clearance_m`, 0 to 0.05 m; 0.001 m (1 mm) by
-default, which also covers the executed spline's small deviation from the
-planned path; 0 turns it off and only contact is checked). A motion's own
-`clearance_m` (Program motion
-nodes, Robot Control's Advanced settings) replaces it for that move. Robot and carried bodies must stay at
-least that far from every environment body, except where the collision policy
-allows contact: static, touch-link and support-contact pairs and the active
-contact-grasp pairs keep clearance 0, and their contact tolerances apply as
-before. The move's target object gets the clearance unless such a policy
-allows the contact. A move that starts inside the clearance may move away but
-not closer. Runtime monitoring and lookahead use clearance 0: they stop only on
-contact.
+Every checked pair of bodies has one value for a move, set by **collision
+rules** ([Collision rules](../authoring/COLLISION_RULES.md)): a clearance, an
+allowed contact, or a release. Cell rules are in the Deployment
+(`collision_rules`), move rules on the motion node; when the move is admitted
+they are resolved once, against the bodies present at that moment, into one
+table of pairs that the planner, pre-dispatch validation and the runtime checks
+share.
 
-Pre-dispatch validation runs for cached trajectories, for fresh ones with an
-active contact policy and, while the robot's Deployment keeps
+Pre-dispatch validation and the planner keep the **collision clearance** of
+each pair. The Deployment's first rule gives one clearance to every pair of a
+robot or carried body and an environment body (0 to 0.05 m; 0.001 m (1 mm) by
+default, which also covers the executed spline's small deviation from the
+planned path; 0 turns it off and only contact is checked). A motion's own row
+without selections (Program motion nodes, Robot Control's Advanced settings)
+replaces it for that move, and a rule with selections sets the clearance of
+exactly its pairs. Pairs that may touch keep clearance 0: fixed objects
+against each other, a carried object against the bodies its attach node lists
+(`touch_bodies`), and the pairs of the move's contact and release rules. The
+move's target object gets the clearance unless a rule allows the contact. A
+move that starts inside a clearance may move away but not closer. Runtime
+monitoring and lookahead use clearance 0: they stop only on contact.
+
+Pre-dispatch validation runs for cached trajectories, for fresh ones with a
+contact or release rule and, while the robot's Deployment keeps
 `collision_check_fresh_plans` on (the default), for every other fresh plan.
-With it off, a fresh plan without a contact policy stands on the planner's
+With it off, a fresh plan without such a rule stands on the planner's
 check: its validation event reports `collision_evidence=planning`, a
 validated one `pre_dispatch_validation`. A fresh plan that fails is replanned
 within the authoritative-validation attempts, like a refused cached one. It
@@ -322,36 +348,35 @@ parent_link}`, reason `Never`; a link the model lacks is refused). These are
 part of the arm's planning model, so changing them restarts nothing.
 
 Both layers use the same collision authority. Each state query first determines the colliding body-pair
-set. When a policy mode needs signed distance/penetration, that query is run
+set. When a rule needs signed distance/penetration, that query is run
 **only for pairs already reported colliding**, never for every possible pair.
 This selective rule applies at pre-dispatch validation and runtime monitoring;
-the lightweight mode performs no distance query.
+a lightweight release performs no distance query.
 
 General collision checking is never globally relaxed; contact is permitted only
-by an **explicit, named contact policy**. Support/release checking offers three
-modes:
+by a **collision rule on the pair** or by an attachment's `touch_bodies`. The
+contact values are:
 
-- **Precise separation** (`signed_penetration`) tracks penetration only for
-  colliding allowed pairs. It requires allowed starting contact to improve and
-  reach no contact at the end, so sliding without improvement or worsening
+- **Contact** (`contact`) lets the pair touch from `end_from_fraction` of the
+  move on (a gripper finger touching the object it is about to grasp, a probe
+  tip reaching its part). The fraction is 0.8 when the rule gives none; 0 lets
+  the pair touch during the whole move. With
+  `max_penetration_m` every colliding sample must stay within that depth;
+  deeper is refused with `contact_penetration_exceeded`. Contact with anything
+  else still faults.
+- **Precise release** (`release`, `signed_penetration`) tracks penetration only
+  for the rule's colliding pairs. It requires the starting contact to improve
+  and reach no contact at the end, so sliding without improvement or worsening
   penetration is rejected.
-- **Lightweight separation** (`binary_contact`) tracks colliding pair identity
-  and count without distance. No new colliding pair is allowed, the set/count
-  must strictly decrease when progress is required, and the trajectory must end
-  with no contact. It is cheaper but cannot quantify worsening depth inside an
-  unchanged mesh-feature contact.
-- **Bounded penetration** permits any policy-authorized pair whose measured
-  penetration is within its configured limit—including a pair that was not in
-  contact at the first waypoint. Unexpected pairs and over-limit penetration
-  still fail.
+- **Lightweight release** (`release`, `binary_contact`) tracks colliding pair
+  identity and count without distance. No new colliding pair is allowed, the
+  set/count must strictly decrease when progress is required, and the
+  trajectory must end with no contact. It is cheaper but cannot quantify
+  worsening depth inside an unchanged mesh-feature contact.
 
-Other contact policies include:
-
-- **Grasp contact** — a gripper finger may touch the object it is about to
-  grasp, up to a configured penetration bound. Contact with anything else, or
-  beyond the bound, still faults.
-- **Support contact** — a release/place motion follows one of the separation or
-  bounded-penetration modes above.
+A carried object found touching a free Scene object at the start of a move
+gets a strict release by itself, unless a contact or release rule already holds
+that pair.
 
 Every allowed and rejected contact is reported explicitly in diagnostics, so a
 tolerated contact is auditable rather than silent. Beyond the collision
@@ -394,8 +419,8 @@ ManyForge's own validation and collision checks. Adapter details:
   final stretch for `smooth`); a check at the trajectory samples stretches the
   trajectory if a sample still exceeds it. The vendor TCP speed limit is never
   exceeded.
-- **Clearance.** Every planned motion keeps the collision clearance above
-  (1 mm by default); fresh plans get the pre-dispatch waypoint check unless
+- **Clearance.** Every planned motion keeps the collision clearances above
+  (1 mm to the environment by default); fresh plans get the pre-dispatch waypoint check unless
   the Deployment turns `collision_check_fresh_plans` off, as described under
   *Collision validation*.
 
@@ -461,8 +486,8 @@ The same public contracts drive the Mock, Isaac and Real lanes; they differ
 only in the ros2_control hardware behind the controllers. All three run stock
 ros2_control with the stock JointTrajectoryController (FollowJointTrajectory),
 launched by `ros2_control.launch.py`. A component picks its lane with
-`components[].lane` in the Deployment; a machine member runs on its owner's
-lane.
+`components[].lane` in the Deployment; a member of a robot controller runs on
+its owner's lane.
 
 - **Mock.** ros2_control mock hardware; no simulator or robot. Mock also
   covers offline preparation.
@@ -523,7 +548,12 @@ The **cell latch** is derived, never stored: after a Stop, non-exempt
 components in the cell cause it while in `fault` or `offline` or reporting
 `activity: unknown` (also `stop_unconfirmed` after a Stop that ended
 uncontained); a fault raised while anything executes can also latch
-the cell. A component declaring `sim_reset` is the simulator and is exempt in
+the cell. A component that enters `fault` while an operation executes also
+stops every robot in motion, each with its fault Stop profile: one
+Kernel-internal Stop of kind `component_fault`, whose stopped moves end with
+the typed cause `component_fault` naming the component and need the
+operator (an e-stop `stop`, `offline` and a simulation that is not playing
+only latch or hold). A component declaring `sim_reset` is the simulator and is exempt in
 every state, including `offline` or `fault`. The existing operator-power and
 unavailable-owner-member exemptions also apply. The latch clears by itself
 when its causes are gone; there is no recovery endpoint or acknowledgement.
@@ -542,11 +572,14 @@ Enable and Execute remain available when otherwise ready, so the Program's
 own nodes can play the simulation. New motion and tool commands on a component
 showing `simulation_not_playing` are refused with that reason.
 
-### Machines: owners and members
+### Robot controllers: owners and members
 
-One physical machine can be several components: an **owner** (connection,
-driver process, controller state, power) and its **members** (an arm, I/O
-banks), with ids `<owner_id>_<role>`. Members run on the owner's lane and are
+An arm with its own robot controller is several components: the robot
+controller is the **owner** (connection, driver process, controller state,
+power) and its **members** are the arm and its I/O banks, with ids
+`<owner_id>_<role>`. The UFACTORY arms (Lite 6, UF850) and the UR arms
+(UR10e, UR5e) are robot controllers on every lane they run on
+(`kind: robot_controller`, descriptors in `components/robot_controller/`). Members run on the owner's lane and are
 shown `offline` (`owner_unavailable`) while the owner isn't usable; a
 member action is refused (`owner_not_prepared`) while the owner isn't
 prepared. The owner has `prepare`, `recover` and its capabilities, no Enable.
@@ -577,7 +610,7 @@ family's folder (`vendor/` or `lane/`: `driver.yaml` with the pinned source,
 vendor-free generator (`controller_launch_artifacts`) adds instance values
 (namespace, device address from the site settings) and writes the robot
 description, controllers YAML and driver parameters that
-`ros2_control.launch.py` runs. A machine's process belongs to its owner.
+`ros2_control.launch.py` runs. A robot controller's process belongs to its owner.
 
 ### Component build spec
 
@@ -780,8 +813,8 @@ correlation layers, all visible through the public execution API:
   execution, stop, collision, and terminal events for that attempt all carry
   it. Generated child moves (e.g. from a pick-plan node) link back to the
   planning node's span.
-- **`contact_policy_id`** — the active contact policy for a contact-tolerant
-  move, present on that move's validation and terminal diagnostics.
+- **`collision_rule_id`** — the collision rule a contact, release or clearance finding
+  belongs to, present on that move's validation and terminal diagnostics.
 
 The kernel stamps these onto every event centrally, so coverage is uniform.
 Composer turns them into an **incident model**: a headline cause selected from
@@ -824,10 +857,12 @@ on the previous run reads it.
 
 Exposed through:
 
-- `GET /api/cycle/status` — cycle state and the one current versioned recovery
-  offer; `POST /api/cycle/recovery-actions` applies an exact offered action.
+- `GET /api/cycle/status` — cycle state and the focused versioned recovery
+  offer; the run's runtime controls carry every held node's offer and every
+  open operator question. `POST /api/cycle/recovery-actions` applies an exact
+  offered action or answers a question (the option id is the action).
 - `GET /api/execution/history` — filterable by run, span, node, move, and
-  contact policy.
+  collision rule.
 - `GET /api/execution/alarms` — current four-state alarm snapshot, manager/
   source reconciliation, and bounded lifecycle history; acknowledgement routes
   are revision/activation fenced.
@@ -895,12 +930,10 @@ ______________________________________________________________________
   **New execution transport** — implement `IExecutionBackend` and its observed
   state/progression contract. The two extension seams are independent, and the
   kernel/program artifacts remain backend-neutral.
-- **Trusted external behavior node** — use the statically selected
-  [`manyforge_example_nodes`](../../manyforge_example_nodes/README.md) package
-  as the build/owner-adapter example. Its descriptor, actual source and
-  executable binding join the same content-addressed NodeEnvironment as
-  built-in nodes. There is no runtime path loader, plugin discovery or
-  arbitrary Composer/assistant import.
+- **Trusted external behavior node** — none is built in; every catalog node
+  is built-in. There is no runtime path loader, plugin discovery or arbitrary
+  Composer/assistant import, and a trusted node returns only through the
+  content-addressed v2 package/compiler boundary.
 - **Reusable subtree** — build-owned skill artifacts expand during authoring
   into ordinary Program nodes, with typed arguments, role mapping and retained
   provenance. Expansion does not mutate the Draft or execute the subtree;

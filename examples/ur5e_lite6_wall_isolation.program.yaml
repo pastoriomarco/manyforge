@@ -1,16 +1,10 @@
-api_version: manyforge.program.v3
-program_id: ur5e_lite6_wall_isolation
-program_revision: sha256:caf7c7a8f60168ea1594cea8c4d32dc2a41170c1efe7efc30fd4886efb40052b
-program_profile: composable-cell-v1
-name: ur5e_lite6_wall_isolation
-description: Two independent joint trajectories in the UR5e + Lite6 wall cell, in separate control groups
-  for the isolation case.
+api_version: manyforge.program.v5
+program_revision: sha256:37e7f44cfb9061dde8d4f4e5eb53d838653fb60252844b8a67d2cf577f52c607
+program_profile: manyforge-cell-v1
 catalog:
-  api_version: manyforge.node_catalog.v3
-  content_version: 3.0.0
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.1.0
 compatibility:
-  lanes:
-  - manyforge-only
   assistant: forbidden
   requires: []
   tags:
@@ -90,10 +84,8 @@ parameters:
     max_inclusive: 1.0
   description: Velocity scale shared by the two planned motions.
 execution_groups:
-  lite6_arm:
-    execution_policy: independent
-  ur5e_arm:
-    execution_policy: independent
+  lite6_arm: {}
+  ur5e_arm: {}
 tree:
   node_id: parallel
   instance_id: paired_joint_motion

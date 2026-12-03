@@ -20,15 +20,6 @@
     },
     {
       "allowed": true,
-      "command_kind": "operation_acknowledge_completed",
-      "disabled_reason": null,
-      "semantic_target": {
-        "cycle_generation": 1,
-        "program_run_id": null
-      }
-    },
-    {
-      "allowed": true,
       "command_kind": "operation_reset",
       "disabled_reason": null,
       "semantic_target": {
@@ -169,6 +160,7 @@
   "cycle_generation": 1,
   "execution_control_revision": 1,
   "failure": null,
+  "failure_releases": [],
   "node_status_revision": null,
   "program_run_id": null,
   "recovery_offer": null,
@@ -176,7 +168,7 @@
   "reset_phase": null,
   "reset_robot_position": {
     "available": false,
-    "reason": "The active Deployment has no qualified simulator position-reset capability"
+    "reason": "The execution host has no active composition"
   },
   "run": null,
   "run_end": null,

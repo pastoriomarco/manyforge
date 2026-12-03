@@ -26,7 +26,7 @@ const preflight: RecoveryPreflight = { snapshot_id: 's', components: [ownerRow,
   { component_id: 'xarm.arm', owner_id: 'xarm', cause: null, stop: null, eligibility: 'unknown' }] };
 
 describe('e-stop presentation (OD-54)', () => {
-  it('shows the machine as E-stop (a stop, not a fault) and its members with the reason', () => {
+  it('shows the robot controller as E-stop (a stop, not a fault) and its members with the reason', () => {
     expect(stateLabel(owner)).toBe('E-stop');
     expect(componentSummary(owner)).toBe('E-stop · E-stop pressed or not yet cleared (C2)');
     expect(componentTone(owner)).toBe('warning');
@@ -49,17 +49,17 @@ describe('e-stop presentation (OD-54)', () => {
 });
 
 describe('what needs recovery', () => {
-  it('a component with its own fault or e-stop, or whose machine reports one that concerns it', () => {
+  it('a component with its own fault or e-stop, or whose robot controller reports one that concerns it', () => {
     const states = [owner, arm, io];
     expect(needsRecovery(arm, states)).toBe(true);
-    // The machine's stop applies to every member.
+    // The robot controller's stop applies to every member.
     expect(needsRecovery(io, states)).toBe(true);
     const faulted = state('xarm', { lifecycle: 'fault', fault: { code: 'fault_collision', message: '', clearable: true,
       operator_action: 'recover', concerns: ['xarm.arm'], since_ns: 1 } });
     expect(needsRecovery(arm, [faulted, arm, io])).toBe(true);
     expect(needsRecovery(io, [faulted, state('xarm.arm', { owner_id: 'xarm' }), io])).toBe(false);
     expect(needsRecovery(state('sim', { capabilities: ['sim_reset'], fault: faulted.fault }), [])).toBe(false);
-    // Machines aren't enabled: only their members are targets.
+    // Robot controllers aren't enabled: only their members are targets.
     expect(recoveryTargets([owner, arm, io])).toEqual(['xarm.arm', 'xarm.io']);
     expect(recoveryTargets([owner, state('xarm.arm', { owner_id: 'xarm', lifecycle: 'enabled' })])).toEqual([]);
   });
@@ -72,16 +72,16 @@ describe('the confirmation', () => {
       { component_id: 'xarm.arm', cause_code: null, vendor_code: null, stop_code: null, stop_vendor_code: null, eligibility: 'unknown' },
     ] });
     expect(recoveryCauseText(preflight.components[0]!)).toBe('xarm: E-stop pressed or not yet cleared (C2)');
-    expect(recoveryCauseText(preflight.components[1]!)).toBe('xarm.arm: state unknown until its machine recovers');
+    expect(recoveryCauseText(preflight.components[1]!)).toBe('xarm.arm: state unknown until its robot controller recovers');
   });
-  it('blocks what cannot be recovered here, and an unknown member without a recoverable machine', () => {
+  it('blocks what cannot be recovered here, and an unknown member without a recoverable robot controller', () => {
     expect(recoveryBlockers(preflight)).toEqual([]);
     expect(recoveryBlockers({ snapshot_id: 's', components: [{ ...ownerRow, eligibility: 'blocked' }] })[0])
       .toMatch(/^xarm: /);
     expect(recoveryBlockers({ snapshot_id: 's', components: [preflight.components[1]!] }))
-      .toEqual(["xarm.arm: its state is unknown and its machine can't be recovered first."]);
+      .toEqual(["xarm.arm: its state is unknown and its robot controller can't be recovered first."]);
   });
-  it('lets a recovered machine drop out, and refuses a new or different cause', () => {
+  it('lets a recovered robot controller drop out, and refuses a new or different cause', () => {
     const recovered: RecoveryPreflight = { snapshot_id: 't', components: [
       { ...ownerRow, stop: null, cause: null, eligibility: 'ready' },
       { component_id: 'xarm.io', owner_id: 'xarm', cause: null, stop: null, eligibility: 'ready' }] };

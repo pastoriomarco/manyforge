@@ -1,0 +1,141 @@
+#pragma once
+
+// The captured Program, compiled for a run start (slice S2.7 part A: the
+// Program-compile part of RunStarter::Describe).
+//
+// Input: the Applied Program artifact (`applied.program`, format
+// `manyforge.program.v5`, already validated and normalized by the Program
+// validators at Apply) and the node catalog (format v4) the run's node
+// environment names. Output: what the run owner and the tree need of each
+// node, with every inherited setting resolved:
+//
+// - node order: the binding's execution-table order (the sorted instance ids,
+//   program_contract.cpp capture_execution_table), so F3's node indices name
+//   the same nodes;
+// - `timing`: the authored value or the kind's default (spec 420 §9.2); a
+//   value the kind does not accept is refused `node_timing_unsupported`. A
+//   value write (`logic.set_value`, `geometry.offset_pose`) declares
+//   `in_flow`, and is `blocking` where a node rule (a motion's interrupt
+//   condition) or a Deployment rule reads the key it writes (spec 440 §4.6);
+//   its authored `timing` always wins;
+// - the operator Stop policy (spec 420 §7: root `inherit` is continue, a
+//   composite/decorator follows its parent, a leaf `inherit` is hold) and the
+//   hold scope (nearest self-or-ancestor whose effective policy is hold);
+// - the recovery policy and the groups a failure pause stops (the selection
+//   `all`, or the node's own named groups with `own_groups`);
+// - motion-group membership (`execution_groups`, inherited, `all` = none);
+// - the Program settings with their defaults.
+//
+// Run-start checks kept from the runner (runtime.py start_run): a
+// `rules.set_active` naming a rule the Deployment lacks refuses the start
+// with `rule_unknown`. The simulator check is the run starter's
+// (run_starter.cpp, runtime.py `_simulation_context_requirement`).
+//
+// Pure functions of their inputs; no lock, no I/O.
+
+#include "manyforge_program_engine/catalog_rules.hpp"
+#include "manyforge_program_engine/run_owner.hpp"
+#include "manyforge_program_engine/types.hpp"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace manyforge::program_engine {
+
+/// The one Program format the engine reads.
+inline constexpr std::string_view kProgramApiVersion = "manyforge.program.v5";
+/// spec 420 §9.2 defaults and ranges.
+inline constexpr std::int64_t kLookAheadMotionsDefault = 2;
+inline constexpr std::int64_t kLookAheadMotionsMaximum = 5;
+inline constexpr double kMinBackgroundCycleSDefault = 0.01;
+
+struct CapturedNode {
+  std::string instance_id;
+  std::string node_id;
+  /// The catalog entry's `execution.owner_api` (for failure origin).
+  std::string owner_api;
+  /// The parent's instance id; empty for the root.
+  std::string parent;
+  std::vector<std::string> children;
+  /// The effective timing (authored or the kind's default); empty for a kind
+  /// that accepts none (composites, decorators, motion nodes).
+  std::string timing;
+  /// Whether the Program spells `timing` out (else it is the default).
+  bool timing_authored{false};
+  /// The timing values the kind accepts (catalog `timing.accepted`): a
+  /// look-ahead stop `blocking_node` names the others (model §2.4 Reasons).
+  std::vector<std::string> accepted_timings;
+  /// `tool_or_scene`, `end_position` or empty (the catalog's
+  /// `later_motions_depend`).
+  std::string later_motions_depend;
+  /// A value write's written key (`logic.set_value` `key`,
+  /// `geometry.offset_pose` `output_key`); empty otherwise.
+  std::string written_key;
+  /// A motion's robot: its `target` (component, command target); empty
+  /// otherwise.
+  std::string robot_component_id;
+  std::string robot_command_target_id;
+  /// A motion's parameters bound to a value source (the first segment of
+  /// each `value_sources` path, sorted): until the writer/reader graph
+  /// (S3.4) each stops the look-ahead (`later_motion_depends: value`).
+  std::vector<std::string> key_bound_parameters;
+  /// A motion with a `contact` collision rule: where it ends is its result.
+  bool active_contact_rule{false};
+  bool leaf{false};
+  /// OD-455: an instant kind (CountedInHistory of its catalog execution).
+  bool counted_in_history{false};
+  StopPolicy stop_policy{StopPolicy::kHold};
+  std::string hold_scope;
+  RecoveryPolicy recovery_policy{RecoveryPolicy::kFail};
+  /// 0..255; 0 is Unlimited (spec 420 §9).
+  std::int64_t max_retries{0};
+  bool own_groups_only{false};
+  /// The motion groups the node belongs to (sorted).
+  std::vector<std::string> groups;
+  bool motion{false};
+  bool interrupt_motion{false};
+};
+
+struct CapturedProgram {
+  std::string program_revision;
+  std::int64_t look_ahead_motions{kLookAheadMotionsDefault};
+  double min_background_cycle_s{kMinBackgroundCycleSDefault};
+  /// Execution-table order (sorted instance ids).
+  std::vector<CapturedNode> nodes;
+  std::string root;
+  /// Group id -> its nodes (sorted).
+  std::map<std::string, std::vector<std::string>, std::less<>> groups;
+  /// The rules `rules.set_active` names (sorted, unique).
+  std::vector<std::string> activated_rules;
+  /// Whether a node needs the simulator owner (`simulator.control`).
+  bool simulator_nodes{false};
+  /// The keys the Program's node rules (interrupt conditions) read.
+  std::vector<std::string> node_rule_keys;
+
+  [[nodiscard]] const CapturedNode *Node(std::string_view instance_id) const;
+};
+
+/// Compiles the Applied Program artifact against the catalog rules.
+/// `deployment_rule_keys`: the keys the Applied Deployment's rules read (a
+/// value write of one of them defaults to `blocking`). A format other than v5
+/// is refused `program_format_unsupported`; a node kind the catalog lacks, or
+/// a malformed member, `program_capture_resolution_failed`.
+[[nodiscard]] std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
+    const CanonicalValue &program, const CatalogParameterRules &catalog,
+    const std::vector<std::string> &deployment_rule_keys = {});
+
+/// `rule_unknown` (details `rule_id`, the first in order) when the Program
+/// activates a rule the Applied Deployment does not declare.
+[[nodiscard]] std::optional<TypedError> RequireKnownRules(
+    const CapturedProgram &program, const std::vector<std::string> &deployment_rule_ids);
+
+/// The run owner's part of the setup: node ids, leaves and groups (the
+/// evidence, store, capture and the other members stay the starter's).
+void FillOwnerSetup(const CapturedProgram &program, RunOwnerSetup &setup);
+
+}  // namespace manyforge::program_engine

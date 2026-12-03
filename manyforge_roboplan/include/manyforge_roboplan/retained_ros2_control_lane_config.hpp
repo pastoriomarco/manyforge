@@ -55,14 +55,14 @@ retained_component_stream(
         &configuration,
     const core::RuntimeParticipantBinding &motion_binding);
 
-/// The machines of `configuration` whose owner no arm member
+/// The robot controllers of `configuration` whose owner no arm member
 /// builds (no controller profile names it as owner: its arm is deactivated).
 /// The host builds each one's owner as a component of its own, running the
-/// machine's process where the machine has one (`deactivated_arm`); in
-/// `configuration.machines` order.
+/// robot controller's process where the robot controller has one (`deactivated_arm`); in
+/// `configuration.robot_controllers` order.
 [[nodiscard]] std::vector<
-    deployment::ros2_control_execution_runtime_contract::Configuration::Machine>
-retained_ros2_control_armless_machines(
+    deployment::ros2_control_execution_runtime_contract::Configuration::RobotController>
+retained_ros2_control_armless_robot_controllers(
     const deployment::ros2_control_execution_runtime_contract::Configuration
         &configuration);
 

@@ -86,7 +86,6 @@ make_binding(CoordinateKind kind, std::string target = "gripper.target",
         RuntimeUnitId("runtime.native"), RuntimeEpoch("runtime-epoch.1")});
   }
   RuntimeParticipantBindingDTO value{
-      ProgramId("program.native"),
       ProgramRevision("program-revision"),
       ProgramBindingId("program-binding"),
       RetainedBundleId("bundle"),
@@ -145,7 +144,7 @@ make_binding(CoordinateKind kind, std::string target = "gripper.target",
                         ControlRouteId("route.native"),
                         ScalingDomainId("scale.native"),
                         EndpointRoleId("runtime_scale_command"),
-                        EndpointRoleId("runtime_scale_state"), std::nullopt,
+                        EndpointRoleId("runtime_scale_state"),
                         RuntimeScaleAcknowledgementKind::kAppliedState, 4.0,
                         100'000'000})
                   : std::nullopt},
@@ -2657,7 +2656,7 @@ TEST(RetainedGripperRuntimeTest,
       const auto& schema = *value.command_schema;
       OperationIntentDTO intent{
           {TestRequestKey("request.feedback.command"), "alias owner test"},
-          value.program_id, value.program_revision, value.program_binding_id,
+          value.program_revision, value.program_binding_id,
           // Manual work: no Program run claims it, so it names none.
           std::nullopt, value.graph_revision, value.retained_bundle_id,
           std::nullopt,
@@ -2665,8 +2664,7 @@ TEST(RetainedGripperRuntimeTest,
             std::nullopt, CapabilityCommandIntentDTO{
                 schema.command_schema_id, schema.command_schema_revision,
                 GripperPositionCommandValueDTO{LinearPositionDTO{0.02}, std::nullopt},
-                2.0, {}}}},
-          OperationCoordinationPolicy::kIndependent};
+                2.0, {}}}}};
       const auto before = kernel.resource_table_snapshot();
       const auto refused = kernel.execute(intent);
       ASSERT_FALSE(refused.ok());

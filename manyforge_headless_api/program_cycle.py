@@ -12,12 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .control_protocol import AllowedExecutionCommandDTO
 
-PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v4"
+PROGRAM_CONTROL_STATE_SCHEMA = "manyforge.program_control_state.v6"
 # The reply of every runner command route answered at acceptance (OD-214).
 PROGRAM_COMMAND_REPLY_SCHEMA = "manyforge.program_command_reply.v1"
 # Ended command rows the runner keeps (OD-214): one command at a time, so a
 # few cover a client's reconnect window.
 MAXIMUM_ENDED_COMMAND_ROWS = 8
+# OD-457: the kept operator failure-hold releases (the engine's bound).
+MAXIMUM_FAILURE_RELEASES = 8
 _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 _MAXIMUM_OPERATION_FAILURES = 4_096
 
@@ -138,12 +140,26 @@ def program_cycle_event_class(
                     "resume_unavailable_reason",
                     "runtime_scale_selector",
                     "runtime_scale_unavailable_reason",
+                    "stopped_by_node_instance_id",
                 )
             )
             for group in selections.get("groups", ())
         )
 
-    return "critical" if groups(previous) != groups(cycle) else "node_progress"
+    def questions(value: dict[str, Any]) -> tuple[Any, ...]:
+        # An operator question asked or answered is operator-facing.
+        controls = value.get("runtime_controls") or {}
+        return tuple(
+            (question.get("offer_id"), question.get("offer_revision"))
+            for question in controls.get("operator_questions") or ()
+            if isinstance(question, dict)
+        )
+
+    return (
+        "critical"
+        if groups(previous) != groups(cycle) or questions(previous) != questions(cycle)
+        else "node_progress"
+    )
 
 
 Revision = Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]
@@ -247,6 +263,25 @@ class RunnerCommandsDTO(BaseModel):
         return self
 
 
+class FailureReleaseDTO(BaseModel):
+    """One failure hold an operator command released (OD-457): the held node
+    attempt of a run, or none for a Reset (every hold of that run), and the
+    operator's request key."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    program_run_id: Revision
+    node_instance_id: Annotated[str, Field(min_length=1, max_length=128)] | None
+    node_attempt_id: Revision | None
+    request_key: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+    @model_validator(mode="after")
+    def attempt_with_its_node(self) -> "FailureReleaseDTO":
+        if (self.node_instance_id is None) != (self.node_attempt_id is None):
+            raise ValueError("a released hold names its node and attempt together")
+        return self
+
+
 class ProgramCommandReplyDTO(BaseModel):
     """A runner command's reply: its row at acceptance (or a replay)."""
 
@@ -265,6 +300,8 @@ class _ProgramResetSelectorsDTO(BaseModel):
 
 class ProgramResetOptionsDTO(_ProgramResetSelectorsDTO):
     """The accepted Reset's options; a continuation must carry the same."""
+
+    reset_stored_values: bool
 
 
 class AcceptedProgramResetDTO(_ProgramResetSelectorsDTO):
@@ -307,7 +344,6 @@ class ProgramCycleStatusDTO(BaseModel):
         "running",
         "resetting",
         "terminal_awaiting_reset",
-        "recovery_required",
     ]
     program_run_id: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)] | None
     cycle_claim_generation: Revision | None
@@ -321,6 +357,10 @@ class ProgramCycleStatusDTO(BaseModel):
     # OD-144/OD-214: the runner command in progress and the last ended ones.
     runner_commands: RunnerCommandsDTO
     failure: dict[str, Any] | None
+    # OD-457: the failure holds operator commands released, newest first.
+    failure_releases: Annotated[
+        list[FailureReleaseDTO], Field(max_length=MAXIMUM_FAILURE_RELEASES)
+    ]
     reset_phase: Identity | None
     reset_options: ProgramResetOptionsDTO | None
     reset_robot_position: ProgramResetPositionAvailabilityDTO
@@ -343,7 +383,7 @@ class ProgramCycleStatusDTO(BaseModel):
             if self.state == "starting":
                 if self.cycle_claim_generation is not None:
                     raise ValueError("starting Program cycle has no claim before its run")
-            elif self.state not in {"resetting", "recovery_required"}:
+            elif self.state != "resetting":
                 raise ValueError("active Program cycle requires its run identity")
             if (self.state == "resetting" or self.reset_options is not None) and not (
                 self.cycle_claim_generation is None
@@ -356,10 +396,6 @@ class ProgramCycleStatusDTO(BaseModel):
                 and (self.reset_options.reload_initial_scene or self.reset_options.reset_robot_position)
             ):
                 raise ValueError("no-run Reset has the wrong state shape")
-            if self.reset_options is not None and self.state == "recovery_required" and (
-                self.failure is None or self.failure.get("failed_phase") != self.reset_phase
-            ):
-                raise ValueError("no-run Reset recovery requires its exact failed phase")
         elif self.cycle_claim_generation is None and self.state == "running":
             raise ValueError("acquired Program cycle requires its claim generation")
         if (
@@ -369,11 +405,9 @@ class ProgramCycleStatusDTO(BaseModel):
             raise ValueError("terminal Program cycle requires its reference")
         if self.state == "resetting" and self.reset_phase is None:
             raise ValueError("Resetting Program cycle requires its phase")
-        if self.state == "recovery_required" and self.failure is None:
-            raise ValueError("recovery-required Program cycle requires failure")
         if self.state == "resetting" and self.reset_options is None:
             raise ValueError("Resetting Program cycle requires accepted options")
-        if self.reset_options is not None and self.state not in {"resetting", "recovery_required"}:
+        if self.reset_options is not None and self.state != "resetting":
             raise ValueError("accepted Reset options have no active Reset occurrence")
         if self.reset_options is not None and (
             (self.reset_phase == "restoring_scene" and not self.reset_options.reload_initial_scene)

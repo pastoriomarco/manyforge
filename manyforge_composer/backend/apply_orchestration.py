@@ -7,7 +7,7 @@ process had exited: the host starts it again in the Apply, and it is
 ``prepared`` like a replaced one. A component in
 ``fault`` or ``offline`` (faulted, or its process is gone) is not disabled:
 the host removes it by stopping its processes. Afterwards the affected
-components are ``prepared``, never enabled. Machines: owners are
+components are ``prepared``, never enabled. Robot controllers: owners are
 prepared before their members, and members are disabled first. Each step
 waits for the component's ``last_action`` (its adapter bounds the action; the
 wait has no limit of its own) or its owner-stall fault, which ends the step
@@ -109,7 +109,6 @@ class Preview:
     program: dict[str, Any] = field(
         default_factory=lambda: {
             "executable": True,
-            "program_id": None,
             "unresolved_references": [],
             "affected_nodes": [],
             "affected_execution_groups": [],
@@ -117,6 +116,36 @@ class Preview:
     )
     attachment_changed_components: tuple[str, ...] = ()
     detached_components: tuple[str, ...] = ()
+    # The cell collision rules the Apply adds, removes or changes (their
+    # authored row or their resolved members), as the Manager lists them:
+    # ``{rule_id, change, now, was}``.
+    collision_rules: tuple[dict[str, Any], ...] = ()
+    # Depth rules and trip depths that select a mesh that is not closed
+    # (OD-363), as the Manager reports them; a report, not a confirmation:
+    # ``{code, collision_rule_id | signal_id, member, mesh_uri}``.
+    mesh_depth_reports: tuple[dict[str, Any], ...] = ()
+
+    def collision_rule_ids(self) -> list[str]:
+        """The ids of the rules the Apply changes, which it must confirm."""
+
+        return [str(row["rule_id"]) for row in self.collision_rules]
+
+
+COLLISION_RULE_CONFIRMATION_REQUIRED = "collision_rule_confirmation_required"
+
+
+def unconfirmed_collision_rules(
+    preview: Preview, confirmed: list[str] | None
+) -> list[str]:
+    """The changed rules of ``preview`` that ``confirmed`` leaves out.
+
+    ``None`` is a caller that is itself the confirmation (a Scenario Load):
+    nothing is left out.
+    """
+
+    if confirmed is None:
+        return []
+    return [rule_id for rule_id in preview.collision_rule_ids() if rule_id not in confirmed]
 
 
 class ApplyPorts(Protocol):
@@ -166,7 +195,6 @@ def candidate_preview(response: dict[str, Any] | None) -> Preview:
         ),
         program={
             "executable": program.get("executable") is not False,
-            "program_id": program.get("program_id"),
             "unresolved_references": [
                 deepcopy(row)
                 for row in outcome.get("unresolved_targets") or ()
@@ -181,6 +209,16 @@ def candidate_preview(response: dict[str, Any] | None) -> Preview:
             impact.get("attachment_changed_components") or ()
         ),
         detached_components=tuple(impact.get("detached_components") or ()),
+        collision_rules=tuple(
+            deepcopy(row)
+            for row in impact.get("collision_rules") or ()
+            if isinstance(row, dict)
+        ),
+        mesh_depth_reports=tuple(
+            deepcopy(row)
+            for row in impact.get("mesh_depth_reports") or ()
+            if isinstance(row, dict)
+        ),
     )
 
 
@@ -205,6 +243,9 @@ def preview_view(preview: Preview, scope: dict[str, Any]) -> dict[str, Any]:
         "program": dict(preview.program),
         "attachment_changed_components": list(preview.attachment_changed_components),
         "detached_components": list(preview.detached_components),
+        # The Apply sends these rule ids back in ``confirmed_collision_rule_ids``.
+        "collision_rules": [deepcopy(row) for row in preview.collision_rules],
+        "mesh_depth_reports": [deepcopy(row) for row in preview.mesh_depth_reports],
     }
 
 
@@ -290,8 +331,16 @@ def _process_exited(state: ComponentState) -> bool:
     return fault is not None and fault["code"] == "fault_process_exited"
 
 
+def _simulator(state: ComponentState) -> bool:
+    """A simulator (`sim_reset`, OD-427): the operator and the Program's
+    simulation nodes control it, never an Apply (OD-413: an unreachable one
+    never blocks Load)."""
+
+    return "sim_reset" in state.get("capabilities", ())
+
+
 def _members_last(states: list[ComponentState]) -> list[ComponentState]:
-    """Cell order with every machine member (`owner_id`) after the rest."""
+    """Cell order with every robot controller member (`owner_id`) after the rest."""
 
     return sorted(states, key=lambda state: bool(state.get("owner_id")))
 
@@ -300,6 +349,7 @@ def run_apply(
     ports: ApplyPorts,
     *,
     error_code: Callable[[Exception], tuple[str, str] | None] = lambda _e: None,
+    confirmed_collision_rule_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one orchestrated Apply and return its ApplyResult.
 
@@ -311,11 +361,16 @@ def run_apply(
     its row). Once installed, the Apply stays; every arriving
     component (added, replaced, or retained whose exited process the Apply
     started again) is prepared, owners before members, and a member whose owner's
-    prepare failed is reported ``owner_not_prepared`` without being tried.
+    prepare failed is reported ``owner_not_prepared`` without being tried. A
+    simulator (``sim_reset``) is neither disabled nor prepared: its state is
+    the simulator's own (OD-427, OD-413).
     ``error`` is the first failure. ``error_code`` maps a port's own exception
     to ``(code, message)``; an exception it doesn't map propagates. Removed
     components carry no ``lifecycle_after``. A finished or held run is Reset
     before the Preview; a failed Reset ends the Apply with no component rows.
+    A Preview that changes collision rules ``confirmed_collision_rule_ids``
+    does not name ends the Apply ``collision_rule_confirmation_required``
+    before any component step (``None``: the caller is the confirmation).
     """
 
     def failed(failure: Exception) -> dict[str, str]:
@@ -342,7 +397,19 @@ def run_apply(
     except Exception as failure:  # noqa: BLE001 - the Apply's result
         return {"outcome": "failed", "components": [], "error": failed(failure)}
     apply_step("previewing")
-    rows = ports.preview().components
+    preview = ports.preview()
+    unconfirmed = unconfirmed_collision_rules(preview, confirmed_collision_rule_ids)
+    if unconfirmed:
+        return {
+            "outcome": "failed",
+            "components": [],
+            "error": {
+                "code": COLLISION_RULE_CONFIRMATION_REQUIRED,
+                "message": "Confirm the collision rule changes of the Preview first: "
+                + ", ".join(unconfirmed),
+            },
+        }
+    rows = preview.components
     disposition = {row.component_id: row.disposition for row in rows}
     errors: dict[str, dict[str, str]] = {}
     first: list[dict[str, str]] = []
@@ -372,7 +439,8 @@ def run_apply(
         }
         attempted: set[str] = set()
         for state in reversed(_members_last(states)):
-            if state["component_id"] in leaving and state["lifecycle"] == "enabled":
+            if (state["component_id"] in leaving and state["lifecycle"] == "enabled"
+                    and not _simulator(state)):
                 attempted.add(state["component_id"])
                 step(states, state["component_id"], "disable")
                 states = ports.components()
@@ -396,6 +464,7 @@ def run_apply(
             if state["component_id"] in leaving
             and state["lifecycle"] == "enabled"
             and not disable_failed(state)
+            and not _simulator(state)
         ]
         if still_enabled:
             for component_id in still_enabled:
@@ -426,7 +495,7 @@ def run_apply(
             unprepared_owners: set[str] = set()
             for state in _members_last(states):
                 component_id = state["component_id"]
-                if component_id not in arriving or state["lifecycle"] in (
+                if component_id not in arriving or _simulator(state) or state["lifecycle"] in (
                     "prepared",
                     "enabled",
                 ):
@@ -435,7 +504,7 @@ def run_apply(
                 if owner in unprepared_owners:
                     record(component_id, {
                         "code": "owner_not_prepared",
-                        "message": f"{component_id} wasn't prepared: its machine "
+                        "message": f"{component_id} wasn't prepared: its robot controller "
                         f"{owner} didn't prepare",
                     })
                     continue

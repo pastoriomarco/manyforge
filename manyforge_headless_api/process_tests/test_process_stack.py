@@ -22,9 +22,19 @@ import pytest
 from manyforge_headless_api.process_tests.control_client_fixture import composer_snapshot_stream
 
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
+import manyforge_headless_py
+
 from manyforge_headless_api.manager import ManagerCommandClient
 from manyforge_headless_api.models import ManagerDeploymentCandidatePreviewRequest, PreparedScenarioOrigin
-from manyforge_headless_api.program_runner_client import ProgramRunnerHttpClient
+from manyforge_headless_api.program_runner_client import ProgramRunnerClient
+from manyforge_operator.filesystem_roots import (
+    filesystem_roots_value,
+    launch_filesystem_roots,
+    shipped_content_roots,
+)
+
+# ManyForge's own content root: this checkout.
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 CATALOG = Path("/workspace/manyforge_headless/resources/operator-alarm-catalog.v1.yaml")
@@ -32,6 +42,12 @@ NODE_CATALOG = Path("/workspace/manyforge_behavior/resources/node_catalog.yaml")
 NODE_ENVIRONMENT_MANIFEST = Path(
     "/workspace/manyforge_behavior/resources/node_environment_manifest.yaml"
 )
+
+
+def _manager_client(manager_run_root: Path) -> ManagerCommandClient:
+    return ManagerCommandClient(
+        manyforge_headless_py.Gateway(None, str(manager_run_root), attribution="http")
+    )
 
 
 def _application_start_id() -> str:
@@ -203,7 +219,7 @@ class ProcessStack:
         root: Path,
         *,
         package_root: Path | None = None,
-        cell_id: str = "c1_build_authority_cell",
+        cell_id: str = "canonical_empty_cell",
         program_path: Path | None = None,
         composer_fs_roots: tuple[Path, ...] | None = None,
         # The Manager's status tick advances every 500 ms; a budget below it
@@ -225,16 +241,20 @@ class ProcessStack:
             self.artifact_root,
         ):
             path.mkdir()
-        self.scene_database = root / "logical-scene.sqlite3"
         self.program_cycle_journal = root / "program-cycle.sqlite3"
         self.program_runner_liveness_socket = self.manager_run_root / "program-runner-liveness.sock"
         self.history_directory = root / "history"
         self.history_directory.mkdir()
         # ``A`` handed to every application process this stack starts
-        # (contract 1.1). The Manager mints its own; nothing inside the
-        # application compares the two (BS 0), only Headless checks requests.
+        # (contract 1.1). The Manager mints its own; a stack with the Program
+        # engine adopts the Manager's before it starts the engine (the
+        # engine's links compare it), and Headless checks requests.
         self.application_start_id = _application_start_id()
         self.manager_executable = _required_path("MANYFORGE_MANAGER_DAEMON")
+        # The Program engine is built in the Manager's graph and installed
+        # beside it (contract 1; S2.5): the Program runner of this stack.
+        self.program_engine_executable = self.manager_executable.parent / "manyforge_program_engine"
+        self.persistent_key_register_directory = root / "program-runner"
         self.package_root = package_root or _required_path("MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT")
         self.manager_package_root = _required_path("MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT")
         self.manager_admission_filename: str | None = None
@@ -247,10 +267,8 @@ class ProcessStack:
         self.freshness_milliseconds = freshness_milliseconds
         self.enable_program_runner = enable_program_runner
         self.port = _free_loopback_port()
-        self.program_runner_port = _free_loopback_port()
         self.composer_port = _free_loopback_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
-        self.program_runner_url = f"http://127.0.0.1:{self.program_runner_port}"
         self.composer_url = f"http://127.0.0.1:{self.composer_port}"
         self.manager: subprocess.Popen[bytes] | None = None
         self.api: subprocess.Popen[bytes] | None = None
@@ -332,12 +350,20 @@ class ProcessStack:
             str(self.execution_state_root),
             "--execution-run-root",
             str(self.execution_run_root),
-            "--logical-scene-database",
-            str(self.scene_database),
             "--application-processes",
             str(application_processes),
             "--reconciliation-period-ms",
             "20",
+            # The run-start reads and check (S1.10), as Headless reads them.
+            "--artifact-root",
+            str(self.artifact_root),
+            "--node-catalog-path",
+            str(NODE_CATALOG),
+            "--node-environment-manifest-path",
+            str(NODE_ENVIRONMENT_MANIFEST),
+            # History is the Manager's (S1.10b).
+            "--historian-directory",
+            str(self.history_directory),
         ]
         if self.manager_admission_filename is not None:
             command.extend(
@@ -415,8 +441,8 @@ class ProcessStack:
         if self.enable_program_runner:
             command.extend(
                 (
-                    "--program-runner-url",
-                    self.program_runner_url,
+                    "--program-runner-socket-root",
+                    str(self.manager_run_root),
                     "--program-runner-timeout-s",
                     "8",
                 )
@@ -440,32 +466,62 @@ class ProcessStack:
             env=os.environ.copy(),
         )
 
+    def _wait_engine_links(self, timeout_seconds: float = 30.0) -> str:
+        """The Manager's ``A`` once the engine's links are served.
+
+        The engine connects to the execution host's and the Manager's engine
+        sockets at its start, and each link's hello carries the Manager's
+        ``A`` (contract 1; in the product the Manager's supervisor starts it
+        with that ``A``). The Manager's status stream names it in its first
+        frame (the snapshot)."""
+
+        host = self.execution_run_root / "execution-engine.sock"
+        manager = self.manager_run_root / "manager-engine.sock"
+        status = self.manager_run_root / "manager-status.sock"
+        deadline = time.monotonic() + timeout_seconds
+        last_error: Exception | None = None
+        while time.monotonic() < deadline:
+            if self.manager is not None and self.manager.poll() is not None:
+                raise RuntimeError(f"Manager exited with {self.manager.returncode}")
+            if host.is_socket() and manager.is_socket() and status.is_socket():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                        client.settimeout(1.0)
+                        client.connect(str(status))
+                        snapshot = json.loads(client.recv(1024 * 1024))
+                    return str(snapshot["application_start_id"])
+                except (OSError, ValueError, KeyError) as error:
+                    last_error = error
+            time.sleep(0.01)
+        raise RuntimeError(f"the Program engine's links were not served: {last_error}")
+
     def start_program_runner(self) -> None:
         assert self.enable_program_runner
         assert self.program_runner is None
+        self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
+        # The Manager's `A`, for the engine and every process this stack
+        # starts after it (Headless, Composer), as the supervisor hands it.
+        self.application_start_id = self._wait_engine_links()
+        # The engine's arguments, as the launchers give them (orchestrator.py).
         self.program_runner = subprocess.Popen(
             [
-                sys.executable,
-                "-m",
-                "manyforge_program_runner",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.program_runner_port),
-                "--headless-url",
-                self.base_url,
+                str(self.program_engine_executable),
+                "--manager-run-root",
+                str(self.manager_run_root),
                 "--execution-run-root",
                 str(self.execution_run_root),
                 "--cycle-journal-path",
                 str(self.program_cycle_journal),
+                "--persistent-key-register-directory",
+                str(self.persistent_key_register_directory),
                 "--manager-liveness-socket",
                 str(self.program_runner_liveness_socket),
                 "--cell-id",
                 self.cell_id,
+                # The Manager's supervisor hands the engine its `A`; this
+                # stack starts it itself, with the Manager's.
                 "--application-start-id",
                 self.application_start_id,
-                "--headless-timeout-s",
-                "8",
             ],
             stdout=self.log,
             stderr=subprocess.STDOUT,
@@ -482,8 +538,8 @@ class ProcessStack:
                     "Program runner exited with " f"{self.program_runner.returncode}"
                 )
             try:
-                with ProgramRunnerHttpClient(
-                    self.program_runner_url,
+                with ProgramRunnerClient(
+                    self.manager_run_root,
                     timeout_seconds=0.25,
                 ) as client:
                     return client.runs(active_only=True, limit=1)
@@ -589,8 +645,12 @@ class ProcessStack:
             command.extend(("--program-path", str(self.program_path)))
         environment = os.environ.copy()
         if self.composer_fs_roots is not None:
-            environment["MANYFORGE_FS_ROOTS"] = ",".join(
-                str(path) for path in self.composer_fs_roots
+            # ManyForge's shipped content (examples and their model sources)
+            # is always allowed, as in every launch.
+            environment["MANYFORGE_FS_ROOTS"] = filesystem_roots_value(
+                launch_filesystem_roots(
+                    *self.composer_fs_roots, *shipped_content_roots(_REPOSITORY_ROOT)
+                )
             )
         self.composer = subprocess.Popen(
             command,
@@ -651,7 +711,7 @@ class ProcessStack:
         if self.manager is None or self.manager.poll() is not None:
             self.manager = None
             return
-        request = b'{"api_version":"manyforge.manager_command.v2",' b'"command":"shutdown_runtime"}'
+        request = b'{"api_version":"manyforge.manager_command.v5",' b'"command":"shutdown_runtime"}'
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
                 client.settimeout(1.0)
@@ -799,7 +859,7 @@ def _assistant_stack(
             # stored values whose summary equals the request exactly.
             scenario_id = startup_scenario or "assistant_native_process_fixture"
             prepared_activation = dict(metadata["prepared_activations"][scenario_id])
-            assert prepared_activation["program_id"] == fixture_program["program_id"]
+            assert prepared_activation["program_revision"] == fixture_program["program_revision"]
             assert prepared_activation["node_environment_digest"] == environment_digest
             origin = PreparedScenarioOrigin.model_validate(prepared_activation["origin"])
             assert origin.scenario_id == scenario_id
@@ -808,7 +868,6 @@ def _assistant_stack(
                 "request_key": _request_key(),
                 "application_start_id": stack.application_start_id,
                 "source_label": "assistant_native_process_test",
-                "deployment_artifact_id": metadata["physical_deployment_artifact_id"],
                 "deployment_revision": metadata["physical_deployment_revision"],
                 "expected_current": {
                     "graph_revision": metadata["predecessor_graph_revision"],
@@ -822,9 +881,8 @@ def _assistant_stack(
             # Apply identity rather than using the authored-preparation owner.
             # Request its preview from Manager's private boundary; the public
             # Headless preview correctly requires a registered preparation.
-            preview = ManagerCommandClient(stack.manager_run_root).preview_deployment_candidate(
+            preview = _manager_client(stack.manager_run_root).preview_deployment_candidate(
                 ManagerDeploymentCandidatePreviewRequest.model_validate({
-                    "deployment_artifact_id": apply_body["deployment_artifact_id"],
                     "deployment_revision": apply_body["deployment_revision"],
                     "candidate_retained_bundle_id": prepared_activation["retained_bundle_id"],
                     "candidate_graph_revision": prepared_activation["graph_revision"],
@@ -938,9 +996,8 @@ def _unavailable_candidate_preview(
     active = client.manager_status()["status"]["active"]
     # The private preview itself must reject a nonexistent candidate before
     # any public Apply can obtain a candidate receipt.
-    return ManagerCommandClient(manager_run_root).preview_deployment_candidate(
+    return _manager_client(manager_run_root).preview_deployment_candidate(
         ManagerDeploymentCandidatePreviewRequest.model_validate({
-            "deployment_artifact_id": "candidate",
             "deployment_revision": "sha256:" + "a" * 64,
             "candidate_retained_bundle_id": "sha256:" + "b" * 64,
             "candidate_graph_revision": "sha256:" + "c" * 64,
@@ -1420,7 +1477,7 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
             )
             assert environment["catalog"]["catalog_digest"] == (environment["catalog_digest"])
             assert environment["availability"]["execution_available"] is False
-            assert client.manager_graph()["cell_graph"]["cell_id"] == ("c1_build_authority_cell")
+            assert client.manager_graph()["cell_graph"]["cell_id"] == ("canonical_empty_cell")
             assert client.manager_diff()["converged"] is True
             assert client.scene()["scene_runtime"]["payload"]["state"]["state"] == ("open")
 
@@ -1433,7 +1490,7 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
         stack.start_composer()
         assert stack.wait_composer()["application_start_id"] == owner_identity[0]
         with HeadlessHttpClient(stack.composer_url) as composer:
-            assert composer.manager_graph()["cell_graph"]["cell_id"] == ("c1_build_authority_cell")
+            assert composer.manager_graph()["cell_graph"]["cell_id"] == ("canonical_empty_cell")
             assert (
                 _owner_identity(
                     composer.runtime(),
@@ -1477,7 +1534,7 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
         cli_reads = {
             "health": "manyforge.headless_health.v1",
             "manager-graph": "manyforge.manager_graph_projection.v2",
-            "node-environment": "manyforge.node_environment_projection.v3",
+            "node-environment": "manyforge.node_environment_projection.v4",
             "source-model": "manyforge.source_model_projection.v4",
             "scene": "manyforge.scene_projection.v2",
             "alarms": "manyforge.operator_alarm_snapshot.v3",
@@ -1521,7 +1578,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
     import sqlite3
 
     from manyforge_headless_api.cell_admission import CellAdmissionClient
-    from manyforge_headless_api.execution import ExecutionCommandClient
+    from manyforge_headless_api.process_tests.host_probe import HostProbe
     from manyforge_headless_api.models import OperationIntentRequest, StopIntentRequest
     from manyforge_headless_api.process_tests.test_managed_execution_path import (
         TERMINAL_STATES, _direct_control_gripper_operation,
@@ -1700,6 +1757,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                 break
             assert time.monotonic() < deadline, projection
             time.sleep(0.005)
+        # A completed operation is retired by the Kernel itself (OD-450).
         expected_control = "reset" if operation["state"] == "stopped" else "acknowledge_completed"
         assert projection["last_control"]["control"] == expected_control
         assert projection["last_control"]["operation_id"] == operation_id
@@ -1794,7 +1852,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
         return projection
 
     def component_state() -> dict[str, Any]:
-        model = ExecutionCommandClient(run_root).component_model()
+        model = HostProbe(run_root).component_model()
         (state,) = [row for row in model["component_states"]
                     if row["component_id"] == component_id]
         return state
@@ -1802,7 +1860,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
     def lifecycle(action: str, _request_id: str) -> dict[str, Any]:
         """One component action; its result is `last_action`."""
         previous = component_state().get("last_action")
-        accepted = ExecutionCommandClient(run_root).component_action(component_id, action)
+        accepted = HostProbe(run_root).component_action(component_id, action)
         assert accepted["ok"] is True, accepted
         deadline = time.monotonic() + 10.0
         while True:
@@ -1828,7 +1886,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                 assert stack.fixture_metadata is not None
                 assert all(stack.fixture_metadata[key] == value for key, value in metadata.items())
                 state_root, run_root = stack.execution_state_root, stack.execution_run_root
-                client = ExecutionCommandClient(run_root, timeout_seconds=2.0)
+                client = HostProbe(run_root, timeout_seconds=2.0)
                 lifecycle("prepare", "robotiq.initial.prepare")
                 lifecycle("enable", "robotiq.initial.enable")
                 status = client.diagnostics()["status"]
@@ -1934,7 +1992,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                     assert settled["last_control"]["control"] == "acknowledge_completed"
 
                 # A real Stopped Position command has now completed normal Reset and
-                # retirement. A naturally Completed command has its ordinary ACK.
+                # retirement. A naturally Completed command is retired by the Kernel.
                 after_stop = client.diagnostics()["status"]
                 target = position_target(after_stop)
                 continued_goal = opposite_position(after_stop, target)
@@ -2006,8 +2064,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
     # retention of the real empty model map; this test supplies no sealed DTO.
     authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
     authoring.update({
-        "program_id": "logical_process_program",
-        "name": "Logical process Program",
         # A Scenario's Program states its assistant disposition.
         "compatibility": {"assistant": "forbidden"},
         "forest": [{"node_id": "timer", "instance_id": "logical.wait",
@@ -2020,9 +2076,8 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             scenario_id=scenario_id, name=scenario_id, description="",
             program_draft=authoring,
             deployment_draft={
-                "api_version": "manyforge.deployment_intent.v2",
-                "deployment_artifact_id": "logical_process_deployment",
-                "name": "Logical process Deployment",
+                "api_version": "manyforge.deployment_intent.v3",
+                "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
                 "attachments": [], "components": [], "policies": {},
             },
             manyforge_version="0.1.0", last_known_status="ready",
@@ -2063,15 +2118,14 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             assert headless.components() == [], loaded
             applied = composer.program_applied()
             assert applied["scenario_id"] == scenario_id, applied
-            assert applied["program_id"] == authoring["program_id"], applied
             active = headless.manager_status()["status"]["active"]
             assert applied["retained_bundle_id"] == active["retained_bundle_id"], (applied, active)
             selected = headless.program_applied_status()
             assert selected["executable"] is True and selected["non_executable"] is None, selected
-            assert selected["program_id"] == applied["program_id"], selected
+            assert selected["program_revision"] == applied["program_revision"], selected
             assert selected["program_binding_id"] == applied["program_binding_id"], selected
             assert selected["program"] is None, selected
-            assert applied["program"]["api_version"] == "manyforge.program.v3", applied
+            assert applied["program"]["api_version"] == "manyforge.program.v5", applied
             assert "component_roles" not in applied["program"], applied
             assert "target_roles" not in applied["program"], applied
             graph = headless.manager_graph()["cell_graph"]
@@ -2080,7 +2134,7 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             binding = applied["program_binding"]
             assert binding["program_binding_id"] == applied["program_binding_id"], binding
             assert binding["program_revision"] == applied["program_revision"], binding
-            assert binding["api_version"] == "manyforge.program_binding.v3", binding
+            assert binding["api_version"] == "manyforge.program_binding.v4", binding
             assert binding["component_bindings"] == [], binding
             assert binding["target_bindings"] == [], binding
             stack.wait_authoring_admission(expected_allowed=True)
@@ -2094,7 +2148,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             })
             started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
             capture = started["capture"]
-            assert capture["program_id"] == applied["program_id"], started
             assert capture["program_revision"] == applied["program_revision"], started
             assert capture["program_binding_id"] == applied["program_binding_id"], started
             deadline = time.monotonic() + 10.0

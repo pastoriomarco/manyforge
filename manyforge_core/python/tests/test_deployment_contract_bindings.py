@@ -92,7 +92,6 @@ CLOSED_SCHEMA_RESOURCES = (
 STRONG_STRING_TYPES = (
     "CellId",
     "GraphRevision",
-    "DeploymentArtifactId",
     "DeploymentRevision",
     "SchemaId",
     "SchemaRevision",
@@ -134,7 +133,6 @@ STRONG_STRING_TYPES = (
     "ActivationSetId",
     "ControlRouteId",
     "ScalingDomainId",
-    "CoordinatedScalingBarrierId",
     "ControlDomainId",
     "ControlDomainRevision",
     "ControlBindingId",
@@ -153,8 +151,6 @@ STRONG_STRING_TYPES = (
     "CommissionedStopInterfaceId",
     "CommissionedStopInterfaceRevision",
     "StopInvocationLaneId",
-    "ContactPolicyId",
-    "ContactPolicyRevision",
     "ProviderInstanceId",
     "ProviderManifestId",
     "ProviderManifestRevision",
@@ -177,7 +173,6 @@ STRONG_STRING_TYPES = (
     "CommandSchemaRevision",
     "CommandOptionId",
     "ChannelRoleId",
-    "ProgramId",
     "ProgramRevision",
     "ProgramBindingId",
     "MoveId",
@@ -245,13 +240,6 @@ CATALOG_REF_CASES = (
         "manyforge.capability_definition.v1",
     ),
     (
-        "ContactPolicyCatalogRecordRefDTO",
-        "ContactPolicyId",
-        "ContactPolicyRevision",
-        "kContactPolicy",
-        "manyforge.contact_policy.v1",
-    ),
-    (
         "StopEvidencePolicyCatalogRecordRefDTO",
         "StopEvidencePolicyId",
         "StopEvidencePolicyRevision",
@@ -262,7 +250,7 @@ CATALOG_REF_CASES = (
 
 ZERO_DIGEST = "sha256:" + ("0" * 64)
 EMPTY_GRAPH_YAML = f"""\
-api_version: manyforge.cell_graph.v1
+api_version: manyforge.cell_graph.v2
 graph_revision: {ZERO_DIGEST}
 cell_id: cell_a
 runtime_units: []
@@ -784,7 +772,8 @@ def test_every_core_strong_string_has_distinct_immutable_python_type():
         with pytest.raises(TypeError):
             cls()
 
-    assert len(set(STRONG_STRING_TYPES)) == len(STRONG_STRING_TYPES) == 94
+    # 89 since the coordinated scaling barrier's id was removed with its barrier.
+    assert len(set(STRONG_STRING_TYPES)) == len(STRONG_STRING_TYPES) == 89
     assert len({type(value) for value in values}) == len(STRONG_STRING_TYPES)
     assert len(set(values)) == len(STRONG_STRING_TYPES)
     for index, left in enumerate(values):
@@ -855,13 +844,13 @@ def test_catalog_record_ref_union_is_exact_typed_and_read_only(case):
 def test_catalog_record_ref_runtime_union_and_registry_are_closed():
     union_members = typing.get_args(core.CatalogRecordRefDTO)
     assert union_members == tuple(core.CatalogRecordRefTypes)
-    assert len(union_members) == len(CATALOG_REF_CASES) == 10
-    assert len(core.CATALOG_RECORD_TYPE_REGISTRY) == 10
+    assert len(union_members) == len(CATALOG_REF_CASES) == 9
+    assert len(core.CATALOG_RECORD_TYPE_REGISTRY) == 9
     assert (
         len(
             {descriptor.record_kind for descriptor in core.CATALOG_RECORD_TYPE_REGISTRY}
         )
-        == 10
+        == 9
     )
 
     invalid_family = _catalog_ref(
@@ -900,7 +889,7 @@ def test_capability_definition_registry_and_qualified_referent_are_exact():
     assert len({row.capability_id for row in registry}) == len(registry)
     assert all(row.requirement_parameters_schema_ref is None for row in registry)
     assert core.BUILTIN_CAPABILITY_DEFINITION_REGISTRY_DIGEST == (
-        "sha256:a8cd4531c38c0e4dafcc44193968bdbc25a4fe9036c711c190b4dcd896701794"
+        "sha256:df3c8b452f834d5b0b5ce01a8217da78d3c682d9bc6fbb02d2e6387cc0b042ab"
     )
     assert core.find_builtin_capability_definition("context.state.current") is None
 
@@ -1372,7 +1361,7 @@ def test_all_six_graph_records_and_envelope_round_trip_read_only():
     values = _cell_graph()
     graph = values["graph"]
 
-    assert graph.api_version == "manyforge.cell_graph.v1"
+    assert graph.api_version == "manyforge.cell_graph.v2"
     assert graph.graph_revision == core.GraphRevision("sha256:graph")
     assert graph.cell_id == core.CellId("cell/test")
     assert graph.runtime_units == [values["runtime_unit"]]
@@ -1509,16 +1498,12 @@ def test_runtime_scale_route_qualification_preserves_strong_id_types():
         scaling_domain_id=core.ScalingDomainId("scale/arm"),
         command_endpoint_role_id=core.EndpointRoleId("runtime_scale_command"),
         applied_state_endpoint_role_id=core.EndpointRoleId("runtime_scale_state"),
-        coordinated_barrier_id=core.CoordinatedScalingBarrierId("barrier/cell"),
         acknowledgement_kind=core.RuntimeScaleAcknowledgementKind.kAppliedState,
         maximum_slew_per_second=4.0,
         freshness_budget_ns=100_000_000,
     )
 
     assert qualification.scaling_domain_id == core.ScalingDomainId("scale/arm")
-    assert qualification.coordinated_barrier_id == core.CoordinatedScalingBarrierId(
-        "barrier/cell"
-    )
     assert qualification.maximum_slew_per_second == 4.0
     assert qualification.freshness_budget_ns == 100_000_000
 
@@ -1698,7 +1683,7 @@ def test_deployment_trust_phase_failures_map_to_value_error():
     assert type(parse_error.value) is core.ArtifactCodecError
 
     incomplete = core.parse_strict_json_model_yaml(
-        "api_version: manyforge.cell_graph.v1\n"
+        "api_version: manyforge.cell_graph.v2\n"
     )
     with pytest.raises(
         core.CellGraphCodecError, match="missing required field"
@@ -1709,7 +1694,7 @@ def test_deployment_trust_phase_failures_map_to_value_error():
     dangling_runtime = core.decode_cell_graph_candidate(
         core.parse_strict_json_model_yaml(
             f"""\
-api_version: manyforge.cell_graph.v1
+api_version: manyforge.cell_graph.v2
 graph_revision: {ZERO_DIGEST}
 cell_id: cell_a
 runtime_units:
@@ -1780,18 +1765,17 @@ target: 0.5
     registry = core.build_qualified_closed_schema_registry()
     assert isinstance(registry, core.BuildQualifiedClosedSchemaRegistry)
     assert isinstance(registry.catalog_schemas, tuple)
-    assert len(registry.catalog_schemas) == 10
+    assert len(registry.catalog_schemas) == 9
     qualified_entries = [
         entry
         for entry in registry.catalog_schemas
         if entry.qualification == core.CatalogSchemaQualification.kQualified
     ]
-    assert len(qualified_entries) == 10
+    assert len(qualified_entries) == 9
     assert {entry.record_kind for entry in qualified_entries} == {
         core.CatalogRecordKind.kCapabilityDefinition,
         core.CatalogRecordKind.kCommandSchema,
         core.CatalogRecordKind.kComponentType,
-        core.CatalogRecordKind.kContactPolicy,
         core.CatalogRecordKind.kControlInterfaceContract,
         core.CatalogRecordKind.kControllerTopology,
         core.CatalogRecordKind.kModelAsset,
@@ -1804,7 +1788,6 @@ target: 0.5
         "catalog/manyforge.capability_definition.v1.yaml",
         "catalog/manyforge.command_schema.v1.yaml",
         "catalog/manyforge.component_type.v1.yaml",
-        "catalog/manyforge.contact_policy.v1.yaml",
         "catalog/manyforge.control_interface_contract.v1.yaml",
         "catalog/manyforge.controller_topology.v1.yaml",
         "catalog/manyforge.model_asset.v1.yaml",
@@ -1837,11 +1820,11 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.ros2_control_execution.v1",
-            "sha256:b37e963e21f9c72c47f713d7bc6b5f24fb680e2126d0f29e4cc4ed86fc9155ba",
+            "sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958",
         ),
         (
             "manyforge.value_schema.runtime.io_provider_execution.v1",
-            "sha256:500cfe739120003e06057cdf78a94f006eb4fc4ef157a7f55f70ab4d1aa45b1d",
+            "sha256:829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39",
         ),
         (
             "manyforge.value_schema.runtime.pose_source.v2",
@@ -1931,7 +1914,7 @@ def test_graph_revision_trust_surface_is_staged_narrow_and_immutable():
     computed = core.compute_graph_revision(ready)
     assert isinstance(computed, core.GraphRevisionVerifiedCellGraph)
     assert computed.graph.graph_revision == core.GraphRevision(
-        "sha256:443285fa98d7408c9249b581a8802f498bbe1501486bd579cc674be7a6b2cb34"
+        "sha256:2d577d5da75c945beeb65a0d4b0852d5be0981f1924f6fcfeae4c90b36a40b16"
     )
 
     verification_ready = core.prepare_cell_graph_identity(
@@ -2085,9 +2068,7 @@ def test_assistant_compiler_projection_is_exact_read_only_and_bounded():
         "deployment_capabilities_read",
         "history_read",
         "inspect_isaac_scene",
-        "program_draft_remove_contact_policies",
         "program_draft_remove_parameters",
-        "program_draft_upsert_contact_policies",
         "program_draft_upsert_parameters",
         "program_read",
         "program_validate",

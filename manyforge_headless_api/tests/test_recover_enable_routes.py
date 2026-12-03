@@ -70,20 +70,20 @@ def test_group_rechecks_confirmation_and_stops_on_change_or_failure(monkeypatch,
     service.core = object()
     service._group_action_lock = Lock()
     states = [
-        {"component_id": "machine", "lifecycle": "prepared", "capabilities": []},
-        {"component_id": "arm1", "owner_id": "machine", "lifecycle": "prepared", "capabilities": []},
-        {"component_id": "arm2", "owner_id": "machine", "lifecycle": "prepared", "capabilities": []},
+        {"component_id": "controller", "lifecycle": "prepared", "capabilities": []},
+        {"component_id": "arm1", "owner_id": "controller", "lifecycle": "prepared", "capabilities": []},
+        {"component_id": "arm2", "owner_id": "controller", "lifecycle": "prepared", "capabilities": []},
     ]
     if bad_phases == "collision":
         states[1]["last_action"] = {"action": "enable", "outcome": "succeeded", "started_at_ns": 123}
     service.component_model = lambda: SimpleNamespace(component_states=states)
     service.manager_graph = lambda: {"cell_graph": {"components": []}}
     service._last_stop_event_id = lambda: None
-    confirmed_rows = [{"component_id": "machine", "cause_code": "estop", "vendor_code": "C2", "stop_code": "estop", "stop_vendor_code": "C2", "eligibility": "recover"}]
+    confirmed_rows = [{"component_id": "controller", "cause_code": "estop", "vendor_code": "C2", "stop_code": "estop", "stop_vendor_code": "C2", "eligibility": "recover"}]
     def preflight(component_id):
         # arm1's completed owner recovery clears the owner before arm2.
         changed = owner_changed and (component_id == "arm2" or "arm1" in called)
-        owner = {"component_id": "machine", "cause": None if changed else {"code": "estop", "vendor_code": "C2"},
+        owner = {"component_id": "controller", "cause": None if changed else {"code": "estop", "vendor_code": "C2"},
                  "eligibility": "ready" if changed else "recover"}
         if changed and member_case == "owner_fault":
             owner.update(cause={"code": "new_owner_fault"}, eligibility="recover")
@@ -97,7 +97,7 @@ def test_group_rechecks_confirmation_and_stops_on_change_or_failure(monkeypatch,
         called.append(component_id)
         next(s for s in states if s["component_id"] == component_id)["last_action"] = {
             "action": "enable", "outcome": first_outcome if component_id == "arm1" else "succeeded", "started_at_ns": 123,
-            "phases": ([{"component_id": "machine", "action": "recover", "outcome": "succeeded"}]
+            "phases": ([{"component_id": "controller", "action": "recover", "outcome": "succeeded"}]
                        if confirmation["confirmed"][0]["eligibility"] == "recover" else []) +
                       [{"component_id": component_id, "action": "enable", "outcome": "succeeded"}],
         }

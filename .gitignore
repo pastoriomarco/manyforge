@@ -25,5 +25,9 @@ qualification/
 
 # Bridge per-tool audit log (state-dir by default; never commit)
 manyforge_assistant_bridge/audit.log*
+.manyforge/
 .manyforge-dev/
 .manyforge-diagnostic/
+
+# Project folder of scripts/smoke-new-scenario-api.py (removed after a passing run)
+examples/.smoke-new-scenario-*/

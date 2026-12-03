@@ -1,0 +1,7 @@
+{
+  "api_version": "manyforge.program_command.v1",
+  "command": "read_run",
+  "request": {
+    "program_run_id": 7
+  }
+}

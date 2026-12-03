@@ -1,4 +1,5 @@
 #include <manyforge_core/execution_progress_publication.hpp>
+#include <manyforge_core/detail/execution_progress_publication_timing.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -73,15 +74,17 @@ ExecutionProgressPublication::ExecutionProgressPublication(
 }
 
 void ExecutionProgressPublication::store_locked() noexcept {
-  const unsigned index = latest_slot_.load(std::memory_order_relaxed) ^ 1u;
-  Slot& slot = slots_[index];
+  // Every store follows exactly one next_sequence_++, so consecutive stores
+  // alternate slots and this one fills the slot readers are not directed to.
+  const std::uint64_t sequence = current_.sequence;
+  Slot& slot = slots_[sequence & 1U];
   // Fence-free seqlock (Boehm, "Can Seqlocks Get Along with Programming
   // Language Memory Models?", MSPC 2012): field stores are release and the
   // reader's field loads acquire, so a reader that sees any new field value
   // also sees the odd epoch. ThreadSanitizer models this; it does not model
   // standalone fences (gcc 13 -Werror=tsan).
   slot.epoch.fetch_add(1, std::memory_order_relaxed);
-  slot.sequence.store(current_.sequence, std::memory_order_release);
+  slot.sequence.store(sequence, std::memory_order_release);
   slot.execution_generation.store(current_.execution_generation, std::memory_order_release);
   slot.trajectory_time_ns.store(current_.trajectory_time_ns, std::memory_order_release);
   slot.source_timestamp_ns.store(current_.source_timestamp_ns, std::memory_order_release);
@@ -89,7 +92,8 @@ void ExecutionProgressPublication::store_locked() noexcept {
   slot.valid.store(current_.valid, std::memory_order_release);
   slot.terminal.store(current_.terminal, std::memory_order_release);
   slot.epoch.fetch_add(1, std::memory_order_release);
-  latest_slot_.store(index, std::memory_order_release);
+  MANYFORGE_PROGRESS_STORE_TEST_POINT();
+  latest_sequence_.store(sequence, std::memory_order_release);
 }
 
 ExecutionProgressPublishResult ExecutionProgressPublication::publish(
@@ -236,8 +240,20 @@ ExecutionProgressCursorSnapshotDTO ExecutionProgressPublication::acquire() const
   snapshot.source_kind = source_kind_;
   snapshot.authority_profile = authority_profile_id_;
   snapshot.freshness_budget_ns = freshness_budget_ns_;
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    const Slot& slot = slots_[latest_slot_.load(std::memory_order_acquire)];
+  // No attempt limit. An attempt reads the slot of the publication its load
+  // of latest_sequence_ named and is accepted only when the slot still holds
+  // exactly that publication (equal sequence, epoch even and unchanged), so
+  // every read is self-consistent and a later read never returns an older
+  // cursor than an earlier one. An attempt fails only when its slot was
+  // rewritten during it, which takes at least two publications completed or
+  // begun after its load (the next one fills the other slot): lock-free, not
+  // wait-free. A writer stopped mid-write costs none, because readers are
+  // never directed to the slot it is filling. The result is always a
+  // published cursor, never an invented invalid one.
+  for (;;) {
+    const auto sequence = latest_sequence_.load(std::memory_order_acquire);
+    MANYFORGE_PROGRESS_ACQUIRE_TEST_POINT();
+    const Slot& slot = slots_[sequence & 1U];
     const auto before = slot.epoch.load(std::memory_order_acquire);
     if ((before & 1u) != 0u) {
       continue;
@@ -251,12 +267,10 @@ ExecutionProgressCursorSnapshotDTO ExecutionProgressPublication::acquire() const
     snapshot.received_timestamp_ns = slot.received_timestamp_ns.load(std::memory_order_acquire);
     snapshot.valid = slot.valid.load(std::memory_order_acquire);
     snapshot.terminal = slot.terminal.load(std::memory_order_acquire);
-    if (slot.epoch.load(std::memory_order_relaxed) == before) {
+    if (snapshot.sequence == sequence && slot.epoch.load(std::memory_order_relaxed) == before) {
       return snapshot;
     }
   }
-  snapshot.valid = false;
-  return snapshot;
 }
 
 }  // namespace manyforge::core

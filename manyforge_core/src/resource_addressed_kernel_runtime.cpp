@@ -58,7 +58,7 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
 
   try {
     std::lock_guard submit_lock(submission_mutex_);
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     if (config_.operation_admission_gate->current_fenced_resources(scope.resources) !=
         scope.resources) {
@@ -411,7 +411,9 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
   bool update_control_executor_in_place = false;
   {
     std::lock_guard state_lock(state_mutex_);
-    if (operation_control_reconfiguration_busy_locked()) {
+    // A speed setting being stored never fails a reconfiguration (OD-414):
+    // its engines stay alive until retirement, which still counts it.
+    if (operation_control_reconfiguration_busy_locked(false)) {
       control_reconfiguration_busy = true;
     } else {
       control_engines = operation_control_engines_locked(registrations);
@@ -475,7 +477,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
   std::optional<ErrorDTO> publication_commit_error;
   std::unique_ptr<BoundedOperationControlExecutor> retired_control_executor;
   {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     table_route_publications.reserve(runtime_route_configuration_readbacks_.size());
     for (const auto& [domain_id, readback] : runtime_route_configuration_readbacks_) {
@@ -620,6 +622,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
       if (!publication_commit_error.has_value()) {
         registry_ = std::move(*candidate_registry);
         registrations_ = std::move(registrations);
+        carry_runtime_scale_settings_locked();
         stop_retained_bundle_id_ = std::move(candidate_stop_facts->retained_bundle_id);
         stop_graph_revision_ = std::move(candidate_stop_facts->graph_revision);
         config_.graph_revision = stop_graph_revision_;
@@ -778,7 +781,7 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
   }
   {
     std::lock_guard submit_lock(submission_mutex_);
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     auto publications =
         route_publication_identities(runtime_route_configuration_readbacks_, &candidate);
@@ -851,7 +854,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
     }
   }
   {
-    std::lock_guard admission_lock(*admission_mutex_);
+    std::lock_guard admission_lock(admission_lock_);
     std::lock_guard state_lock(state_mutex_);
     auto publications =
         route_publication_identities(runtime_route_configuration_readbacks_, &candidate);
@@ -984,21 +987,68 @@ bool ResourceAddressedExecutionKernel::participant_engine_in_use(
                      [&](const auto& registration) { return registration.engine == engine; });
 }
 
-bool ResourceAddressedExecutionKernel::operation_control_reconfiguration_busy_locked() const {
+bool ResourceAddressedExecutionKernel::operation_control_reconfiguration_busy_locked(
+    const bool count_setting_stores) const {
   return operation_control_reconfiguration_in_progress_ ||
          runtime_scale_effect_calls_in_flight_ != 0U ||
+         (count_setting_stores && runtime_scale_setting_stores_in_flight_ != 0U) ||
          (operation_control_executor_ != nullptr &&
           operation_control_executor_->has_active_calls()) ||
          std::any_of(active_operations_.begin(), active_operations_.end(), [](const auto& item) {
            return item.second->pending_control.has_value() ||
                   item.second->ordinary_commit_in_flight ||
                   item.second->recovery_effect_in_flight ||
-                  item.second->coordinated_cancellation_in_flight ||
+                  item.second->pre_dispatch_cancellation_in_flight ||
                   std::any_of(item.second->participants.begin(), item.second->participants.end(),
                               [](const auto& participant) {
                                 return participant.preparation_borrow_in_flight();
                               });
          });
+}
+
+void ResourceAddressedExecutionKernel::carry_runtime_scale_settings_locked() {
+  // A control scope keeps its identity across generations by its component
+  // and command target; the rebuilt registration supplies the new domain,
+  // binding and configuration revisions and generation.
+  const auto current_scope = [&](RuntimeScaleControlResolution& member) {
+    for (const auto& registration : registrations_) {
+      const auto& binding = registration.binding.value();
+      if (binding.controllable_component_id != member.selector.component_id ||
+          binding.command_target_id != member.selector.command_target_id ||
+          binding.capability_id.value() != "execution.trajectory.execute" ||
+          !binding.control_path.has_value() ||
+          !binding.control_path->runtime_scale_qualification.has_value())
+        continue;
+      const auto& control = *binding.control_path;
+      const auto& qualification = *control.runtime_scale_qualification;
+      member.control_domain_id = control.control_domain_id;
+      member.control_domain_revision = control.control_domain_revision;
+      member.control_binding_id = control.control_binding_id;
+      member.control_binding_revision = control.control_binding_revision;
+      member.scaling_domain_id = qualification.scaling_domain_id;
+      member.active_control_configuration_id = control.active_control_configuration_id;
+      member.active_control_configuration_generation =
+          control.active_control_configuration_generation;
+      return true;
+    }
+    return false;
+  };
+  std::size_t kept = 0U;
+  for (std::size_t index = 0U; index < runtime_scale_control_settings_.size(); ++index) {
+    auto& setting = runtime_scale_control_settings_[index];
+    auto& members = setting.resolution.members;
+    bool present = true;
+    for (auto& member : members) present = present && current_scope(member);
+    if (!present) continue;
+    // Group members stay in key order, as resolution sorts them.
+    std::sort(members.begin(), members.end(),
+              [](const auto& a, const auto& b) { return a.key() < b.key(); });
+    if (kept != index) runtime_scale_control_settings_[kept] = std::move(setting);
+    ++kept;
+  }
+  runtime_scale_control_settings_.erase(
+      runtime_scale_control_settings_.begin() + static_cast<std::ptrdiff_t>(kept),
+      runtime_scale_control_settings_.end());
 }
 
 std::vector<IResolvedParticipantExecutionEngine*>
@@ -1197,13 +1247,11 @@ ResourceAddressedExecutionKernel::begin_motion_preview_session(
   if (!validation.ok()) {
     return Result<std::unique_ptr<IAddressedMotionPreviewSession>>::Err(validation.error());
   }
-  if (primary_motion.participants.size() != 1U ||
-      primary_motion.coordination_policy != OperationCoordinationPolicy::kIndependent ||
-      !std::holds_alternative<MotionParticipantIntentDTO>(
+  if (!std::holds_alternative<MotionParticipantIntentDTO>(
           primary_motion.participants.front().payload)) {
     return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(
         "preview requires one independent motion participant",
-        "i6_preview_primary_motion_invalid", ErrorCode::kInvalidRequest);
+        "preview_primary_motion_invalid", ErrorCode::kInvalidRequest);
   }
   {
     std::lock_guard state_lock(state_mutex_);
@@ -1245,12 +1293,10 @@ ResourceAddressedExecutionKernel::preview_capability_command(const OperationInte
   if (!validation.ok()) {
     return Result<CapabilityCommandPreviewResultDTO>::Err(validation.error());
   }
-  if (intent.participants.size() != 1U ||
-      intent.coordination_policy != OperationCoordinationPolicy::kIndependent ||
-      !std::holds_alternative<CapabilityCommandIntentDTO>(intent.participants.front().payload)) {
+  if (!std::holds_alternative<CapabilityCommandIntentDTO>(intent.participants.front().payload)) {
     return reject<CapabilityCommandPreviewResultDTO>(
         "command preview requires one independent capability command",
-        "i6_preview_capability_command_invalid", ErrorCode::kInvalidRequest);
+        "preview_capability_command_invalid", ErrorCode::kInvalidRequest);
   }
   auto resolved = resolve_registration(intent, 0U);
   if (!resolved.ok()) {
@@ -1301,6 +1347,13 @@ ProgramRunResolutionContext ResourceAddressedExecutionKernel::program_run_resolu
       program_cycle_claim_run_->program_run_id != *program_run_id ||
       !program_cycle_claim_run_->capture)
     return {};
+  return program_cycle_claim_run_->capture->resolution_context;
+}
+
+ProgramRunResolutionContext
+ResourceAddressedExecutionKernel::held_program_run_resolution_context() const {
+  std::lock_guard state_lock(state_mutex_);
+  if (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture) return {};
   return program_cycle_claim_run_->capture->resolution_context;
 }
 
@@ -1395,8 +1448,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
         !program_cycle_claim_run_->capture->io_conditions)
       return Reply::Ok(std::move(registration));
     const auto& current = *program_cycle_claim_run_->capture;
-    if (current.program_id != operation.program_id ||
-        current.program_revision != operation.program_revision ||
+    if (current.program_revision != operation.program_revision ||
         current.program_binding_id != operation.program_binding_id ||
         current.retained_bundle_id != operation.expected_retained_bundle_id ||
         current.graph_revision != operation.expected_graph_revision)
@@ -1456,7 +1508,6 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
       capability->control_binding->control_binding_id != control.control_binding_id ||
       capability->control_binding->control_binding_revision != control.control_binding_revision ||
       capture->program_binding_id != binding.program_binding_id ||
-      capture->program_id != binding.program_id ||
       capture->program_revision != binding.program_revision ||
       capture->retained_bundle_id != binding.retained_bundle_id ||
       capture->graph_revision != binding.graph_revision)

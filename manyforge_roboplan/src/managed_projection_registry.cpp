@@ -1,5 +1,7 @@
 #include "managed_projection_registry.hpp"
 
+#include <manyforge_core/process_diagnostics.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -117,19 +119,22 @@ public:
     const auto started = std::chrono::steady_clock::now();
     auto stage = RetainedPlanningModelStage::create_verified(
         *planning_model, config_.execution_run_root);
-    // Scene meshes resolve only below the approved scene-asset root; the
+    // Scene meshes are read only from the scene content root by digest; the
     // retained package root is never a scene-mesh search path.
     auto collision_model =
         collision::ManyForgeCollisionEngine::load_shared_model(
             "manyforge_managed_native_projection", stage.loader_urdf_path(),
             stage.srdf_path(), stage.package_paths(), std::string{},
-            config_.scene_asset_root_fd);
-    std::cerr << "native projection collision model loaded: retained_bundle="
-              << candidate.retained_bundle_id.value() << " load_ms="
-              << std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - started)
-                     .count()
-              << " (shared by every planning group)\n";
+            config_.scene_content_root_fd);
+    core::LogLine(
+        core::LogSeverity::kInfo,
+        core::LogText("native projection collision model loaded: "
+                      "retained_bundle=",
+                      candidate.retained_bundle_id.value(), " load_ms=",
+                      std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - started)
+                          .count(),
+                      " (shared by every planning group)"));
     return ManagedProjectionCandidateInputs{
         std::move(bundle),
         std::move(*model_map),
@@ -270,6 +275,10 @@ public:
                   resolved.error()};
             }
             return std::move(resolved.value());
+          } else if constexpr (std::is_same_v<
+                                   T, component_manager::detail::
+                                          NativeProjectionCommitPreflightRequest>) {
+            return CommitPreflight(value);
           } else {
             static_assert(
                 std::is_same_v<T, component_manager::detail::
@@ -528,37 +537,40 @@ private:
     }
 
     // With `deferred_line`, the line is returned there for the caller to
-    // print after its own lock instead of being printed here.
+    // print after its own lock instead of being printed here. The line is
+    // built under this progress lock and printed after it is released.
     void Advance(std::string next_milestone,
                  std::string *deferred_line = nullptr) {
-      std::lock_guard lock(mutex);
-      const auto now = clock();
-      const auto since_start = (now - started_at_ns) / 1'000'000;
-      const auto since_last = (now - last_progress_at_ns) / 1'000'000;
-      milestone = std::move(next_milestone);
-      ++sequence;
-      last_progress_at_ns = now;
-      if (deferred_line != nullptr) {
-        *deferred_line = "native projection job progress: operation=" +
-                         operation + " provider=" +
-                         binding.provider_binding_id.value() +
-                         " milestone=" + milestone +
-                         " sequence=" + std::to_string(sequence) +
-                         " elapsed_ms=" + std::to_string(since_start) +
-                         " since_last_progress_ms=" +
-                         std::to_string(since_last) + '\n';
-      } else {
-        std::cerr << "native projection job progress: operation=" << operation
-                  << " provider=" << binding.provider_binding_id.value()
-                  << " milestone=" << milestone << " sequence=" << sequence
-                  << " elapsed_ms=" << since_start
-                  << " since_last_progress_ms=" << since_last << '\n';
-      }
+      std::string line;
 #if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
-      AppendNativeProjectionTestTrace(
-          "progress " + operation + " " +
-          binding.provider_binding_id.value() + " " +
-          std::to_string(sequence) + " " + milestone);
+      std::string trace;
+#endif
+      {
+        std::lock_guard lock(mutex);
+        const auto now = clock();
+        const auto since_start = (now - started_at_ns) / 1'000'000;
+        const auto since_last = (now - last_progress_at_ns) / 1'000'000;
+        milestone = std::move(next_milestone);
+        ++sequence;
+        last_progress_at_ns = now;
+        line = core::LogText("native projection job progress: operation=",
+                             operation, " provider=",
+                             binding.provider_binding_id.value(),
+                             " milestone=", milestone, " sequence=", sequence,
+                             " elapsed_ms=", since_start,
+                             " since_last_progress_ms=", since_last);
+#if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
+        trace = "progress " + operation + " " +
+                binding.provider_binding_id.value() + " " +
+                std::to_string(sequence) + " " + milestone;
+#endif
+      }
+      if (deferred_line != nullptr)
+        *deferred_line = std::move(line);
+      else
+        core::LogLine(core::LogSeverity::kInfo, line);
+#if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
+      AppendNativeProjectionTestTrace(trace);
 #endif
     }
 
@@ -1113,10 +1125,12 @@ private:
       StartRebuildLocked(key, request, accepted.resulting_health, projection,
                          std::move(retained_lease_ids), input_ready_line);
     } catch (...) {
-      std::cerr << input_ready_line;
+      if (!input_ready_line.empty())
+        core::LogLine(core::LogSeverity::kInfo, input_ready_line);
       throw;
     }
-    std::cerr << input_ready_line;
+    if (!input_ready_line.empty())
+      core::LogLine(core::LogSeverity::kInfo, input_ready_line);
     return accepted;
   }
 
@@ -1260,6 +1274,36 @@ private:
       return *terminal;
     }
     return projection->ProjectionHealth();
+  }
+
+  /// The health exactly as a selected health query, plus the transaction
+  /// candidate's effective policy when that health is at its predecessor.
+  [[nodiscard]] component_manager::detail::NativeProjectionCommitPreflightResult
+  CommitPreflight(
+      const component_manager::detail::NativeProjectionCommitPreflightRequest
+          &request) {
+    Require(request.valid(), "native projection commit preflight is invalid");
+    component_manager::detail::NativeProjectionCommitPreflightResult result{
+        ProjectionHealth(request.execution_host_binding,
+                         request.selected_projection_revision)};
+    if (!request.transaction.has_value() ||
+        !result.health.healthy_for_target(
+            request.transaction->prior_projection_revision)) {
+      return result;
+    }
+    auto policy =
+        IdleHandle(request.execution_host_binding, "policy_projection",
+                   RevisionHandle(request.execution_host_binding,
+                                  request.selected_projection_revision))
+            ->CommitCandidatePolicy(*request.transaction);
+    if (policy.has_value()) {
+      if (policy->ok()) {
+        result.effective_policy = std::move(policy->value());
+      } else {
+        result.effective_policy = policy->error();
+      }
+    }
+    return result;
   }
 
   [[nodiscard]] const core::CapabilityProviderBindingDTO &

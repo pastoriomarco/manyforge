@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from manyforge_behavior.catalog import CatalogValidationError, NodeCatalog
-from manyforge_behavior.executable_node_resolver import build_executable_node_resolver
 
 if TYPE_CHECKING:
     from manyforge_behavior.node_environment import (
@@ -17,7 +16,7 @@ if TYPE_CHECKING:
     from .state import ComposerState
 
 
-_PROJECTION_VERSION = "manyforge.node_environment_projection.v3"
+_PROJECTION_VERSION = "manyforge.node_environment_projection.v4"
 _PROJECTION_FIELDS = {
     "availability",
     "catalog",
@@ -39,7 +38,6 @@ _AVAILABILITY_FIELDS = {
     "manager_runtime_converged",
     "portable_authoring_available",
     "reason_codes",
-    "restoration_gates",
 }
 _IMPLEMENTATION_FIELDS = {
     "adapter_build_qualified",
@@ -54,7 +52,6 @@ _IMPLEMENTATION_FIELDS = {
     "owner_health_available",
     "reason_codes",
     "reasons",
-    "restoration_gates",
 }
 
 
@@ -166,16 +163,11 @@ def _validate_availability(
         if not isinstance(availability[field], bool):
             raise _invalid(f"availability.{field} must be a boolean")
     _text_list(availability["reason_codes"], "availability.reason_codes")
-    _text_list(availability["restoration_gates"], "availability.restoration_gates")
 
     implementations = availability["implementations"]
     if not isinstance(implementations, list):
         raise _invalid("availability.implementations must be an array")
     expected = environment.manifest.executable_registry
-    dispositions = {
-        item.row: item
-        for item in build_executable_node_resolver(environment).dispositions
-    }
     if len(implementations) != len(expected):
         raise _invalid("availability does not cover the complete executable registry")
     for index, (raw, registry_row) in enumerate(zip(implementations, expected)):
@@ -209,13 +201,9 @@ def _validate_availability(
             registry_row.executable_package_id,
         ):
             raise _invalid("availability implementation identity is not registry-bound")
-        reasons = _text_list(
+        _text_list(
             row["reason_codes"],
             f"availability.implementations[{index}].reason_codes",
-        )
-        gates = _text_list(
-            row["restoration_gates"],
-            f"availability.implementations[{index}].restoration_gates",
         )
         if not isinstance(row["reasons"], list) or any(
             not isinstance(reason, dict) for reason in row["reasons"]
@@ -233,33 +221,6 @@ def _validate_availability(
             )
         ):
             raise _invalid("availability execution claim lacks a required dimension")
-        if row["adapter_build_qualified"] == bool(gates):
-            raise _invalid(
-                "availability adapter disposition and restoration gates disagree"
-            )
-        disposition = dispositions[registry_row]
-        if row[
-            "adapter_build_qualified"
-        ] is not disposition.adapter_build_qualified or gates != list(
-            disposition.restoration_gates
-        ):
-            raise _invalid(
-                "availability adapter disposition does not match the local "
-                "build-qualified resolver"
-            )
-        if (
-            disposition.unavailable_reason_code is not None
-            and disposition.unavailable_reason_code not in reasons
-        ):
-            raise _invalid("availability omits the build-qualified adapter reason")
-        if (
-            disposition.adapter_build_qualified
-            and disposition.owner_port_name is None
-            and row["owner_health_available"] is not True
-        ):
-            raise _invalid(
-                "owner-neutral adapter cannot report an unavailable semantic owner"
-            )
 
 
 def verify_active_node_environment(

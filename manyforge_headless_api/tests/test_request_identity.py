@@ -508,11 +508,10 @@ def test_a_group_stop_reply_is_displayed_by_its_stop_event() -> None:
         "ok": True,
         "command": "stop_program_selection",
         "accepted": {
-            "schema_version": "manyforge.program_execution_selection.v3",
+            "schema_version": "manyforge.program_execution_selection.v4",
             "state": None,
             "group_ids": ["all"],
             "selected_node_indices": [],
-            "widened_node_indices": [],
             "stop": {"event_id": 6, "request_key": "c0" + "ab" * 15},
         },
     }

@@ -14,6 +14,7 @@ API, `http://127.0.0.1:9020`.
 | `./scripts/compose-dev.sh pull` fails | No image published for the version in the checkout's `VERSION`, `ghcr.io` unreachable, Docker daemon down | Check `cat VERSION` and the network; build the image instead with `./scripts/compose-dev.sh build` ([Fall back](DEVELOPMENT_WORKBENCH.md#fall-back)) |
 | `./scripts/compose-dev.sh start` fails | Image missing (`Development image is unavailable`: run `pull` or `build`), port occupied, Docker daemon down, no network for the first start's npm packages | Read the start output; see the [workbench troubleshooting table](DEVELOPMENT_WORKBENCH.md#operation-and-troubleshooting) |
 | Operator-mode start refused with `built Composer frontend is not a regular file` | The frontend that Composer serves on port 9000 was not built | Run the build step or pass `--composer-static-dir`; see the [workbench troubleshooting table](DEVELOPMENT_WORKBENCH.md#operation-and-troubleshooting) |
+| `start` refused with `ManyForge is running`, or `./manyforge run` with `A development workbench is running` | ManyForge (`./manyforge run`, container `manyforge`) and the development workbench never run at the same time | Stop the named container's launcher (`./manyforge stop` or `./scripts/compose-dev.sh stop`), then start the other |
 | `start` refuses the site settings | Relative path, missing file, unknown field, bad folder or address | See [§Site file errors](#site-file-errors) below |
 | `start` fails with `disk_space_below_floor` | The disk that holds ManyForge's runtime state has less free space than ManyForge needs, or no free inodes | Free the amount the message names on that disk; see [Disk limits](DEVELOPMENT_WORKBENCH.md#disk-limits) |
 | `start` succeeds but Execute is disabled | A component not enabled, in fault or offline; the cell latched | Read Execute's tooltip, or `GET /api/program/readiness` and `GET /api/cell/latch`; Execute offers **Activate and execute** when components only need Prepare/Enable |
@@ -25,13 +26,14 @@ API, `http://127.0.0.1:9020`.
 | Motion refused with `validation_collision` | Stale pose source, scene drift, or genuine collision | See [§Collision rejection](#collision-rejection) below |
 | Motion stopped with **Robot position feedback lost** (`runtime_monitor_observation_lost`) | The robot's measured joint states stopped arriving or became too old during motion, typically because the robot controller faulted or its connection dropped; nothing was detected in contact | Inspect the operation alarm in Runtime and its History entry; check the robot component's state and controller connection, then Recover the component |
 | Motion stopped with **Collision checks stopped** (`runtime_monitor_checks_stopped`) | The robot's collision checks did not run in time during motion, typically because the controller computer was overloaded; nothing was detected in contact, and the robot's position feedback was still arriving | Inspect the operation alarm in Runtime and its History entry; check the load on the controller computer (other programs, a model being served), then Recover |
+| Motion stopped with **A component fault stopped motion** (`component_fault`) | A component (robot, tool or I/O device, e.g. an I/O bank whose stream stopped) entered a fault while motion ran; every moving robot stopped with its fault Stop profile and the cell latched. The details name the component | Inspect the operation alarm in Runtime and its History entry; Recover the named component (the latch clears when every component is healthy and idle), then recover the stopped move as for **Robot position feedback lost** |
 | A **Component fault** alarm is listed (`manyforge.runtime.component_fault`) | A component's state shows a fault; the alarm's headline is the fault's own text. One alarm per component (simulators have none); it is Resolved when the fault ends and stays listed until acknowledged. While the cell is latched it is shown inside the latch item | Read the fault on the component and use the action it names; acknowledging the alarm clears nothing and gates nothing |
 | AI tab disabled or chat request fails | No AI assistant or `ai_model` component, one of them not enabled, a Program run exists, model server down or still loading, wrong model name (HTTP 404), token variable unset, slow model (timeout) | See [§AI assistant](#ai-assistant) below |
 | Isaac robot shows **Simulation not playing**; the run holds with "Waiting for Run on <node>: Simulation not playing" | Simulation paused or stopped, or the workbench can't reach Isaac (DDS) | See [§Simulation not playing](#simulation-not-playing) below |
 | Isaac moves abort with `aborted_path_tolerance` ("State tolerances failed for joint …") although the plan is slow | Isaac runs slower than real time (overloaded host); the arm controller runs on wall-clock time | See [§Isaac slower than real time](#isaac-slower-than-real-time) |
 | Isaac arm stays not prepared or offline | Controller not active, DDS isolation | See [§Isaac controller discovery failing](#isaac-controller-discovery-failing) below |
-| Real machine won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
-| Machine e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
+| Real robot controller won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
+| Robot controller e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
 | A component process dies with SIGSEGV (exit code -11) or aborts (exit code -6) while it is being stopped | Known Fast DDS 3.6.2 / rclcpp 32.0.x shutdown bugs; harmless to motion | See [§Component process crashes on shutdown](#component-process-crashes-on-shutdown) below |
 | Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
@@ -75,13 +77,18 @@ so a separate later Run/Resume press is required to plan and move.
 The same code also covers cancellation or an inconclusive fail-closed query;
 use the message and `details` to distinguish them. Collision details include
 the colliding pair and body ids when available. `details.classification:
-clearance` means the trajectory passes closer than the move's collision
-clearance (`collision_clearance_m`) to that pair without touching it
-(`signed_clearance_m`); the planner retries a detour first. A goal (or start)
-inside the clearance is refused by the planner (`planning_failed`,
-`native_goal_state_collision`, `classification: clearance`). For deliberate
-close work, set a smaller `clearance_m` on that motion node or in Robot
-Control's Advanced settings, or lower the Deployment `collision_clearance_m`.
+clearance` means the trajectory passes closer than that pair's clearance
+without touching it (`signed_clearance_m`); `details.collision_rule_id` names the
+collision rule the clearance comes from. The planner retries a detour first.
+A goal (or start) inside the clearance is refused by the planner
+(`planning_failed`, `native_goal_state_collision`, `classification:
+clearance`). For deliberate close work, give that motion node its own
+clearance (the node's **Collision rules**, **Everything else: clearance**)
+or set one in Robot Control's Advanced settings, or lower the clearance of
+the Deployment's first collision rule. A move that must touch an object
+needs a contact rule; one that overlaps deeper than its rule allows is
+refused with `contact_penetration_exceeded`
+([Collision rules](../authoring/COLLISION_RULES.md)).
 
 **Where to look**:
 
@@ -196,13 +203,14 @@ prepared or offline after Load.
 1. `./scripts/compose-dev.sh status` — readiness and
    `unavailable_reasons` of the current Scenario.
 1. Composer's Components page, or `GET /api/components`.
-1. `docker logs --tail 200 manyforge-development-workbench`.
+1. `docker logs --tail 200 manyforge-development-workbench` (`./manyforge
+   logs --tail 200` with `./manyforge run`).
 
 **ROS graph checks**, run inside the workbench container (the image entrypoint
 sources ROS):
 
 ```bash
-W=manyforge-development-workbench
+W=manyforge-development-workbench   # ./manyforge run: W=manyforge
 docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 topic list
 docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 control list_controllers
 docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
@@ -220,8 +228,9 @@ docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
 
 ### Site file errors
 
-`./scripts/compose-dev.sh start` reads `MANYFORGE_DEV_SITE_SETTINGS` and stops
-with a message (exit 64) before it starts anything:
+`./scripts/compose-dev.sh start` reads `MANYFORGE_DEV_SITE_SETTINGS`
+(`./manyforge run`: `MANYFORGE_SITE_SETTINGS`) and stops with a message
+(exit 64) before it starts anything:
 
 | Message | Fix |
 | --- | --- |
@@ -229,9 +238,10 @@ with a message (exit 64) before it starts anything:
 | `Development site settings file is unavailable: <path>` | The file doesn't exist at that path on the host. |
 | `project_folder_invalid: site settings file must be JSON: …` | Fix the JSON syntax. |
 | `project_folder_invalid: site settings schema must be manyforge.site.v2` | Add `"schema": "manyforge.site.v2"`. |
-| `project_folder_invalid: site settings <member> needs schema manyforge.site.v2: …` | A `manyforge.site.v1` file has a disk limit: change the first line's schema to `manyforge.site.v2`. |
+| `project_folder_invalid: site settings <member> needs schema manyforge.site.v2: …` | A `manyforge.site.v1` file has a disk limit or `core_dumps`: change the first line's schema to `manyforge.site.v2`. |
 | `project_folder_invalid: site settings <member> must be an integer from … to …` | Fix the disk limit; see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_max_percent`, `disk_always_free_bytes` and `disk_machine_minimum_bytes` are accepted. |
+| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_max_percent`, `disk_always_free_bytes`, `disk_machine_minimum_bytes` and `core_dumps` are accepted. |
+| `project_folder_invalid: site settings core_dumps must be an object with exactly enabled (true or false) and max_bytes` / `… core_dumps.max_bytes must be an integer from 1 to …` | Write `"core_dumps": {"enabled": true, "max_bytes": 1073741824}` (or `"enabled": false`); see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
 | `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` / `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
 | `project_folder_invalid: project folder must be an existing absolute directory: …` | Create the folder, fix the path, or remove it from `project_folders`. |
 | `project_folder_invalid: project_folders repeats …` / `unsupported project folder …` | List each folder once; paths can't contain `:` and folder names can't contain `,`. |
@@ -246,9 +256,9 @@ keeps the file it started with.
 
 At Load or Apply, a Real component whose address can't be resolved is refused
 with `site_settings_unavailable` (no site file configured) or
-`site_device_address_ref_unknown` (the machine card's key is not in
-`device_addresses`). A machine on the `real` lane needs an address key, and
-only the `real` lane takes one.
+`site_device_address_ref_unknown` (the robot controller card's key is not in
+`device_addresses`). A robot controller on the `real` lane needs an address
+key, and only the `real` lane takes one.
 
 ### Simulation not playing
 
@@ -282,21 +292,21 @@ blocks Execute. Robot and tool health still follows their own reported states.
 
 ### Real robot does not connect
 
-**Symptom**: the machine's Prepare fails with `xarm_status_unavailable`, or
-the machine is in fault `fault_communication`; its members show offline with
-`owner_unavailable`.
+**Symptom**: the robot controller's Prepare fails with
+`xarm_status_unavailable`, or the robot controller is in fault
+`fault_communication`; its members show offline with `owner_unavailable`.
 
 **Steps**: `ping` the robot's address from the ManyForge host; check that the
-machine card's **Address (site settings key)** names a key in
+robot controller card's **Address (site settings key)** names a key in
 `device_addresses`, that `MANYFORGE_DEV_SITE_SETTINGS` was exported before
-`start`, and that the control box is on; then Prepare (or Recover) the
-machine. The full table is in
+`start`, and that the control box is on; then Prepare (or Recover) the robot
+controller. The full table is in
 [Real robot setup](REAL_ROBOT_SETUP.md#troubleshooting).
 
 ### Error left after an e-stop
 
-**Symptom**: the machine shows an e-stop with vendor code C2 (the control
-box emergency input) and **Controller status** shows the error, before or
+**Symptom**: the robot controller shows an e-stop with vendor code C2 (the
+control box emergency input) and **Controller status** shows the error, before or
 after the e-stop is released.
 
 **Cause**: normal. The xArm controller keeps an e-stop error until it is
@@ -304,11 +314,11 @@ cleared. An e-stop gates motion only: Load, Prepare and Disable still work,
 and nothing is cleared until you ask for it.
 
 **Steps**: release the e-stop, then either **Enable all** (it recovers the
-machine first, clearing the error with the motors off, then enables), **Recover
-and enable** the arm, or **Recover** the machine then **Enable**. If the clear
-fails with `robot_error_not_cleared` or `robot_estop_active`, the e-stop is
-still engaged. Enabling a member while its machine still reports the e-stop
-is refused with `owner_estop_active`. Servo errors (C10–C17) are not cleared
+robot controller first, clearing the error with the motors off, then
+enables), **Recover and enable** the arm, or **Recover** the robot controller
+then **Enable**. If the clear fails with `robot_error_not_cleared` or
+`robot_estop_active`, the e-stop is still engaged. Enabling a member while its
+robot controller still reports the e-stop is refused with `owner_estop_active`. Servo errors (C10–C17) are not cleared
 by Recover: power-cycle the robot.
 
 ### Component process crashes on shutdown
@@ -459,8 +469,32 @@ curl -s "$API/api/debug/export?run_id=${RUN_ID}&application_start_id=${START}" >
 curl -s "$API/api/execution/history?program_run_id=${RUN_ID}&application_start_id=${START}" > history.json
 curl -s "$API/api/execution/alarms" > alarms.json
 curl -s "$API/api/cycle/status" > cycle-status.json
-docker logs --tail 2000 manyforge-development-workbench > workbench.log
+docker logs --timestamps --tail 2000 manyforge-development-workbench > workbench.log   # ./manyforge run: container manyforge
+./scripts/compose-dev.sh collect --list   # ./manyforge collect --list: one line per run, with its start id
+./scripts/compose-dev.sh collect --start ${START}   # ./manyforge collect --start ${START}
 ```
 
 Attach also the start command (`./scripts/compose-dev.sh start --project …`)
 and the `./scripts/compose-dev.sh status` output.
+
+### Debug information for a crash
+
+The prebuilt image (`./manyforge run`) ships its programs **without debug
+information**, to keep the download small (about 0.15 GB on top of the ROS
+image instead of about 2.4 GB). They keep their symbols, so a crash backtrace
+from it still names the functions, but not the source files and lines.
+
+For a backtrace with files and lines, run the same version from a source
+checkout ([install option 2](DEVELOPMENT_WORKBENCH.md#install)): it builds
+the same programs with the same flags and keeps the debug information.
+
+```bash
+git clone --branch v<VERSION> https://github.com/pastoriomarco/manyforge.git
+cd manyforge
+./scripts/compose-dev.sh pull
+./scripts/compose-dev.sh start --project <your Scenario folder>
+```
+
+Stop `./manyforge` first (`./manyforge stop`): the two don't run at the same
+time. Then reproduce the crash and capture it as above, with the log of the
+container `manyforge-development-workbench`.

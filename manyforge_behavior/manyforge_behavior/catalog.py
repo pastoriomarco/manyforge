@@ -1,4 +1,4 @@
-"""Strict v3 node-catalog model and validator.
+"""Strict v4 node-catalog model and validator.
 
 The catalog is portable authored meaning.  It contains stable runner
 implementation identities, not Python imports or runtime availability.
@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Final, Mapping
 
 from manyforge_behavior.canonical_artifact import (
     StrictArtifactError,
@@ -31,14 +31,16 @@ from manyforge_behavior.catalog_schema import (
 )
 
 
-EXPECTED_API_VERSION = "manyforge.node_catalog.v3"
-EXPECTED_CONTENT_VERSION = "3.0.0"
+EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
+EXPECTED_CONTENT_VERSION = "5.1.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
+# The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
+RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:cc7d43f05623ebbb3b1012ca7c0557eceb47bbab38bd6eec3345e1261c032318"
+    "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_COMPOSABLE_PROFILE_RE = re.compile(r"^composable-cell-v(\d+)$")
+_PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
 _ID_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 _ENTRY_KINDS = {"leaf", "decorator", "composite"}
 _STABILITY_LEVELS = {"stable", "experimental", "deprecated"}
@@ -76,6 +78,10 @@ _OWNER_APIS = {
     "orchestration.blackboard",
     "orchestration.clock",
     "orchestration.control_flow",
+    # The Program run owner itself: an operator question and the
+    # Program's own motion-group Stop (Kernel selection Stop).
+    "orchestration.operator",
+    "orchestration.selection_stop",
     "planning.pick_sequence",
     "planning.place_sequence",
     "scene.carried_attachment",
@@ -119,7 +125,7 @@ _CELL_CAPABILITIES = {
     "collision.query.detailed",
     "collision.query.pre_execution",
     "collision.query.runtime",
-    "execution.interrupt.contact_policy",
+    "execution.interrupt.contact_rule",
     "execution.interrupt.resource_scoped",
     "observability.logging.operational",
     "observability.trace.kernel",
@@ -206,7 +212,6 @@ _FORBIDDEN_PORTABLE_NAMES = {
     "tcp_frame",
     "topic",
     "topic_name",
-    "touch_links",
     "trusted_evidence",
     "validation_evidence",
 }
@@ -265,7 +270,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class CatalogValidationError(ValueError):
-    """The descriptor is not the closed v3 catalog contract."""
+    """The descriptor is not the closed v4 catalog contract."""
 
 
 @dataclass(frozen=True)
@@ -283,10 +288,27 @@ class CatalogCapabilityRequirement:
     capability_id: str
     scope: str
     target_parameter: str | None = None
+    # With a list target parameter, the field of each item that is a target
+    # binding needing the capability (OD-432).
+    target_item_field: str | None = None
     component_parameter: str | None = None
     when_parameter: str | None = None
     when_equals: Any = None
     effectful: bool = False
+
+    def selected_targets(self, selected: Any) -> tuple[Any, ...]:
+        """The target references this requirement selects from its target
+        parameter's value: the value itself, or each item's
+        `target_item_field` (None where an item is not an object)."""
+
+        if self.target_item_field is None:
+            return (selected,)
+        if not isinstance(selected, (list, tuple)):
+            return (None,)
+        return tuple(
+            item.get(self.target_item_field) if isinstance(item, Mapping) else None
+            for item in selected
+        )
 
 
 @dataclass(frozen=True)
@@ -296,11 +318,33 @@ class CatalogBlackboardBinding:
     missing_key: str | None = None
 
 
+# The values a node's `timing` may take (spec 420 §9.2; spec 440 §4.6):
+# `blocking` and `in_flow` for effects, the other three for decisions, reads
+# and waits.
+TIMING_VALUES: Final = (
+    "stop_here",
+    "blocking",
+    "in_flow",
+    "decide_ahead",
+    "confirm_at_blend",
+)
+# Why later motions depend on a node kind (`later_motions_depend`, model
+# §2.4): scene changes and Set TCP, and the motions whose end is their result.
+LATER_MOTIONS_DEPEND_VALUES: Final = ("tool_or_scene", "end_position")
+
+
 @dataclass(frozen=True)
 class CatalogExecution:
-    blocking: bool
+    # Whether the leaf may remain running, waiting for its result (v3
+    # `blocking`; renamed so it does not clash with the timing value).
+    awaits_result: bool
     cancellable: bool
     owner_api: str
+    # The `timing` values the kind accepts, in catalog order, and its
+    # default; empty and None for a kind that accepts none.
+    timing_accepted: tuple[str, ...] = ()
+    timing_default: str | None = None
+    later_motions_depend: str | None = None
 
 
 @dataclass(frozen=True)
@@ -324,7 +368,7 @@ class CatalogEntry:
     runner_implementation_ids: Mapping[str, str]
     stability: str = "stable"
     tags: tuple[str, ...] = ()
-    min_program_profile: str = "composable-cell-v1"
+    min_program_profile: str = "manyforge-cell-v1"
     blackboard_reads: tuple[CatalogBlackboardBinding, ...] = ()
     blackboard_writes: tuple[CatalogBlackboardBinding, ...] = ()
     owner_context: CatalogOwnerContext | None = None
@@ -699,7 +743,7 @@ class NodeCatalog:
             or self._catalog_digest != EXPECTED_BUILTIN_CATALOG_DIGEST
         ):
             raise CatalogValidationError(
-                f"catalog does not match the frozen built-in v3/{EXPECTED_CONTENT_VERSION} packet"
+                f"catalog does not match the frozen built-in v4/{EXPECTED_CONTENT_VERSION} packet"
             )
 
         self._entries = MappingProxyType(entries)
@@ -800,13 +844,17 @@ class NodeCatalog:
             label=f"{label}.required_capabilities",
         )
         execution = self._parse_execution(raw["execution"], f"{label}.execution")
+        if kind != "leaf" and execution.timing_accepted:
+            raise CatalogValidationError(
+                f"{label}.execution.timing: composites and decorators accept no timing"
+            )
         runners = self._parse_runners(raw["runners"], f"{label}.runners")
 
         stability = raw.get("stability", "stable")
         if stability not in _STABILITY_LEVELS:
             raise CatalogValidationError(f"{label}.stability is unsupported")
         tags = _unique_identifiers(raw["tags"], f"{label}.tags") if "tags" in raw else ()
-        min_profile = "composable-cell-v1"
+        min_profile = "manyforge-cell-v1"
         if "profiles" in raw:
             profiles = _mapping(raw["profiles"], f"{label}.profiles")
             _closed(
@@ -819,10 +867,10 @@ class NodeCatalog:
                 profiles["min_program_profile"],
                 f"{label}.profiles.min_program_profile",
             )
-            if min_profile != "composable-cell-v1":
+            if min_profile != "manyforge-cell-v1":
                 raise CatalogValidationError(
                     f"{label}.profiles.min_program_profile must be "
-                    "'composable-cell-v1' in the frozen packet"
+                    "'manyforge-cell-v1' in the frozen packet"
                 )
 
         reads: tuple[CatalogBlackboardBinding, ...] = ()
@@ -1083,6 +1131,7 @@ class NodeCatalog:
                     "capability_id",
                     "scope",
                     "target_parameter",
+                    "target_item_field",
                     "component_parameter",
                     "when",
                     "effectful",
@@ -1103,9 +1152,17 @@ class NodeCatalog:
                     f"for {capability_id!r}"
                 )
             target = requirement.get("target_parameter")
+            item_field = requirement.get("target_item_field")
             component = requirement.get("component_parameter")
             if target is not None:
                 target = _identifier(target, f"{requirement_label}.target_parameter")
+            if item_field is not None:
+                item_field = _identifier(item_field, f"{requirement_label}.target_item_field")
+                if scope != "target_binding" or target is None:
+                    raise CatalogValidationError(
+                        f"{requirement_label}.target_item_field requires "
+                        "target_binding with target_parameter"
+                    )
             if component is not None:
                 component = _identifier(
                     component,
@@ -1133,8 +1190,28 @@ class NodeCatalog:
                         f"{requirement_label}.{field_name} references unknown "
                         f"parameter {selector!r}"
                     )
+                selected_schema = parameter.schema
+                if field_name == "target_parameter" and item_field is not None:
+                    # Each item of a list of objects names one target in its field.
+                    resolved = self._schema_registry.resolve(selected_schema)
+                    items = (
+                        self._schema_registry.resolve(resolved.items)
+                        if resolved.schema_type == "array" and resolved.items is not None
+                        else None
+                    )
+                    if items is None or items.schema_type != "object":
+                        raise CatalogValidationError(
+                            f"{requirement_label}.target_item_field requires a "
+                            "target_parameter that is a list of objects"
+                        )
+                    if item_field not in items.required:
+                        raise CatalogValidationError(
+                            f"{requirement_label}.target_item_field names no "
+                            f"required item field {item_field!r}"
+                        )
+                    selected_schema = items.properties[item_field]
                 selected_type = _schema_semantic_type(
-                    parameter.schema, self._schema_registry
+                    selected_schema, self._schema_registry
                 )
                 allowed_types = (
                     {"target_role", "target_reference", "signal_reference"}
@@ -1189,6 +1266,7 @@ class NodeCatalog:
                 capability_id,
                 scope,
                 target,
+                item_field,
                 component,
                 when_parameter,
                 repr(when_equals),
@@ -1201,6 +1279,7 @@ class NodeCatalog:
                     capability_id=capability_id,
                     scope=scope,
                     target_parameter=target,
+                    target_item_field=item_field,
                     component_parameter=component,
                     when_parameter=when_parameter,
                     when_equals=_freeze_json_value(when_equals),
@@ -1213,8 +1292,14 @@ class NodeCatalog:
         execution = _mapping(raw_execution, label)
         _closed(
             execution,
-            required={"blocking", "cancellable", "owner_api"},
-            allowed={"blocking", "cancellable", "owner_api"},
+            required={"awaits_result", "cancellable", "owner_api"},
+            allowed={
+                "awaits_result",
+                "cancellable",
+                "owner_api",
+                "timing",
+                "later_motions_depend",
+            },
             label=label,
         )
         owner_api = _identifier(execution["owner_api"], f"{label}.owner_api")
@@ -1222,10 +1307,47 @@ class NodeCatalog:
             raise CatalogValidationError(
                 f"{label}.owner_api is not an approved semantic client API"
             )
+        accepted: tuple[str, ...] = ()
+        default: str | None = None
+        if "timing" in execution:
+            timing = _mapping(execution["timing"], f"{label}.timing")
+            _closed(
+                timing,
+                required={"accepted", "default"},
+                allowed={"accepted", "default"},
+                label=f"{label}.timing",
+            )
+            values = _list(timing["accepted"], f"{label}.timing.accepted")
+            if (
+                not values
+                or any(type(value) is not str or value not in TIMING_VALUES for value in values)
+                or len(set(values)) != len(values)
+            ):
+                raise CatalogValidationError(
+                    f"{label}.timing.accepted must be a non-empty, duplicate-free "
+                    f"list of {', '.join(TIMING_VALUES)}"
+                )
+            accepted = tuple(values)
+            default = timing["default"]
+            if type(default) is not str or default not in accepted:
+                raise CatalogValidationError(
+                    f"{label}.timing.default must be one of the accepted values"
+                )
+        depend = execution.get("later_motions_depend")
+        if depend is not None and (
+            type(depend) is not str or depend not in LATER_MOTIONS_DEPEND_VALUES
+        ):
+            raise CatalogValidationError(
+                f"{label}.later_motions_depend must be "
+                f"{' or '.join(LATER_MOTIONS_DEPEND_VALUES)}"
+            )
         return CatalogExecution(
-            blocking=_boolean(execution["blocking"], f"{label}.blocking"),
+            awaits_result=_boolean(execution["awaits_result"], f"{label}.awaits_result"),
             cancellable=_boolean(execution["cancellable"], f"{label}.cancellable"),
             owner_api=owner_api,
+            timing_accepted=accepted,
+            timing_default=default,
+            later_motions_depend=depend,
         )
 
     @staticmethod
@@ -1233,21 +1355,21 @@ class NodeCatalog:
         runners = _mapping(raw_runners, label)
         _closed(
             runners,
-            required={"py_trees"},
-            allowed={"py_trees"},
+            required={RUNNER_ENGINE_ID},
+            allowed={RUNNER_ENGINE_ID},
             label=label,
         )
-        metadata = _mapping(runners["py_trees"], f"{label}.py_trees")
+        metadata = _mapping(runners[RUNNER_ENGINE_ID], f"{label}.{RUNNER_ENGINE_ID}")
         _closed(
             metadata,
             required={"implementation_id"},
             allowed={"implementation_id"},
-            label=f"{label}.py_trees",
+            label=f"{label}.{RUNNER_ENGINE_ID}",
         )
         return {
-            "py_trees": _identifier(
+            RUNNER_ENGINE_ID: _identifier(
                 metadata["implementation_id"],
-                f"{label}.py_trees.implementation_id",
+                f"{label}.{RUNNER_ENGINE_ID}.implementation_id",
             )
         }
 
@@ -1379,8 +1501,8 @@ def profile_satisfied(min_profile: str, target: str) -> bool:
 
     if min_profile == target:
         return True
-    minimum = _COMPOSABLE_PROFILE_RE.fullmatch(min_profile)
-    selected = _COMPOSABLE_PROFILE_RE.fullmatch(target)
+    minimum = _PROGRAM_PROFILE_RE.fullmatch(min_profile)
+    selected = _PROGRAM_PROFILE_RE.fullmatch(target)
     if minimum is None or selected is None:
         return False
     return int(selected.group(1)) >= int(minimum.group(1))

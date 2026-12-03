@@ -17,6 +17,8 @@ using namespace std::chrono_literals;
 using GetState = simulation_interfaces::srv::GetSimulationState;
 using SetState = simulation_interfaces::srv::SetSimulationState;
 using SimulationMessage = simulation_interfaces::msg::SimulationState;
+using StepSimulation = simulation_interfaces::srv::StepSimulation;
+using SetEntityState = simulation_interfaces::srv::SetEntityState;
 
 class RosSimulationControlTest : public ::testing::Test {
  protected:
@@ -41,6 +43,22 @@ class RosSimulationControlTest : public ::testing::Test {
                                       SetState::Response::SharedPtr response) {
           response->result.result = answer;
         });
+    step = server->create_service<StepSimulation>(
+        "/test_sim/step", [this](const StepSimulation::Request::SharedPtr request,
+                                 StepSimulation::Response::SharedPtr response) {
+          stepped = request->steps;
+          response->result.result = answer;
+          response->result.error_message = answer == simulation_interfaces::msg::Result::RESULT_OK
+                                               ? ""
+                                               : "step refused";
+        });
+    set_entity = server->create_service<SetEntityState>(
+        "/test_sim/set_entity", [this](const SetEntityState::Request::SharedPtr request,
+                                       SetEntityState::Response::SharedPtr response) {
+          entity = request->entity;
+          frame = request->state.header.frame_id;
+          response->result.result = simulation_interfaces::msg::Result::RESULT_OK;
+        });
     rclcpp::ExecutorOptions executor_options;
     executor_options.context = context;
     executor = std::make_unique<rclcpp::executors::MultiThreadedExecutor>(executor_options, 2);
@@ -50,7 +68,8 @@ class RosSimulationControlTest : public ::testing::Test {
     // A poll period far beyond the test: no poll overwrites the observation.
     control = std::make_unique<RosSimulationControl>(
         client, SimulationServices{"/test_sim/get_state", "/test_sim/set_state",
-                                   "/test_sim/reset", 2s, 1000s});
+                                   "/test_sim/reset", 2s, 1000s, "/test_sim/step",
+                                   "/test_sim/set_entity"});
   }
   void TearDown() override {
     control.reset();
@@ -59,6 +78,8 @@ class RosSimulationControlTest : public ::testing::Test {
     executor.reset();
     get_state.reset();
     set_state.reset();
+    step.reset();
+    set_entity.reset();
     client.reset();
     server.reset();
     context->shutdown("simulation control fixture complete");
@@ -79,10 +100,15 @@ class RosSimulationControlTest : public ::testing::Test {
   rclcpp::Node::SharedPtr client;
   rclcpp::Service<GetState>::SharedPtr get_state;
   rclcpp::Service<SetState>::SharedPtr set_state;
+  rclcpp::Service<StepSimulation>::SharedPtr step;
+  rclcpp::Service<SetEntityState>::SharedPtr set_entity;
   std::unique_ptr<rclcpp::executors::MultiThreadedExecutor> executor;
   std::thread spinner;
   std::unique_ptr<RosSimulationControl> control;
-  std::uint8_t answer{simulation_interfaces::msg::Result::RESULT_OK};
+  std::atomic<std::uint8_t> answer{simulation_interfaces::msg::Result::RESULT_OK};
+  std::atomic<std::uint64_t> stepped{0U};
+  std::string entity;
+  std::string frame;
 };
 
 TEST_F(RosSimulationControlTest, StateReflectsAnAcceptedSetImmediately) {
@@ -104,6 +130,34 @@ TEST_F(RosSimulationControlTest, ARefusedSetChangesNothing) {
   answer = simulation_interfaces::msg::Result::RESULT_OPERATION_FAILED;
   EXPECT_EQ(SetWhenReady(SimulationState::kPlaying).outcome, core::ActionOutcome::kFailed);
   EXPECT_FALSE(control->Observed().has_value());
+}
+
+// OD-427: the Program's requests on the same clients, with the runner's
+// simulator port's results: the client waits for its service, a refused
+// result is `<result>: <error_message>`, a service that is not there is
+// `<Type> service not available`.
+TEST_F(RosSimulationControlTest, TheProgramsRequestsUseTheAdaptersClients) {
+  const auto step_result = control->RequestStep(7U);
+  EXPECT_TRUE(step_result.success) << step_result.error;
+  EXPECT_EQ(stepped.load(), 7U);
+  SimulationEntityState state;
+  state.entity = "/World/Box";
+  state.frame_id = "world";
+  state.orientation_xyzw = {0.0, 0.0, 0.0, 1.0};
+  EXPECT_TRUE(control->RequestEntityState(state).success);
+  EXPECT_EQ(entity, "/World/Box");
+  EXPECT_EQ(frame, "world");
+  EXPECT_TRUE(control->RequestState(SimulationState::kPlaying).success);
+  EXPECT_EQ(control->Observed(), SimulationState::kPlaying);
+  answer = simulation_interfaces::msg::Result::RESULT_OPERATION_FAILED;
+  const auto refused = control->RequestStep(1U);
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(refused.error, std::to_string(simulation_interfaces::msg::Result::RESULT_OPERATION_FAILED) +
+                               ": step refused");
+  // No reset service: not available after the response timeout (2 s here).
+  const auto reset = control->RequestReset();
+  EXPECT_FALSE(reset.success);
+  EXPECT_EQ(reset.error, "ResetSimulation service not available");
 }
 
 // The state poll: an answered poll records the simulator's state; an

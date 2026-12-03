@@ -1,0 +1,50 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md): a robot controller's own
+# I/O bank in model form, used as a member of its robot controller. Mock and Isaac
+# lanes: the host's Mock I/O (outputs read back); no real row: there is no
+# Universal Robots adapter yet.
+# UR5e control box: standard digital DI0-DI7/DO0-DO7 and configurable
+# digital CI0-CI7/CO0-CO7 (Universal Robots names; ur_msgs SetIO pins 0-7 and
+# 8-15). Its 2 analog inputs and 2 analog outputs are omitted: a signal is bool only.
+api_version: manyforge.component_package.v2
+kind: io_device
+id: universal_robots.ur5e_controller_io
+version: 1.0.0
+title: Universal Robots UR5e control-box I/O
+license: BSD-3-Clause
+provenance:
+  source: https://www.universal-robots.com/articles/ur/interface-communication/connecting-internal-inputs-and-outputs-io-on-the-robots-controller/
+  notes: e-Series controller I/O (8 standard + 8 configurable digital inputs and outputs, 2 analog inputs, 2 analog outputs); pin numbering from ur_msgs srv/SetIO.srv
+signals:
+  - {signal_name: DI0, direction: input, value_type: bool}
+  - {signal_name: DI1, direction: input, value_type: bool}
+  - {signal_name: DI2, direction: input, value_type: bool}
+  - {signal_name: DI3, direction: input, value_type: bool}
+  - {signal_name: DI4, direction: input, value_type: bool}
+  - {signal_name: DI5, direction: input, value_type: bool}
+  - {signal_name: DI6, direction: input, value_type: bool}
+  - {signal_name: DI7, direction: input, value_type: bool}
+  - {signal_name: CI0, direction: input, value_type: bool}
+  - {signal_name: CI1, direction: input, value_type: bool}
+  - {signal_name: CI2, direction: input, value_type: bool}
+  - {signal_name: CI3, direction: input, value_type: bool}
+  - {signal_name: CI4, direction: input, value_type: bool}
+  - {signal_name: CI5, direction: input, value_type: bool}
+  - {signal_name: CI6, direction: input, value_type: bool}
+  - {signal_name: CI7, direction: input, value_type: bool}
+  - {signal_name: DO0, direction: output, value_type: bool}
+  - {signal_name: DO1, direction: output, value_type: bool}
+  - {signal_name: DO2, direction: output, value_type: bool}
+  - {signal_name: DO3, direction: output, value_type: bool}
+  - {signal_name: DO4, direction: output, value_type: bool}
+  - {signal_name: DO5, direction: output, value_type: bool}
+  - {signal_name: DO6, direction: output, value_type: bool}
+  - {signal_name: DO7, direction: output, value_type: bool}
+  - {signal_name: CO0, direction: output, value_type: bool}
+  - {signal_name: CO1, direction: output, value_type: bool}
+  - {signal_name: CO2, direction: output, value_type: bool}
+  - {signal_name: CO3, direction: output, value_type: bool}
+  - {signal_name: CO4, direction: output, value_type: bool}
+  - {signal_name: CO5, direction: output, value_type: bool}
+  - {signal_name: CO6, direction: output, value_type: bool}
+  - {signal_name: CO7, direction: output, value_type: bool}
+lanes: {}

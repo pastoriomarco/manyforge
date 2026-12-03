@@ -195,9 +195,11 @@ struct TwoRobotHarness final {
   [[nodiscard]] OperationIntentDTO single(const char* request, const char* suffix) {
     auto operation = motion_operation(request);
     if (std::string(suffix) != "1") {
-      const auto coordinated = coordinated_motion_operation(std::string(request) + ".shape", 2U);
-      operation.participants.front() = coordinated.participants.back();
-      scope_default_program_participant(operation.participants.front());
+      auto& participant = operation.participants.front();
+      retarget(participant, ControllableComponentId(std::string("robot.") + suffix),
+               CommandTargetId("arm"));
+      std::get<MotionParticipantIntentDTO>(participant.payload).move_id =
+          MoveId(std::string("move.") + suffix);
     }
     return operation;
   }
@@ -221,7 +223,7 @@ TEST(StopStateCoreTest, StopAcceptanceAllocatesNothing) {
   auto& handoff = StopControlExecutorTestAccess::ThreadHandoff(harness.kernel);  // sized first
   std::uint64_t sequence = 1U;
   for (const auto kind : {StopKind::kOperation, StopKind::kStopAll, StopKind::kHalt,
-                          StopKind::kCellStop, StopKind::kGroups}) {
+                          StopKind::kCellStop, StopKind::kGroups, StopKind::kComponentFault}) {
     auto request = cell_request_of(kind, TestRequestKey(("alloc." + std::to_string(sequence++)).c_str()));
     if (kind == StopKind::kOperation) {
       request.selector = StopSelectorKind::kOperations;
@@ -512,13 +514,14 @@ TEST(StopStateCoreTest, BootstrapEmptyCellThenTwoRobotApplyThenStopBoth) {
       kernel, {{first.value().controllable_component_id, ComponentLifecycle::kEnabled},
                {second_registration.binding.value().controllable_component_id,
                 ComponentLifecycle::kEnabled}});
-  // One motion per robot (coordinated multi-motion is refused at admission).
+  // One motion per robot.
   const auto first_operation = kernel.execute(motion_operation("request.boot.execute.1"));
   ASSERT_TRUE(first_operation.ok()) << first_operation.error().message;
   auto second_intent = motion_operation("request.boot.execute.2");
-  second_intent.participants.front() =
-      coordinated_motion_operation("request.boot.execute.2.shape", 2U).participants.back();
-  scope_default_program_participant(second_intent.participants.front());
+  retarget(second_intent.participants.front(), ControllableComponentId("robot.2"),
+           CommandTargetId("arm"));
+  std::get<MotionParticipantIntentDTO>(second_intent.participants.front().payload).move_id =
+      MoveId("move.2");
   const auto second_operation = kernel.execute(second_intent);
   ASSERT_TRUE(second_operation.ok()) << second_operation.error().message;
   const auto stopped = kernel.stop_all(full("request.boot.stop"));

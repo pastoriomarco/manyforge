@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v1","request_id":14,"seq":50,"type":"accepted","value":{"accepted":{"accepted_against_revision":4,"accepted_at_ns":180,"control":"reset","operation_id":41,"operation_revision_after_acceptance":5,"replay_status":"accepted_new","request_key":"c0000000000000000000000000000b02"},"operations_change":21}}

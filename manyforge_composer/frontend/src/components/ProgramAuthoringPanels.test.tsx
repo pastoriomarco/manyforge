@@ -18,7 +18,6 @@ import type {
 } from '../types/api';
 import type { ReferenceSelectorFacts } from '../utils/referenceValidation';
 import { ProgramDeclarationsEditor } from './ProgramDeclarationsEditor';
-import { ProgramContactPolicyEditor } from './ProgramContactPolicyEditor';
 import { DocumentControls } from './DocumentControls';
 import { programDocumentHeader } from './ProgramDocumentControls';
 import { ScenarioActionControls } from './ScenarioActionControls';
@@ -52,10 +51,10 @@ const sequence: CatalogEntry = {
   childrenMax: -1,
   parameters: [],
   requiredCapabilities: [],
-  execution: { blocking: true, cancellable: true, ownerApi: 'program' },
-  runners: { py_trees: 'sequence_v1' },
+  execution: { awaitsResult: true, cancellable: true, ownerApi: 'program', timing: null, laterMotionsDepend: null },
+  runners: { program_engine: 'sequence_v1' },
   tags: ['flow'],
-  minProgramProfile: 'composable-cell-v1',
+  minProgramProfile: 'manyforge-cell-v1',
   blackboard: { reads: [], writes: [] },
   ownerContext: null,
   outcomes: {},
@@ -106,19 +105,17 @@ const environment: NodeEnvironmentResponse = {
   environmentDigest: 'sha256:environment',
   implementations: [sequence, timer].map((entry) => ({
     nodeId: entry.id,
-    engineId: 'py_trees',
+    engineId: 'program_engine',
     implementationId: `${entry.id}_v1`,
     executablePackageId: 'manyforge_behavior',
     authoringAvailable: true,
     executionAvailable: false,
     reasons: [],
     reasonCodes: ['native_program_product_unavailable'],
-    restorationGates: ['N7'],
   })),
   portableAuthoringAvailable: true,
   executionAvailable: false,
   reasonCodes: ['native_program_product_unavailable'],
-  restorationGates: ['N7'],
   active: null,
 };
 
@@ -128,12 +125,10 @@ function authoringProgram(
   keys: BlackboardKeyDeclaration[] = [],
 ): ProgramAuthoringDocument {
   return {
-    api_version: 'manyforge.program.v3',
-    program_id: 'test_program',
-    program_profile: 'composable-cell-v1',
-    name: 'Test Program',
+    api_version: 'manyforge.program.v5',
+    program_profile: 'manyforge-cell-v1',
     catalog: {
-      api_version: 'manyforge.node_catalog.v3',
+      api_version: 'manyforge.node_catalog.v4',
       content_version: '2.4.0',
     },
     parameters,
@@ -331,11 +326,11 @@ describe('Program authoring panels', () => {
       <NodePaletteItem
         entry={sequence}
         executionAvailable={false}
-        executionNote="Authorable · unavailable in this version"
+        executionNote="Authorable · unavailable"
         allowDrag
       />,
     );
-    expect(unavailableItem).not.toContain('Authorable · unavailable in this version');
+    expect(unavailableItem).not.toContain('Authorable · unavailable');
     expect(unavailableItem).toContain('node-info-button execution-unavailable');
     expect(unavailableItem).toContain('execution unavailable');
     expect(unavailableItem).toContain('draggable="true"');
@@ -359,13 +354,11 @@ describe('Program authoring panels', () => {
       ...environment,
       executionAvailable: true,
       reasonCodes: [],
-      restorationGates: [],
       implementations: environment.implementations.map((row) => ({
         ...row,
         executionAvailable: true,
         reasons: [],
         reasonCodes: [],
-        restorationGates: [],
       })),
     };
     const markup = renderToStaticMarkup(
@@ -417,14 +410,13 @@ describe('Program authoring panels', () => {
         ...environment.implementations.filter((row) => row.nodeId !== modelQuery.id),
         {
           nodeId: modelQuery.id,
-          engineId: 'py_trees',
+          engineId: 'program_engine',
           implementationId: 'assistant_query_model_v1',
           executablePackageId: 'manyforge_behavior',
           authoringAvailable: true,
           executionAvailable: false,
           reasons: [modelReason],
           reasonCodes: ['capability_not_offered'],
-          restorationGates: [],
         },
       ],
     };
@@ -444,22 +436,20 @@ describe('Program authoring panels', () => {
         ...environment.implementations.filter((row) => row.nodeId !== gripperNode.id),
         {
           nodeId: gripperNode.id,
-          engineId: 'py_trees',
+          engineId: 'program_engine',
           implementationId: 'gripper_command_v1',
           executablePackageId: 'manyforge_behavior',
           authoringAvailable: true,
           executionAvailable: false,
           reasons: [missingCapability],
           reasonCodes: ['capability_not_offered'],
-          restorationGates: [],
         },
       ],
     };
 
-    // Restoration gate codes never reach the operator.
     expect(executionAvailability(sequence, environment)).toEqual({
       available: false,
-      note: 'Authorable · unavailable in this version · native program product unavailable',
+      note: 'Authorable · unavailable · native program product unavailable',
     });
     expect(executionAvailability(modelQuery, modelEnvironment)).toEqual({
       available: false,
@@ -474,7 +464,7 @@ describe('Program authoring panels', () => {
       ...modelEnvironment,
       implementations: modelEnvironment.implementations.map((row) => (
         row.nodeId === sequence.id
-          ? { ...row, executionAvailable: true, reasons: [], reasonCodes: [], restorationGates: [] }
+          ? { ...row, executionAvailable: true, reasons: [], reasonCodes: [] }
           : row
       )),
     };
@@ -493,7 +483,7 @@ describe('Program authoring panels', () => {
     expect(markup).toContain('node-info-button execution-unavailable');
   });
 
-  it('exposes templates and contact policy authoring as Draft-only surfaces', () => {
+  it('exposes the pick and place templates as Draft-only surfaces', () => {
     const program: ProgramAuthoringDocument = {
       ...authoringProgram([tree], [], [{
         key: 'selected_object',
@@ -510,7 +500,6 @@ describe('Program authoring panels', () => {
           orientation: { xyzw: [0, 0, 0, 1] },
         },
       }],
-      contact_policies: [],
     };
     // The arm and its gripper as direct references of the qualified Draft candidate.
     const arm = { component_id: 'robot', command_target_id: 'arm' };
@@ -541,22 +530,11 @@ describe('Program authoring panels', () => {
         busy={false}
         onMutate={vi.fn()}
       />
-      <ProgramContactPolicyEditor
-        program={program}
-        selectorFacts={facts}
-        draftRevision={1}
-        busy={false}
-        mutate={vi.fn() as ProgramWorkspaceController['mutate']}
-      />
     </div>);
 
     expect(markup).toContain('Pick subtree');
     expect(markup).toContain('Place subtree');
-    expect(markup).toContain('Contact policies');
-    expect(markup).not.toContain('Support contacts');
-    expect(markup).toContain('Runtime object key');
-    expect(markup).toContain('Contact body source');
-    expect(markup).toContain('Selected motion endpoint');
+    expect(markup).not.toContain('Contact policy');
   });
 
   it('renders the three portable TCP selector forms', () => {
@@ -885,8 +863,8 @@ describe('Program authoring panels', () => {
       { id: 'goal', required: true, schema: { type: 'object', properties: {
         position_m: { type: 'array' }, orientation: { type: 'object' } } },
         schemaHash: 'sha256:goal', hasDefault: false },
-      { id: 'clearance_m', required: false, hasDefault: true, default: 0.001,
-        schema: { type: 'number' }, schemaHash: 'sha256:clearance' },
+      { id: 'collision_rules', required: false, hasDefault: true, default: [],
+        schema: { type: 'array' }, schemaHash: 'sha256:rules' },
     ] };
     const render = (parameters: ProgramTreeNode['parameters']) => renderToStaticMarkup(
       <ProgramPropertyEditor
@@ -898,7 +876,12 @@ describe('Program authoring panels', () => {
     );
     const goal = { frame_ref: { kind: 'cell_frame' }, position_m: [0, 0, 0],
       orientation: { xyzw: [0, 0, 0, 1] } };
-    const bound = render({ target: { component_id: 'lite6_robot', command_target_id: 'arm' }, target_mode: 'relative', goal, clearance_m: 0.004 });
+    const bound = render({ target: { component_id: 'lite6_robot', command_target_id: 'arm' }, target_mode: 'relative', goal,
+      collision_rules: [{ rule_id: 'everything', clearance_m: 0.004 }] });
+    // The move's collision rules: the Everything else clearance and one row per rule.
+    expect(bound).toContain('Collision rules');
+    expect(bound).toMatch(/aria-label="Everything else clearance"[^>]*value="0\.004"|value="0\.004"[^>]*aria-label="Everything else clearance"/);
+    expect(bound).toContain('Add collision rule');
     expect(bound).toContain('FILL FROM');
     expect(bound).toContain('Robot pose');
     expect(bound).toContain('Move preview');
@@ -956,7 +939,7 @@ describe('Program authoring panels', () => {
         programDraftId: 'program', programDraftRevision: 1,
         deploymentDraftId: 'deployment', deploymentDraftRevision: 1 },
       draft: { id: 'deployment', revision: 1, document: null,
-        deploymentArtifactId: null, deploymentRevision: null, graphRevision: null,
+        deploymentRevision: null, graphRevision: null,
         differsFromSaved: false },
       saved: { path: null, deploymentRevision: null, differsFromApplied: null },
       managerApplied: { activationOrder: null, deploymentRevision: null, scenarioId: null },
@@ -1064,6 +1047,43 @@ describe('Program authoring panels', () => {
     expect(markup).not.toMatch(/<option[^>]*>robot · DI0<\/option>/);
     // The value may be a literal or bound to a key ("Use key").
     expect(catalogParameterSourceable(setOutput, 'value')).toBe(true);
+  });
+
+  it('authors io.set_outputs rows from the output signals, checking each row\'s capability', () => {
+    const io = { component_id: 'robot', command_target_id: 'io' };
+    const tool = { component_id: 'robot', command_target_id: 'tool_io' };
+    const facts = selectorFacts({
+      targets: [targetFact('robot', 'io', ['io.gpio.set_output']), targetFact('robot', 'tool_io', [])],
+      signals: [signalFact('robot', 'DI0', 'input', io), signalFact('robot', 'DO1', 'output', io),
+        signalFact('robot', 'DO2', 'output', io), signalFact('robot', 'TO0', 'output', tool)],
+    });
+    const setOutputs: CatalogEntry = { ...timer, id: 'io.set_outputs', parameters: [
+      { id: 'outputs', required: true, schema: { type: 'array', minItems: 1, maxItems: 64, items: {
+        type: 'object', required: ['signal', 'value'], properties: {
+          signal: { type: 'object', 'x-manyforge-semantic-type': 'signal_reference' },
+          value: { type: 'boolean' } } } }, schemaHash: 'sha256:o', hasDefault: false },
+    ], requiredCapabilities: [{ capabilityId: 'io.gpio.set_output', scope: 'target_binding',
+      effectful: true, targetParameter: 'outputs', targetItemField: 'signal' }] };
+    const node: ProgramTreeNode = {
+      node_id: 'io.set_outputs', instance_id: 'clamp_and_lamp', children: [],
+      parameters: { outputs: [
+        { signal: { component_id: 'robot', signal_name: 'DO1' }, value: true },
+        { signal: { component_id: 'robot', signal_name: 'TO0' }, value: false },
+      ] },
+    };
+    const markup = renderToStaticMarkup(
+      <ProgramPropertyEditor roots={[node]} selectedId="clamp_and_lamp" catalogEntries={[setOutputs]}
+        program={authoringProgram([node])} selectorFacts={facts}
+        busy={false} onMutate={vi.fn()} onUpdateNodePolicies={vi.fn()} />,
+    );
+    expect(markup).toContain('aria-label="Output 2 signal"');
+    // The second row's output lacks the capability on its target: the row is flagged.
+    expect(markup).toContain('Missing io.gpio.set_output');
+    expect(markup).toMatch(/aria-label="Output 2 signal" aria-invalid="true"/);
+    expect(markup).toMatch(/<option[^>]*disabled=""[^>]*>robot · DI0 · This node requires an output signal\.<\/option>/);
+    expect(markup).toMatch(/<option[^>]*value="\[&quot;robot&quot;,&quot;DO2&quot;\]"[^>]*>robot · DO2<\/option>/);
+    // The rows select a target binding: they are literal only.
+    expect(catalogParameterSourceable(setOutputs, 'outputs')).toBe(false);
   });
 
   it('shows the generated carried-object-lost input in an I/O node signal picker', () => {
@@ -1579,8 +1599,6 @@ describe('Program authoring panels', () => {
       mutate: vi.fn(),
       newScenarioDocument: vi.fn(),
       openDraft: vi.fn(),
-      save: vi.fn(),
-      saveAs: vi.fn(),
       apply: vi.fn(),
       discard: vi.fn(),
       discardScenario: vi.fn(),
@@ -1620,6 +1638,7 @@ describe('Program authoring panels', () => {
       runnerRefusal: vi.fn(() => null),
       composerRefusalReason: null,
       runnerBusyReason: null,
+      applyInProgress: false,
       refresh: vi.fn(),
       dismissError: vi.fn(),
       run: vi.fn(),
@@ -1635,8 +1654,10 @@ describe('Program authoring panels', () => {
       resumeHalt: vi.fn(),
       reset: vi.fn(),
       applyRecoveryAction: vi.fn(),
+      answerOperatorQuestion: vi.fn(),
       writeRuntimeBlackboard: vi.fn(),
       persistentValues: { read: vi.fn(), edit: vi.fn(), clear: vi.fn() },
+      readRunKeyValues: vi.fn(() => new Promise<never>(() => undefined)),
       stageManualResult: vi.fn(),
       readiness: null,
       cellLatch: null,
@@ -1649,7 +1670,7 @@ describe('Program authoring panels', () => {
         catalog={{
           status: 'ready',
           data: {
-            apiVersion: 'manyforge.node_catalog.v3',
+            apiVersion: 'manyforge.node_catalog.v4',
             contentVersion: 'v2',
             catalogId: 'test-catalog',
             entries: [sequence, timer],
@@ -1695,12 +1716,10 @@ describe('Program authoring panels', () => {
         programLoaded: true,
         authoring: {
           schema_version: 'manyforge.composer_authoring_forest.v2',
-          api_version: 'manyforge.program.v3',
-          program_id: 'program-blocked',
-          program_profile: 'composable-cell-v1',
-          name: 'Blocked',
+          api_version: 'manyforge.program.v5',
+          program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
+            api_version: 'manyforge.node_catalog.v4',
             content_version: 'fixture',
           },
           forest: [blockedTree],
@@ -1709,13 +1728,11 @@ describe('Program authoring panels', () => {
         candidateAvailable: true,
         programRevision: `sha256:${'a'.repeat(64)}`,
         program: {
-          api_version: 'manyforge.program.v3',
-          program_id: 'program-blocked',
+          api_version: 'manyforge.program.v5',
           program_revision: `sha256:${'a'.repeat(64)}`,
-          program_profile: 'composable-cell-v1',
-          name: 'Blocked',
+          program_profile: 'manyforge-cell-v1',
           catalog: {
-            api_version: 'manyforge.node_catalog.v3',
+            api_version: 'manyforge.node_catalog.v4',
             content_version: 'fixture',
           },
           tree: blockedTree,
@@ -1728,7 +1745,6 @@ describe('Program authoring panels', () => {
         unavailableReason: {
           code: 'composer_authoring_draft_incomplete',
           message: 'Program requires exactly one root; found 0.',
-          restorationGates: [],
         },
       },
       saved: {
@@ -1770,8 +1786,6 @@ describe('Program authoring panels', () => {
       mutate: vi.fn(),
       newScenarioDocument: vi.fn(),
       openDraft: vi.fn(),
-      save: vi.fn(),
-      saveAs: vi.fn(),
       apply: vi.fn(),
       discard: vi.fn(),
       discardScenario: vi.fn(),
@@ -1811,6 +1825,7 @@ describe('Program authoring panels', () => {
       runnerRefusal: vi.fn(() => null),
       composerRefusalReason: null,
       runnerBusyReason: null,
+      applyInProgress: false,
       refresh: vi.fn(),
       dismissError: vi.fn(),
       run: vi.fn(),
@@ -1826,8 +1841,10 @@ describe('Program authoring panels', () => {
       resumeHalt: vi.fn(),
       reset: vi.fn(),
       applyRecoveryAction: vi.fn(),
+      answerOperatorQuestion: vi.fn(),
       writeRuntimeBlackboard: vi.fn(),
       persistentValues: { read: vi.fn(), edit: vi.fn(), clear: vi.fn() },
+      readRunKeyValues: vi.fn(() => new Promise<never>(() => undefined)),
       stageManualResult: vi.fn(),
       readiness: null,
       cellLatch: null,
@@ -1837,6 +1854,7 @@ describe('Program authoring panels', () => {
       <div>
         <DocumentControls
           {...programDocumentHeader(controller)}
+          scenarioPath={null}
           scenarioCommands={<ScenarioDocumentCommands controller={controller} />}
           actions={(
             <ScenarioActionControls
@@ -1853,7 +1871,7 @@ describe('Program authoring panels', () => {
           catalog={{
             status: 'ready',
             data: {
-              apiVersion: 'manyforge.node_catalog.v3',
+              apiVersion: 'manyforge.node_catalog.v4',
               contentVersion: 'fixture',
               catalogId: 'catalog',
               entries: [sequence, timer],

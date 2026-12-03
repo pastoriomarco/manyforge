@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -339,7 +340,6 @@ TEST(RetainedCellRuntimeTest,
      ProductResealPreservesExactPhysicalProviderFactsAndStrictAliasOwnership) {
   const auto before = qualification_fixture::make_binding();
   auto value = before.value();
-  value.program_id = core::ProgramId("candidate.program");
   value.program_revision = core::ProgramRevision("candidate.program-revision");
   value.program_binding_id =
       core::ProgramBindingId("candidate.program-binding");
@@ -399,6 +399,59 @@ TEST(RetainedCellRuntimeTest,
     EXPECT_FALSE(retained_bindings_preserve_physical_owner_after_product_reseal(
         before, foreign.value()));
   }
+}
+
+// Two robots in one cell; the Apply replaces the tool on the other robot's
+// flange with a tool of another profile under the same component id. That
+// robot and its tool are replaced. This robot is retained, and its
+// direct-control binding lists every tool's TCPs in the cell, so only its
+// Program-wide frame and collision-body references change: the re-seal
+// keeps its controller (live: a dual-robot cell, Lite 6 retained while the UF850's tube
+// holder became a generated tool).
+TEST(RetainedCellRuntimeTest,
+     ProductResealKeepsTheRobotWhenAnotherRobotsToolIsReplaced) {
+  const core::ControllableComponentId peer_tool("tube_holder");
+  const auto with_peer_tool = [&](core::RuntimeParticipantBindingDTO value,
+                                  std::string_view model,
+                                  std::string_view frame_name,
+                                  std::string_view body_name) {
+    value.program_frame_bindings = value.frame_bindings;
+    value.program_frame_bindings.push_back(core::ProgramFrameBindingDTO{
+        {peer_tool, core::FrameRoleId("tcp")}, core::ModelInstanceId(std::string(model)),
+        core::ModelRevision(std::string(model) + ".revision"), std::string(frame_name)});
+    value.program_collision_body_bindings = {core::ProgramCollisionBodyBindingDTO{
+        {peer_tool, core::CollisionBodyRoleId("body")},
+        core::ModelInstanceId(std::string(model)),
+        core::ModelRevision(std::string(model) + ".revision"),
+        {std::string(body_name)}}};
+    auto sealed = core::verify_runtime_participant_binding(std::move(value));
+    if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+    return std::move(sealed.value());
+  };
+  const auto before =
+      with_peer_tool(qualification_fixture::make_binding().value(),
+                     "tube_holder.urdf", "tube_holder/tcp", "tube_holder/body");
+  auto candidate_value = qualification_fixture::make_binding().value();
+  candidate_value.retained_bundle_id = core::RetainedBundleId("candidate.bundle");
+  candidate_value.graph_revision = core::GraphRevision("candidate.graph");
+  candidate_value.program_binding_id =
+      core::ProgramBindingId("candidate.program-binding");
+  const auto candidate =
+      with_peer_tool(std::move(candidate_value), "tube_holder.generated",
+                     "tube_holder/generated_tcp", "tube_holder/generated_body");
+  ASSERT_NE(before.value().program_frame_bindings,
+            candidate.value().program_frame_bindings);
+  EXPECT_EQ(retained_product_reseal_physical_owner_difference(before, candidate), "");
+  EXPECT_TRUE(retained_bindings_preserve_physical_owner_after_product_reseal(
+      before, candidate));
+
+  // This robot's own frames are still physical facts.
+  auto own_value = candidate.value();
+  own_value.frame_bindings.front().compiled_frame_name = "foreign.base";
+  auto own = core::verify_runtime_participant_binding(std::move(own_value));
+  ASSERT_TRUE(own.ok()) << own.error().message;
+  EXPECT_EQ(retained_product_reseal_physical_owner_difference(before, own.value()),
+            "frame_bindings");
 }
 
 // A retained gripper passes the same check as a retained arm
@@ -587,7 +640,7 @@ TEST(RetainedCellRuntimeTest,
 }
 
 TEST(RetainedCellRuntimeTest,
-     ProgramResolverPreservesContactPoliciesAndFencesThePhysicalOwner) {
+     ProgramResolverPreservesCollisionRuleBodiesAndFencesThePhysicalOwner) {
   auto physical_value = qualification_fixture::make_binding().value();
   physical_value.collision_body_bindings = {
       {{physical_value.controllable_component_id, core::CollisionBodyRoleId("tool_collision")},
@@ -598,32 +651,26 @@ TEST(RetainedCellRuntimeTest,
       core::verify_runtime_participant_binding(std::move(physical_value));
   ASSERT_TRUE(physical_binding.ok()) << physical_binding.error().message;
   auto program_value = physical_binding.value().value();
-  program_value.program_id = core::ProgramId("program.with-contact-policy");
   program_value.program_revision =
-      core::ProgramRevision("contact-program-revision");
+      core::ProgramRevision("rules-program-revision");
   program_value.program_binding_id =
-      core::ProgramBindingId("contact-program-binding");
-  program_value.contact_grasp_bindings = {core::ProgramContactGraspBindingDTO{
-      core::ContactPolicyId("probe_contact_policy"),
-      core::ContactPolicyRevision("contact-policy-revision"),
-      core::RuntimeObjectId("trial.probe_object"),
-      {{{program_value.controllable_component_id, core::CollisionBodyRoleId("tool_collision")},
-        core::ModelRoleId("body"),
-        core::ModelInstanceId("robot.model"),
-        core::ModelRevision("model-revision"),
-        {core::make_component_collision_body_id(
-            program_value.controllable_component_id,
-            core::ModelInstanceId("robot.model"),
-            core::CollisionBodyRoleId("tool_collision"), 0U)}}},
-      core::ContactGraspEnvelopeDTO{0.002, 0.8}}};
+      core::ProgramBindingId("rules-program-binding");
+  program_value.collision_rule_bodies = {core::ProgramCollisionRuleBodyBindingDTO{
+      {program_value.controllable_component_id, core::CollisionBodyRoleId("tool_collision")},
+      core::ModelRoleId("body"),
+      core::ModelInstanceId("robot.model"),
+      core::ModelRevision("model-revision"),
+      {core::make_component_collision_body_id(
+          program_value.controllable_component_id,
+          core::ModelInstanceId("robot.model"),
+          core::CollisionBodyRoleId("tool_collision"), 0U)}}};
   const auto program_binding =
       core::verify_runtime_participant_binding(std::move(program_value));
   ASSERT_TRUE(program_binding.ok()) << program_binding.error().message;
   CellTestExecutionEngine engine;
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
-      {core::TestRequestKey("request.contact-policy"), "test"},
-      program_binding.value().value().program_id,
+      {core::TestRequestKey("request.collision-rules"), "test"},
       program_binding.value().value().program_revision,
       program_binding.value().value().program_binding_id,
       core::ProgramRunNumber(111U),
@@ -641,8 +688,8 @@ TEST(RetainedCellRuntimeTest,
         {physical});
     return resolver(intent, 0U, {});
   };
-  // The ordinary first node carries the Program's policy catalog even when
-  // that node does not select a contact policy. It must keep the same owner.
+  // The ordinary first node carries the Program's collision-rule bodies even
+  // when that node has no rule. It must keep the same owner.
   const auto resolved = resolve(program_binding.value());
   ASSERT_TRUE(resolved.ok()) << resolved.error().message;
   EXPECT_EQ(resolved.value().engine, &engine);
@@ -673,7 +720,6 @@ TEST(RetainedCellRuntimeTest,
       core::verify_runtime_participant_binding(std::move(physical_value));
   ASSERT_TRUE(physical_binding.ok()) << physical_binding.error().message;
   auto program_value = physical_binding.value().value();
-  program_value.program_id = core::ProgramId("program.arm-only");
   program_value.program_revision = core::ProgramRevision("arm-only-revision");
   program_value.program_binding_id =
       core::ProgramBindingId("arm-only-program-binding");
@@ -685,7 +731,6 @@ TEST(RetainedCellRuntimeTest,
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
       {core::TestRequestKey("request.arm-only"), "test"},
-      program_binding.value().value().program_id,
       program_binding.value().value().program_revision,
       program_binding.value().value().program_binding_id,
       core::ProgramRunNumber(130U),
@@ -743,7 +788,6 @@ TEST(RetainedCellRuntimeTest,
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
       {core::TestRequestKey("request.fewer-frames"), "test"},
-      program_value.program_id,
       program_value.program_revision,
       program_value.program_binding_id,
       core::ProgramRunNumber(127U),
@@ -851,7 +895,7 @@ TEST(RetainedCellRuntimeTest,
   // `arm.tool` carries `arm.tool.nozzle`; `ur5` has no retained path;
   // `io_box` owns no model; `fixture.model` is passive.
   const core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-1"),
       core::CellId("cell"),
       {},
@@ -935,7 +979,7 @@ TEST(RetainedCellRuntimeTest,
         core::PlacementPoseDTO{}};
   };
   const core::CellGraphDTO graph{
-      "manyforge.cell_graph.v1",
+      "manyforge.cell_graph.v2",
       core::GraphRevision("graph-1"),
       core::CellId("cell"),
       {},
@@ -989,7 +1033,6 @@ TEST(RetainedCellRuntimeTest,
         {physical});
     const core::OperationIntentDTO intent{
         {core::TestRequestKey("request.resolver"), "test"},
-        binding.value().program_id,
         binding.value().program_revision,
         binding.value().program_binding_id,
         core::ProgramRunNumber(111U),
@@ -1004,6 +1047,122 @@ TEST(RetainedCellRuntimeTest,
               physical.motion_takeover_planning_budget_s);
     EXPECT_EQ(resolved.value().binding.value(), binding.value());
   }
+}
+
+}  // namespace
+
+// Installs prepared measured sources the way the route publication path does:
+// under the cell root's route mutex, then republished for lock-free readers.
+class RetainedExecutionHostTestAccess {
+public:
+  static std::mutex &RouteMutex(RetainedExecutionHost &root) {
+    return root.route_publication_mutex_;
+  }
+  static void InstallPreparedSources(
+      RetainedExecutionHost &runtime, RetainedExecutionHost &root,
+      std::shared_ptr<const RetainedPreparedRobotMeasuredSources> sources) {
+    std::lock_guard lock(root.route_publication_mutex_);
+    runtime.prepared_measured_sources_ = std::move(sources);
+    runtime.PublishMotionMeasuredSourceLocked();
+  }
+};
+
+namespace {
+
+class UnreadMeasuredSource final : public core::IObservedStateProvider {
+public:
+  core::Result<core::ObservedStateSnapshotDTO>
+  current_state(const core::ObservedStateQueryContextDTO &,
+                std::int64_t) const override {
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        {"unexpected_read", "", {}});
+  }
+  core::Result<core::ObservedStatePublicationDTO>
+  publication(const core::ControlBindingId &,
+              const core::ControlBindingRevision &) const override {
+    return core::Result<core::ObservedStatePublicationDTO>::Err(
+        {"unexpected_read", "", {}});
+  }
+};
+
+std::shared_ptr<const RetainedPreparedRobotMeasuredSources>
+PreparedMotionSource(const core::RuntimeParticipantBinding &binding) {
+  auto query = core::make_observed_state_query_context(binding, 100);
+  if (!query.ok()) throw std::runtime_error(query.error().message);
+  query.value().state_authority_class = core::StateAuthorityClass::kMeasured;
+  query.value().state_authority_id = core::StateAuthorityId("cell.test.measured");
+  std::vector<std::string> transport_names;
+  for (const auto &resource : binding.value().resources)
+    transport_names.push_back(resource.source_joint_name.value_or(""));
+  std::vector<core::RequiredRobotMeasuredStateSource> sources;
+  sources.push_back(
+      {{{query.value(),
+         {{core::ObservedRobotStateSourceKind::kJointState,
+           "cell.test.feed." + query.value().control_binding_id.value(),
+           core::ObservedRobotStateAuthorityProfile::kMeasured, 100,
+           "cell.test.measured"}},
+         3,
+         256},
+        std::move(transport_names)},
+       std::make_shared<UnreadMeasuredSource>()});
+  return std::make_shared<const RetainedPreparedRobotMeasuredSources>(
+      RetainedPreparedRobotMeasuredSources{
+          core::RobotMeasuredStateSourceView{
+              binding.value().controllable_component_id, std::move(sources)},
+          [] {}});
+}
+
+// A Mock Program Reset reads each arm's prepared measured source while the
+// observation projection, readiness or route work of the same cell holds the
+// cell root's route mutex. A busy mutex must never read as a missing source.
+TEST(RetainedCellRuntimeTest,
+     MotionMeasuredSourceReadDoesNotDependOnTheRouteMutex) {
+  const auto binding = qualification_fixture::make_binding();
+  auto root = std::make_shared<RetainedExecutionHost>(binding);
+  auto peer = std::make_shared<RetainedExecutionHost>(
+      DistinctCellBinding(binding, "measured-peer"));
+  root->cell_runtime_root = root.get();
+  root->participant_peers = {peer};
+  peer->cell_runtime_root = root.get();
+  EXPECT_FALSE(peer->TryReadMotionMeasuredSource().has_value());
+
+  RetainedExecutionHostTestAccess::InstallPreparedSources(
+      *root, *root, PreparedMotionSource(root->motion_binding));
+  RetainedExecutionHostTestAccess::InstallPreparedSources(
+      *peer, *root, PreparedMotionSource(peer->motion_binding));
+
+  const auto expect_own_source = [](const RetainedExecutionHost &runtime,
+                                    const std::optional<
+                                        core::RequiredRobotMeasuredStateSource>
+                                        &source) {
+    ASSERT_TRUE(source.has_value());
+    ASSERT_TRUE(source->reader);
+    const auto &query = source->descriptor.publication.query_context;
+    EXPECT_EQ(query.controllable_component_id,
+              runtime.motion_binding.value().controllable_component_id);
+    EXPECT_EQ(query.command_target_id,
+              runtime.motion_binding.value().command_target_id);
+  };
+  expect_own_source(*root, root->TryReadMotionMeasuredSource());
+  expect_own_source(*peer, peer->TryReadMotionMeasuredSource());
+
+  std::optional<core::RequiredRobotMeasuredStateSource> root_read;
+  std::optional<core::RequiredRobotMeasuredStateSource> peer_read;
+  {
+    std::unique_lock held(RetainedExecutionHostTestAccess::RouteMutex(*root));
+    std::thread reader([&] {
+      root_read = root->TryReadMotionMeasuredSource();
+      peer_read = peer->TryReadMotionMeasuredSource();
+    });
+    reader.join();
+  }
+  expect_own_source(*root, root_read);
+  expect_own_source(*peer, peer_read);
+
+  // A republished empty preparation is seen as empty, never as the old source.
+  RetainedExecutionHostTestAccess::InstallPreparedSources(*peer, *root, nullptr);
+  EXPECT_FALSE(peer->TryReadMotionMeasuredSource().has_value());
+  expect_own_source(*root, root->TryReadMotionMeasuredSource());
 }
 
 }  // namespace

@@ -18,10 +18,11 @@ namespace {
          state == PlanningJobState::kCancelled;
 }
 
-/// Declared before a method's lock: the event stream's change signal is
-/// raised after the unlock, so a stream reader sees the new state.
+/// Declared before a method's lock: after the unlock, F9 is marked (OD-456)
+/// and the event stream's change signal raised, so the facts publisher and a
+/// stream reader see the new state.
 struct NotifyStreamAfterUnlock final {
-  ~NotifyStreamAfterUnlock() { core::execution_event_change_signal().Notify(); }
+  ~NotifyStreamAfterUnlock() { core::NotifyExecutionChange(core::kFactMarkJobs); }
 };
 
 [[nodiscard]] core::ErrorDTO UnknownJob(const std::string_view job_id) {

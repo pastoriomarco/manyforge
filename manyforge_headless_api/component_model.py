@@ -1,11 +1,11 @@
-"""Component model v2 mirrors and the one Execute/Resume readiness owner.
+"""Component model v2 mirrors and Headless's RunReadiness read.
 
 Plain Python mirrors of the core types with
 the contract's field names, the parse of the execution host's
-``read_component_model`` reply, and :func:`run_readiness`, the only place that
-computes ``RunReadiness`` (from component states, the cell latch, rule holds,
-required inputs and the Program cycle). Everything here is derived from the
-host's published state; nothing is stored.
+``read_component_model`` reply, and :func:`run_readiness`, Headless's call of
+the one C++ RunReadiness rule (``run_readiness.hpp``), which the Manager runs
+for its run-start read (S1.10). Everything here is derived from the host's
+published state; nothing is stored.
 """
 
 from __future__ import annotations
@@ -54,13 +54,20 @@ class Fault(TypedDict):
     vendor_text: NotRequired[str]
     # On an owner's fault, the members it concerns.
     concerns: NotRequired[list[str]]
-    since_ns: int
+    # Steady-clock ns: an int, or its decimal text above 2^53 - 1.
+    since_ns: int | str
+    # The UTC time of `since_ns`: an int, or its decimal text above 2^53 - 1.
+    since_utc_ns: NotRequired[int | str]
+    # Typed facts, e.g. `output_tail` (an exited launch's last output lines).
+    details: NotRequired[dict[str, str]]
 
 
 class ComponentStop(TypedDict):
     code: Literal["estop"]
     message: str
-    since_ns: int
+    # Steady-clock ns: an int, or its decimal text above 2^53 - 1.
+    since_ns: int | str
+    since_utc_ns: NotRequired[int | str]
     vendor_code: NotRequired[str]
     vendor_text: NotRequired[str]
 
@@ -115,7 +122,7 @@ class ComponentEndpoint(TypedDict):
 
 class ComponentState(TypedDict):
     component_id: str
-    # The machine this component is a member of, and its member slot.
+    # The robot controller this component is a member of, and its member slot.
     owner_id: NotRequired[str]
     role: NotRequired[str]
     lifecycle: Lifecycle
@@ -223,16 +230,27 @@ def _rows(value: object, label: str) -> list[dict[str, Any]]:
     return value
 
 
+def _ns_value(value: object) -> bool:
+    """A nanosecond value (monotonic or UTC): a nonnegative int, or its
+    decimal text above 2^53 - 1 (the host's JSON encoding)."""
+
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, str) and value.isascii() and value.isdigit() and (
+        value == "0" or not value.startswith("0"))
+
+
 def _validate_stop(value: object) -> None:
     if (
         not isinstance(value, dict)
         or not {"code", "message", "since_ns"} <= value.keys()
-        or not value.keys() <= {"code", "message", "since_ns", "vendor_code", "vendor_text"}
+        or not value.keys()
+        <= {"code", "message", "since_ns", "since_utc_ns", "vendor_code", "vendor_text"}
         or value["code"] != "estop"
         or not isinstance(value["message"], str)
         or not value["message"]
-        or type(value["since_ns"]) is not int
-        or value["since_ns"] < 0
+        or not _ns_value(value["since_ns"])
+        or ("since_utc_ns" in value and not _ns_value(value["since_utc_ns"]))
         or any(key in value and not isinstance(value[key], str) for key in ("vendor_code", "vendor_text"))
     ):
         raise _invalid("component stop is invalid")
@@ -293,29 +311,6 @@ def parse_component_model(response: Mapping[str, Any]) -> ComponentModel:
     )
 
 
-def _reason(code: str, message: str, **ids: str) -> BlockedReason:
-    reason: BlockedReason = {"code": code, "message": message}
-    reason.update(ids)  # type: ignore[typeddict-item]
-    return reason
-
-
-def latch_summary(latch: CellLatch) -> str:
-    """"N errors require attention · <leading cause>" (or the single cause)."""
-
-    causes = latch["causes"]
-    if not causes:
-        return "Cell latched"
-    first = causes[0]
-    lead = f"{first['component_id']}: " + (
-        first["fault"]["message"] if "fault" in first
-        else first["stop"]["message"] if "stop" in first
-        else {"offline": "offline", "activity_unknown": "activity unknown"}.get(
-            first["kind"], first["kind"]
-        )
-    )
-    return lead if len(causes) == 1 else f"{len(causes)} errors require attention · {lead}"
-
-
 # Typed refusals of Execute, Resume and a group's Run/Resume before any
 # effect: every RunReadiness reason and execution block, and the
 # runner's own run refusals. Headless and runner map them to 409, never 5xx.
@@ -342,19 +337,6 @@ RUN_REFUSAL_CODES: frozenset[str] = frozenset(
     }
 )
 
-# Existing nonblocking reasons on simulated robot/tool states while they are
-# prepared. The simulator itself is identified by `sim_reset` and skipped
-# separately, including when its lifecycle is offline or faulted.
-SIMULATION_NOT_PLAYING_REASONS: frozenset[str] = frozenset(
-    {"simulation_paused", "simulation_stopped"}
-)
-
-# Runner cycle states in which no run is in progress: Execute needs this one.
-_IDLE_CYCLE_STATE = "idle_after_reset"
-# The runner's Resume command: allowed only while the run is held (stopped by
-# Stop/Halt or a rule), never while its motion runs.
-_RESUME_COMMAND = "program_resume_halt"
-
 RUN_READINESS_REQUEST_SCHEMA: Final = "manyforge.run_readiness_request.v1"
 
 
@@ -375,12 +357,6 @@ class CycleUnknown:
     ]
 
 
-_CYCLE_UNKNOWN_MESSAGES: Final = {
-    "program_control_state_synchronizing": "The Program state is still synchronizing",
-    "program_control_source_unavailable": "The Program state is unavailable",
-}
-
-
 class RunCycleFactsDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -397,21 +373,6 @@ class RunReadinessRequest(BaseModel):
     program_cycle: RunCycleFactsDTO
 
 
-def rule_hold_meets_program(hold: Mapping[str, Any], program_motion: Iterable[str]) -> bool:
-    """A hold's scope meets the Program: `everything` always; `all_motion`
-    when the Program moves anything; execution groups when one of their
-    components is a Program motion component."""
-
-    details = hold.get("details", {})
-    scope = details.get("scope")
-    motion = set(program_motion)
-    if scope == "all_motion":
-        return bool(motion)
-    if scope == "execution_groups":
-        return bool(motion & set(filter(None, str(details.get("component_ids", "")).split(","))))
-    return True
-
-
 def owner_ids(states: Iterable[ComponentState]) -> set[str]:
     """Owners: every component that is some state's `owner_id`."""
 
@@ -419,43 +380,25 @@ def owner_ids(states: Iterable[ComponentState]) -> set[str]:
 
 
 def manual_operation_resident(execution_control: Mapping[str, Any] | None) -> bool:
-    """A manual operation the execution host still holds (``resident``)."""
+    """A manual operation the execution host still holds (``resident``): the
+    one C++ read the Manager's readiness also makes (S1.10)."""
 
-    control = execution_control.get("control_state") if execution_control else None
-    operations = control.get("manual_operations") if isinstance(control, Mapping) else None
-    return any(
-        isinstance(row, Mapping) and row.get("resident") is True
-        for row in operations or ()
-    )
+    from .native import native_rule
+
+    return native_rule("manual_operation_resident", execution_control)
 
 
 def run_cycle_facts(cycle: Mapping[str, Any]) -> RunCycleFacts:
-    """Readiness's facts from one Program cycle status."""
+    """Readiness's facts from one Program cycle status: the one C++ read the
+    Manager's readiness also makes (S1.10)."""
 
-    return {
-        "state": cycle["state"],
-        "resume_halt_allowed": any(
-            isinstance(command, Mapping)
-            and command.get("command_kind") == _RESUME_COMMAND
-            and command.get("allowed") is True
-            for command in cycle.get("allowed_commands") or ()
-        ),
-    }
+    from .native import native_rule
 
-
-def program_not_executable(status: Mapping[str, Any] | None) -> BlockedReason | None:
-    """The applied Program's binding problem, from applied-Program status."""
-
-    if not status or status.get("program_id") is None or status.get("executable"):
-        return None
-    outcome = status.get("non_executable") or {}
-    targets = ", ".join(
-        f"{row['target'].get('component_id')} / {row['target'].get('command_target_id')}"
-        for row in outcome.get("unresolved_targets") or ()
-        if isinstance(row, Mapping) and isinstance(row.get("target"), Mapping)
+    # Only what the rule reads crosses (a cycle status carries the whole run).
+    return native_rule(
+        "run_cycle_facts",
+        {"allowed_commands": cycle.get("allowed_commands"), "state": cycle.get("state")},
     )
-    message = status.get("message") or "The applied Program can't run in this Deployment"
-    return _reason("program_not_executable", f"{message} ({targets})" if targets else message)
 
 
 def run_readiness(
@@ -465,151 +408,31 @@ def run_readiness(
     manual_operation_in_progress: bool,
     program_status: Mapping[str, Any] | None = None,
 ) -> RunReadiness:
-    """The one computation of Execute/Resume readiness.
+    """Execute/Resume readiness through the one C++ rule the Manager also
+    runs (``run_readiness.hpp``, S1.10, OD-416 D3).
 
     ``cycle`` is the Program runner's cycle facts: supplied by the runner when
     it asks, otherwise taken from the held Program control state (or why
     they are unknown); ``program_status`` the applied-Program status (None:
-    unknown).
-    Every component in the cell must be enabled (deactivated ones never
-    reach it); an owner has no Enable: `prepared` is its usable state.
-    A component declaring `sim_reset` is the simulator itself: its state does
-    not block Execute, so a Program's own nodes can operate it. Simulated
-    robots and tools keep their own lifecycle and health rules."""
+    unknown)."""
 
-    reasons: list[BlockedReason] = []
-    if isinstance(cycle, CycleUnknown):
-        reasons.append(_reason(cycle.code, _CYCLE_UNKNOWN_MESSAGES[cycle.code]))
-    if manual_operation_in_progress:
-        reasons.append(
-            _reason(
-                "manual_operation_in_progress",
-                "A manual operation is in progress; wait for it or Stop it",
-            )
-        )
-    simulator_ids = {
-        state["component_id"]
-        for state in model.component_states
-        if "sim_reset" in state["capabilities"]
-    }
-    blocking_latch_causes = [
-        cause
-        for cause in model.cell_latch["causes"]
-        if cause["component_id"] not in simulator_ids
-    ]
-    # Core excludes a simulator's own state from the canonical cell latch.
-    # Ignore a simulator-only cause from a mixed-version runtime too, while
-    # keeping every ordinary component cause (and an unexplained latch).
-    if model.cell_latch["latched"] and (
-        blocking_latch_causes or not model.cell_latch["causes"]
-    ):
-        reasons.append(
-            _reason(
-                "cell_latched",
-                latch_summary({"latched": True, "causes": blocking_latch_causes}),
-            )
-        )
-    for block in model.execution_blocks:
-        component_id = block.get("details", {}).get("component_id")
-        ids = {"component_id": component_id} if isinstance(component_id, str) else {}
-        reasons.append(_reason(str(block.get("code")), str(block.get("message", "")), **ids))
-    binding_problem = program_not_executable(program_status)
-    if binding_problem is not None:
-        reasons.append(binding_problem)
-    owners = owner_ids(model.component_states)
-    for state in model.component_states:
-        # `sim_reset` is the simulator discriminator. Its own offline/fault
-        # state is visible but does not block Execute; Core applies the same
-        # identity contract when deriving the cell latch.
-        if "sim_reset" in state.get("capabilities", []):
-            continue
-        component_id = state["component_id"]
-        lifecycle = state["lifecycle"]
-        if component_id in simulator_ids:
-            continue
-        if "stop" in state or lifecycle in ("fault", "offline"):
-            detail = (
-                state["stop"]["message"] if "stop" in state
-                else state["fault"]["message"] if "fault" in state
-                else state.get("reason", {}).get("message", lifecycle)
-            )
-            reasons.append(
-                _reason(
-                    "component_unhealthy",
-                    f"{component_id} is {lifecycle}: {detail}",
-                    component_id=component_id,
-                )
-            )
-        elif lifecycle != "enabled" and not (
-            lifecycle == "prepared"
-            and (
-                component_id in owners
-                or state.get("reason", {}).get("code") in SIMULATION_NOT_PLAYING_REASONS
-            )
-        ):
-            reasons.append(
-                _reason(
-                    "component_not_enabled",
-                    f"{component_id} is not enabled",
-                    component_id=component_id,
-                )
-            )
-    # Every hold is shown with its scope; only one meeting the Program's
-    # motion blocks Execute/Resume.
-    other_holds: list[BlockedReason] = []
-    for hold in model.rule_holds:
-        details = hold.get("details", {})
-        rule_id = str(details.get("rule_id", ""))
-        reason = _reason(
-            "rule_holds",
-            str(hold.get("message") or f"Rule {rule_id} holds its scope"),
-            rule_id=rule_id,
-            scope=str(details.get("scope", "everything")),
-        )
-        if details.get("scope") == "execution_groups":
-            reason["component_ids"] = list(
-                filter(None, str(details.get("component_ids", "")).split(","))
-            )
-        if rule_hold_meets_program(hold, model.program_motion_component_ids):
-            reasons.append(reason)
-        else:
-            other_holds.append(reason)
-    samples = {sample["signal_id"]: sample for sample in model.signal_samples}
-    for signal_id in model.required_signal_ids:
-        sample = samples.get(signal_id)
-        if sample is None or sample.get("fresh") is not True:
-            reasons.append(
-                _reason(
-                    "input_not_fresh",
-                    f"{signal_id} has no fresh value",
-                    signal_id=signal_id,
-                )
-            )
-    known = not isinstance(cycle, CycleUnknown)
-    resume_allowed = known and cycle["resume_halt_allowed"]
-    run_reasons = list(reasons)
-    if known and cycle["state"] != _IDLE_CYCLE_STATE:
-        run_reasons.append(
-            _reason(
-                "run_in_progress",
-                "A Program run is in progress; Reset it first",
-            )
-        )
-        if cycle["state"] == "running" and not resume_allowed:
-            run_reasons.append(
-                _reason(
-                    "program_motion_running",
-                    "The Program run isn't stopped; Resume needs a stopped run",
-                )
-            )
-    return {
-        "can_execute": not run_reasons,
-        "can_resume": resume_allowed and not reasons,
-        # A rule hold gates only its own scope; the kernel refuses motion
-        # in that scope (`rule_holds`), so it doesn't hold every group here.
-        "motion_clear": all(reason["code"] == "rule_holds" for reason in reasons),
-        "blocked_reasons": run_reasons + other_holds,
-    }
+    from .native import native_rule
+
+    return native_rule(
+        "run_readiness",
+        {
+            "cell_latch": model.cell_latch,
+            "component_states": model.component_states,
+            "execution_blocks": model.execution_blocks,
+            "program_motion_component_ids": model.program_motion_component_ids,
+            "required_signal_ids": model.required_signal_ids,
+            "rule_holds": model.rule_holds,
+            "signal_samples": model.signal_samples,
+        },
+        {"unknown": cycle.code} if isinstance(cycle, CycleUnknown) else dict(cycle),
+        program_status,
+        manual_operation_in_progress,
+    )
 
 
 def enable_all_targets(states: Iterable[ComponentState]) -> list[str]:
@@ -650,7 +473,7 @@ def group_action_order(states: Iterable[ComponentState], action: str) -> list[st
 
     `prepare` runs each owner before its members, and anything that stops or
     removes (`STOPPING_ACTIONS`) runs the members before their owner; a
-    machine takes its owner's place in cell order. Other actions, and
+    robot controller takes its owner's place in cell order. Other actions, and
     owner-less components, keep cell order.
     """
 
@@ -668,9 +491,9 @@ def group_action_order(states: Iterable[ComponentState], action: str) -> list[st
         component_id = state["component_id"]
         if state.get("owner_id") in present:
             continue  # placed with its owner
-        machine = members.get(component_id, [])
+        owned = members.get(component_id, [])
         result.extend(
-            [component_id, *machine] if action == "prepare" else [*machine, component_id]
+            [component_id, *owned] if action == "prepare" else [*owned, component_id]
         )
     return result
 

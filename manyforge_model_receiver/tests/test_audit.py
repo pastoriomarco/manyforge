@@ -1,0 +1,65 @@
+"""The model-attempt audit commit on M5 (OD-425 (4); S1.10b's command)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from manyforge_model_receiver.audit import (
+    ManagerModelAttemptAuditSink,
+    ModelAttemptAuditCommitError,
+)
+
+
+_RECORD = {"model_attempt_id": "k" * 32, "schema_version": "manyforge.program_model_attempt.v2"}
+
+
+def _sink(reply: dict) -> tuple[ManagerModelAttemptAuditSink, list]:
+    calls: list = []
+
+    def commit(root: str, record: str) -> str:
+        calls.append((root, json.loads(record)))
+        return json.dumps(reply)
+
+    return ManagerModelAttemptAuditSink(Path("/run/manager"), commit=commit), calls
+
+
+@pytest.mark.parametrize("status", ["stored", "duplicate"])
+def test_a_stored_or_duplicate_receipt_lets_the_node_advance(status: str) -> None:
+    sink, calls = _sink(
+        {
+            "ok": True,
+            "value": {
+                "event_id": "event-1",
+                "model_attempt_id": _RECORD["model_attempt_id"],
+                "schema_version": "manyforge.program_model_attempt_commit.v1",
+                "status": status,
+            },
+        }
+    )
+    sink.commit(_RECORD)
+    assert calls == [("/run/manager", _RECORD)]
+
+
+def test_a_refusal_keeps_the_managers_code_and_raises() -> None:
+    sink, _calls = _sink({"ok": False, "error": {"code": "historian_storage_full", "message": "full"}})
+    with pytest.raises(ModelAttemptAuditCommitError, match="historian_storage_full"):
+        sink.commit(_RECORD)
+
+
+def test_a_receipt_for_another_attempt_is_refused() -> None:
+    sink, _calls = _sink(
+        {
+            "ok": True,
+            "value": {
+                "event_id": "event-1",
+                "model_attempt_id": "other",
+                "schema_version": "manyforge.program_model_attempt_commit.v1",
+                "status": "stored",
+            },
+        }
+    )
+    with pytest.raises(ModelAttemptAuditCommitError, match="invalid"):
+        sink.commit(_RECORD)

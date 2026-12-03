@@ -33,7 +33,7 @@ namespace {
 
 TEST(ArtifactCodec, DecodesOneClosedJsonModelDocument) {
   const auto candidate = parse_strict_json_model_yaml(R"(
-api_version: manyforge.cell_graph.v1
+api_version: manyforge.cell_graph.v2
 enabled: true
 optional: null
 count: 12

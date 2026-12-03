@@ -71,8 +71,8 @@ function listText(items: readonly string[]): string {
 
 /**
  * The confirmation of a power action: the host disables
- * the machine's members first, then shuts its controller down or restarts it
- * (a reboot prepares the machine again once its controller answers).
+ * the robot controller's members first, then shuts its controller down or restarts it
+ * (a reboot prepares the robot controller again once its controller answers).
  */
 export function confirmedActionText(action: string, state: ComponentState,
   states: readonly ComponentState[]): { title: string; body: string[] } {
@@ -88,11 +88,11 @@ export function confirmedActionText(action: string, state: ComponentState,
   }
   return { title: `Power off ${id}?`, body: [
     `Power off${first} shuts down the controller of ${id}.`,
-    `It stays off until it is switched on again at the machine; then Prepare ${id}.`,
+    `It stays off until it is switched on again at the robot controller; then Prepare ${id}.`,
   ] };
 }
 
-/** The components some other component names as its owner (the machines). */
+/** The components some other component names as its owner (the robot controllers). */
 export function ownerIds(states: readonly ComponentState[]): Set<string> {
   return new Set(states.flatMap((state) => (state.owner_id === undefined ? [] : [state.owner_id])));
 }
@@ -117,7 +117,7 @@ export interface ComponentTreeNode<T> {
 }
 
 /**
- * The items as one tree, in the given order: a machine's members under their
+ * The items as one tree, in the given order: a robot controller's members under their
  * owner, a mounted component under the component it is mounted on (the
  * owner wins when an item has both). An item whose parent isn't listed stays
  * at the top.
@@ -172,7 +172,7 @@ export function prepareAllTargets(states: readonly ComponentState[]): string[] {
 
 /**
  * Enable every non-simulator member and owner-less component that isn't
- * enabled yet; the backend prepares an unprepared one (and its machine) first.
+ * enabled yet; the backend prepares an unprepared one (and its robot controller) first.
  */
 export function enableAllTargets(states: readonly ComponentState[]): string[] {
   const owners = ownerIds(states);
@@ -196,20 +196,61 @@ export function codedErrorDetail(error: CodedError): string {
 
 export interface FaultPresentation {
   title: string;
+  /** The typed fault code, shown beside the catalogue text. */
+  code: string;
   detail: string;
   vendor: string | null;
   /** The action the fault names for the operator; null for `none`. */
   operatorAction: string | null;
+  /** When it began, in local time (`since 2026-11-24 15:02:03.123 (5 min ago)`);
+   * null when the owner sends no UTC time. */
+  since: string | null;
+  /** The same time in UTC, for the tooltip; null with `since`. */
+  sinceUtc: string | null;
+  /** A launch fault's last process output lines; null without them. */
+  outputTail: string | null;
 }
 
-export function faultPresentation(fault: Fault): FaultPresentation {
+export function faultPresentation(fault: Fault, nowMs = Date.now()): FaultPresentation {
   const vendor = [fault.vendor_code, fault.vendor_text].filter((part) => part !== undefined && part !== '');
   return {
     title: codedErrorText(fault),
+    code: fault.code,
     detail: codedErrorDetail(fault),
     vendor: vendor.length === 0 ? null : `Vendor: ${vendor.join(' · ')}`,
     operatorAction: fault.operator_action === 'none' ? null : actionLabel(fault.operator_action),
+    since: fault.since_utc_ns === undefined ? null : sinceText(fault.since_utc_ns, nowMs),
+    sinceUtc: fault.since_utc_ns === undefined ? null : utcText(fault.since_utc_ns),
+    outputTail: fault.output_tail ?? null,
   };
+}
+
+/** A UTC nanosecond time (decimal text) with date and milliseconds: `2026-11-24 14:02:03.123 UTC`. */
+export function utcText(utcNs: string): string {
+  return `${new Date(Number(BigInt(utcNs) / 1_000_000n)).toISOString().replace('T', ' ').replace('Z', '')} UTC`;
+}
+
+/** The same time in the browser's local time, with date and milliseconds:
+ * `2026-11-24 15:02:03.123`. Operators read local time; tooltips, copies and
+ * exports keep UTC (`utcText`). */
+export function localText(utcNs: string): string {
+  const time = new Date(Number(BigInt(utcNs) / 1_000_000n));
+  const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+  return `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())} `
+    + `${pad(time.getHours())}:${pad(time.getMinutes())}:${pad(time.getSeconds())}.${pad(time.getMilliseconds(), 3)}`;
+}
+
+/** A coarse elapsed time: `40 s`, `12 min`, `3 h 5 min`. */
+export function elapsedText(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/** When a state began, in local time: `since 2026-11-24 15:02:03.123 (12 min ago)`. */
+export function sinceText(utcNs: string, nowMs: number): string {
+  return `since ${localText(utcNs)} (${elapsedText(nowMs - Number(BigInt(utcNs) / 1_000_000n))} ago)`;
 }
 
 /** An e-stop as the operator reads it: "E-stop pressed or not yet cleared (C2)". */
@@ -224,7 +265,7 @@ export function stateLabel(state: ComponentState): string {
 
 /**
  * Whether Enable on this component has to recover first: it, or the
- * machine it belongs to, reports a fault or an e-stop. The preflight
+ * robot controller it belongs to, reports a fault or an e-stop. The preflight
  * decides what can be recovered; the simulator is never part of it.
  */
 export function needsRecovery(state: ComponentState, states: readonly ComponentState[]): boolean {
@@ -241,7 +282,7 @@ export function recoveryCauseText(row: RecoveryComponent): string {
   const vendor = row.cause?.vendor_code ?? null;
   const cause = row.stop !== null ? stopText({ ...row.stop })
     : row.cause !== null ? `${codedErrorText(row.cause)}${vendor === null ? '' : ` (${vendor})`}`
-      : row.eligibility === 'unknown' ? 'state unknown until its machine recovers' : 'ready';
+      : row.eligibility === 'unknown' ? 'state unknown until its robot controller recovers' : 'ready';
   return `${row.component_id}: ${cause}`;
 }
 
@@ -315,7 +356,7 @@ export function actionResultText(result: ActionResult): string {
 }
 
 /**
- * Cell latch cause kinds, as the operator reads them. A machine is one
+ * Cell latch cause kinds, as the operator reads them. A robot controller is one
  * cause: its fault names the members it concerns.
  */
 export function latchCauseText(cause: CellLatch['causes'][number]): string {

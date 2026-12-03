@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from manyforge_behavior.catalog import NodeCatalog
-from manyforge_behavior import qualified_node_extensions as extension
 
 BUILTIN_EXECUTABLE_PACKAGE_ID = "manyforge_behavior"
 _BUILD_TOKEN = object()
@@ -63,7 +62,7 @@ class NodeRegistry:
     def record(
         self,
         node_id: str,
-        engine_id: str = "py_trees",
+        engine_id: str = "program_engine",
     ) -> ExecutableRegistryRow:
         try:
             return self._by_node_engine[(node_id, engine_id)]
@@ -72,7 +71,7 @@ class NodeRegistry:
                 f"node {node_id!r} has no {engine_id!r} executable registry row"
             ) from exc
 
-    def contains(self, node_id: str, engine_id: str = "py_trees") -> bool:
+    def contains(self, node_id: str, engine_id: str = "program_engine") -> bool:
         return (node_id, engine_id) in self._by_node_engine
 
     @property
@@ -81,7 +80,7 @@ class NodeRegistry:
 
     @property
     def node_ids(self) -> tuple[str, ...]:
-        return tuple(row.node_id for row in self._rows if row.engine_id == "py_trees")
+        return tuple(row.node_id for row in self._rows if row.engine_id == "program_engine")
 
     def canonical_projection(self) -> list[dict[str, str]]:
         return [row.to_dict() for row in self._rows]
@@ -90,21 +89,13 @@ class NodeRegistry:
 def build_node_registry(catalog: NodeCatalog) -> NodeRegistry:
     """Derive the total canonical built-in registry from catalog runner rows."""
 
-    try:
-        extension.verify_composition(catalog)
-    except (OSError, ValueError) as exc:
-        raise NodeRegistryError(str(exc)) from exc
     rows = tuple(
         sorted(
             ExecutableRegistryRow(
                 node_id=entry.id,
                 engine_id=engine_id,
                 implementation_id=implementation_id,
-                executable_package_id=(
-                    extension.PACKAGE_ID
-                    if entry.id == extension.NODE_ID
-                    else BUILTIN_EXECUTABLE_PACKAGE_ID
-                ),
+                executable_package_id=BUILTIN_EXECUTABLE_PACKAGE_ID,
             )
             for entry in catalog.entries
             for engine_id, implementation_id in entry.runner_implementation_ids.items()

@@ -10,6 +10,7 @@ from manyforge_headless_api.control_protocol import (
     ExecutionIngressStamp,
 )
 from manyforge_headless_api.execution import ExecutionCommandClient
+from manyforge_headless_api.tests.fake_gateway import FakeGateway
 from manyforge_headless_api.identity import RequestAdmission
 from manyforge_headless_api.native import HeadlessApiError
 from manyforge_headless_api.tests.test_execution_events import (
@@ -82,8 +83,7 @@ def _payload(model):
 
 
 def _client(exchange, calls, result):
-    client = object.__new__(ExecutionCommandClient)
-    client._exchange = exchange
+    client = ExecutionCommandClient(FakeGateway(exchange))
     client.submit = lambda request, **_kwargs: (calls.append("submit") or result)
     client.stop = lambda request, **_kwargs: (calls.append("stop") or {"ok": True})
     return client
@@ -106,17 +106,6 @@ def test_direct_motion_reaches_native_submit_without_bridge(native_ok):
     assert response.code == ("operation_start_received" if native_ok else "component_not_ready")
 
 
-def test_other_program_id_motion_reaches_native_submit():
-    calls = []
-    payload = _payload(_direct_motion_request())
-    payload["program_id"] = "ordinary.program"
-    client = _client(lambda _command: pytest.fail("unexpected execution bridge request"),
-                     calls, {"ok": True, "accepted": {}})
-    response, _ = _dispatch(_Service(client), payload)
-    assert response.disposition == "received"
-    assert calls == ["submit"]
-
-
 def test_gripper_does_not_sync():
     calls = []
     client = _client(lambda _command: pytest.fail("unexpected payload sync"),
@@ -126,7 +115,7 @@ def test_gripper_does_not_sync():
     assert calls == ["submit"]
 
 
-def test_set_tcp_does_not_sync_even_with_direct_motion_program_id():
+def test_set_tcp_does_not_sync():
     from manyforge_headless_api.models import OperationIntentRequest
     from manyforge_headless_api.tests.test_models import _planning_operation
 
@@ -135,7 +124,6 @@ def test_set_tcp_does_not_sync_even_with_direct_motion_program_id():
         "tcp": {"kind": "default_of_target",
                 "target": {"component_id": "robot", "command_target_id": "arm"}},
     })
-    body["program_id"] = "manyforge.direct_control.motion"
     calls = []
     client = _client(lambda _command: pytest.fail("unexpected payload sync"),
                      calls, {"ok": True, "accepted": {}})
@@ -177,16 +165,3 @@ def test_unavailable_motion_is_rejected_before_submit():
     assert response.disposition == "rejected"
     assert response.code == "command_not_allowed"
     assert calls == []
-
-
-def test_mixed_operation_reaches_native_submit():
-    calls = []
-    motion = _payload(_direct_motion_request())
-    gripper = _payload(_direct_command_request())
-    motion["participants"].append(gripper["participants"][0])
-    motion["coordination_policy"] = "coordinated_all"
-    client = _client(lambda _command: pytest.fail("unexpected execution bridge request"),
-                     calls, {"ok": True, "accepted": {}})
-    response, _ = _dispatch(_Service(client), motion)
-    assert response.disposition == "received"
-    assert calls == ["submit"]

@@ -5,11 +5,12 @@ materialized, digest-checked package, and serves Composer on the network at
 port 9000. It keeps a launch record so that `status` and `stop` act only on the
 processes or container it started.
 
-This is install option 3 of the
+This is install option 4 of the
 [workbench guide](DEVELOPMENT_WORKBENCH.md#install). For everyday use, follow
-that guide's option 1 or 2 instead: the workbench builds from your checkout,
-serves Composer with hot reload at `http://localhost:3000`, covers the Mock,
-Isaac and Real lanes, and needs no package preparation. This page covers only
+that guide's option 1 (the prebuilt ManyForge image, Composer at
+`http://localhost:9000`) or, for development, option 2 or 3 (built from your
+checkout, Composer with hot reload at `http://localhost:3000`) instead: they
+cover the Mock, Isaac and Real lanes and need no package preparation. This page covers only
 what differs for the operator launcher.
 
 Use the operator launcher when you need one of these:
@@ -68,10 +69,10 @@ starts each component's processes, including the AI assistant's bridge.
 |---|---|---|
 | Composer (built frontend, no Vite) | 9000 | all interfaces |
 | Headless API | 9010 | loopback |
-| Program runner | 9011 | loopback |
+| Program runner | none (local sockets) | |
 | Manager | none (local sockets) | |
 
-All three ports must be free; ports are fixed. The workbench uses 3000 and 9020
+Both ports must be free; ports are fixed. The workbench uses 3000 and 9020
 for its frontend and Composer instead of 9000. Composer has no login: expose
 port 9000 only on a trusted network.
 
@@ -157,7 +158,7 @@ manyforge-operator [--state-root DIR] [--instance-id ID] [--json] {start,status,
   `.manyforge-var/operator` under the current directory).
 - `--instance-id`: one launch instance (default `workbench`). Use the same
   value for `status` and `stop`.
-- `--json`: print `manyforge.operator_command_result.v2` JSON objects, one per
+- `--json`: print `manyforge.operator_command_result.v3` JSON objects, one per
   line. `start` prints one object, except the standard profile, which prints
   two: `started` once the owners are ready, then `stopped` when the
   application ends.
@@ -185,7 +186,6 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id isaac --json \
   --remote-install-root "$R/package" \
   --remote-node-catalog-path "$R/manyforge/manyforge_behavior/resources/node_catalog.yaml" \
   --remote-alarm-catalog-path "$R/manyforge/manyforge_headless/resources/operator-alarm-catalog.v1.yaml" \
-  --remote-simulation-control-config "$R/manyforge/manyforge_ros_bringup/config/isaac_program_simulation_site.json" \
   --remote-manager-executable "$R/unused/manyforge_manager_daemon" \
   --remote-state-root "$R/operator-state" \
   --remote-bridge-state-root "$R/bridge-state" \
@@ -215,7 +215,6 @@ the runtime host with
 | `--remote-cache-root`, `--remote-runtime-root`, `--remote-evidence-root` | Required absolute paths: build cache, persistent runtime state (not `/tmp`, `/run` or tmpfs), evidence exports. |
 | `--remote-install-root` | Required. Package root on the runtime host; mounted read-only. Its aggregate is checked again in the container. |
 | `--remote-node-catalog-path`, `--remote-alarm-catalog-path` | Required. Catalog files on the runtime host. |
-| `--remote-simulation-control-config` | Required. Isaac simulation-control site file. |
 | `--cell-id`, `--canonical-empty-admission-filename` | Set both to a cell in the package. |
 | `--package-aggregate-sha256`, `--compiler-build-manifest-sha256`, `--node-environment-sha256` | Required digests (see above). |
 | `--remote-composer-static-dir` | Optional. Built frontend with `index.html`. Default: the build step builds `manyforge_composer/frontend/dist` from the remote checkout. |
@@ -248,8 +247,7 @@ container.
 
 Requires a host ROS 2 install (see [Profiles](#profiles)). Run in a shell where
 that ROS environment is sourced and where `manyforge_headless_api`,
-`manyforge_program_runner`, `manyforge_composer` and
-`manyforge_assistant_bridge` import from `python3` (the AI assistant
+`manyforge_composer` and `manyforge_assistant_bridge` import from `python3` (the AI assistant
 component runs the bridge).
 
 ```bash
@@ -276,7 +274,6 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id workbench --json \
 | `--cell-id`, `--canonical-empty-admission-filename` | Set both to a cell in the package. |
 | `--advertised-host` | Address used in the Composer URL (default `localhost`). |
 | `--composer-static-dir` | Optional built frontend with `index.html`. Default: `manyforge_composer/frontend/dist` in the source tree, if built (`npm ci && npm run build` there); without one Composer serves only its API. |
-| `--simulation-control-config` | Optional simulation-control site file for the Program runner. |
 | `--expected-source-fingerprint`, `--expected-head-commit`, `--expected-head-tree` | Optional; start refuses a source that differs. Also accepted by `isaac`. |
 | `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--readiness-timeout-s` is accepted but not used by `standard`. |
 
@@ -294,7 +291,7 @@ The launcher keeps all files of an instance under `$STATE_ROOT/$INSTANCE_ID/`
 | `data/` | Saved data, kept across starts: persistent Program values (`data/program-runner/persistent-keys.v<N>.json`, named by its format version; an earlier-format file there is left in place and not read), Composer settings (`data/composer/`) and the Program workspace (`data/program-workspace/`). |
 | `history/` | History (`history.v<N>.sqlite3`); see [Observability](OBSERVABILITY.md#runtime-events). |
 | `operator/` | The launch record (`operator/launch_instance.json`) and the instance lock. |
-| `current/` | Everything one start writes while it runs: journals, sockets, published files. |
+| `current/` | Everything one start writes while it runs: journals, sockets, published files, motion-trace snapshots for debug exports (`current/motion-traces/`, at most 64 MiB, oldest first; start with `MANYFORGE_MOTION_TRACE_DIR=` empty to keep traces inline) and, once it has ended, how the application ended (`current/manager-run/application-end.json`, see [Observability](OBSERVABILITY.md#how-the-application-ended)). |
 | `previous-runs/`, `session-reports/` | Earlier runs and their reports. |
 
 At each start the previous `current/` moves to `previous-runs/<id>` before any
@@ -378,7 +375,10 @@ Open `http://<advertised-host>:9000/` once `start` or `status` reports
    [Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt).
    These are operational stops; emergency stops belong to the cell's own
    safety system.
-5. **Save Scenario** or **Save Scenario as** to keep your changes. The
+5. **Save Scenario** or **Save Scenario as** to keep your changes. Save
+   writes what is applied, so a saved Scenario always loads again: Apply
+   your edits first. With edits that are not applied, Save asks once and
+   then writes the applied state; the edits stay in the Draft. The
    Untitled Scenario is read-only: **Save Scenario** is disabled for it and
    **Save Scenario as** names and places it, then continues in the saved
    project. Unsaved Untitled changes are lost when Composer restarts.
@@ -414,7 +414,7 @@ owns. Repeating `stop` on a stopped instance reports `already_stopped`.
 | `operator_configuration_invalid` | A flag is missing or invalid; the message names it. |
 | `source_dirty`, `source_identity_mismatch` | Use a clean checkout; for `isaac`, the same commit on both hosts. |
 | `package_aggregate_mismatch`, `package_aggregate_unavailable` | Recompute the digest of the exact package root; do not edit the root. |
-| `port_occupied` | Free 9000, 9010 or 9011. Ports cannot be remapped. |
+| `port_occupied` | Free 9000 or 9010. Ports cannot be remapped. |
 | `journald_unavailable` | `standard` needs `systemd-cat` and the journald socket. |
 | `application_exited` | A process of the application exited and the Manager ended the application (`start` exits with status 73). Its log names the process; read it, then start again. |
 | `application_stop_incomplete` | A step of the application's stop was forced or did not complete (`start` exits with status 73). The Manager's log names the step. The next start treats this run as ended uncleanly. Check that the robot has stopped before starting again. |
@@ -426,7 +426,7 @@ owns. Repeating `stop` on a stopped instance reports `already_stopped`.
 | `runtime_host_unavailable`, `remote_protocol_invalid` | SSH or the runtime host failed. Absence cannot be proved; restore the host, then run `status`. |
 | `container_identity_mismatch` | Another container has that name. It is not adopted. |
 | `incompatible_owner`, `stale_launch_record` | The instance has a different configuration or still owns resources. `stop` it, or use another `--instance-id`. |
-| `status_record_invalid` | The record is unreadable, or it is an `isaac` record from an older launcher that started Isaac Sim itself. Stop the old runtime, then use a new instance. |
+| `status_record_invalid` | The record is unreadable, is in the format of an earlier ManyForge version (it is not read or converted), or is an `isaac` record from an older launcher that started Isaac Sim itself. Stop the old runtime with the version that started it, then use a new instance. |
 | `cleanup_deadline_exceeded` | `stop` could not prove everything stopped. Investigate, then run `stop` again. |
 | `instance_unavailable` | No record exists for this state root and instance ID. |
 

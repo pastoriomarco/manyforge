@@ -518,6 +518,50 @@ TEST(ComponentCoordinator, PublishesTheAdaptersDetailsAsReported) {
   EXPECT_EQ(f.publications.last()[0].details, observed.details);
 }
 
+TEST(ComponentCoordinator, StampsTheUtcTimeOfAFaultAndAStopOnceAndKeepsIt) {
+  Fixture f;
+  const auto utc_now = [] {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
+  f.clock.set(5'000);
+  auto observed = Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown,
+                           Fault{FaultCode::kProcessExited, "exited", true,
+                                 FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
+                                 {}, 4'000});
+  observed.fault->details = {{"output_tail", "last line"}};
+  observed.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 5'000};
+  f.robot->set_state(observed);
+  const auto before = utc_now();
+  f.coordinator.Refresh();
+  const auto after = utc_now();
+  const auto first = f.publications.last()[0];
+  ASSERT_TRUE(first.fault && first.stop);
+  // The fault began 1 us before the read: its UTC time is 1 us before the
+  // UTC clock read with it; the stop began at the read.
+  EXPECT_GE(first.fault->since_utc_ns, before - 1'000);
+  EXPECT_LE(first.fault->since_utc_ns, after - 1'000);
+  EXPECT_GE(first.stop->since_utc_ns, before);
+  EXPECT_LE(first.stop->since_utc_ns, after);
+  EXPECT_EQ(first.fault->details, observed.fault->details);
+
+  // The same fault and stop keep their UTC times: nothing new is published.
+  const auto published = f.publications.count();
+  f.clock.advance(1'000'000);
+  f.coordinator.Refresh();
+  EXPECT_EQ(f.publications.count(), published);
+  EXPECT_EQ(f.coordinator.States()[0].fault->since_utc_ns, first.fault->since_utc_ns);
+  EXPECT_EQ(f.coordinator.States()[0].stop->since_utc_ns, first.stop->since_utc_ns);
+
+  // A new stop instant is stamped again.
+  observed.stop->since_ns = f.clock.now();
+  f.robot->set_state(observed);
+  f.coordinator.Refresh();
+  EXPECT_GE(f.publications.last()[0].stop->since_utc_ns, after);
+  EXPECT_EQ(f.publications.last()[0].fault->since_utc_ns, first.fault->since_utc_ns);
+}
+
 TEST(ComponentCoordinator, RemovedComponentsLeaveTheCell) {
   Fixture f;
   ASSERT_TRUE(f.coordinator.Submit("gripper", ComponentAction::kDisable).ok());
@@ -820,8 +864,8 @@ TEST(ComponentCoordinator, AStopCallbackRunsWithoutTheCoordinatorsLock) {
   ASSERT_TRUE(publications.wait_last_action("gripper"));
 }
 
-/// A machine `lite6` with its arm and controller I/O members.
-struct MachineFixture {
+/// A robot controller `lite6` with its arm and controller I/O members.
+struct RobotControllerFixture {
   FakeClock clock;
   Publications publications;
   std::shared_ptr<FakeAdapter> owner = std::make_shared<FakeAdapter>(
@@ -830,7 +874,7 @@ struct MachineFixture {
   std::shared_ptr<FakeAdapter> io = std::make_shared<FakeAdapter>();
   ComponentCoordinator coordinator{clock, publications.sink()};
 
-  MachineFixture() {
+  RobotControllerFixture() {
     static_cast<void>(coordinator.SetComponents({{"lite6", owner, std::nullopt, std::nullopt, true},
                                                  {"lite6_robot", arm, "lite6", "arm"},
                                                  {"lite6_io", io, "lite6", "controller_io"}}));
@@ -838,7 +882,7 @@ struct MachineFixture {
 };
 
 TEST(ComponentCoordinator, ApplyAndOwnerRecoverExcludeEachOtherForAffectedMember) {
-  MachineFixture f;
+  RobotControllerFixture f;
   std::vector<std::string> reserved;
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kRecover).ok());
   ASSERT_TRUE(f.owner->wait_running());
@@ -857,15 +901,15 @@ TEST(ComponentCoordinator, ApplyAndOwnerRecoverExcludeEachOtherForAffectedMember
   ASSERT_TRUE(f.publications.wait_last_action("lite6"));
 }
 
-Fault MachineFault() {
+Fault RobotControllerFault() {
   return Fault{FaultCode::kVendorFault, "system real time error", true,
                FaultOperatorAction::kRecover, "C26", "System Real Time Error",
                {"lite6_robot", "lite6_io"}, 0};
 }
 
 TEST(ComponentCoordinator, RecoveryPreflightReadsMemberCauseWithoutOwnerMask) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   Fault member_fault{FaultCode::kStreamStale, "measured joints stale", true,
                      FaultOperatorAction::kRecover, std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, member_fault));
@@ -892,7 +936,7 @@ TEST(ComponentCoordinator, RecoveryFactsExcludeSimulatorAndUnknownState) {
   EXPECT_EQ(RecoveryFact(state).eligibility, "excluded");
   state.capabilities.clear();
   state.lifecycle = ComponentLifecycle::kFault;
-  state.fault = MachineFault();
+  state.fault = RobotControllerFault();
   state.fault->clearable = false;
   EXPECT_EQ(RecoveryFact(state).eligibility, "blocked");
   state.fault->clearable = true;
@@ -904,9 +948,9 @@ TEST(ComponentCoordinator, RecoveryFactsExcludeSimulatorAndUnknownState) {
 }
 
 TEST(ComponentCoordinator, ConfirmedRecoveryEnableRunsOrderedPhasesOnce) {
-  MachineFixture f;
+  RobotControllerFixture f;
   std::vector<std::string> reserved;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   Fault fault{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
               std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, fault));
@@ -940,8 +984,8 @@ TEST(ComponentCoordinator, ConfirmedRecoveryEnableRunsOrderedPhasesOnce) {
 }
 
 TEST(ComponentCoordinator, ChangedPublicationAfterOwnerRecoverStopsBeforeMember) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
   ASSERT_TRUE(preflight.ok());
   const auto confirmed = std::vector{RecoveryFact(*preflight.value().owner), RecoveryFact(preflight.value().member)};
@@ -960,8 +1004,8 @@ TEST(ComponentCoordinator, ChangedPublicationAfterOwnerRecoverStopsBeforeMember)
 }
 
 TEST(ComponentCoordinator, UnknownOwnerRecoveryNeverEnablesMember) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
   ASSERT_TRUE(preflight.ok());
   const auto confirmed = std::vector{RecoveryFact(*preflight.value().owner), RecoveryFact(preflight.value().member)};
@@ -975,8 +1019,8 @@ TEST(ComponentCoordinator, UnknownOwnerRecoveryNeverEnablesMember) {
   EXPECT_TRUE(f.arm->runs().empty());
 }
 
-TEST(ComponentCoordinator, PlainEnableRefusesAStoppedMachine) {
-  MachineFixture f;
+TEST(ComponentCoordinator, PlainEnableRefusesAStoppedRobotController) {
+  RobotControllerFixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
   stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
   f.owner->set_state(std::move(stopped));
@@ -987,10 +1031,10 @@ TEST(ComponentCoordinator, PlainEnableRefusesAStoppedMachine) {
 }
 
 // 2026-11-08 (maintainer): an e-stop is normal: it gates motion only. A
-// member of a machine that reports one still prepares (Load works with the
+// member of a robot controller that reports one still prepares (Load works with the
 // e-stop pressed).
-TEST(ComponentCoordinator, AStoppedMachinesMemberStillPrepares) {
-  MachineFixture f;
+TEST(ComponentCoordinator, AStoppedRobotControllersMemberStillPrepares) {
+  RobotControllerFixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
   stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
   f.owner->set_state(std::move(stopped));
@@ -999,8 +1043,8 @@ TEST(ComponentCoordinator, AStoppedMachinesMemberStillPrepares) {
 }
 
 TEST(ComponentCoordinator, UnknownMemberCanEnableOnlyAfterOwnerRecoveryRevealsNoCause) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   f.arm->set_state(Observed(ComponentLifecycle::kOffline, ComponentActivity::kUnknown));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
   ASSERT_TRUE(preflight.ok());
@@ -1022,7 +1066,7 @@ TEST(ComponentCoordinator, UnknownMemberCanEnableOnlyAfterOwnerRecoveryRevealsNo
 }
 
 TEST(ComponentCoordinator, CompositeRefusesWhileSiblingActionIsRunning) {
-  MachineFixture f;
+  RobotControllerFixture f;
   ASSERT_TRUE(f.coordinator.Submit("lite6_io", ComponentAction::kEnable).ok());
   ASSERT_TRUE(f.io->wait_running());
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
@@ -1038,8 +1082,8 @@ TEST(ComponentCoordinator, CompositeRefusesWhileSiblingActionIsRunning) {
 // OD-312: changed causes refuse with their own code (the GUI re-reads and
 // shows them); a changed configuration stays `stale_generation`.
 TEST(ComponentCoordinator, ChangedCausesAtSubmitAreAConfirmationChangeNotAStaleGeneration) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
   ASSERT_TRUE(preflight.ok());
   const auto confirmed = std::vector{RecoveryFact(*preflight.value().owner), RecoveryFact(preflight.value().member)};
@@ -1057,8 +1101,8 @@ TEST(ComponentCoordinator, ChangedCausesAtSubmitAreAConfirmationChangeNotAStaleG
 }
 
 TEST(ComponentCoordinator, ChangedMemberCauseAfterOwnerRecoveryNeverRunsMember) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
   ASSERT_TRUE(preflight.ok());
   const auto confirmed = std::vector{RecoveryFact(*preflight.value().owner), RecoveryFact(preflight.value().member)};
@@ -1077,8 +1121,8 @@ TEST(ComponentCoordinator, ChangedMemberCauseAfterOwnerRecoveryNeverRunsMember) 
 }
 
 TEST(ComponentCoordinator, MemberCauseClearedByOwnerRecoveryNeedsNoMemberRecover) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   Fault fault{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
               std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, fault));
@@ -1100,7 +1144,7 @@ TEST(ComponentCoordinator, MemberCauseClearedByOwnerRecoveryNeedsNoMemberRecover
 }
 
 TEST(ComponentCoordinator, MembersCarryTheirOwnerAndRole) {
-  MachineFixture f;
+  RobotControllerFixture f;
   const auto states = f.publications.last();
   ASSERT_EQ(states.size(), 3U);
   EXPECT_FALSE(states[0].owner_id);
@@ -1114,7 +1158,7 @@ TEST(ComponentCoordinator, MembersCarryTheirOwnerAndRole) {
 }
 
 TEST(ComponentCoordinator, MembersAreOfflineThroughAnUnusableOwner) {
-  MachineFixture f;
+  RobotControllerFixture f;
   auto offline = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
   offline.reason = ComponentStateReason{"shutdown_by_operator", "shut down by the operator"};
   f.owner->set_state(offline);
@@ -1136,7 +1180,7 @@ TEST(ComponentCoordinator, MembersAreOfflineThroughAnUnusableOwner) {
   f.coordinator.Refresh();
   EXPECT_EQ(f.publications.last()[1].reason->message, "through lite6: not prepared");
 
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   f.coordinator.Refresh();
   states = f.publications.last();
   EXPECT_EQ(states[0].fault->concerns, (std::vector<std::string>{"lite6_robot", "lite6_io"}));
@@ -1152,7 +1196,7 @@ TEST(ComponentCoordinator, MembersAreOfflineThroughAnUnusableOwner) {
 }
 
 TEST(ComponentCoordinator, MemberActionsWaitForAPreparedOwner) {
-  MachineFixture f;
+  RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   const auto refused = f.coordinator.Submit("lite6_robot", ComponentAction::kEnable);
   ASSERT_FALSE(refused.ok());
@@ -1170,7 +1214,7 @@ TEST(ComponentCoordinator, MemberActionsWaitForAPreparedOwner) {
 }
 
 TEST(ComponentCoordinator, SharedOwnerRecoverKeepsNormalActionBookkeeping) {
-  MachineFixture f;
+  RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   const auto ordinary = f.coordinator.Submit("lite6_robot", ComponentAction::kRecover);
   ASSERT_FALSE(ordinary.ok());
@@ -1197,7 +1241,7 @@ TEST(ComponentCoordinator, SharedOwnerRecoverKeepsNormalActionBookkeeping) {
 }
 
 TEST(ComponentCoordinator, SharedOwnerRecoverStillRequiresItsDeclaredOwner) {
-  MachineFixture f;
+  RobotControllerFixture f;
   f.io->set_shared_owner_recovery(true);
   static_cast<void>(f.coordinator.SetComponents({{"io", f.io, "missing", "io"}}));
   const auto refused = f.coordinator.Submit("io", ComponentAction::kRecover);
@@ -1207,9 +1251,9 @@ TEST(ComponentCoordinator, SharedOwnerRecoverStillRequiresItsDeclaredOwner) {
 }
 
 TEST(ComponentCoordinator, RecoverableSharedOwnerFaultRemainsVisibleOnItsMember) {
-  MachineFixture f;
+  RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
-  auto fault = MachineFault();
+  auto fault = RobotControllerFault();
   fault.code = FaultCode::kProcessExited;
   fault.message = "shared owner failed";
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, fault));
@@ -1230,10 +1274,10 @@ TEST(ComponentCoordinator, RecoverableSharedOwnerFaultRemainsVisibleOnItsMember)
 }
 
 TEST(ComponentCoordinator, StalledMemberKeepsItsOwnFaultWhenOwnerIsAlsoStalled) {
-  MachineFixture f;
-  auto owner_fault = MachineFault();
+  RobotControllerFixture f;
+  auto owner_fault = RobotControllerFault();
   owner_fault.code = FaultCode::kOwnerStalled;
-  owner_fault.message = "owner /machine stalled in task one";
+  owner_fault.message = "owner /robot_controller stalled in task one";
   auto member_fault = owner_fault;
   member_fault.message = "owner /epoch stalled in task two";
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, owner_fault));
@@ -1251,7 +1295,7 @@ TEST(ComponentCoordinator, StalledMemberKeepsItsOwnFaultWhenOwnerIsAlsoStalled) 
 }
 
 TEST(ComponentCoordinator, OwnersOfferNoEnableOrDisable) {
-  MachineFixture f;
+  RobotControllerFixture f;
   for (const auto action : {ComponentAction::kEnable, ComponentAction::kDisable}) {
     const auto refused = f.coordinator.Submit("lite6", action);
     ASSERT_FALSE(refused.ok());
@@ -1289,7 +1333,7 @@ std::optional<ComponentActionInProgress> PublishedAction(Publications& publicati
 }
 
 TEST(ComponentCoordinator, AnOwnersPowerActionDisablesItsMembersFirstAsTheirOwnActions) {
-  MachineFixture f;
+  RobotControllerFixture f;
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kPowerOff).ok());
   ASSERT_TRUE(f.arm->wait_running());
   EXPECT_EQ(f.arm->runs(), std::vector<ComponentAction>{ComponentAction::kDisable});
@@ -1317,7 +1361,7 @@ TEST(ComponentCoordinator, AnOwnersPowerActionDisablesItsMembersFirstAsTheirOwnA
 }
 
 TEST(ComponentCoordinator, AFailedMemberDisableEndsTheOwnersPowerAction) {
-  MachineFixture f;
+  RobotControllerFixture f;
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kReboot).ok());
   ASSERT_TRUE(f.arm->wait_running());
   f.arm->finish(Outcome(ActionOutcome::kFailed, Error("ros2_control_refused", "refused")));
@@ -1334,7 +1378,7 @@ TEST(ComponentCoordinator, AFailedMemberDisableEndsTheOwnersPowerAction) {
 }
 
 TEST(ComponentCoordinator, AnOwnersPowerActionWaitsForItsMembersActions) {
-  MachineFixture f;
+  RobotControllerFixture f;
   ASSERT_TRUE(f.coordinator.Submit("lite6_io", ComponentAction::kDisable).ok());
   const auto refused = f.coordinator.Submit("lite6", ComponentAction::kPowerOff);
   ASSERT_FALSE(refused.ok());
@@ -1416,7 +1460,7 @@ TEST(ComponentCoordinator, ASucceededActionWhoseStateDoesntShowItFails) {
 // carries the failure itself.
 TEST(ComponentCoordinator, MemberPrepareRightAfterOwnerPrepareIsAccepted) {
   {
-    MachineFixture f;
+    RobotControllerFixture f;
     f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
     ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kPrepare).ok());
     ASSERT_TRUE(f.owner->wait_running());
@@ -1428,7 +1472,7 @@ TEST(ComponentCoordinator, MemberPrepareRightAfterOwnerPrepareIsAccepted) {
     f.arm->finish(Succeeded());
     ASSERT_TRUE(f.publications.wait_last_action("lite6_robot"));
   }
-  MachineFixture f;
+  RobotControllerFixture f;
   f.owner->set_follows(false);
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kPrepare).ok());
@@ -1444,15 +1488,20 @@ TEST(ComponentCoordinator, MemberPrepareRightAfterOwnerPrepareIsAccepted) {
   EXPECT_EQ(member.error().code, "owner_not_prepared");
 }
 
-TEST(CellLatchCauses, AMachineIsOneCauseThroughItsOwner) {
-  MachineFixture f;
-  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, MachineFault()));
+TEST(CellLatchCauses, ARobotControllerIsOneCauseThroughItsOwner) {
+  RobotControllerFixture f;
+  f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   f.coordinator.Refresh();
   const auto causes = cell_latch_causes(f.coordinator.States());
   ASSERT_EQ(causes.size(), 1U);
   EXPECT_EQ(causes[0].component_id, "lite6");
   EXPECT_EQ(causes[0].kind, CellLatchCauseKind::kFault);
-  EXPECT_EQ(causes[0].fault, MachineFault());
+  // The published fault carries the UTC time of its `since_ns`.
+  ASSERT_TRUE(causes[0].fault);
+  EXPECT_GT(causes[0].fault->since_utc_ns, 0);
+  auto expected = RobotControllerFault();
+  expected.since_utc_ns = causes[0].fault->since_utc_ns;
+  EXPECT_EQ(causes[0].fault, expected);
 
   // Members listed before their owner still yield the owner once.
   auto states = f.coordinator.States();
@@ -1474,7 +1523,7 @@ TEST(CellLatchCauses, AMachineIsOneCauseThroughItsOwner) {
 }
 
 TEST(CellLatchCauses, ANotPreparedOwnerAndItsMembersAreNoCause) {
-  MachineFixture f;
+  RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   f.coordinator.Refresh();
   const auto states = f.coordinator.States();
@@ -1489,7 +1538,7 @@ TEST(CellLatchCauses, ANotPreparedOwnerAndItsMembersAreNoCause) {
 TEST(CellLatchCauses, OfflineByTheOperatorsPowerActionIsNoCause) {
   for (const auto* code : {"shutdown_by_operator", "component_rebooting"}) {
     SCOPED_TRACE(code);
-    MachineFixture f;
+    RobotControllerFixture f;
     auto offline = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
     offline.reason = ComponentStateReason{code, "by the operator"};
     f.owner->set_state(offline);
@@ -1537,7 +1586,7 @@ TEST(CellLatchCauses, SimResetCapabilityExemptsOnlyTheSimulatorState) {
 
   auto owner = Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle);
   owner.component_id = "robot_owner";
-  owner.fault = MachineFault();
+  owner.fault = RobotControllerFault();
   auto arm = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
   arm.component_id = "robot_arm";
   arm.owner_id = "robot_owner";
@@ -1563,7 +1612,7 @@ TEST(CellLatchCauses, SimulatorExemptionDoesNotExemptOtherMembersOfSharedOwner) 
     auto owner = Observed(lifecycle, ComponentActivity::kIdle);
     owner.component_id = "robot_owner";
     if (lifecycle == ComponentLifecycle::kFault) {
-      owner.fault = MachineFault();
+      owner.fault = RobotControllerFault();
     } else {
       owner.reason = ComponentStateReason{"process_exited", "The owner exited."};
     }

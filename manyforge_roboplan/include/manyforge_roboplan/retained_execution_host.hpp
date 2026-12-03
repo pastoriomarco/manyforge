@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -44,7 +45,6 @@ class RetainedGripperRuntime;
 struct RetainedExecutionHostConfig final {
   core::CacheConfig cache;
   core::ExecutionKernelConfig kernel;
-  SimpleSchedulerConfig scheduler;
   /// Exact motion-resource order from the retained runtime-unit product.
   /// Empty remains available only to lower-level fixtures that intentionally
   /// bootstrap from the scene's already-established state.
@@ -133,7 +133,7 @@ public:
       std::shared_ptr<core::IPlanningSceneSynchronizer> target);
 
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  SynchronizeBeforePlanning() override;
+  SynchronizeBeforePlanning(std::span<const core::SceneResourceId> between_nodes_resources = {}) override;
 
 private:
   std::mutex mutex_;
@@ -254,6 +254,9 @@ struct RetainedExecutionHostInput final {
       ordinary_motion_jerk{};
   /// Cell-wide render wake shared by independently owned robot channels.
   std::shared_ptr<RetainedObservationWake> observation_wake{};
+  /// The cell's observed-state sources for this robot's Kernel: the other
+  /// components are placed where they are observed. Empty: none.
+  std::shared_ptr<const core::CellModelStateHandle> cell_model_state{};
   /// When set, the Deployment-authored fault Stop profile
   /// below is the motion target's fault profile, read directly (absent means
   /// no fault profile); nothing is derived from the operator profile. Unset
@@ -470,15 +473,19 @@ struct RetainedExecutionHost final {
       const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &expected,
       void (*commit)(void *) noexcept, void *context) const;
 
-  /// Render-only viewer input: the enabled measured source currently prepared
-  /// for this runtime's motion target, or empty. Never waits on the route
-  /// publication fence (contention reads as absent); grants no state
-  /// authority, readiness or freshness beyond the source's own budget.
+  /// The enabled measured source currently prepared for this runtime's
+  /// motion target, or empty when none is prepared. Lock-free: it reads the
+  /// last published snapshot of the prepared sources together with the
+  /// motion target they were published for, so it never waits on the route
+  /// publication fence and never pairs a new binding with an old source or
+  /// sees a staged or rolled-back route. Grants no state authority, readiness
+  /// or freshness beyond the source's own budget.
   [[nodiscard]] std::optional<core::RequiredRobotMeasuredStateSource>
   TryReadMotionMeasuredSource() const;
 
 private:
   friend class RetainedGripperRoutePublicationOwner;
+  friend class RetainedExecutionHostTestAccess;
   [[nodiscard]] core::Result<std::shared_ptr<RetainedGripperRoutePublicationOwner>>
   CurrentIndependentGripperRouteOwner(const core::ControlDomainId& domain) const;
   std::weak_ptr<RetainedExecutionHost> installed_self_;
@@ -496,8 +503,24 @@ private:
       const core::ConfigurationFenceId &fence_id,
       const core::ConfigurationFenceScopeDTO &scope);
 
+  /// One immutable published pairing of the prepared measured sources with
+  /// the motion target they serve, for lock-free readers.
+  struct MotionMeasuredSourceSnapshot final {
+    core::ControllableComponentId controllable_component_id;
+    core::CommandTargetId command_target_id;
+    std::shared_ptr<const RetainedPreparedRobotMeasuredSources> sources;
+  };
+  /// Republishes motion_measured_source_ from motion_binding and
+  /// prepared_measured_sources_. The caller holds the cell root's
+  /// route_publication_mutex_ and has just changed either of them.
+  void PublishMotionMeasuredSourceLocked();
+
   std::shared_ptr<const RetainedPreparedRobotMeasuredSources>
       prepared_measured_sources_;
+  /// Written only under the cell root's route_publication_mutex_, read
+  /// without it.
+  std::atomic<std::shared_ptr<const MotionMeasuredSourceSnapshot>>
+      motion_measured_source_;
   mutable std::mutex route_publication_mutex_;
 };
 

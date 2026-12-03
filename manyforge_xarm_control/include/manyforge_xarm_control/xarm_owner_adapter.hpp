@@ -41,7 +41,7 @@ namespace manyforge::xarm_control {
 inline constexpr std::string_view kShutdownByOperatorReason = "shutdown_by_operator";
 inline constexpr std::string_view kRebootingReason = "component_rebooting";
 
-/// The member roles of an xArm machine.
+/// The member roles of an xArm robot controller.
 inline constexpr std::string_view kXArmArmRole = "arm";
 inline constexpr std::string_view kXArmControllerIoRole = "controller_io";
 inline constexpr std::string_view kXArmToolIoRole = "tool_io";
@@ -57,10 +57,10 @@ struct XArmOwnerAdapterPorts final {
   /// The driver's `robot_states`.
   std::shared_ptr<const IXArmStatusSource> status;
   std::shared_ptr<const IXArmDriver> driver;
-  /// The ros2_control lane adapter of the machine's connection: read for its
+  /// The ros2_control lane adapter of the robot controller's connection: read for its
   /// process state (offline, process exited) only.
   std::shared_ptr<core::IComponentAdapter> lane;
-  /// Restarts the machine's process (the driver doesn't reconnect by itself
+  /// Restarts the robot controller's process (the driver doesn't reconnect by itself
   /// after a shutdown or reboot of the controller).
   std::function<core::Result<void>(std::stop_token)> restart_driver;
   /// Whether the controller accepts a connection on its command port now:
@@ -80,7 +80,7 @@ struct XArmOwnerAdapterPorts final {
   /// restart: the component's lifecycle command timeout the host passes
   /// (`lifecycle_command_timeout_ns`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
-  /// Whether the machine's launch is still starting (its process runs and its
+  /// Whether the robot controller's launch is still starting (its process runs and its
   /// controller spawners have not all finished, within its launch bound).
   /// Prepare then waits for the driver's first report instead of restarting
   /// it (a driver restart is for a reboot or shutdown). Empty:
@@ -100,7 +100,7 @@ inline constexpr std::array<std::chrono::nanoseconds, 3> kXArmClearReadsAt{
 /// until it shows the error gone too (within the lifecycle command timeout).
 inline constexpr std::int64_t kXArmClearedReportPollNs = 50'000'000;
 
-/// One member registered with its machine at its factory call.
+/// One member registered with its robot controller at its factory call.
 struct XArmMember final {
   std::string role;
   std::string component_id;
@@ -112,13 +112,13 @@ struct XArmMember final {
   std::weak_ptr<XArmArmAdapter> arm;
 };
 
-/// The owner of an xArm machine (xArm 5/6/7, Lite 6, UF850):
+/// The owner of an xArm robot controller (xArm 5/6/7, Lite 6, UF850):
 /// the connection, the driver process, the controller's report and error
 /// register, and the power actions. Its members (arm, controller I/O, tool
 /// I/O) register with it and read the controller through it.
 ///
 /// - `prepare`: when it isn't connected (no fresh report) or was shut down
-///   or rebooted by the operator, restart the machine's process and wait for
+///   or rebooted by the operator, restart the robot controller's process and wait for
 ///   its first report (at most `lifecycle_command_timeout` from the start).
 ///   It never clears: an e-stop and the error it latches (C1-C3) are normal,
 ///   reported as a stop (not a fault) that gates motion, so Prepare (and the
@@ -192,7 +192,7 @@ private:
   /// and its warning, release external control.
   [[nodiscard]] core::ActionResult Clear(core::ComponentAction action, std::stop_token stop);
   [[nodiscard]] core::ActionResult PowerAction(core::ComponentAction action, std::stop_token stop);
-  /// Not connected or deliberately offline: restart the machine's process
+  /// Not connected or deliberately offline: restart the robot controller's process
   /// and wait for its first report; none on success.
   [[nodiscard]] std::optional<core::ActionResult> Connect(core::ComponentAction action,
                                                           std::stop_token stop);

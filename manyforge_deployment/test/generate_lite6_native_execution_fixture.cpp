@@ -181,14 +181,12 @@ void write_exact_file(const std::filesystem::path &path,
                CanonicalValue(CanonicalValue::Array{pose, next_pose}));
   }
   CanonicalValue::Object root{
-      {"api_version", CanonicalValue("manyforge.program.v3")},
-      {"program_id", CanonicalValue("i6_native_joint_motion_program")},
+      {"api_version", CanonicalValue("manyforge.program.v5")},
       {"program_revision", CanonicalValue(std::string(kZeroDigest))},
-      {"program_profile", CanonicalValue("composable-cell-v1")},
-      {"name", CanonicalValue("I6 addressed native joint motion")},
+      {"program_profile", CanonicalValue("manyforge-cell-v1")},
       {"catalog",
        CanonicalValue(CanonicalValue::Object{
-           {"api_version", CanonicalValue("manyforge.node_catalog.v3")},
+           {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
            {"content_version",
             CanonicalValue(
                 bundle.value().catalogs.node_environment.content_version)},
@@ -196,11 +194,9 @@ void write_exact_file(const std::filesystem::path &path,
       {"execution_groups",
        CanonicalValue(CanonicalValue::Object{
            {"selection.a",
-            CanonicalValue(CanonicalValue::Object{
-                {"execution_policy", CanonicalValue("independent")}})},
+            CanonicalValue(CanonicalValue::Object{})},
            {"selection.b",
-            CanonicalValue(CanonicalValue::Object{
-                {"execution_policy", CanonicalValue("independent")}})},
+            CanonicalValue(CanonicalValue::Object{})},
        })},
       {"tree", CanonicalValue(CanonicalValue::Object{
                    {"node_id", CanonicalValue("sequence")},
@@ -230,7 +226,7 @@ void write_exact_file(const std::filesystem::path &path,
   const std::string revision = deployment::detail::compute_content_identity(
       root, deployment::detail::ContentIdentitySpec{
                 .identity_domain = "program-revision",
-                .api_version = "manyforge.program.v3",
+                .api_version = "manyforge.program.v5",
                 .own_field = "program_revision",
             });
   auto members = root.as_object();
@@ -251,7 +247,7 @@ make_empty_scene(const core::CellId &cell_id) {
   core::LogicalSceneSnapshotDTO snapshot{
       core::SceneRevision{
           core::logical_scene_identity::MintSceneId(
-              {cell_id, core::BootstrapId("i6_native_execution_fixture"),
+              {cell_id, core::BootstrapId("native_execution_fixture"),
                core::BootstrapGeneration(1U)}),
           1U, core::ContentDigest(std::string(kZeroDigest))},
       cell_id,
@@ -420,7 +416,7 @@ int main(int argc, char **argv) {
     const auto receipt = publication_store.PublishActiveBundle(
         core::ActiveBundlePublicationRequestDTO{
             core::BootstrapPublicationTransactionDTO{
-                core::BootstrapId("i6_native_execution_fixture"),
+                core::BootstrapId("native_execution_fixture"),
                 core::BootstrapGeneration(1U)},
             projection,
             bundle.retained_bundle_id(),
@@ -443,14 +439,13 @@ int main(int argc, char **argv) {
     if (gripper_target) components.insert(gripper_target->component_id.value());
     for (const auto &id : components) component_ids.emplace_back(id);
     CanonicalValue::Object manifest_members{
-        {"api_version", CanonicalValue("manyforge.i6.native-execution-fixture.v2")},
+        {"api_version", CanonicalValue("manyforge.native-execution-fixture.v2")},
         {"cell_id", CanonicalValue(bundle.value().cell_graph.cell_id.value())},
         {"retained_bundle_id", CanonicalValue(bundle.retained_bundle_id().value())},
         {"graph_revision", CanonicalValue(bundle.value().cell_graph.graph_revision.value())},
         {"scene_revision", scene_revision(empty_scene.revision)},
         {"active_publication_generation",
          CanonicalValue(static_cast<double>(receipt.publication_generation.value()))},
-        {"program_id", CanonicalValue(program->value().program_id.value())},
         {"program_revision", CanonicalValue(program->value().program_revision.value())},
         {"program_binding_id", CanonicalValue(binding->program_binding_id().value())},
         {"controllable_component_ids", CanonicalValue(std::move(component_ids))},

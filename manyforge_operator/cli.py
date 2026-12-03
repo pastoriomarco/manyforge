@@ -36,7 +36,6 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--node-catalog-path", type=Path)
     start.add_argument("--alarm-catalog-path", type=Path)
     start.add_argument("--composer-static-dir", type=Path)
-    start.add_argument("--simulation-control-config", type=Path)
     # Read only for its disk limits (standard profile); without it, the defaults.
     start.add_argument("--site-settings", type=Path)
     start.add_argument(
@@ -72,7 +71,6 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--remote-cache-root")
     start.add_argument("--remote-runtime-root")
     start.add_argument("--remote-evidence-root")
-    start.add_argument("--remote-simulation-control-config")
     start.add_argument("--remote-bridge-state-root")
     start.add_argument("--remote-ros-setup-script")
     start.add_argument("--remote-ros-environment-script")
@@ -124,7 +122,6 @@ def _config(args: argparse.Namespace) -> NativeLauncherConfig:
         node_catalog_path=args.node_catalog_path,
         alarm_catalog_path=args.alarm_catalog_path,
         composer_static_dir=args.composer_static_dir,
-        simulation_control_config=args.simulation_control_config,
         canonical_empty_admission_filename=args.canonical_empty_admission_filename,
         cell_id=args.cell_id,
         state_root=args.state_root,
@@ -162,7 +159,6 @@ def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
         "remote_node_catalog_path",
         "remote_alarm_catalog_path",
         "remote_state_root",
-        "remote_simulation_control_config",
         "remote_bridge_state_root",
         "remote_ros_setup_script",
         "remote_ros_environment_script",
@@ -192,7 +188,6 @@ def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
         cache_root=args.remote_cache_root,
         runtime_root=args.remote_runtime_root,
         evidence_root=args.remote_evidence_root,
-        simulation_control_config=args.remote_simulation_control_config,
         bridge_state_root=args.remote_bridge_state_root,
         ros_setup_script=args.remote_ros_setup_script,
         ros_environment_script=args.remote_ros_environment_script,

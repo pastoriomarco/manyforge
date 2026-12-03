@@ -100,7 +100,7 @@ Result<bool> ResourceAddressedExecutionKernel::record_operation_state_locked(
   if (operation == nullptr || !operation->ordinary_commit_in_flight)
     return reject<bool>("operation capture has no ordinary commit guard",
                         "operation_commit_guard_missing", ErrorCode::kInvariantViolation);
-  if (operation->recovery_effect_in_flight || operation->coordinated_cancellation_in_flight)
+  if (operation->recovery_effect_in_flight || operation->pre_dispatch_cancellation_in_flight)
     return Result<bool>::Ok(false);
   // The lock stays held: the capture is stamped, posted and then applied by
   // the caller in this one section.
@@ -203,12 +203,22 @@ void ResourceAddressedExecutionKernel::post_journal_records(std::span<JournalRec
   wake_journal_writer();
 }
 
+void ResourceAddressedExecutionKernel::SetActiveTcpChangeObserver(
+    std::shared_ptr<const ActiveTcpChangeObserver> observer) {
+  active_tcp_change_observer_.store(std::move(observer), std::memory_order_release);
+}
+
 void ResourceAddressedExecutionKernel::post_active_tcp_change(ActiveTcpChangeDTO change) {
+  // OD-422 (2): every change reaches the engine facts in commit order (the
+  // robot owner posts its changes in order, within its arm step).
+  if (const auto observer = active_tcp_change_observer_.load(std::memory_order_acquire);
+      observer != nullptr && *observer)
+    (*observer)(change);
   JournalRecord record{std::move(change), "active_tcp_changed"};
   post_journal_records(std::span<JournalRecord>(&record, 1U));
   // As the row's own commit did when it was written directly: the stream's
   // `state` (the robot's Active TCP baseline) is read again at once.
-  execution_event_change_signal().Notify();
+  NotifyExecutionEventChange();
 }
 
 void ResourceAddressedExecutionKernel::wake_journal_writer() noexcept {
@@ -220,8 +230,10 @@ void ResourceAddressedExecutionKernel::on_journal_queue_full_locked(
   note_journal_records_lost_locked(record, 1U, journal_records_lost_error());
   // OD-215: the level the Headless disk check reads (the fact above names
   // only the episode's first cause). Set here, it stays until a batch leaves
-  // the queue written empty.
-  operation_journal_write_fault_->queue_full = true;
+  // the queue written empty. F8 shows it at this section's unlock: the
+  // writer may be the stalled party (OD-456).
+  if (!std::exchange(operation_journal_write_fault_->queue_full, true))
+    state_mutex_.owe_change_signal();
 }
 
 
@@ -292,7 +304,7 @@ bool ResourceAddressedExecutionKernel::write_journal_batch(
                        episode_started->write_kind.c_str(), episode_started->error.code.c_str());
   // The `state` stream message carries the alarm's fact: wake its readers.
   if (episode_started || episode_ended || queue_written_empty)
-    execution_event_change_signal().Notify();
+    NotifyExecutionChange(kFactMarkCell);  // F8's runtime faults (OD-456)
   taken.clear();
   journal_writer_->MarkWritten(posted_through);
   return true;
@@ -447,7 +459,7 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
   }
   if (config_.application_start_id.value == 0U || config_.cell_id.empty() ||
       config_.request_replay_capacity == 0U ||
-      config_.request_replay_capacity > kMaxI6OperationReplayEntries ||
+      config_.request_replay_capacity > kMaxOperationReplayEntries ||
       config_.cell_admission_claim_capacity == 0U ||
       config_.cell_admission_claim_capacity > kMaximumCellAdmissionClaims) {
     throw std::invalid_argument(
@@ -567,7 +579,7 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
         std::lock_guard state_lock(state_mutex_);
         return retire_program_blackboard_source_locked(affected_service);
       });
-  static_cast<void>(refresh_execution_claims());  // construction is single-threaded; no reader yet
+  refresh_execution_claims();  // construction is single-threaded; no reader yet
 
   try {
     for (const auto& registration : registrations_) {
@@ -609,13 +621,21 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
   }
 }
 
+void ResourceAddressedExecutionKernel::SetPlanningPool(
+    std::shared_ptr<IPlanningPool> pool) noexcept {
+  planning_pool_.store(std::move(pool), std::memory_order_release);
+}
+
 ResourceAddressedExecutionKernel::~ResourceAddressedExecutionKernel() {
   // Engine callbacks are the outermost asynchronous ingress. Closing the
   // guard first prevents a callback already copied by a publisher from
   // acquiring the Kernel. Unsubscribe removes future snapshots, and Drain
   // waits for callbacks that entered before Close while all state and worker
   // lanes they may reach are still alive and open.
+  // Closing it also turns a planning-pool Prepare that starts later into a
+  // no-op (OD-418 (1)); Drain below waits for one already running.
   engine_event_ingress_->Close();
+  planning_pool_.store(nullptr, std::memory_order_release);
   for (const auto& subscription : engine_subscriptions_) {
     subscription.engine->unsubscribe_events(subscription.handle);
   }

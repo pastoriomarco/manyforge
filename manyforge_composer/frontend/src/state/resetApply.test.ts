@@ -86,7 +86,7 @@ describe('Apply after Reset sequence', () => {
     });
   });
 
-  it('refuses an Idle reached by another request or a failed Reset', () => {
+  it('refuses an Idle reached by another request', () => {
     expect(nextResetApplyStep(awaiting, facts({
       cycle: { ...idle, ...bySomeoneElse },
     }))).toMatchObject({ phase: { kind: 'failed', stage: 'reset', unknown: false } });
@@ -94,9 +94,6 @@ describe('Apply after Reset sequence', () => {
     expect(nextResetApplyStep(awaiting, facts({
       cycle: { ...idle, causalRequestKey: '00000000000000050000000000000076' },
     }))).toMatchObject({ phase: { kind: 'failed', stage: 'reset', unknown: false } });
-    expect(nextResetApplyStep(awaiting, facts({
-      cycle: { ...idle, state: 'recovery_required', cycleGeneration: 7, failure: { message: 'stop fault latched' } },
-    }))).toMatchObject({ phase: { kind: 'failed', stage: 'reset', message: expect.stringContaining('stop fault latched') } });
   });
 
   it('reconciles a Reset whose reply was lost only from the settlement it caused', () => {
@@ -105,7 +102,7 @@ describe('Apply after Reset sequence', () => {
     };
     expect(resetApplyPhaseText(lost.phase)).toContain('Reset delivery unknown: reconciling');
     expect(nextResetApplyStep(lost, facts({
-      cycle: { ...idle, state: 'recovery_required', cycleGeneration: 7, causalRequestKey: null },
+      cycle: { ...idle, state: 'resetting', cycleGeneration: 7, causalRequestKey: null },
     }))).toEqual({ kind: 'wait' });
     expect(nextResetApplyStep(lost, facts({ applyAvailable: true }))).toEqual({ kind: 'wait' });
     expect(nextResetApplyStep(lost, facts({ cycle: idle }))).toEqual({

@@ -7,7 +7,6 @@
 #include <manyforge_scene/scene_candidate_preview.hpp>
 #include <algorithm>
 #include <cmath>
-#include <thread>
 #include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -232,30 +231,69 @@ ManagerPlanningSceneSynchronizer::ManagerPlanningSceneSynchronizer(
   }
 
 [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  ManagerPlanningSceneSynchronizer::SynchronizeBeforePlanning() {
+ManagerPlanningSceneSynchronizer::SynchronizeBeforePlanning(
+    const std::span<const core::SceneResourceId> between_nodes_resources) {
+  if (between_nodes_resources.empty())
+    return Latch({});
+  const auto between_nodes = Latch(between_nodes_resources);
+  if (!between_nodes.ok())
+    return between_nodes;
+  const auto before_planning = Latch({});
+  if (!before_planning.ok())
+    return before_planning;
+  if (!core::ProjectionIsSameOrForwardInLineage(before_planning.value(), between_nodes.value())) {
+    return Failure("planning_scene_projection_not_converged",
+                   "before-planning projection does not include the between-nodes scene latch");
+  }
+  return before_planning;
+}
+
+core::Result<core::ProjectionRevisionDTO>
+ManagerPlanningSceneSynchronizer::Latch(const std::span<const core::SceneResourceId> between_nodes_resources) {
+    const bool scoped = !between_nodes_resources.empty();
+    const auto between_nodes_failure = [](std::string message, std::string reason) {
+      return core::Result<core::ProjectionRevisionDTO>::Err(
+          core::ErrorDTO{"pose_source_apply_failed", std::move(message), {{"reason", std::move(reason)}}});
+    };
     try {
-        const auto response = ExchangeManagerCommand(
-            manager_run_root_,
-            CanonicalValue(CanonicalValue::Object{
-                {"api_version",
-                 CanonicalValue(std::string(kManagerCommandApiVersion))},
-                {"command",
-                 CanonicalValue("scene_runtime_latch_before_planning")},
-                {"expected_runtime_identity", RuntimeIdentityValue()},
-            }));
+        const auto identity = RuntimeIdentityValue();
+        CanonicalValue::Object request{
+            {"api_version", CanonicalValue(std::string(kManagerCommandApiVersion))},
+            {"command", CanonicalValue(scoped ? "scene_runtime_latch_between_nodes"
+                                             : "scene_runtime_latch_before_planning")},
+            {"expected_runtime_identity", identity}};
+        if (scoped) {
+          CanonicalValue::Array resources;
+          for (const auto &resource : between_nodes_resources)
+            resources.emplace_back(resource.value());
+          request.emplace_back("scene_resource_ids", CanonicalValue(std::move(resources)));
+        }
+        const auto response = ExchangeManagerCommand(manager_run_root_, CanonicalValue(std::move(request)));
         if (!Boolean(response, "ok")) {
           auto error = DecodeManagerError(Member(response, "error"));
-          return core::Result<core::ProjectionRevisionDTO>::Err(
-              std::move(error));
+          if (scoped) {
+            return between_nodes_failure("between-nodes latch was refused (" + error.code + "): " + error.message,
+                                         error.code);
+          }
+          return core::Result<core::ProjectionRevisionDTO>::Err(std::move(error));
         }
         RequireExactObjectSize(response, 10U,
                                "Manager before-planning latch response");
         RequireExactObjectSize(Member(response, "runtime_identity"), 5U,
                                "Manager scene-runtime latch identity");
-        static_cast<void>(DecodeProjectionRevision(
-            Member(response, "initial_projection_revision")));
+        const auto initial =
+            DecodeProjectionRevision(Member(response, "initial_projection_revision"));
         const auto projection =
             DecodeProjectionRevision(Member(response, "projection_revision"));
+        if (scoped) {
+          Require(content_identity::canonical_json(Member(response, "runtime_identity")) ==
+                      content_identity::canonical_json(identity),
+                  "between-nodes latch response selected another runtime");
+          Require(initial.retained_bundle_id == retained_bundle_id_ && initial.graph_revision == graph_revision_,
+                  "between-nodes latch started from another captured deployment");
+          Require(core::ProjectionIsSameOrForwardInLineage(projection, initial),
+                  "between-nodes latch response changed Scene lineage");
+        }
         const auto latched = Counter(response, "latched_observation_count", 0U);
         const auto committed =
             Counter(response, "committed_observation_count", 0U);
@@ -267,32 +305,39 @@ ManagerPlanningSceneSynchronizer::ManagerPlanningSceneSynchronizer(
             Counter(response, "scene_runtime_source_generation", 1U));
         Require(latched == committed + already_applied + skipped_attached,
                 "Manager before-planning latch response counts are inconsistent");
-        for (std::size_t convergence_attempt = 0U;
-             convergence_attempt < kPlanningSceneSynchronizationAttempts;
-             ++convergence_attempt) {
-          const auto converged =
-              collision_publisher_->current_scene_snapshot_lease_inventory();
-          if (converged.has_value() &&
-              core::ProjectionIsSameOrForwardInLineage(
-                  converged->projection_binding.projection_revision, projection)) {
-            return core::Result<core::ProjectionRevisionDTO>::Ok(projection);
-          }
-          if (convergence_attempt + 1U <
-              kPlanningSceneSynchronizationAttempts) {
-            std::this_thread::sleep_for(
-                kPlanningSceneSynchronizationRetryDelay);
-          }
+        // OD-420 (A): the Manager answers the latch after its commit, which
+        // it applied to this host's projection synchronously
+        // (`ApplyTransaction`); its answer is the end of the wait. One read
+        // here, no poll and no sleep.
+        const auto converged =
+            collision_publisher_->current_scene_snapshot_lease_inventory();
+        if (converged.has_value() &&
+            core::ProjectionIsSameOrForwardInLineage(
+                converged->projection_binding.projection_revision, projection)) {
+          return core::Result<core::ProjectionRevisionDTO>::Ok(projection);
+        }
+        if (scoped) {
+          return between_nodes_failure("local native projection did not converge to the Manager latch",
+                                       "scene_runtime_latch_failed");
         }
         return Failure(
             "planning_scene_projection_not_converged",
             "local native projection did not converge to the Manager latch");
     } catch (const std::exception &error) {
+      if (scoped) {
+        return between_nodes_failure("between-nodes pose-source apply failed: " + std::string(error.what()),
+                                     "scene_runtime_latch_failed");
+      }
       return Failure("planning_scene_synchronization_failed", error.what());
     } catch (...) {
+      if (scoped) {
+        return between_nodes_failure("between-nodes pose-source apply failed",
+                                     "scene_runtime_latch_failed");
+      }
       return Failure("planning_scene_synchronization_failed",
                      "unknown Manager planning-scene synchronization failure");
     }
-  }
+}
 
 [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
   ManagerPlanningSceneSynchronizer::Failure(std::string code, std::string message) const {

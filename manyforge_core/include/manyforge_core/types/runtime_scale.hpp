@@ -184,7 +184,6 @@ struct RuntimeScaleParticipantStatusDTO final {
   TopologyRevision topology_revision;
   ControlRouteId control_route_id;
   ScalingDomainId scaling_domain_id;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id;
   std::vector<ResourceId> resources;
   ActiveControlConfigurationId active_control_configuration_id;
   ActiveControlConfigurationGeneration active_control_configuration_generation;
@@ -230,7 +229,6 @@ struct ResolvedRuntimeScaleCommandDTO final {
   TopologyRevision topology_revision;
   ControlRouteId control_route_id;
   ScalingDomainId scaling_domain_id;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id;
   std::vector<ResourceId> resources;
   ActiveControlConfigurationId active_control_configuration_id;
   ActiveControlConfigurationGeneration active_control_configuration_generation;
@@ -261,7 +259,6 @@ struct ResolvedRuntimeScaleAcceptedDTO final {
   TopologyRevision topology_revision;
   ControlRouteId control_route_id;
   ScalingDomainId scaling_domain_id;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id;
   std::vector<ResourceId> resources;
   ActiveControlConfigurationId active_control_configuration_id;
   ActiveControlConfigurationGeneration active_control_configuration_generation;
@@ -290,7 +287,6 @@ struct ResolvedRuntimeScaleStatusDTO final {
   TopologyRevision topology_revision;
   ControlRouteId control_route_id;
   ScalingDomainId scaling_domain_id;
-  std::optional<CoordinatedScalingBarrierId> coordinated_barrier_id;
   std::vector<ResourceId> resources;
   ActiveControlConfigurationId active_control_configuration_id;
   ActiveControlConfigurationGeneration active_control_configuration_generation;

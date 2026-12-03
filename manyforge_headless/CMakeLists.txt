@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_headless VERSION 0.3.1 LANGUAGES CXX)
+project(manyforge_headless VERSION 0.4.0 LANGUAGES CXX)
 
 cmake_policy(SET CMP0077 NEW)
 
@@ -82,9 +82,30 @@ target_link_libraries(manyforge_node_environment_projection PUBLIC
 set_target_properties(manyforge_node_environment_projection PROPERTIES
   POSITION_INDEPENDENT_CODE ON)
 
+# The run-start projections and rules the Manager and Headless share (S1.10,
+# OD-416 D3, D5): the applied Program's projections, the node-availability
+# join and RunReadiness. One implementation; Headless reaches the rules
+# through manyforge_headless_py.
+add_library(manyforge_run_path_projection
+  src/applied_program_projection.cpp
+  src/node_availability_join.cpp
+  src/run_readiness.cpp)
+add_library(manyforge::run_path_projection ALIAS manyforge_run_path_projection)
+target_include_directories(manyforge_run_path_projection PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_run_path_projection PUBLIC
+  manyforge_headless
+  manyforge_node_environment_projection
+  manyforge::deployment)
+set_target_properties(manyforge_run_path_projection PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+
 add_library(manyforge_event_historian
   src/event_historian.cpp
   src/headless_api_core.cpp
+  src/history_link.cpp
+  src/history_records.cpp
   src/sqlite_event_history_store.cpp)
 add_library(manyforge::event_historian ALIAS manyforge_event_historian)
 target_include_directories(manyforge_event_historian PUBLIC
@@ -93,7 +114,10 @@ target_include_directories(manyforge_event_historian PUBLIC
 target_link_libraries(manyforge_event_historian PUBLIC
   manyforge_headless
   manyforge_node_environment_projection
+  manyforge_run_path_projection
   manyforge::deployment
+  # manager-history.sock's framing (S1.10b).
+  manyforge::private_stream
   SQLite::SQLite3
   Threads::Threads)
 set_target_properties(manyforge_event_historian PROPERTIES
@@ -210,10 +234,59 @@ if(NOT TARGET manyforge::private_stream)
     EXCLUDE_FROM_ALL)
 endif()
 
+# The execution-path gateway core (OD-380): the one C++ client of the Manager
+# command socket and the execution host sockets, the event follower and the
+# Program command/status link, and (PUBLIC) the engine link
+# the Program engine holds to its receivers. ROS-free.
+add_library(manyforge_gateway
+  src/gateway_owner_link.cpp
+  src/gateway_core.cpp
+  src/gateway_events.cpp
+  src/program_link.cpp)
+add_library(manyforge::gateway ALIAS manyforge_gateway)
+target_include_directories(manyforge_gateway PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_gateway PUBLIC
+  manyforge::content_identity
+  manyforge::private_stream
+  manyforge::engine_link
+  Threads::Threads)
+set_target_properties(manyforge_gateway PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MANYFORGE_HEADLESS_BUILD_PYTHON)
+  target_sources(manyforge_headless_py PRIVATE
+    python/gateway_bindings.cpp
+    python/gateway_event_bindings.cpp
+    python/program_link_bindings.cpp)
+  target_link_libraries(manyforge_headless_py PRIVATE manyforge_gateway)
+endif()
+
+# The Apply preview reads the candidate's meshes with the collision engine's
+# own topology check (OD-363).
+if(NOT TARGET manyforge_mesh_topology)
+  add_subdirectory(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_collision/mesh_topology"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_mesh_topology")
+endif()
+if(NOT TARGET manyforge_mesh_file_topology)
+  message(FATAL_ERROR
+    "manyforge_headless needs assimp for the Apply preview's mesh check")
+endif()
+
 add_executable(manyforge_manager_daemon src/manager_daemon.cpp
   src/application_process_supervisor.cpp)
 target_link_libraries(manyforge_manager_daemon PRIVATE
+  manyforge_mesh_file_topology
   manyforge::private_stream
+  # manager-engine.sock, the engine's link L2.
+  manyforge::engine_link
+  # manager-run.sock and manager-run-status.sock (S1.10): the engine's
+  # program sockets, relayed; the host reads of run readiness.
+  manyforge_gateway
+  # The run-start reads and check (S1.10).
+  manyforge_run_path_projection
+  # History's store, writer and server (S1.10b).
+  manyforge_event_historian
   manyforge_headless_owner_publication
   manyforge::deployment_admission
   # The one writer of the Manager's store files.
@@ -223,6 +296,19 @@ target_link_libraries(manyforge_manager_daemon PRIVATE
   # The Manager owns the logical Scene and encodes its snapshots.
   manyforge::scene
   manyforge::scene_value_codec)
+
+# The Program engine (industrial execution S2.5; contract §1): built in the
+# same graph as the Manager and placed beside it, where both launchers start
+# it from (role program_runner).
+if(NOT TARGET manyforge_program_engine)
+  add_subdirectory(
+    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_program_engine"
+    "${CMAKE_CURRENT_BINARY_DIR}/program_engine")
+endif()
+if(TARGET manyforge_program_engine)
+  set_target_properties(manyforge_program_engine PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 
 option(BUILD_TESTING "Build unit tests" ON)
 set(
@@ -264,6 +350,66 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_manager_status_stream
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
+  foreach(_gateway_test test_gateway_core test_gateway_events test_program_link
+      test_program_engine_sockets test_engine_silence test_engine_link_codec
+      test_engine_link)
+    add_executable(${_gateway_test} test/${_gateway_test}.cpp)
+    target_link_libraries(${_gateway_test} PRIVATE
+      manyforge_gateway
+      GTest::gtest_main)
+    gtest_discover_tests(${_gateway_test}
+      PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+
+  # F17 on the Manager's L2 (S1.8), over a real link.
+  add_executable(test_scene_revision_fact test/test_scene_revision_fact.cpp)
+  target_link_libraries(test_scene_revision_fact PRIVATE
+    manyforge_gateway manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_scene_revision_fact
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+
+  # The run-start rules the Manager and Headless share (S1.10).
+  foreach(_run_path_test test_run_readiness test_node_availability_join
+      test_manager_status_projection)
+    add_executable(${_run_path_test} test/${_run_path_test}.cpp)
+    target_link_libraries(${_run_path_test} PRIVATE
+      manyforge_run_path_projection GTest::gtest_main)
+    gtest_discover_tests(${_run_path_test}
+      PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+
+  # History in the Manager and Headless's link to it (S1.10b).
+  foreach(_history_test test_history_link test_history_records)
+    add_executable(${_history_test} test/${_history_test}.cpp)
+    target_link_libraries(${_history_test} PRIVATE
+      manyforge_event_historian GTest::gtest_main)
+    gtest_discover_tests(${_history_test}
+      PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+  # OD-455: the Program's count and flight-recorder records come from the
+  # engine's real History recorder (C13), linked into these tests.
+  target_link_libraries(test_history_records PRIVATE manyforge_program_engine_core)
+  # OD-455: the Composer's `history-event` fixtures, written by the engine's
+  # History recorder and Headless's P4 reader (backend_snapshot_fixtures.py).
+  add_executable(generate_program_history_fixtures test/generate_program_history_fixtures.cpp)
+  target_link_libraries(generate_program_history_fixtures PRIVATE
+    manyforge_event_historian manyforge_program_engine_core)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME ProgramHistorySnapshotFixturesFresh
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_composer/tests/backend_snapshot_fixtures.py"
+            --program-history-only
+            --history-producer "$<TARGET_FILE:generate_program_history_fixtures>")
+  set_tests_properties(ProgramHistorySnapshotFixturesFresh PROPERTIES TIMEOUT 30)
+
+  # The Manager's run relay to the engine (S1.10, M1 and M2), over sockets.
+  add_executable(test_manager_run_relay test/test_manager_run_relay.cpp)
+  target_include_directories(test_manager_run_relay PRIVATE src)
+  target_link_libraries(test_manager_run_relay PRIVATE
+    manyforge_gateway manyforge::deployment_verification_core GTest::gtest_main)
+  gtest_discover_tests(test_manager_run_relay
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_runtime_snapshot test/test_runtime_snapshot.cpp)
   target_link_libraries(test_runtime_snapshot PRIVATE
     manyforge_headless GTest::gtest_main)
@@ -280,13 +426,14 @@ if(BUILD_TESTING)
   add_executable(test_scene_admission_reconciliation
     test/test_scene_admission_reconciliation.cpp)
   target_link_libraries(test_scene_admission_reconciliation PRIVATE
-    manyforge_headless GTest::gtest_main)
+    manyforge_headless manyforge::scene GTest::gtest_main)
   gtest_discover_tests(test_scene_admission_reconciliation
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_manager_response_transport
     test/test_manager_response_transport.cpp)
   target_link_libraries(test_manager_response_transport PRIVATE
+    manyforge::private_stream
     GTest::gtest_main)
   gtest_discover_tests(test_manager_response_transport
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
@@ -339,7 +486,8 @@ if(BUILD_TESTING)
   add_executable(historian_performance_probe test/historian_performance_probe.cpp)
   target_link_libraries(historian_performance_probe PRIVATE manyforge_event_historian)
   target_link_libraries(test_event_historian PRIVATE
-    manyforge_event_historian GTest::gtest_main)
+    # OD-455: flight recorders from the engine's real History recorder.
+    manyforge_event_historian manyforge_program_engine_core GTest::gtest_main)
   gtest_discover_tests(test_event_historian
     PROPERTIES
       RUN_SERIAL TRUE
@@ -498,7 +646,7 @@ if(BUILD_TESTING)
       --package-root
       "${MANYFORGE_HEADLESS_TEST_ALARM_REGISTRY_PACKAGE_ROOT}"
       --cell-id
-      c1_build_authority_cell
+      canonical_empty_cell
       --bundle-ids-output
       "${MANYFORGE_HEADLESS_TEST_ALARM_REGISTRY_BUNDLE_IDS_FILE}"
     DEPENDS
@@ -670,7 +818,7 @@ if(BUILD_TESTING)
       add_custom_target(${target} DEPENDS "${fixture_root}/metadata.json")
     endfunction()
 
-    # The Lite 6 machine with its mounted Lite gripper.
+    # The Lite 6 robot controller with its mounted Lite gripper.
     set(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_FIXTURE_ROOT
       "${CMAKE_CURRENT_BINARY_DIR}/manager-apply-test-fixture")
     set(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT
@@ -814,6 +962,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_owner_publication PRIVATE
     manyforge_headless_owner_publication
     manyforge::deployment_admission
+    manyforge::scene_value_codec
     GTest::gtest_main)
   gtest_discover_tests(test_owner_publication
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
@@ -950,13 +1099,41 @@ if(BUILD_TESTING)
     target_compile_definitions(test_manager_daemon_process PRIVATE
       MANYFORGE_HEADLESS_TEST_PYTHON="${Python3_EXECUTABLE}"
       MANYFORGE_HEADLESS_TEST_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
-      MANYFORGE_HEADLESS_TEST_PYTHON_MODULE_ROOT="${CMAKE_CURRENT_BINARY_DIR}")
+      MANYFORGE_HEADLESS_TEST_PYTHON_MODULE_ROOT="${CMAKE_CURRENT_BINARY_DIR}"
+      # The Program engine, the Manager's liveness receiver (S2.5, OD-416).
+      MANYFORGE_HEADLESS_TEST_PROGRAM_ENGINE="$<TARGET_FILE:manyforge_program_engine>")
+    add_dependencies(test_manager_daemon_process manyforge_program_engine)
+  endif()
+  if(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+    # The scene element table answers the Manager's liveness with the
+    # engine's own P3 code (EngineLiveness behind ProgramLivenessServer).
+    target_link_libraries(test_manager_daemon_process PRIVATE
+      manyforge_program_engine_core
+      manyforge::gateway)
   endif()
   target_link_libraries(test_manager_daemon_process PRIVATE
     manyforge_headless_owner_publication
+    # The engine's end of L2 (S1.8 lane and scene element tests).
+    manyforge::engine_link
     # Publishes real prepared activations for each Apply.
     manyforge::deployment
     GTest::gtest_main)
   gtest_discover_tests(test_manager_daemon_process
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+endif()
+
+# S2.6: the model receiver's end of L3 (model_receiver_link.hpp) in the
+# gateway library, its Python binding for the model receiver process, and
+# its test (real sockets, the engine's end from the same link library).
+target_sources(manyforge_gateway PRIVATE src/model_receiver_link.cpp)
+if(MANYFORGE_HEADLESS_BUILD_PYTHON)
+  target_sources(manyforge_headless_py PRIVATE python/engine_link_bindings.cpp)
+endif()
+if(BUILD_TESTING)
+  add_executable(test_model_receiver_link test/test_model_receiver_link.cpp)
+  target_link_libraries(test_model_receiver_link PRIVATE
+    manyforge_gateway
+    GTest::gtest_main)
+  gtest_discover_tests(test_model_receiver_link
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 endif()

@@ -1,11 +1,9 @@
 """Backend fault taxonomy — dependency-light module.
 
-Extracted from ``cycle_manager`` so external-surface consumers (the
-diagnostics bridge in the ros-jazzy lane image, the medkit adapter)
-can import the taxonomy without pulling the orchestrator stack
-(``cycle_manager`` imports ``py_trees``, which the slim ROS lane image
-deliberately does not ship). ``cycle_manager`` re-exports these names, so
-existing imports keep working. This module must stay stdlib-only.
+External-surface consumers (the diagnostics bridge in the ros-jazzy lane
+image, the medkit adapter) import the taxonomy from here; the slim ROS lane
+image deliberately does not ship ``py_trees``. This module must stay
+stdlib-only.
 """
 
 from __future__ import annotations

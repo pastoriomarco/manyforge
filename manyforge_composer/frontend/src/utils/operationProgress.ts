@@ -1,7 +1,7 @@
 import type { OperationObservation } from '../types/robotControl';
 
 // The Kernel's progress rows; the stream is the one current owner's, so a
-// row names no owner (execution_event_stream.v4).
+// row names no owner (execution_event_stream.v5).
 export interface OperationProgressSample {
   operation_id: number;
   operation_revision: number;

@@ -35,6 +35,11 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from .filesystem_roots import (
+    filesystem_roots_value,
+    launch_filesystem_roots,
+    shipped_content_roots,
+)
 from .contracts import (
     ArtifactKind,
     CONFIGURATION_SCHEMA,
@@ -54,6 +59,7 @@ from .contracts import (
     RuntimeArtifactIdentity,
     SERVICE_BIND_HOSTS,
     SERVICE_PORTS,
+    STATUS_SCHEMA,
     ServiceEndpoint,
     ServiceKind,
     SourceIdentityV1,
@@ -86,7 +92,8 @@ from . import run_session
 _CELL_ROOT_ENTRIES = frozenset({CELL_LAYOUT_MARKER, "data", "history", "operator"})
 
 
-STATUS_ENVELOPE_SCHEMA = "manyforge.native_operator_instance.v2"
+STATUS_ENVELOPE_SCHEMA = "manyforge.native_operator_instance.v3"
+_STATUS_ENVELOPE_FAMILY = "manyforge.native_operator_instance.v"
 STATUS_RECORD_MAX_BYTES = 4 * 1024 * 1024
 DEFAULT_STATE_ROOT = Path(".manyforge-var/operator")
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -134,7 +141,6 @@ class NativeLauncherConfig:
     node_catalog_path: Path
     alarm_catalog_path: Path
     composer_static_dir: Path | None = None
-    simulation_control_config: Path | None = None
     canonical_empty_admission_filename: str = "canonical-empty-admission.json"
     cell_id: str = "cell"
     state_root: Path = DEFAULT_STATE_ROOT
@@ -188,13 +194,6 @@ class NativeLauncherConfig:
                     "composer_static_dir must be a directory containing index.html"
                 )
             object.__setattr__(self, "composer_static_dir", static_dir)
-        if self.simulation_control_config is not None:
-            simulation_config = Path(self.simulation_control_config)
-            if not simulation_config.is_absolute() or not simulation_config.is_file():
-                raise ValueError(
-                    "simulation_control_config must be an existing absolute file"
-                )
-            object.__setattr__(self, "simulation_control_config", simulation_config)
         if (
             not self.canonical_empty_admission_filename
             or Path(self.canonical_empty_admission_filename).is_absolute()
@@ -329,16 +328,14 @@ class NativeLauncherConfig:
         return self.current_root / "execution-run"
 
     @property
-    def logical_scene_database(self) -> Path:
-        return self.current_root / "logical-scene.sqlite3"
+    def program_engine_executable(self) -> Path:
+        # The Program engine is built in the Manager's graph and installed
+        # beside it (contract 1; S2.5).
+        return self.manager_executable.parent / "manyforge_program_engine"
 
     @property
     def headless_url(self) -> str:
         return f"http://127.0.0.1:{SERVICE_PORTS['headless']}/"
-
-    @property
-    def program_runner_url(self) -> str:
-        return f"http://127.0.0.1:{SERVICE_PORTS['program_runner']}/"
 
     @property
     def composer_url(self) -> str:
@@ -427,14 +424,23 @@ def native_commands(
                 config.execution_state_root,
                 "--execution-run-root",
                 config.execution_run_root,
-                "--logical-scene-database",
-                config.logical_scene_database,
                 "--program-runner-liveness-socket",
                 program_runner_liveness_socket,
                 "--application-processes",
                 config.application_processes_document,
                 "--reconciliation-period-ms",
                 config.reconciliation_period_ms,
+                # The run-start reads and check (S1.10), as Headless reads them.
+                "--artifact-root",
+                config.artifact_root,
+                "--node-catalog-path",
+                config.node_catalog_path,
+                "--node-environment-manifest-path",
+                config.source_root
+                / "manyforge_behavior/resources/node_environment_manifest.yaml",
+                # History is the Manager's (S1.10b): its store's directory.
+                "--historian-directory",
+                config.historian_directory,
             )
         ),
         {
@@ -444,6 +450,12 @@ def native_commands(
             # assistant's bridge reads Headless and calls back into Composer.
             "MANYFORGE_COMPOSER_URL": f"http://127.0.0.1:{SERVICE_PORTS['composer']}",
             "MANYFORGE_HEADLESS_API_URL": config.headless_url.rstrip("/"),
+            # Motion-trace snapshots for the debug export, in the execution
+            # host's capped store (5 MiB each, 64 MiB in total, oldest first)
+            # below this run's folder, as the development workbench keeps
+            # them; set it empty for traces inline. Headless reads it too.
+            "MANYFORGE_MOTION_TRACE_DIR": os.environ.get(
+                "MANYFORGE_MOTION_TRACE_DIR", str(config.current_root / "motion-traces")),
         },
         config.source_root,
     )
@@ -453,8 +465,12 @@ def native_commands(
     )
     if previous_session_id is not None:
         previous_session_arguments += ("--workbench-previous-session-id", previous_session_id)
+    # -X faulthandler: a fatal signal writes every thread's Python traceback
+    # to the process's output (its journal), then the default termination.
     headless = (
         sys.executable,
+        "-X",
+        "faulthandler",
         "-m",
         "manyforge_headless_api",
         "serve",
@@ -495,23 +511,18 @@ def native_commands(
         "2000",
         "--manager-timeout-s",
         str(config.manager_timeout_seconds),
-        "--program-runner-url",
-        config.program_runner_url,
+        "--program-runner-socket-root",
+        str(config.manager_run_root),
     )
+    # The Program engine (role program_runner; C++, no HTTP): its sockets
+    # live in the Manager run root, its run-start reads come from the Manager
+    # (contract 1, O13, O21). The simulator nodes are the execution host's
+    # element and the model calls the model receiver's (S2.6), so it takes no
+    # Headless, snapshot or simulation option.
     program_runner = [
-        sys.executable,
-        "-m",
-        "manyforge_program_runner",
-        "--host",
-        SERVICE_BIND_HOSTS["program_runner"],
-        "--port",
-        str(SERVICE_PORTS["program_runner"]),
-        "--headless-url",
-        config.headless_url,
-        "--snapshot-url",
-        f"http://127.0.0.1:{SERVICE_PORTS['composer']}/api/scene/snapshot/render",
-        "--headless-timeout-s",
-        "30",
+        str(config.program_engine_executable),
+        "--manager-run-root",
+        str(config.manager_run_root),
         "--execution-run-root",
         str(config.execution_run_root),
         "--cycle-journal-path",
@@ -523,12 +534,10 @@ def native_commands(
         "--cell-id",
         config.cell_id,
     ]
-    if config.simulation_control_config is not None:
-        program_runner.extend(
-            ("--simulation-control-config", str(config.simulation_control_config))
-        )
     composer = (
         sys.executable,
+        "-X",
+        "faulthandler",
         "-m",
         "manyforge_composer",
         "--host",
@@ -542,13 +551,29 @@ def native_commands(
     )
     if config.composer_static_dir is not None:
         composer += ("--static-dir", str(config.composer_static_dir))
+    model_receiver = (
+        sys.executable,
+        "-X",
+        "faulthandler",
+        "-m",
+        "manyforge_model_receiver",
+        "--manager-run-root",
+        str(config.manager_run_root),
+        "--snapshot-url",
+        f"http://127.0.0.1:{SERVICE_PORTS['composer']}/api/scene/snapshot/render",
+    )
+    # Composer and Headless read below the same allowed folders: ManyForge's
+    # own content (examples and their shipped model sources) and this
+    # instance's package and Program workspace (OD-335).
+    filesystem_roots = filesystem_roots_value(
+        launch_filesystem_roots(
+            *shipped_content_roots(config.source_root),
+            config.install_root,
+            config.program_workspace,
+        )
+    )
     composer_environment = {
-        "MANYFORGE_FS_ROOTS": (
-            f"{config.source_root / 'examples'},"
-            f"{config.install_root},{config.program_workspace}"
-        ),
-        "MANYFORGE_PROGRAM_WRITE_ROOTS": str(config.program_workspace),
-        "MANYFORGE_DEPLOYMENT_WRITE_ROOTS": str(config.program_workspace),
+        "MANYFORGE_FS_ROOTS": filesystem_roots,
         # Composer installation settings are saved data: data/composer/ (F1).
         "MANYFORGE_STATE_DIR": str(config.data_root),
     }
@@ -557,12 +582,26 @@ def native_commands(
         return tuple(_journal_command(config.instance_id, component_id, argv)[0])
 
     return manager, (
-        ApplicationProcess("headless", journaled("headless", headless)),
+        ApplicationProcess(
+            "headless",
+            journaled("headless", headless),
+            {"MANYFORGE_FS_ROOTS": filesystem_roots},
+        ),
         ApplicationProcess("program_runner", journaled("program_runner", program_runner)),
         ApplicationProcess(
             "composer",
             journaled("composer", composer),
             composer_environment,
+            START_AFTER_BASELINE,
+        ),
+        # The model receiver (role model, S2.6, OD-416 D1): the engine's
+        # model nodes on model-receiver.sock (L3), the audit on
+        # manager-history.sock, the scene from the Manager, the snapshot image
+        # from Composer. Started after the baseline, as Composer is.
+        ApplicationProcess(
+            "model",
+            journaled("model", model_receiver),
+            {},
             START_AFTER_BASELINE,
         ),
     )
@@ -641,11 +680,6 @@ def _launch_input_digest(config: NativeLauncherConfig) -> str:
             "canonical_empty_admission_filename": config.canonical_empty_admission_filename,
             "cell_id": config.cell_id,
             "manager_timeout_seconds": config.manager_timeout_seconds,
-            "simulation_control_config": (
-                str(config.simulation_control_config)
-                if config.simulation_control_config is not None
-                else None
-            ),
             "composer_static_dir": (
                 str(config.composer_static_dir)
                 if config.composer_static_dir is not None
@@ -1016,7 +1050,22 @@ class _StateStore:
                 finally:
                     os.close(descriptor)
             envelope = json.loads(b"".join(chunks).decode("utf-8"))
-            if envelope.get("schema_version") != STATUS_ENVELOPE_SCHEMA:
+            schema_version = envelope.get("schema_version")
+            if (
+                isinstance(schema_version, str)
+                and schema_version.startswith(_STATUS_ENVELOPE_FAMILY)
+                and schema_version != STATUS_ENVELOPE_SCHEMA
+            ):
+                raise LauncherError(
+                    "status_record_invalid",
+                    f"launch record {self.record_path} is in the format "
+                    f"{schema_version} of an earlier ManyForge version; it is "
+                    f"not read or converted. If that instance may still run, "
+                    f"stop it with the version that started it; then start a "
+                    f"new instance (another --instance-id or --state-root).",
+                    exit_code=70,
+                )
+            if schema_version != STATUS_ENVELOPE_SCHEMA:
                 raise ValueError("unexpected status envelope schema")
             status = LaunchInstanceStatus.model_validate_json(
                 json.dumps(envelope["status"], ensure_ascii=False)
@@ -1189,7 +1238,7 @@ def _status(
         readiness, key=lambda item: (item.component_id, item.authority, item.source_schema)
     )
     return LaunchInstanceStatus(
-        schema_version="manyforge.launch_instance_status.v2",
+        schema_version=STATUS_SCHEMA,
         launch_instance_id=instance_id,
         record_generation=generation,
         configuration=configuration,
@@ -1272,7 +1321,6 @@ class NativeLauncher:
             instance_id=instance_id,
             instance_root=root,
             headless_url="http://127.0.0.1:9010/",
-            program_runner_url="http://127.0.0.1:9011/",
             composer_url="http://localhost:9000/",
             manager_state_root=root / "current" / "manager",
             manager_run_root=root / "current" / "manager-run",
@@ -1295,11 +1343,6 @@ class NativeLauncher:
                 "canonical_empty_admission_filename": self.config.canonical_empty_admission_filename,
                 "cell_id": self.config.cell_id,
                 "manager_timeout_seconds": self.config.manager_timeout_seconds,
-                "simulation_control_config": (
-                    str(self.config.simulation_control_config)
-                    if self.config.simulation_control_config is not None
-                    else None
-                ),
                 "composer_static_dir": (
                     str(self.config.composer_static_dir)
                     if self.config.composer_static_dir is not None
@@ -1313,7 +1356,6 @@ class NativeLauncher:
                 "manager_executable": str(self.config.manager_executable),
                 "node_catalog_path": str(self.config.node_catalog_path),
                 "alarm_catalog_path": str(self.config.alarm_catalog_path),
-                "logical_scene_database": str(self.config.logical_scene_database),
                 "historian_directory": str(self.config.historian_directory),
                 "persistent_key_register_directory": str(
                     self.config.persistent_key_register_directory
@@ -1322,11 +1364,6 @@ class NativeLauncher:
                 "manager_run_root": str(self.config.manager_run_root),
                 "execution_state_root": str(self.config.execution_state_root),
                 "execution_run_root": str(self.config.execution_run_root),
-                "simulation_control_config": (
-                    str(self.config.simulation_control_config)
-                    if self.config.simulation_control_config is not None
-                    else None
-                ),
             },
             "processes": {
                 component: {
@@ -1485,7 +1522,6 @@ class NativeLauncher:
             probes = (
                 (SERVICE_BIND_HOSTS["composer"], 9000),
                 ("127.0.0.1", 9010),
-                ("127.0.0.1", 9011),
             )
         listeners: list[socket.socket] = []
         try:
@@ -1510,6 +1546,24 @@ class NativeLauncher:
             raise ValueError("owner response must be a JSON object")
         return value
 
+    def _program_runner_health(self) -> dict[str, Any]:
+        """The runner's health over its command socket in the Manager run
+        root (through ``manyforge_headless_py``, as Headless reaches it)."""
+
+        try:
+            from manyforge_headless_api.program_runner_client import (
+                ProgramRunnerClient,
+                ProgramRunnerClientError,
+            )
+
+            return ProgramRunnerClient(
+                self.config.manager_run_root, timeout_seconds=2.0
+            ).health()
+        except ImportError as error:
+            raise ValueError(f"Program runner link is unavailable: {error}") from error
+        except ProgramRunnerClientError as error:
+            raise ValueError(f"{error.code}: {error}") from error
+
     def _readiness(
         self, configuration: LaunchConfiguration | None = None
     ) -> tuple[bool, list[ReadinessObservation], str | None]:
@@ -1517,42 +1571,35 @@ class NativeLauncher:
             endpoint_urls = {}
         else:
             # Readiness is queried from the local runtime host.  The
-            # advertised URL may be a LAN address, while Headless and the
-            # Program runner intentionally bind loopback and Composer binds
-            # all interfaces; never use the public address as a local probe.
+            # advertised URL may be a LAN address, while Headless
+            # intentionally binds loopback and Composer binds all
+            # interfaces; never use the public address as a local probe.
             endpoint_urls = {
                 endpoint.service: (
                     f"http://{('127.0.0.1' if endpoint.bind_host in {'0.0.0.0', '::'} else endpoint.bind_host)}:{endpoint.port}/"
                 )
                 for endpoint in configuration.endpoints
             }
-        endpoints = (
-            (
-                "headless",
-                f"{endpoint_urls.get(ServiceKind.HEADLESS, self.config.headless_url)}api/health",
-            ),
-            (
-                "program_runner",
-                f"{endpoint_urls.get(ServiceKind.PROGRAM_RUNNER, self.config.program_runner_url)}api/program/health",
-            ),
-            (
-                "composer",
-                f"{endpoint_urls.get(ServiceKind.COMPOSER, self.config.composer_url)}api/health",
-            ),
+        headless_url = f"{endpoint_urls.get(ServiceKind.HEADLESS, self.config.headless_url)}api/health"
+        composer_url = f"{endpoint_urls.get(ServiceKind.COMPOSER, self.config.composer_url)}api/health"
+        endpoints: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
+            ("headless", lambda: self._response(headless_url)),
+            ("program_runner", self._program_runner_health),
+            ("composer", lambda: self._response(composer_url)),
         )
         rows: list[ReadinessObservation] = []
         all_ready = True
         failure: str | None = None
         now = _safe_unix_timestamp()
-        for component, url in endpoints:
+        for component, read in endpoints:
             try:
-                payload = self._response(url)
+                payload = read()
                 if component == "headless":
                     ready = payload.get("status") == "ready" and payload.get("headless_projection_ready") is True
                     schema = "manyforge.headless_health.v1"
                 elif component == "program_runner":
                     ready = payload.get("started") is True and payload.get("closed") is False
-                    schema = "manyforge.program_runner_health.v2"
+                    schema = "manyforge.program_runner_health.v3"
                 else:
                     ready = payload.get("status") == "ready"
                     schema = "manyforge.composer_health.v1"
@@ -2057,7 +2104,8 @@ class NativeLauncher:
                 # A failed write leaves the run "started": the next start
                 # treats it as ended uncleanly (OD-229).
                 try:
-                    run_session.record_stopped(root, root_fd, marker, verified=exit_status == MANAGER_STOPPED)
+                    run_session.record_stopped(root, root_fd, marker, verified=exit_status == MANAGER_STOPPED,
+                                               manager_returncode=exit_status)
                 except OSError as error:
                     raise LauncherError(
                         "run_end_not_recorded", f"{root}: {error}"[:1024], exit_code=71,

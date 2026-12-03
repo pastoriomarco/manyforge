@@ -177,7 +177,7 @@ Result<void> ResourceSlotTable::reserve(const ResourceSlotOwnerDTO& owner,
 Result<void> ResourceSlotTable::reserve_batch(
     const std::vector<ResourceSlotReservationOwnerDTO>& owners) {
   if (owners.empty() || owners.size() > slots_.size()) {
-    return reject("coordinated resource reservation owner count is invalid",
+    return reject("batch resource reservation owner count is invalid",
                   "resource_reservation_owner_count_invalid", ErrorCode::kInvalidRequest);
   }
   if (!std::is_sorted(owners.begin(), owners.end(),
@@ -187,7 +187,7 @@ Result<void> ResourceSlotTable::reserve_batch(
       std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
-    return reject("coordinated resource reservation owners are not canonical",
+    return reject("batch resource reservation owners are not canonical",
                   "resource_reservation_not_canonical", ErrorCode::kInvalidRequest);
   }
 
@@ -201,7 +201,7 @@ Result<void> ResourceSlotTable::reserve_batch(
     if (!row.owner.valid() || row.resources.empty() ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject("coordinated resource reservation row is invalid",
+      return reject("batch resource reservation row is invalid",
                     "resource_reservation_row_invalid", ErrorCode::kInvalidRequest);
     }
     if (!operation_revision.has_value() || operation_revision->first != row.owner.operation_id) {
@@ -217,7 +217,7 @@ Result<void> ResourceSlotTable::reserve_batch(
     }
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject("coordinated resource reservation scopes overlap",
+        return reject("batch resource reservation scopes overlap",
                       "resource_reservation_scope_overlap", ErrorCode::kInvalidRequest);
       }
       const auto index = indices[offset];
@@ -267,64 +267,6 @@ Result<void> ResourceSlotTable::transition(const ResourceSlotOwnerDTO& owner,
     return generation;
   }
   for (const auto index : indices) {
-    slots_[index].state = next_state;
-  }
-  advance_generation_locked();
-  return Result<void>::Ok();
-}
-
-Result<void> ResourceSlotTable::transition_batch(
-    const std::vector<ResourceSlotReservationOwnerDTO>& owners, ResourceSlotState next_state) {
-  if (owners.empty() || owners.size() > slots_.size() ||
-      !std::is_sorted(owners.begin(), owners.end(),
-                      [](const auto& left, const auto& right) {
-                        return reservation_owner_key(left) < reservation_owner_key(right);
-                      }) ||
-      std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
-        return reservation_owner_key(left) == reservation_owner_key(right);
-      }) != owners.end()) {
-    return reject("coordinated resource transition owners are not canonical",
-                  "resource_transition_batch_not_canonical", ErrorCode::kInvalidRequest);
-  }
-  std::lock_guard lock(data_mutex_);
-  std::vector<std::size_t> assignments;
-  assignments.reserve(slots_.size());
-  std::set<ResourceId> complete_resources;
-  std::vector<std::size_t> indices;
-  for (const auto& row : owners) {
-    if (!row.owner.valid() || row.resources.empty() ||
-        !std::is_sorted(row.resources.begin(), row.resources.end()) ||
-        std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject("coordinated resource transition row is invalid",
-                    "resource_transition_batch_row_invalid", ErrorCode::kInvalidRequest);
-    }
-    auto validation = validate_resource_set_locked(row.resources, indices);
-    if (!validation.ok()) {
-      return validation;
-    }
-    for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
-      if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject("coordinated resource transition scopes overlap",
-                      "resource_transition_batch_scope_overlap", ErrorCode::kInvalidRequest);
-      }
-      const auto index = indices[offset];
-      const auto& slot = slots_[index];
-      if (!slot.owner.has_value() || *slot.owner != row.owner) {
-        return reject("resource transition owner does not match the slot",
-                      "resource_owner_mismatch");
-      }
-      if (!legal_transition(slot.state, next_state)) {
-        return reject("resource transition is illegal", "resource_transition_illegal",
-                      ErrorCode::kInvalidStateTransition);
-      }
-      assignments.push_back(index);
-    }
-  }
-  auto generation = require_generation_available_locked();
-  if (!generation.ok()) {
-    return generation;
-  }
-  for (const auto index : assignments) {
     slots_[index].state = next_state;
   }
   advance_generation_locked();
@@ -490,12 +432,6 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
     const std::vector<ResourceSlotReservationOwnerDTO>& owners,
     OperationRevision next_operation_revision) {
   std::lock_guard lock(data_mutex_);
-  return revise_owner_batch_locked(owners, std::nullopt, next_operation_revision);
-}
-
-Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch_locked(
-    const std::vector<ResourceSlotReservationOwnerDTO>& owners,
-    std::optional<ResourceSlotState> next_state, OperationRevision next_operation_revision) {
   if (owners.empty() || owners.size() > slots_.size() || !next_operation_revision.nonzero() ||
       !std::is_sorted(owners.begin(), owners.end(),
                       [](const auto& left, const auto& right) {
@@ -505,13 +441,13 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch_
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
     return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-        "coordinated resource revision owners are not canonical",
+        "batch resource revision owners are not canonical",
         "resource_revision_batch_not_canonical", ErrorCode::kInvalidRequest);
   }
   const auto& first_owner = owners.front().owner;
   if (!first_owner.valid() || next_operation_revision <= first_owner.operation_revision) {
     return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-        "coordinated resource revision does not advance one valid operation",
+        "batch resource revision does not advance one valid operation",
         "resource_revision_batch_operation_invalid", ErrorCode::kInvalidRequest);
   }
 
@@ -528,7 +464,7 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch_
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
       return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-          "coordinated resource revision row is invalid or names another operation revision",
+          "batch resource revision row is invalid or names another operation revision",
           "resource_revision_batch_row_invalid", ErrorCode::kInvalidRequest);
     }
     auto validation = validate_resource_set_locked(row.resources, indices);
@@ -538,19 +474,14 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch_
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
         return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-            "coordinated resource revision scopes overlap", "resource_revision_batch_scope_overlap",
+            "batch resource revision scopes overlap", "resource_revision_batch_scope_overlap",
             ErrorCode::kInvalidRequest);
       }
       const auto& slot = slots_[indices[offset]];
       if (!slot.owner.has_value() || *slot.owner != row.owner) {
         return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-            "coordinated resource revision owner does not match the slot",
+            "batch resource revision owner does not match the slot",
             "resource_owner_mismatch");
-      }
-      if (next_state.has_value() && !legal_transition(slot.state, *next_state)) {
-        return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-            "coordinated resource revision transition is illegal", "resource_transition_illegal",
-            ErrorCode::kInvalidStateTransition);
       }
     }
     assignments.push_back(indices);
@@ -565,9 +496,6 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch_
   for (std::size_t owner_index = 0U; owner_index < assignments.size(); ++owner_index) {
     for (const auto slot_index : assignments[owner_index]) {
       slots_[slot_index].owner = revised_owners[owner_index];
-      if (next_state.has_value()) {
-        slots_[slot_index].state = *next_state;
-      }
     }
   }
   advance_generation_locked();
@@ -617,13 +545,6 @@ Result<ResourceSlotOwnerDTO> ResourceSlotTable::transition_and_revise_owner(
   }
   advance_generation_locked();
   return Result<ResourceSlotOwnerDTO>::Ok(std::move(revised));
-}
-
-Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::transition_and_revise_owner_batch(
-    const std::vector<ResourceSlotReservationOwnerDTO>& owners, ResourceSlotState next_state,
-    OperationRevision next_operation_revision) {
-  std::lock_guard lock(data_mutex_);
-  return revise_owner_batch_locked(owners, next_state, next_operation_revision);
 }
 
 std::optional<std::string_view> ResourceSlotTable::stop_fence_batch(
@@ -764,7 +685,7 @@ Result<void> ResourceSlotTable::release_batch(
       std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
-    return reject("coordinated resource release owners are not canonical",
+    return reject("batch resource release owners are not canonical",
                   "resource_release_batch_not_canonical", ErrorCode::kInvalidRequest);
   }
   std::lock_guard lock(data_mutex_);
@@ -776,7 +697,7 @@ Result<void> ResourceSlotTable::release_batch(
     if (!row.owner.valid() || row.resources.empty() ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject("coordinated resource release row is invalid",
+      return reject("batch resource release row is invalid",
                     "resource_release_batch_row_invalid", ErrorCode::kInvalidRequest);
     }
     auto validation = validate_resource_set_locked(row.resources, indices);
@@ -785,7 +706,7 @@ Result<void> ResourceSlotTable::release_batch(
     }
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject("coordinated resource release scopes overlap",
+        return reject("batch resource release scopes overlap",
                       "resource_release_batch_scope_overlap", ErrorCode::kInvalidRequest);
       }
       const auto index = indices[offset];

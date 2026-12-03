@@ -37,7 +37,8 @@ public:
 /// its component processes are being read or while a projection is being
 /// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details: `phase`
 /// (`launching`, `preparing`, `inspecting` or `rebuilding`) and
-/// `runtime_unit_id`. The caller retries by its own action.
+/// `runtime_unit_id`; on a native projection call also `effect: none` (it was
+/// refused before it was sent). The caller retries by its own action.
 inline constexpr std::string_view kRuntimeUnitLaunchInProgressCode =
     "runtime_unit_launch_in_progress";
 
@@ -80,6 +81,10 @@ struct ExecutionHostExitDTO final {
   /// status.
   bool signaled{};
   int value{};
+  /// The host child's PID, and whether the kernel reported a core dump
+  /// (WCOREDUMP) for its terminating signal.
+  pid_t pid{};
+  bool core_dumped{};
 };
 
 /// Manager-owned local adapter for the retained native execution product.
@@ -91,10 +96,10 @@ struct ExecutionHostExitDTO final {
 /// authorization. A child is staged-ready only after its direct status report
 /// matches the verified retained product and reports a closed command surface.
 ///
-/// `scene_asset_root`, when non-empty, is the approved root for relative
-/// Program scene meshes. It is opened once here, kept for the adapter's
-/// lifetime, and passed to every child as an inherited directory descriptor;
-/// it is never a retained package root.
+/// `activation_root`, when non-empty, is also every child's scene-content
+/// root: a duplicate of its descriptor is inherited as FD 9, from whose
+/// raw-artifact store scene meshes are read by content digest. Without an
+/// activation root no FD 9 is passed and scene meshes fail closed.
 ///
 /// `site_settings_document`, when supplied, is the Manager-validated generic
 /// machine site document (`manyforge.site.v2`). It is captured once into a
@@ -121,7 +126,6 @@ public:
           &artifact_source,
       std::string operating_system, std::string launch_environment_contract,
       std::filesystem::path activation_root = {},
-      std::filesystem::path scene_asset_root = {},
       std::optional<std::string> site_settings_document = std::nullopt,
       std::function<manyforge::core::ActiveBundlePublicationReceiptDTO()>
           active_publication = {});
@@ -138,7 +142,6 @@ public:
       std::string operating_system,
       std::vector<std::string> launch_environment_contracts,
       std::filesystem::path activation_root = {},
-      std::filesystem::path scene_asset_root = {},
       std::optional<std::string> site_settings_document = std::nullopt,
       // The Manager's current publication; every fence request but Release
       // carries it to the host.
@@ -247,7 +250,9 @@ public:
   /// stopped. Information only: the Manager's observation tick logs an
   /// exchange still outstanding at its next tick; nothing is halted or
   /// faulted. Settles replies that arrived with non-blocking reads under the
-  /// adapter's leaf locks; never waits on the host.
+  /// adapter's leaf locks; never waits on the host. A failed observation is
+  /// logged once per episode, with no lock held. Called from one thread (the
+  /// Manager's main thread).
   [[nodiscard]] std::optional<ExecutionHostReplyOutstandingDTO>
   HostReplyOutstanding() const noexcept;
 

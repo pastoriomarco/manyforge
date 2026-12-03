@@ -29,6 +29,7 @@
 #include <manyforge_xarm_control/xarm_io_states_transport.hpp>
 #include <manyforge_xarm_control/xarm_launch_contribution.hpp>
 #include <manyforge_xarm_control/xarm_owner_adapter.hpp>
+#include <manyforge_xarm_control/xarm_plugin_controllers.hpp>
 #include <manyforge_xarm_control/xarm_robot_states_transport.hpp>
 
 namespace manyforge::xarm_control {
@@ -37,38 +38,45 @@ namespace manyforge::xarm_control {
 /// index and in `lanes.real.adapter`.
 inline constexpr std::string_view kXArmAdapterFamily = "xarm";
 
-/// One xArm machine's connection: the execution host's pieces its owner runs
+/// One xArm robot controller's connection: the execution host's pieces its owner runs
 /// on.
-struct XArmMachineInputs final {
+struct XArmRobotControllerInputs final {
   /// `<component namespace>/xarm`.
   std::string driver_namespace;
-  /// The machine's address (site settings), probed during a reboot.
+  /// The robot controller's address (site settings), probed during a reboot.
   std::string address;
   XArmVendorSettings settings;
-  /// The ros2_control lane adapter of the machine's connection.
+  /// The ros2_control lane adapter of the robot controller's connection.
   std::shared_ptr<core::IComponentAdapter> lane;
   std::function<core::Result<void>(std::stop_token)> restart_driver;
   XArmIoUpdateSink io_sink;
-  /// The machine's compiled lifecycle command time (its owner's `prepare`).
+  /// The robot controller's compiled lifecycle command time (its owner's `prepare`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
-  /// Whether the machine's launch is still starting (owner port of the same
+  /// Whether the robot controller's launch is still starting (owner port of the same
   /// name).
   std::function<bool()> launch_settling;
+  /// The robot controller's controller manager node
+  /// (`<component namespace>/controller_manager`).
+  std::string controller_manager;
 };
 
-/// One machine: the owner adapter with the driver services
+/// One robot controller: the owner adapter with the driver services
 /// and the subscriptions it holds; its members register with `owner`.
-struct XArmMachine final {
+struct XArmRobotController final {
   std::shared_ptr<XArmRobotStatesTransport> robot_states;
   std::shared_ptr<XArmDriverServices> driver;
   std::shared_ptr<XArmOwnerAdapter> owner;
   std::shared_ptr<XArmIoStatesTransport> io_states;
+  /// The vendor plugin's controller calls, answered here, and the arm's
+  /// deactivation on lost readiness.
+  std::shared_ptr<XArmPluginControllers> plugin_controllers;
 };
 
-/// Creates the subscriptions and service clients on `node` (stamping receipt
-/// on `clock`); both outlive the machine.
-[[nodiscard]] XArmMachine make_xarm_machine(rclcpp::Node &node, core::IClock &clock,
-                                            XArmMachineInputs inputs,
+/// Creates the subscriptions, service clients and the plugin's stand-in
+/// services on `node` (stamping receipt on `clock`); both outlive the
+/// robot controller.
+[[nodiscard]] XArmRobotController make_xarm_robot_controller(rclcpp::Node &node, core::IClock &clock,
+                                            XArmRobotControllerInputs inputs,
                                             const XArmRosOwner *ros_owner = nullptr);
 
 /// One probe of the controller's command port (TCP 502), bounded by

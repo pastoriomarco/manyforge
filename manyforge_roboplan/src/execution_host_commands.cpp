@@ -2,6 +2,7 @@
 #include "execution_host_posix.hpp"
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_core/tcp_selector_codec.hpp>
+#include <manyforge_core/collision_rule_codec.hpp>
 #include <algorithm>
 #include <cmath>
 #include <charconv>
@@ -244,8 +245,34 @@ DecodeMotionSpec(const CanonicalValue &value) {
         NumberArray(value, "positions_rad", core::kMaxOperationParticipants)};
   }
   if (kind == "pose_goal") {
-    RequireExactObjectSize(value, 2U, "pose goal");
-    return core::PoseGoalDTO{DecodePose(Member(value, "goal"))};
+    if (value.find_object_member("motion_type") == nullptr) {
+      RequireExactObjectSize(value, 2U, "pose goal");
+      return core::PoseGoalDTO{DecodePose(Member(value, "goal"))};
+    }
+    // A linear pose goal (OD-341): `motion_type: linear` and the line's
+    // settings; `speed_mode` is the one optional field (absent: the
+    // Deployment's `cartesian_timing`).
+    Require(Text(value, "motion_type") == "linear",
+            "pose goal motion type is unsupported");
+    const auto *speed_mode = value.find_object_member("speed_mode");
+    RequireExactObjectSize(value, speed_mode == nullptr ? 8U : 9U,
+                           "linear pose goal");
+    core::LinearPoseMotionDTO linear;
+    linear.max_translation_step_m = Number(value, "max_translation_step_m");
+    linear.max_rotation_step_rad = Number(value, "max_rotation_step_rad");
+    if (speed_mode != nullptr) {
+      linear.speed_mode =
+          core::parse_cartesian_speed_mode(Text(value, "speed_mode"));
+      Require(linear.speed_mode.has_value(),
+              "Cartesian speed mode is unsupported");
+    }
+    linear.max_angular_speed_rad_s = Number(value, "max_angular_speed_rad_s");
+    linear.max_linear_acceleration_mps2 =
+        Number(value, "max_linear_acceleration_mps2");
+    linear.max_angular_acceleration_rad_s2 =
+        Number(value, "max_angular_acceleration_rad_s2");
+    return core::PoseGoalDTO{DecodePose(Member(value, "goal")),
+                             std::move(linear)};
   }
   if (kind == "cartesian_path") {
     const auto *speed_mode = value.find_object_member("speed_mode");
@@ -419,9 +446,6 @@ DecodeMotionPayload(const CanonicalValue &value) {
   const bool has_goal_frame_member =
       value.is_object() &&
       value.find_object_member("goal_frame_reference") != nullptr;
-  // Optional nullable member; absent or null means the Deployment clearance.
-  const bool has_clearance_member =
-      value.is_object() && value.find_object_member("clearance_m") != nullptr;
   // Optional nullable member; absent or null means the Deployment planner.
   const bool has_planner_member =
       value.is_object() && value.find_object_member("planner") != nullptr;
@@ -429,7 +453,6 @@ DecodeMotionPayload(const CanonicalValue &value) {
               value.as_object().size() ==
                   15U + (has_runtime_object_bindings ? 1U : 0U) +
                       (has_goal_frame_member ? 1U : 0U) +
-                      (has_clearance_member ? 1U : 0U) +
                       (has_planner_member ? 1U : 0U),
           "motion payload has an unknown or missing field");
   Require(Text(value, "kind") == "motion",
@@ -504,10 +527,25 @@ DecodeMotionPayload(const CanonicalValue &value) {
             "relative spatial motion requires target_reference");
   }
 
-  std::optional<core::ContactPolicyId> contact_policy;
-  if (const auto contact_name = OptionalText(value, "contact_policy_id");
-      contact_name.has_value()) {
-    contact_policy = core::ContactPolicyId(*contact_name);
+  // The node's rows: `rule_id`, `a` and `b` together or neither, one value.
+  auto decoded_rules =
+      core::DecodeCollisionRules(Member(value, "collision_rules"));
+  Require(decoded_rules.ok(),
+          decoded_rules.ok() ? std::string()
+                             : "motion collision rules are invalid: " +
+                                   decoded_rules.error().details.at("reason"));
+  auto collision_rules = std::move(decoded_rules.value());
+  // Model groups are selections of the Deployment's rules only.
+  for (const auto &rule : collision_rules) {
+    for (const auto *side : {&rule.a, &rule.b}) {
+      Require(std::none_of(side->begin(), side->end(),
+                           [](const core::CollisionRuleSelectionDTO &selection) {
+                             return std::holds_alternative<
+                                 core::CollisionRuleModelGroupSelection>(selection);
+                           }),
+              "motion collision rules are invalid: a move rule cannot select "
+              "a model group");
+    }
   }
   std::vector<core::RuntimeObjectReferenceBindingDTO> runtime_objects;
   if (has_runtime_object_bindings) {
@@ -525,9 +563,11 @@ DecodeMotionPayload(const CanonicalValue &value) {
     }
   }
 
-  if (joint_goal && !contact_policy.has_value()) {
+  // Runtime-object bindings serve target references only; a joint goal has
+  // none.
+  if (joint_goal) {
     Require(runtime_objects.empty(),
-            "joint motion runtime-object bindings require an explicit contact policy");
+            "joint motion cannot carry runtime-object bindings");
   }
 
   const auto &dynamics = Member(value, "per_joint_dynamics_limits");
@@ -565,12 +605,11 @@ DecodeMotionPayload(const CanonicalValue &value) {
       std::move(target_reference),
       std::move(offset_reference),
       std::move(decoded_motion),
-      std::move(contact_policy),
       std::move(limits),
       {},
       std::move(runtime_objects),
       std::move(goal_frame_reference),
-      has_clearance_member ? OptionalNumber(value, "clearance_m") : std::nullopt};
+      std::move(collision_rules)};
 }
 
 [[nodiscard]] core::CoordinatePositionDTO
@@ -685,7 +724,7 @@ DecodeProgramExecutionScope(const CanonicalValue &value,
 DecodeOperation(const CanonicalValue &value,
                 const core::RequestAttributionDTO &attribution) {
   const auto *manual_context = value.find_object_member("manual_handover");
-  RequireExactObjectSize(value, manual_context == nullptr ? 10U : 11U,
+  RequireExactObjectSize(value, manual_context == nullptr ? 8U : 9U,
                          "operation intent");
   std::optional<core::ManualProgramHandoverContextDTO> manual_handover;
   if (manual_context != nullptr &&
@@ -699,18 +738,7 @@ DecodeOperation(const CanonicalValue &value,
   }
   const auto &request = Member(value, "request_context");
   const auto &participant_values = Array(value, "participants");
-  Require(!participant_values.empty() &&
-              participant_values.size() <= core::kMaxOperationParticipants,
-          "operation participant count exceeds its bounds");
-  const auto policy_name = Text(value, "coordination_policy");
-  Require(policy_name == "independent" || policy_name == "coordinated_all",
-          "operation coordination policy is unsupported");
-  const auto policy = policy_name == "independent"
-                          ? core::OperationCoordinationPolicy::kIndependent
-                          : core::OperationCoordinationPolicy::kCoordinatedAll;
-  Require((participant_values.size() == 1U) ==
-              (policy == core::OperationCoordinationPolicy::kIndependent),
-          "operation participant count differs from its coordination policy");
+  Require(participant_values.size() == 1U, "an operation names exactly one participant");
   std::vector<core::OperationParticipantIntentDTO> participants;
   participants.reserve(participant_values.size());
   for (const auto &participant : participant_values) {
@@ -741,7 +769,6 @@ DecodeOperation(const CanonicalValue &value,
   }
   core::OperationIntentDTO result{
       DecodeRequestContext(request),
-      core::ProgramId(Text(value, "program_id")),
       core::ProgramRevision(Text(value, "program_revision")),
       core::ProgramBindingId(Text(value, "program_binding_id")),
       OptionalRun(value),
@@ -749,7 +776,6 @@ DecodeOperation(const CanonicalValue &value,
       core::RetainedBundleId(Text(value, "expected_retained_bundle_id")),
       std::move(expected_scene),
       std::move(participants),
-      policy,
       attribution,
       std::move(manual_handover)};
   if (result.manual_handover) {
@@ -820,13 +846,21 @@ DecodePickSynthesis(const CanonicalValue &value) {
 [[nodiscard]] core::PickSequencePlanningIntentDTO
 DecodePickPlanningIntent(const CanonicalValue &value,
                          const core::RequestAttributionDTO &attribution) {
-  RequireExactObjectSize(value, 9U, "pick planning intent");
+  // Present only when the synthesis offset names the selected object by its
+  // runtime-object key; absent leaves the id empty.
+  const bool has_runtime_object =
+      value.is_object() &&
+      value.find_object_member("selected_runtime_object_id") != nullptr;
+  RequireExactObjectSize(value, has_runtime_object ? 9U : 8U,
+                         "pick planning intent");
   const auto &carrier = Member(value, "carrier_frame");
   RequireExactObjectSize(carrier, 2U, "pick carrier frame");
   return core::PickSequencePlanningIntentDTO{
       Text(value, "sequence_id"),
       core::SceneResourceId(Text(value, "selected_object_id")),
-      core::RuntimeObjectId(Text(value, "selected_runtime_object_id")),
+      core::RuntimeObjectId(has_runtime_object
+                                ? Text(value, "selected_runtime_object_id")
+                                : std::string{}),
       {core::ControllableComponentId(Text(carrier, "component_id")),
        core::FrameRoleId(Text(carrier, "frame_id"))},
       DecodePickSynthesis(Member(value, "synthesis")),
@@ -1067,6 +1101,11 @@ DecodeOperationRecoveryRequest(const CanonicalValue &value) {
   }
 }
 
+[[nodiscard]] bool LatchesSceneBeforePlanning(const CommandKind kind) noexcept {
+  return kind == CommandKind::kPreviewMotion || kind == CommandKind::kPlanPick ||
+         kind == CommandKind::kPlanPlace;
+}
+
 /// Ordinary projections that first read the live Scene revision from Manager.
 /// That round trip waits on Manager (for example during an Apply), so it runs
 /// on the Scene-read lane and never occupies the ordinary lane.
@@ -1190,6 +1229,8 @@ std::uint64_t IoCounter(const CanonicalValue& object, std::string_view name,
   return result;
 }
 
+}  // namespace
+
 core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue& value) {
   RequireExactObjectSize(value, 3U, "I/O watch registration");
   const auto& scope = Member(value, "scope");
@@ -1206,6 +1247,8 @@ core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue& val
           {core::ProgramRunNumber(Counter(scope, "program_run_id", 1U)),
            std::move(node_scope)}};
 }
+
+namespace {
 
 core::ProgramIoWatchScopeReleaseRequestDTO
 DecodeIoWatchScopeRelease(const CanonicalValue &request) {
@@ -1504,9 +1547,13 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
       return decoded;
     }
     const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 8U, "I/O watch request");
-    Require(Text(request, "schema_version") == "manyforge.io_watch_request.v3",
-            "I/O watch request schema is unsupported");
+    RequireExactObjectSize(request, 9U, "I/O watch request");
+    // v4 (S1.7): `trigger` level | edge (D8). An older version is refused.
+    Require(Text(request, "schema_version") == "manyforge.io_watch_request.v4",
+            "I/O watch request schema is unsupported; send manyforge.io_watch_request.v4");
+    const auto trigger_text = Text(request, "trigger");
+    Require(trigger_text == "level" || trigger_text == "edge",
+            "I/O watch trigger must be level or edge");
     const auto& condition = Member(request, "condition");
     RequireExactObjectSize(condition, 2U, "I/O watch condition");
     RequireExactObjectSize(Member(request, "signal"), 2U, "I/O watch signal");
@@ -1522,7 +1569,8 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
         core::ProgramRunNumber(Counter(request, "program_run_id", 1U)), std::move(node),
         {core::ControllableComponentId(Text(Member(request, "signal"), "component_id")),
          Text(Member(request, "signal"), "signal_name")},
-        Boolean(condition, "expected_value")};
+        Boolean(condition, "expected_value"),
+        trigger_text == "edge" ? core::IoWatchTrigger::kEdge : core::IoWatchTrigger::kLevel};
     return decoded;
   }
   if (command == "stop_program_selection" ||
@@ -1546,7 +1594,19 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
     const bool node_release = request.find_object_member("node_instance_id") != nullptr;
     Require(!node_release || release,
             "exact node selection is exclusive to individual hold release");
-    RequireExactObjectSize(request, node_release ? 5U : 4U, "Program selection request");
+    // OD-342: a Program node's own Stop names the node (stopped_by:
+    // program); only the Program owner sends it, and only for a Stop.
+    const bool program_stop =
+        request.find_object_member("stopped_by_node_instance_id") != nullptr;
+    Require(!program_stop || (!start && !release),
+            "a Program node attribution names only a Stop");
+    Require(!program_stop ||
+                (attribution.transport == core::RequestTransportDTO::kInternal &&
+                 attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
+                 !attribution.principal_id.has_value()),
+            "a Program node Stop requires internal owner attribution");
+    RequireExactObjectSize(request, (node_release || program_stop) ? 5U : 4U,
+                           "Program selection request");
     Require(Text(request, "schema_version") ==
                 "manyforge.program_execution_selection.v3",
             "Program selection request schema is unsupported");
@@ -1564,6 +1624,9 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
       decoded.program_selection->node_instance_id =
           core::ProgramNodeInstanceId(Text(request, "node_instance_id"));
     }
+    if (program_stop)
+      decoded.program_selection->stopped_by_node_instance_id =
+          core::ProgramNodeInstanceId(Text(request, "stopped_by_node_instance_id"));
     if (start || release)
       decoded.expected_hold_revision =
           Counter(root, "expected_hold_revision", 0U);
@@ -1609,7 +1672,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
   if (command == "register_program_run_capture") {
     RequireExactObjectSize(root, 3U, "Program capture registration command");
     const auto &capture = Member(root, "capture");
-    RequireExactObjectSize(capture, 8U, "Program capture registration");
+    RequireExactObjectSize(capture, 7U, "Program capture registration");
     Require(Text(capture, "schema_version") ==
                 "manyforge.program_run_execution_capture.v2",
             "Program capture registration schema is unsupported");
@@ -1618,7 +1681,6 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
         core::CellAdmissionClaimGeneration(
             Counter(capture, "claim_generation", 1U)),
         core::ProgramRunNumber(Counter(capture, "program_run_id", 1U)),
-        core::ProgramId(Text(capture, "program_id")),
         core::ProgramRevision(Text(capture, "program_revision")),
         core::ProgramBindingId(Text(capture, "program_binding_id")),
         core::RetainedBundleId(Text(capture, "retained_bundle_id")),
@@ -2094,6 +2156,40 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
     decoded.io_output_manual = origin == "manual";
     return decoded;
   }
+  if (command == "set_io_outputs") {
+    // OD-432: `outputs` [{signal_id, value}] of ONE component, one write.
+    RequireExactObjectSize(root, 3U, "set I/O outputs command");
+    const auto &request = Member(root, "request");
+    RequireExactObjectSize(request, 2U, "set I/O outputs request");
+    const auto origin = Text(request, "origin");
+    Require(origin == "manual" || origin == "program",
+            "set I/O outputs origin is not manual or program");
+    const auto &outputs = Member(request, "outputs");
+    Require(outputs.is_array() && !outputs.as_array().empty() && outputs.as_array().size() <= 64U,
+            "set I/O outputs names 1 to 64 outputs");
+    Command decoded{CommandKind::kSetIoOutputs};
+    decoded.io_output_manual = origin == "manual";
+    for (const auto &output : outputs.as_array()) {
+      RequireExactObjectSize(output, 2U, "set I/O outputs entry");
+      const auto signal_id = Text(output, "signal_id");
+      const auto slash = signal_id.find('/');
+      Require(slash != std::string::npos && slash != 0U && slash + 1U < signal_id.size(),
+              "set I/O outputs signal_id is not <component_id>/<signal_name>");
+      const auto &value = Member(output, "value");
+      Require(value.is_bool() || value.is_number(), "set I/O outputs value is not a boolean or a number");
+      core::IoSignalId signal{core::ControllableComponentId(signal_id.substr(0U, slash)),
+                              signal_id.substr(slash + 1U)};
+      Require(decoded.io_outputs.empty() ||
+                  decoded.io_outputs.front().first.controllable_component_id == signal.controllable_component_id,
+              "set I/O outputs names outputs of more than one component");
+      for (const auto &[named, ignored] : decoded.io_outputs)
+        Require(!(named == signal), "set I/O outputs names an output twice");
+      decoded.io_outputs.emplace_back(std::move(signal),
+                                      value.is_bool() ? std::variant<bool, double>(value.as_bool())
+                                                      : std::variant<bool, double>(value.as_number()));
+    }
+    return decoded;
+  }
   if (command == "set_runtime_scale_control") {
     RequireExactObjectSize(root, 4U, "runtime-scale control command");
     const auto attribution =
@@ -2106,8 +2202,6 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
   CommandKind kind;
   if (command == "reset") {
     kind = CommandKind::kReset;
-  } else if (command == "acknowledge_completed") {
-    kind = CommandKind::kAcknowledgeCompleted;
   } else {
     Fail("execution command kind is unsupported");
   }

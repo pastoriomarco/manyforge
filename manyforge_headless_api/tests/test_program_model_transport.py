@@ -16,9 +16,7 @@ from manyforge_behavior.assistant_program_port import (
     ProgramModelTransportError,
 )
 from manyforge_headless_api.program_model_transport import (
-    HeadlessProgramModelAuditSink,
     OpenAICompatibleProgramModelTransport,
-    ProgramModelAuditCommitError,
 )
 
 
@@ -280,47 +278,3 @@ def test_transport_failure_does_not_expose_the_physical_endpoint() -> None:
         transport.complete(request, Event())
 
     assert str(captured.value) == "model transport failed"
-
-
-def test_model_audit_sink_requires_exact_durable_receipt() -> None:
-    class Core:
-        def __init__(self) -> None:
-            self.records: list[dict[str, object]] = []
-
-        def commit_program_model_attempt(
-            self,
-            record: dict[str, object],
-        ) -> dict[str, object]:
-            self.records.append(dict(record))
-            return {
-                "event_id": "event:model-attempt",
-                "model_attempt_id": record["model_attempt_id"],
-                "schema_version": "manyforge.program_model_attempt_commit.v1",
-                "status": "stored",
-            }
-
-    core = Core()
-    sink = HeadlessProgramModelAuditSink(core)  # type: ignore[arg-type]
-
-    sink.commit({"model_attempt_id": "model-attempt:one"})
-
-    assert core.records == [{"model_attempt_id": "model-attempt:one"}]
-
-
-def test_model_audit_sink_rejects_mismatched_receipt() -> None:
-    class Core:
-        def commit_program_model_attempt(
-            self,
-            _record: dict[str, object],
-        ) -> dict[str, object]:
-            return {
-                "event_id": "event:model-attempt",
-                "model_attempt_id": "model-attempt:other",
-                "schema_version": "manyforge.program_model_attempt_commit.v1",
-                "status": "stored",
-            }
-
-    sink = HeadlessProgramModelAuditSink(Core())  # type: ignore[arg-type]
-
-    with pytest.raises(ProgramModelAuditCommitError, match="invalid"):
-        sink.commit({"model_attempt_id": "model-attempt:one"})

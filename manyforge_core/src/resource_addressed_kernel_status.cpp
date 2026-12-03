@@ -169,6 +169,17 @@ std::vector<OperationStateDTO> ResourceAddressedExecutionKernel::get_resident_op
   return operations;
 }
 
+std::optional<RequestKey> ResourceAddressedExecutionKernel::resident_operation_submit_key(
+    const OperationNumber& operation_id) const {
+  std::lock_guard state_lock(state_mutex_);
+  const auto* operation = find_active_operation_locked(operation_id);
+  if (operation == nullptr)
+    operation = find_pending_motion_operation_locked(operation_id);
+  if (operation == nullptr)
+    return std::nullopt;
+  return operation->intent.request_context.request_key;
+}
+
 namespace {
 
 [[nodiscard]] std::optional<std::string> error_reason(const ErrorDTO& error) {
@@ -258,7 +269,7 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
   const auto consider = [&](const ActiveOperation& operation) {
     // A pre-dispatch abort between its two sections (provider cancellations
     // out) is not listed: its second section retires it or keeps it resident.
-    if (operation.coordinated_cancellation_in_flight) return;
+    if (operation.pre_dispatch_cancellation_in_flight) return;
     const auto& state = operation.state;
     std::optional<OperationTableRuntimeMonitorStopDTO> monitor_stop;
     // Event n is at ring index (n - 1) mod R (as `read_stop`).
@@ -325,12 +336,23 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
   residents.erase(residents.begin() + static_cast<std::ptrdiff_t>(resident_listed), residents.end());
   table.resident.reserve(resident_listed);
   for (const auto& resident : residents) {
-    auto& projection =
-        table.resident.emplace_back(OperationReadProjectionDTO{resident.operation->state});
+    auto& row = table.resident.emplace_back(
+        OperationTableResidentDTO{OperationReadProjectionDTO{resident.operation->state}});
+    auto& projection = row.projection;
     if (resident.active)
       fill_participant_stop_observations(resident.operation->participants, projection.operation);
     projection.resident = true;
     projection.control_pending = resident.operation->pending_control.has_value();
+    // OD-396: the published recovery assessment (an active operation only:
+    // only it is assessed), and whether a participant published a newer one.
+    if (!resident.active) continue;
+    const auto& operation = *resident.operation;
+    if (const auto& published = operation.published_recovery_assessment)
+      row.recovery_assessment = OperationTableRecoveryAssessmentDTO{
+          published->assessment_revision, published->status, published->reason_code};
+    if (operation.recovery_assessment_inputs_changed !=
+        operation.recovery_assessment_inputs_published)
+      table.recovery_assessment_refresh_owed.push_back(resident.operation_id);
   }
   // `last_control` as `operation_projection_locked` finds it (the ledger's
   // first entry of the operation), in one pass over the ledger.
@@ -339,7 +361,8 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
         residents.begin(), residents.end(), control.accepted.operation_id,
         [](const auto& resident, const auto& id) { return resident.operation_id < id; });
     if (found == residents.end() || found->operation_id != control.accepted.operation_id) continue;
-    auto& last_control = table.resident[static_cast<std::size_t>(found - residents.begin())].last_control;
+    auto& last_control =
+        table.resident[static_cast<std::size_t>(found - residents.begin())].projection.last_control;
     if (!last_control) last_control = control.accepted;
   }
   state_lock.unlock();
@@ -449,7 +472,7 @@ MotionRetryEligibilityDTO ResourceAddressedExecutionKernel::operation_retry_elig
   if (cell_latched_locked()) return refuse(MotionRetryIneligibilityReason::kLatchPresent);
   if ((!recovery_owner && operation.recovery_effect_in_flight) || operation.stop_effect_in_flight ||
       operation.ordinary_commit_in_flight || operation.pending_control ||
-      operation.coordinated_cancellation_in_flight || operation.dispatch_effect_in_flight() ||
+      operation.pre_dispatch_cancellation_in_flight || operation.dispatch_effect_in_flight() ||
       operation.reconciliation_in_flight() ||
       std::any_of(operation.participants.begin(), operation.participants.end(),
                   [](const auto& row) { return row.preparation_borrow_in_flight(); }))
@@ -521,13 +544,13 @@ bool ResourceAddressedExecutionKernel::operation_close_eligible_locked(
       (!closure_owner &&
        (operation.recovery_effect_in_flight || operation.ordinary_commit_in_flight)) ||
       operation.stop_effect_in_flight || operation.pending_control ||
-      operation.coordinated_cancellation_in_flight || operation.dispatch_effect_in_flight() ||
+      operation.pre_dispatch_cancellation_in_flight || operation.dispatch_effect_in_flight() ||
       operation.reconciliation_in_flight() || operation.takeover_advance_in_flight ||
       !operation.pending_motion_takeover.empty() || !operation.next_motion_takeover.empty() ||
       operation.takeover_source || !operation.stop_allows_retirement())
     return false;
   const bool no_effect = operation.never_dispatched_and_quiescent() ||
-                         (closure_owner && !operation.coordinated_dispatch_barrier_released &&
+                         (closure_owner && !operation.dispatch_barrier_released &&
                           !operation.state.stop_event_id &&
                           std::all_of(operation.participants.begin(), operation.participants.end(),
                                       [](const auto& row) {
@@ -623,6 +646,9 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
   OperationRevision revision(0U);
   std::optional<StopEventId> stop_event_id;
   std::vector<OperationRecoveryParticipantDTO> participants;
+  // OD-396: the participants' publications this read consumes (each counts
+  // before its engine's assessment is read below).
+  std::uint64_t inputs_changed{};
   {
     std::lock_guard state_lock(state_mutex_);
     const auto* operation = find_active_operation_locked(operation_id);
@@ -637,6 +663,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
     engines.reserve(operation->participants.size());
     revision = operation->state.operation_revision;
     stop_event_id = operation->state.stop_event_id;
+    inputs_changed = operation->recovery_assessment_inputs_changed;
     participants.reserve(operation->participants.size());
     for (const auto& participant : operation->participants) {
       engines.push_back(participant.engine);
@@ -691,73 +718,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
           "operation changed while its recovery assessment was read", "operation_recovery_stale",
           ErrorCode::kStaleGeneration);
     }
-    KernelRecoveryAssessmentDTO assessment;
-    if (assessments.size() == 1U) {
-      assessment = assessments.front();
-    } else {
-      assessment.schema_version = "manyforge.kernel_recovery_assessment.v2";
-      assessment.assessment_revision = operation->recovery_assessment_revision;
-      assessment.assessed_at_ns =
-          std::max_element(assessments.begin(), assessments.end(),
-                           [](const auto& left, const auto& right) {
-                             return left.assessed_at_ns < right.assessed_at_ns;
-                           })
-              ->assessed_at_ns;
-      assessment.execution_state = assessments.front().execution_state;
-      assessment.recovery_class = assessments.front().recovery_class;
-      if (std::any_of(assessments.begin(), assessments.end(), [&](const auto& row) {
-            return row.execution_state != assessment.execution_state;
-          }))
-        assessment.execution_state = ExecutionState::kInterrupted;
-      if (std::any_of(assessments.begin(), assessments.end(), [&](const auto& row) {
-            return row.recovery_class != assessment.recovery_class;
-          }))
-        assessment.recovery_class = RecoveryClass::kUnknownFault;
-      assessment.stop_owner_active =
-          std::any_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.stop_owner_active; });
-      assessment.backend_stop_confirmed =
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.backend_stop_confirmed; });
-      assessment.observed_state_available =
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.observed_state_available; });
-      assessment.observed_state_fresh =
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.observed_state_fresh; });
-      assessment.observed_state_at_rest =
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.observed_state_at_rest; });
-      assessment.observed_state_measured =
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.observed_state_measured; });
-      assessment.stronger_authority_active =
-          std::any_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.stronger_authority_active; });
-      assessment.allowed_actions = assessments.front().allowed_actions;
-      std::erase_if(assessment.allowed_actions, [&](const auto action) {
-        return std::any_of(assessments.begin() + 1, assessments.end(), [&](const auto& row) {
-          return std::find(row.allowed_actions.begin(), row.allowed_actions.end(), action) ==
-                 row.allowed_actions.end();
-        });
-      });
-      assessment.retry_admissible =
-          !assessment.allowed_actions.empty() &&
-          std::all_of(assessments.begin(), assessments.end(),
-                      [](const auto& row) { return row.retry_admissible; });
-      if (assessment.retry_admissible) {
-        assessment.status = RecoveryAssessmentStatus::kRetryReady;
-        assessment.reason_code = "coordinated_operation_recovery_ready";
-      } else if (std::any_of(assessments.begin(), assessments.end(), [](const auto& row) {
-                   return row.status == RecoveryAssessmentStatus::kResetRequired;
-                 })) {
-        assessment.status = RecoveryAssessmentStatus::kResetRequired;
-        assessment.reason_code = "coordinated_operation_reset_required";
-      } else {
-        assessment.status = RecoveryAssessmentStatus::kWaiting;
-        assessment.reason_code = "coordinated_operation_recovery_waiting";
-      }
-    }
+    KernelRecoveryAssessmentDTO assessment = assessments.front();
     assessment.retry_eligibility = operation_retry_eligibility_locked(*operation, assessments);
     assessment.eligible_close = operation_close_eligible_locked(*operation, assessments);
     // K20: the Stop facts are the Kernel's own, read from the participants'
@@ -782,8 +743,18 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
                     [](const auto& row) { return row.stop.phase == StopPhase::kFailed; }))
       assessment.recovery_class = RecoveryClass::kUnknownFault;
     if (std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.runtime_collision_error.has_value(); }))
+                    [](const auto& row) { return row.runtime_collision_error.has_value(); })) {
       assessment.recovery_class = RecoveryClass::kRuntimeCollision;
+      // OD-373 (A): only a collision Stop contained cleanly (the move ended
+      // Stopped) is replanned from its stopped state; one that left the move
+      // intervention-required needs Reset, like any intervention-required
+      // participant.
+      if (operation->state.state == OperationStateKind::kInterventionRequired &&
+          std::erase(assessment.allowed_actions, RecoveryAction::kReplanFromStoppedState) > 0U) {
+        assessment.retry_admissible = false;
+        assessment.status = RecoveryAssessmentStatus::kResetRequired;
+      }
+    }
     const auto& retained = operation->recovery_assessment_inputs;
     bool semantic_change =
         !operation->published_recovery_assessment || retained.size() != assessments.size();
@@ -803,10 +774,14 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
           !operation->published_recovery_assessment && assessments.size() == 1U
               ? assessments.front().assessment_revision
               : operation->recovery_assessment_revision + 1U;
+      // OD-396: the operations table carries the published revision.
+      state_mutex_.owe_change_signal();
     }
     assessment.assessment_revision = operation->recovery_assessment_revision;
     operation->recovery_assessment_inputs = assessments;
     operation->published_recovery_assessment = assessment;
+    operation->recovery_assessment_inputs_published =
+        std::max(operation->recovery_assessment_inputs_published, inputs_changed);
     return Result<OperationRecoveryProjectionDTO>::Ok(
         OperationRecoveryProjectionDTO{revision, stop_event_id, std::move(assessment),
                                        std::move(participants)});
@@ -822,24 +797,6 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
     const KernelRecoveryActionRequestDTO& request) {
   if (request.action == RecoveryAction::kCloseOperation)
     return close_operation(operation_id, expected_operation_revision, request);
-  bool coordinated_recovery = false;
-  {
-    std::lock_guard state_lock(state_mutex_);
-    const auto* operation = find_active_operation_locked(operation_id);
-    if (operation != nullptr && operation->participants.size() > 1U) {
-      if (operation->intent.coordination_policy != OperationCoordinationPolicy::kCoordinatedAll) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "multi-participant recovery requires one coordinated operation",
-            "operation_recovery_invalid", ErrorCode::kInvalidRequest);
-      }
-      coordinated_recovery = true;
-    }
-  }
-  // The helper takes the same operation-level recovery mutex and performs all
-  // effect calls outside Kernel state authority.
-  if (coordinated_recovery)
-    return apply_coordinated_operation_recovery_action(operation_id, expected_operation_revision,
-                                                       request);
   const auto retain_current_recovery = [&](OperationRecoveryReplayEntry entry) {
     std::erase_if(operation_recovery_replay_ledger_,
                   [&](const OperationRecoveryReplayEntry& current) {
@@ -932,7 +889,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
         !operation->next_motion_takeover.empty() || operation->ordinary_commit_in_flight ||
         operation->pending_control.has_value() ||
         operation->recovery_effect_in_flight ||
-        operation->coordinated_cancellation_in_flight || operation->dispatch_effect_in_flight() ||
+        operation->pre_dispatch_cancellation_in_flight || operation->dispatch_effect_in_flight() ||
         operation->reconciliation_in_flight() ||
         std::any_of(
             operation->participants.begin(), operation->participants.end(),
@@ -1462,375 +1419,6 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
     }
     // Accepted replay becomes visible only after resource and continuation release.
     retain({operation_id, expected_operation_revision, request, result});
-  }
-  return Result<KernelRecoveryActionResultDTO>::Ok(std::move(result));
-}
-
-Result<KernelRecoveryActionResultDTO>
-ResourceAddressedExecutionKernel::apply_coordinated_operation_recovery_action(
-    const OperationNumber& operation_id, const OperationRevision expected_operation_revision,
-    const KernelRecoveryActionRequestDTO& request) {
-  const auto retain_current = [&](OperationRecoveryReplayEntry entry) {
-    std::erase_if(operation_recovery_replay_ledger_,
-                  [&](const OperationRecoveryReplayEntry& current) {
-                    return current.operation_id == entry.operation_id;
-                  });
-    operation_recovery_replay_ledger_.push_back(std::move(entry));
-  };
-  if (!operation_id.nonzero() || expected_operation_revision.value() == 0U) {
-    return reject<KernelRecoveryActionResultDTO>("operation recovery request is incomplete",
-                                                 "operation_recovery_invalid",
-                                                 ErrorCode::kInvalidRequest);
-  }
-
-  std::lock_guard recovery_lock(operation_recovery_mutex_);
-  {
-    std::lock_guard state_lock(state_mutex_);
-    const auto replay = std::find_if(operation_recovery_replay_ledger_.begin(),
-                                     operation_recovery_replay_ledger_.end(),
-                                     [&](const OperationRecoveryReplayEntry& entry) {
-                                       return entry.request.request_key == request.request_key;
-                                     });
-    if (replay != operation_recovery_replay_ledger_.end()) {
-      if (replay->operation_id != operation_id ||
-          replay->operation_revision != expected_operation_revision ||
-          !recovery_requests_match(replay->request, request)) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "operation recovery request identity was reused", "request_id_conflict",
-            ErrorCode::kInvalidRequest);
-      }
-      if (replay->outcome_unresolved) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "coordinated recovery outcome remains unresolved",
-            "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
-      }
-      return Result<KernelRecoveryActionResultDTO>::Ok(replay->result);
-    }
-  }
-
-  auto projection = get_operation_recovery_assessment(operation_id);
-  if (!projection.ok()) {
-    return Result<KernelRecoveryActionResultDTO>::Err(projection.error());
-  }
-  const auto& assessment = projection.value().assessment;
-  const bool exact_assessment =
-      projection.value().operation_revision == expected_operation_revision &&
-      request.expected_assessment_revision == assessment.assessment_revision &&
-      request.expected_control_command_epoch == assessment.control_command_epoch &&
-      request.expected_execution_id == assessment.execution_id;
-  // No multi-motion operation is admitted; supported coordinated command
-  // mixtures are outside plain-motion automatic retry. Manual recovery keeps
-  // the existing action intersection and participant dispatch unchanged.
-  const bool action_allowed =
-      !request.fresh_motion_attempt && assessment.retry_admissible &&
-      std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
-                request.action) != assessment.allowed_actions.end() &&
-      request.action != RecoveryAction::kResetCycle;
-  if (!exact_assessment || !action_allowed) {
-    KernelRecoveryActionResultDTO rejected{
-        request.request_key, request.action, false, assessment,
-        ErrorDTO{exact_assessment ? "operation_recovery_invalid" : "operation_recovery_stale",
-                 exact_assessment ? "recovery action is not offered to every participant"
-                                  : "coordinated recovery assessment changed",
-                 {{"reason", exact_assessment ? "recovery_action_not_offered"
-                                              : "recovery_assessment_changed"}}}};
-    {
-      std::lock_guard state_lock(state_mutex_);
-      retain_current(OperationRecoveryReplayEntry{operation_id, expected_operation_revision,
-                                                  request, rejected});
-    }
-    return Result<KernelRecoveryActionResultDTO>::Ok(std::move(rejected));
-  }
-
-  struct Target final {
-    IResolvedParticipantExecutionEngine* engine{};
-    KernelRecoveryAssessmentDTO assessment;
-    IResolvedPreparedParticipantExecutionEngine* prepared_engine{};
-    std::uint64_t preparation_id{};
-    std::size_t continuation_index{};
-    std::shared_ptr<ProgramCycleClaimRun::MotionContinuation> continuation;
-  };
-  std::vector<Target> targets;
-  std::optional<StopEventId> stop_event_id;
-  std::optional<ProgramRunExecutionCaptureDTO> continuation_capture;
-  {
-    std::lock_guard state_lock(state_mutex_);
-    auto* operation = find_active_operation_locked(operation_id);
-    if (operation == nullptr ||
-        operation->state.operation_revision != expected_operation_revision ||
-        operation->intent.coordination_policy != OperationCoordinationPolicy::kCoordinatedAll ||
-        operation->participants.size() < 2U ||
-        operation->participants.size() != operation->recovery_assessment_inputs.size() ||
-        operation->stop_effect_in_flight || operation->ordinary_commit_in_flight ||
-        operation->pending_control.has_value() ||
-        operation->recovery_effect_in_flight ||
-        operation->coordinated_cancellation_in_flight || operation->dispatch_effect_in_flight() ||
-        operation->reconciliation_in_flight() ||
-        std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& participant) {
-                      return participant.engine == nullptr ||
-                             participant.preparation_borrow_in_flight();
-                    })) {
-      return reject<KernelRecoveryActionResultDTO>(
-          "coordinated operation recovery fence is stale or busy", "operation_recovery_stale",
-          ErrorCode::kStaleGeneration);
-    }
-    if (motion_producing_recovery(request.action)) {
-      if (auto refusal = cell_latch_refusal_locked())
-        return Result<KernelRecoveryActionResultDTO>::Err(std::move(*refusal));
-    }
-    if (motion_producing_recovery(request.action) && !operation->manual) {
-      if (auto refusal = operator_alarm_attention_refusal_locked(
-              operation_resources(operation->participants))) {
-        return Result<KernelRecoveryActionResultDTO>::Err(std::move(*refusal));
-      }
-    }
-    if (!operation->stop_allows_retirement()) {
-      return reject<KernelRecoveryActionResultDTO>(
-          "operation recovery awaits the contained end of its Stop",
-          "operation_recovery_busy", ErrorCode::kInvalidStateTransition);
-    }
-    stop_event_id = operation->state.stop_event_id;
-    if (program_cycle_claim_run_ && program_cycle_claim_run_->capture &&
-        program_cycle_claim_run_->program_run_id == operation->state.program_run_id) {
-      continuation_capture = *program_cycle_claim_run_->capture;
-    }
-    targets.reserve(operation->participants.size());
-    const bool capture_continuation =
-        request.action == RecoveryAction::kRetryMotionFromCurrentState ||
-        request.action == RecoveryAction::kReplanFromStoppedState ||
-        request.action == RecoveryAction::kAcknowledgeAndContinue ||
-        request.action == RecoveryAction::kRetryAfterSceneRepair;
-    for (std::size_t index = 0U; index < operation->participants.size(); ++index) {
-      auto& participant = operation->participants[index];
-      const auto& public_participant = operation->state.participants[index];
-      Target target{
-          participant.engine, operation->recovery_assessment_inputs[index], nullptr, 0U, 0U, {}};
-      if (capture_continuation &&
-          participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
-          participant.prepared_dispatch_released && participant.prepared_participant &&
-          public_participant.execution_scope && continuation_capture) {
-        const auto& scope = *public_participant.execution_scope;
-        const auto node =
-            std::lower_bound(continuation_capture->table->nodes.begin(),
-                             continuation_capture->table->nodes.end(), scope.node_instance_id,
-                             [](const auto& row, const auto& id) { return row.instance_id < id; });
-        if (node != continuation_capture->table->nodes.end() &&
-            node->instance_id == scope.node_instance_id && node->owner_api == "kernel.operation") {
-          target.continuation_index =
-              static_cast<std::size_t>(node - continuation_capture->table->nodes.begin());
-          const auto& source =
-              std::get<PreparedMotionExecutionDTO>(participant.prepared_participant->payload)
-                  .plan_request;
-          target.continuation = std::make_shared<ProgramCycleClaimRun::MotionContinuation>(
-              ProgramCycleClaimRun::MotionContinuation{
-                  scope,
-                  operation_id,
-                  public_participant.participant_id,
-                  participant.prepared_participant->prepared_contract_digest,
-                  participant.binding,
-                  {},
-                  source.base_frame,
-                  source.tcp_frame,
-                  source.planner_capability_binding,
-                  std::get<MotionParticipantIntentDTO>(
-                      operation->intent.participants[index].payload)
-                      .motion.index()});
-          target.prepared_engine = participant.prepared_motion_engine;
-          target.preparation_id = participant.subordinate_id;
-        }
-      }
-      targets.push_back(std::move(target));
-    }
-    operation->recovery_effect_in_flight = true;
-  }
-
-  const ScopeExit release_recovery_borrow([&] {
-    std::lock_guard state_lock(state_mutex_);
-    if (auto* operation = find_active_operation_locked(operation_id))
-      operation->recovery_effect_in_flight = false;
-  });
-  const auto unresolved_locked = [&](std::string message) {
-    KernelRecoveryActionResultDTO result{
-        request.request_key, request.action, false, assessment,
-        ErrorDTO{"operation_recovery_outcome_unresolved",
-                 std::move(message),
-                 {{"reason", "operation_recovery_outcome_unresolved"}}}};
-    retain_current(OperationRecoveryReplayEntry{operation_id, expected_operation_revision, request,
-                                                result, true});
-    return reject<KernelRecoveryActionResultDTO>(
-        "coordinated participant recovery outcome is unknown",
-        "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
-  };
-  const auto unresolved = [&](std::string message) {
-    std::lock_guard state_lock(state_mutex_);
-    return unresolved_locked(std::move(message));
-  };
-
-  try {
-    for (auto& target : targets) {
-      if (!target.continuation) continue;
-      if (target.prepared_engine == nullptr) {
-        return reject<KernelRecoveryActionResultDTO>("motion continuation has no prepared owner",
-                                                     "operation_recovery_invalid",
-                                                     ErrorCode::kInvalidRequest);
-      }
-      auto snapshot = target.prepared_engine->ObservePreparedMotion(target.preparation_id);
-      if (!snapshot.ok()) return Result<KernelRecoveryActionResultDTO>::Err(snapshot.error());
-      const auto& observed = snapshot.value();
-      if (observed.execution_id != target.preparation_id) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "motion continuation changed preparation identity", "operation_recovery_invalid",
-            ErrorCode::kInvalidRequest);
-      }
-      const auto& source = observed.last_dispatched_participant;
-      if (!source &&
-          (observed.state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch ||
-           observed.state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed)) {
-        target.continuation.reset();
-        continue;
-      }
-      if (!source ||
-          source->prepared_contract_digest != target.continuation->prepared_contract_digest ||
-          source->operation_id != operation_id ||
-          source->participant_id != target.continuation->participant_id ||
-          !std::holds_alternative<PreparedMotionExecutionDTO>(source->payload)) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "motion continuation dispatch identity is unsettled", "operation_recovery_invalid",
-            ErrorCode::kInvalidRequest);
-      }
-      const auto& motion = std::get<PreparedMotionExecutionDTO>(source->payload);
-      target.continuation->base_frame = motion.plan_request.base_frame;
-      target.continuation->tcp_frame = motion.plan_request.tcp_frame;
-      target.continuation->planner_capability = motion.plan_request.planner_capability_binding;
-      auto captured = detail::capture_motion_resume_intent(
-          motion.plan_request.motion, motion.trajectory, observed.stopped_trajectory_time_s);
-      if (!captured.ok()) return Result<KernelRecoveryActionResultDTO>::Err(captured.error());
-      target.continuation->intent =
-          std::make_shared<const detail::MotionResumeIntent>(std::move(captured.value()));
-    }
-  } catch (...) {
-    return reject<KernelRecoveryActionResultDTO>(
-        "motion continuation could not be captured before coordinated recovery",
-        "operation_recovery_invalid", ErrorCode::kInternalError);
-  }
-
-  {
-    std::lock_guard state_lock(state_mutex_);
-    const auto* operation = find_active_operation_locked(operation_id);
-    bool participant_changed =
-        operation == nullptr || operation->participants.size() != targets.size();
-    for (std::size_t index = 0U; !participant_changed && index < targets.size(); ++index) {
-      participant_changed = operation->participants[index].engine != targets[index].engine;
-    }
-    if (operation == nullptr ||
-        operation->state.operation_revision != expected_operation_revision ||
-        operation->state.stop_event_id != stop_event_id ||
-        operation->stop_effect_in_flight || !operation->stop_allows_retirement() ||
-        participant_changed ||
-        (continuation_capture &&
-         (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture ||
-          program_cycle_claim_run_->capture->table != continuation_capture->table ||
-          program_cycle_claim_run_->claim_generation != continuation_capture->claim_generation ||
-          program_cycle_claim_run_->program_run_id != continuation_capture->program_run_id))) {
-      return reject<KernelRecoveryActionResultDTO>(
-          "coordinated operation changed before recovery effects", "operation_recovery_stale",
-          ErrorCode::kStaleGeneration);
-    }
-  }
-
-  std::size_t accepted_count = 0U;
-  std::optional<KernelRecoveryActionResultDTO> rejected;
-  for (auto& target : targets) {
-    auto participant_request = request;
-    participant_request.expected_assessment_revision = target.assessment.assessment_revision;
-    participant_request.expected_control_command_epoch = target.assessment.control_command_epoch;
-    participant_request.expected_execution_id = target.assessment.execution_id;
-    try {
-      auto result = target.engine->apply_recovery_action(participant_request);
-      if (result.request_key != request.request_key || result.action != request.action) {
-        return unresolved("participant recovery returned a different command identity");
-      }
-      if (!result.accepted) {
-        rejected = std::move(result);
-        break;
-      }
-      ++accepted_count;
-    } catch (...) {
-      return unresolved("participant recovery threw after coordinated acceptance began");
-    }
-  }
-  if (rejected.has_value()) {
-    if (accepted_count != 0U)
-      return unresolved("coordinated participants disagreed after a recovery effect");
-    KernelRecoveryActionResultDTO result{request.request_key, request.action, false, assessment,
-                                         rejected->error};
-    {
-      std::lock_guard state_lock(state_mutex_);
-      retain_current(
-          OperationRecoveryReplayEntry{operation_id, expected_operation_revision, request, result});
-    }
-    return Result<KernelRecoveryActionResultDTO>::Ok(std::move(result));
-  }
-
-  KernelRecoveryActionResultDTO result{request.request_key, request.action, true, {}, std::nullopt};
-  result.resulting_assessment.schema_version = "manyforge.kernel_recovery_assessment.v2";
-  result.resulting_assessment.assessment_revision = assessment.assessment_revision;
-  result.resulting_assessment.reason_code = "coordinated_operation_recovered";
-  {
-    std::lock_guard state_lock(state_mutex_);
-    auto* operation = find_active_operation_locked(operation_id);
-    if (operation == nullptr ||
-        operation->state.operation_revision != expected_operation_revision ||
-        operation->state.stop_event_id != stop_event_id ||
-        operation->participants.size() != targets.size() || !operation->stop_allows_retirement()) {
-      return unresolved_locked("coordinated operation changed while recovery results returned");
-    }
-    if (continuation_capture &&
-        (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture ||
-         program_cycle_claim_run_->capture->table != continuation_capture->table ||
-         program_cycle_claim_run_->claim_generation != continuation_capture->claim_generation ||
-         program_cycle_claim_run_->program_run_id != continuation_capture->program_run_id)) {
-      return unresolved_locked("Program capture changed during coordinated motion retirement");
-    }
-    if (program_cycle_claim_run_ &&
-        std::any_of(targets.begin(), targets.end(), [&](const auto& target) {
-          return target.continuation &&
-                 target.continuation_index >= program_cycle_claim_run_->motion_continuations.size();
-        })) {
-      return unresolved_locked("motion continuation index changed during retirement");
-    }
-    auto owner_rows =
-        retained_owner_rows(operation->participants, resource_slots_->coherent_snapshot());
-    if (!owner_rows.ok())
-      return unresolved_locked("coordinated resource ownership changed during retirement");
-    if (!owner_rows.value().empty()) {
-      auto released = resource_slots_->release_batch(owner_rows.value());
-      if (!released.ok())
-        return unresolved_locked("coordinated resource claims could not be retired");
-    }
-    if (program_cycle_claim_run_) {
-      for (auto& target : targets) {
-        if (target.continuation) {
-          program_cycle_claim_run_->motion_continuations[target.continuation_index] =
-              std::move(target.continuation);
-        }
-      }
-    }
-    retain_current(
-        OperationRecoveryReplayEntry{operation_id, expected_operation_revision, request, result});
-    // §4.2: the retired operation's uncontained marks leave the run's counters.
-    for (const auto& participant : operation->participants)
-      if (participant.stop.phase == StopPhase::kFailed)
-        count_participant_phase_locked(participant, StopPhase::kFailed, std::nullopt);
-    {
-      auto retained = operation->state;
-      fill_participant_stop_observations(operation->participants, retained);
-      retain_historical_operation_locked(std::move(retained));
-    }
-    active_operations_.erase(operation_id);
-    // Recovery posts no row: the stream learns the retirement from memory.
-    note_operation_change_locked();
   }
   return Result<KernelRecoveryActionResultDTO>::Ok(std::move(result));
 }

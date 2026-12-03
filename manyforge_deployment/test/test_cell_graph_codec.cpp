@@ -28,7 +28,7 @@ constexpr std::string_view kRuntimeProfileSchemaRevision =
 constexpr std::string_view kEmptyRuntimeConfigurationSchemaRevision =
     "sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785";
 constexpr std::string_view kEmptyGraphRevisionGolden =
-    "sha256:443285fa98d7408c9249b581a8802f498bbe1501486bd579cc674be7a6b2cb34";
+    "sha256:2d577d5da75c945beeb65a0d4b0852d5be0981f1924f6fcfeae4c90b36a40b16";
 
 static_assert(!std::is_aggregate_v<GraphIdentityReadyCellGraphCandidate>);
 static_assert(
@@ -153,7 +153,7 @@ struct RuntimeUnitSpec final {
 [[nodiscard]] std::string runtime_only_graph(
     const std::vector<RuntimeUnitSpec>& units) {
   std::string result =
-      "api_version: manyforge.cell_graph.v1\n"
+      "api_version: manyforge.cell_graph.v2\n"
       "graph_revision: " +
       std::string(kZeroDigest) +
       "\n"
@@ -187,7 +187,7 @@ struct RuntimeUnitSpec final {
 }
 
 [[nodiscard]] std::string empty_graph(std::string_view cell_id = "cell_a") {
-  return "api_version: manyforge.cell_graph.v1\n"
+  return "api_version: manyforge.cell_graph.v2\n"
          "graph_revision: " +
          std::string(kZeroDigest) +
          "\n"
@@ -249,7 +249,7 @@ struct RuntimeUnitSpec final {
 
   return "component_attachments: []\n"
          "control_bindings: []\n"
-         "api_version: manyforge.cell_graph.v1\n"
+         "api_version: manyforge.cell_graph.v2\n"
          "control_domains: []\n"
          "graph_revision: " +
          std::string(kZeroDigest) +
@@ -263,7 +263,7 @@ struct RuntimeUnitSpec final {
 }
 
 [[nodiscard]] std::string full_graph() {
-  return "api_version: manyforge.cell_graph.v1\n"
+  return "api_version: manyforge.cell_graph.v2\n"
          "graph_revision: " +
          std::string(kZeroDigest) + R"YAML(
 cell_id: full_cell
@@ -374,7 +374,7 @@ component_attachments:
 // Independently authored from the closed graph schema, not emitted by the
 // codec under test. It freezes the complete structural normalization surface.
 constexpr std::string_view kFullGraphNormalizedJsonGolden =
-    "{\"api_version\":\"manyforge.cell_graph.v1\",\"cell_id\":\"full_cell\",\"component_"
+    "{\"api_version\":\"manyforge.cell_graph.v2\",\"cell_id\":\"full_cell\",\"component_"
     "attachments\":["
     "{\"child\":{\"attachment_interface_id\":\"mount\",\"controllable_component_id\":\"tool\"},"
     "\"child_interface_pose_in_parent_interface\":{\"orientation_xyzw\":[0,0,0,1],\"position_m\":"
@@ -619,6 +619,37 @@ TEST(CellGraphCodec, OwnedOccurrenceCarriesSortedCustomTcps) {
   EXPECT_EQ(canonical_json(decode(two_instance_graph(false)).structurally_normalized_root())
                 .find("custom_tcps"),
             std::string::npos);
+
+  // A custom TCP's contact bodies: sorted, unique, emitted only when present.
+  const std::string with_contact =
+      "    custom_tcps:\n"
+      "      - frame_role_id: pen\n"
+      "        parent_link_name: link_eef\n"
+      "        pose_in_parent_link:\n"
+      "          position_m: [0.0, 0.0, 0.12]\n"
+      "          orientation_xyzw: [0.0, 0.0, 0.0, 1.0]\n"
+      "        contact_body_role_ids: [gripper_fingers, tip]\n";
+  const auto contact_graph =
+      replace_once(two_instance_graph(false), anchor, anchor + with_contact);
+  const auto contact_validated = validate(contact_graph);
+  const auto& contact_rows = contact_validated.graph().model_instances[0].custom_tcps;
+  ASSERT_EQ(contact_rows.size(), 1U);
+  ASSERT_EQ(contact_rows[0].contact_body_role_ids.size(), 2U);
+  EXPECT_EQ(contact_rows[0].contact_body_role_ids[0].value(), "gripper_fingers");
+  EXPECT_EQ(contact_rows[0].contact_body_role_ids[1].value(), "tip");
+  EXPECT_NE(canonical_json(decode(contact_graph).structurally_normalized_root())
+                .find("\"contact_body_role_ids\":[\"gripper_fingers\",\"tip\"]"),
+            std::string::npos);
+  EXPECT_TRUE(rows[0].contact_body_role_ids.empty());
+  EXPECT_EQ(canonical_json(decode(graph).structurally_normalized_root())
+                .find("contact_body_role_ids"),
+            std::string::npos);
+  for (const std::string_view refused :
+       {"[tip, gripper_fingers]", "[tip, tip]", "[]"}) {
+    EXPECT_THROW((void)decode(replace_once(
+                     contact_graph, "[gripper_fingers, tip]", std::string(refused))),
+                 CellGraphCodecError);
+  }
 
   // Unsorted, empty or malformed rows are refused.
   const std::string unsorted =

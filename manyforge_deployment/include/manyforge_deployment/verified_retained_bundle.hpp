@@ -553,6 +553,55 @@ class VerifiedRetainedModelMap final {
   friend class detail::RetainedModelMapVerificationAuthority;
 };
 
+/// The parts of one retained model map the Program frame facts read
+/// (`CaptureProgramFrameFacts`: targets, frame paths, model occurrences), for
+/// a process that is not the scene owner (the Program engine, industrial
+/// execution S2.5). The scene owner (the Manager) verified the map against
+/// the active bundle and carried its exact bytes with their content digest
+/// (its `retained_model_map` read). Sealed: the one way in checks the bytes
+/// against that digest and parses them with the retained-map parser, the one
+/// the bundle-backed reader uses; nothing re-derives the bundle.
+class RetainedFrameFactsMap final {
+ public:
+  /// Throws RetainedBundleError when the bytes are not the named product's
+  /// (`content_digest` differs) or do not parse as a model map.
+  [[nodiscard]] static RetainedFrameFactsMap from_scene_owner_read(
+      core::RetainedBundleId retained_bundle_id, core::ProductId product_id,
+      std::string_view content_digest, std::string_view map_bytes);
+
+  [[nodiscard]] const core::RetainedBundleId& retained_bundle_id() const noexcept {
+    return retained_bundle_id_;
+  }
+  [[nodiscard]] const core::ProductId& product_id() const noexcept { return product_id_; }
+  [[nodiscard]] const std::vector<CompositionTargetResolution>& targets() const noexcept {
+    return targets_;
+  }
+  [[nodiscard]] const std::vector<CompositionFramePath>& frame_paths() const noexcept {
+    return frame_paths_;
+  }
+  [[nodiscard]] const std::vector<CompositionModelOccurrence>& model_occurrences()
+      const noexcept {
+    return model_occurrences_;
+  }
+
+ private:
+  RetainedFrameFactsMap(core::RetainedBundleId retained_bundle_id, core::ProductId product_id,
+                        std::vector<CompositionTargetResolution> targets,
+                        std::vector<CompositionFramePath> frame_paths,
+                        std::vector<CompositionModelOccurrence> model_occurrences)
+      : retained_bundle_id_(std::move(retained_bundle_id)),
+        product_id_(std::move(product_id)),
+        targets_(std::move(targets)),
+        frame_paths_(std::move(frame_paths)),
+        model_occurrences_(std::move(model_occurrences)) {}
+
+  core::RetainedBundleId retained_bundle_id_;
+  core::ProductId product_id_;
+  std::vector<CompositionTargetResolution> targets_;
+  std::vector<CompositionFramePath> frame_paths_;
+  std::vector<CompositionModelOccurrence> model_occurrences_;
+};
+
 class IVerifiedRetainedModelMapSource {
  public:
   virtual ~IVerifiedRetainedModelMapSource() = default;
@@ -1022,7 +1071,9 @@ class FilesystemVerifiedRetainedPlanningModelSource final
     : public IVerifiedRetainedPlanningModelSource {
  public:
   explicit FilesystemVerifiedRetainedPlanningModelSource(
-      std::filesystem::path trusted_package_root);
+      std::filesystem::path trusted_package_root,
+      std::optional<std::filesystem::path> activation_root =
+          std::nullopt);
   ~FilesystemVerifiedRetainedPlanningModelSource() override = default;
 
   FilesystemVerifiedRetainedPlanningModelSource(
@@ -1039,6 +1090,7 @@ class FilesystemVerifiedRetainedPlanningModelSource final
 
  private:
   std::filesystem::path trusted_package_root_;
+  std::optional<std::filesystem::path> activation_root_;
 };
 
 /// Filesystem-backed exact typed viewer-model reader.
