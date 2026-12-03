@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
-## 0.4.0 – unreleased
+## 0.4.0 – 2026-12-03
 
 ManyForge 0.4.0 replaces the Python Program runner with a C++ run engine built
 on the industrial execution model. A node is one action with one result,
