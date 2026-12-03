@@ -133,6 +133,10 @@ without explicit authorization.
    starts. Check both runs. To run either again by hand:
    `gh workflow run ros-image.yml --ref vX.Y.Z` (its success starts
    `manyforge-image` again) or `gh workflow run manyforge-image.yml --ref vX.Y.Z`.
+   When `manyforge-image` succeeds, the `site` workflow builds the landing page
+   (`site/template.html`, filled from `docs/media/src/overview_data.py` and
+   `VERSION`) and deploys it to GitHub Pages (manyforge.org); rerun it on `main`
+   with `gh workflow run site.yml --ref main`.
 6. Tag the maintainer's private specification repository with the same `vX.Y.Z`
    at the commit that matches the release.
 

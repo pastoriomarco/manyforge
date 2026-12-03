@@ -85,8 +85,8 @@
 <rect x="64.0" y="752.0" width="56.0" height="36.0" rx="18" fill="none" stroke="#76b900" stroke-width="2" />
 <text x="92.0" y="777.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#76b900" text-anchor="middle" letter-spacing="1">05</text>
 <text x="140.0" y="781.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="34" font-weight="600" fill="#f5f7fa" text-anchor="start" letter-spacing="0"></text>
-<rect x="702.1" y="752.0" width="313.9" height="36.0" rx="18.0" fill="#76b900" stroke="none" stroke-width="1.5" />
-<text x="859.0" y="776.1" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#0b0f14" text-anchor="middle" letter-spacing="0">Isaac Sim camera or RealSense</text>
+<rect x="830.2" y="752.0" width="185.8" height="36.0" rx="18.0" fill="#76b900" stroke="none" stroke-width="1.5" />
+<text x="923.1" y="776.1" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#0b0f14" text-anchor="middle" letter-spacing="0">Isaac Sim camera</text>
 <text x="140" y="781" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="34" font-weight="600" fill="#f5f7fa">6D pose with <tspan fill="#76b900" font-weight="700">NVIDIA Isaac</tspan></text>
 <text x="148.8" y="826.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#76b900" text-anchor="middle" letter-spacing="0">Isaac Sim</text>
 <path d="M70.0 842 V836 H227.6 V842" fill="none" stroke="#76b900" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -133,7 +133,7 @@
 <text x="84.0" y="1186.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="400" fill="#bcc5d0" text-anchor="start" letter-spacing="0">Lite &amp; xArm grippers</text>
 <rect x="305.5" y="1070.0" width="227.5" height="132.0" rx="16" fill="#18202b" stroke="none" stroke-width="1.5" />
 <text x="325.5" y="1110.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="22" font-weight="700" fill="#f5f7fa" text-anchor="start" letter-spacing="0">Universal Robots</text>
-<text x="325.5" y="1140.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="400" fill="#bcc5d0" text-anchor="start" letter-spacing="0">UR5 · UR10e</text>
+<text x="325.5" y="1140.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="400" fill="#bcc5d0" text-anchor="start" letter-spacing="0">UR5e · UR10e</text>
 <rect x="547.0" y="1070.0" width="227.5" height="132.0" rx="16" fill="#18202b" stroke="none" stroke-width="1.5" />
 <text x="567.0" y="1110.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="22" font-weight="700" fill="#f5f7fa" text-anchor="start" letter-spacing="0">Robotiq</text>
 <text x="567.0" y="1140.0" font-family="'Ubuntu Sans','Noto Sans','Segoe UI',Helvetica,Arial,sans-serif" font-size="17" font-weight="400" fill="#bcc5d0" text-anchor="start" letter-spacing="0">2F-85 · 2F-140</text>

@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ManyForge: open-source robot manipulation platform for ROS 2</title>
+<link rel="canonical" href="https://manyforge.org/">
+<link rel="icon" href="manyforge-logo.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="ManyForge: open-source robot manipulation platform for ROS 2">
+<meta property="og:url" content="https://manyforge.org/">
+<meta property="og:image" content="https://manyforge.org/manyforge-overview-1.png">
+<meta name="description" content="ManyForge is a free, open-source robot manipulation platform on ROS 2: program robot arms visually as behaviour trees and run the same Program in simulation and on the real robot.">
+<meta property="og:description" content="Program robot arms visually. Run the same Program in simulation and on the real robot. Free and open source, on ROS 2.">
+<link rel="preload" href="fonts/ubuntu-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+/* Ubuntu Sans and Ubuntu Sans Mono (Ubuntu Font Licence, fonts/UBUNTU-FONT-LICENCE.txt),
+   served with the page: no third-party font requests. */
+@font-face { font-family: "Ubuntu Sans"; font-style: normal; font-weight: 100 800; font-display: swap;
+  src: url("fonts/ubuntu-sans-latin.woff2") format("woff2") }
+@font-face { font-family: "Ubuntu Sans Mono"; font-style: normal; font-weight: 400 700; font-display: swap;
+  src: url("fonts/ubuntu-sans-mono-latin.woff2") format("woff2") }
+/* Layout: dark hero with the Composer GIF, generated overview sections (overview_html.py), quick start, safety. */
+:root {
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --fg: #18202b;
+  --muted: #56606d;
+  --line: #d5dbe3;
+  --slate: #3b424c;
+  --slate-deep: #262c34;
+  --on-slate: #eef2f6;
+  --on-slate-muted: #b7c0cb;
+  --cyan: #0a8fae;
+  --cyan-bright: #1fc6e8;
+  --magenta: #c4176f;
+  --magenta-bright: #e0218a;
+  --code-bg: #1d232b;
+  --code-fg: #e4eaf1;
+  --f-display: "Ubuntu Sans", "Noto Sans", "Segoe UI", Helvetica, Arial, sans-serif;
+  --f-body: "Ubuntu Sans", "Noto Sans", "Segoe UI", Helvetica, Arial, sans-serif;
+  --f-mono: "Ubuntu Sans Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #12171d; --surface: #1a2028; --fg: #e8edf2; --muted: #9aa5b2; --line: #2c3540;
+  --slate: #232a33; --slate-deep: #171c22; --on-slate: #eef2f6; --on-slate-muted: #a9b3bf;
+  --cyan: #1fc6e8; --magenta: #f0459e; --code-bg: #0c1015; --code-fg: #e4eaf1; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #12171d; --surface: #1a2028; --fg: #e8edf2; --muted: #9aa5b2; --line: #2c3540;
+  --slate: #232a33; --slate-deep: #171c22; --on-slate: #eef2f6; --on-slate-muted: #a9b3bf;
+  --cyan: #1fc6e8; --magenta: #f0459e; --code-bg: #0c1015; --code-fg: #e4eaf1; color-scheme: dark }
+
+* { box-sizing: border-box }
+html { -webkit-text-size-adjust: 100% }
+body { margin: 0 }
+img { max-width: 100% }
+body { background: var(--bg); color: var(--fg); font: 400 1rem/1.6 var(--f-body) }
+a { color: var(--cyan) }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--cyan-bright); outline-offset: 3px; border-radius: 4px }
+.wrap { max-width: 72rem; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)) }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0 }
+h2 { font-size: clamp(1.5rem, 3vw, 2rem); font-weight: 800; letter-spacing: -0.01em }
+h3 { font-size: 1.05rem; font-weight: 600 }
+p { margin: 0 }
+.eyebrow { font: 500 0.75rem/1 var(--f-mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--magenta) }
+
+
+/* Hero */
+.hero { background: #0f151e radial-gradient(rgba(255,255,255,0.035) 1.1px, transparent 1.3px) 0 0 / 27px 27px; color: var(--on-slate); padding-block: 1.25rem 3.5rem; border-bottom: 1px solid #1d2734 }
+.nav { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap }
+.brand { display: flex; align-items: center; gap: 0.6rem; color: var(--on-slate); text-decoration: none; font: 800 1.15rem/1 var(--f-display);  }
+.brand svg { width: 34px; height: 34px }
+.nav ul { display: flex; gap: 1.5rem; list-style: none; margin: 0; padding: 0; flex-wrap: wrap }
+.nav ul a { color: var(--on-slate-muted); text-decoration: none; font-weight: 500 }
+.nav ul a:hover { color: var(--on-slate) }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 3rem; align-items: center; margin-top: 3.5rem }
+.hero h1 { font-size: clamp(2rem, 4.6vw, 3.4rem); font-weight: 800; line-height: 1.04; letter-spacing: -0.02em }
+.hero h1 em { font-style: normal; color: var(--cyan-bright) }
+.hero .lede { margin-top: 1.25rem; color: var(--on-slate-muted); font-size: 1.1rem; max-width: 34rem }
+.ctas { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 2rem }
+.hero h1 { margin-top: 0 }
+.btn { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.75rem 1.2rem; border-radius: 6px; font-weight: 600; text-decoration: none; border: 1px solid transparent }
+.btn-primary { background: var(--cyan-bright); color: #0b1a20 }
+.btn-primary:hover { background: #4fd5f0 }
+.btn-ghost { border-color: #6a7480; color: var(--on-slate) }
+.btn-ghost:hover { border-color: var(--on-slate) }
+.badges { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 1.5rem; font-size: 0.85rem; color: var(--on-slate-muted) }
+.badges > span:last-child { border: 1px solid #5b6470; border-radius: 99px; padding: 0.4rem 0.9rem; font-family: var(--f-mono) }
+.badges { align-items: center }
+.window { background: var(--slate-deep); border-radius: 10px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,0.35); border: 1px solid #4a525d }
+.window-bar { display: flex; align-items: center; gap: 6px; padding: 9px 12px; font: 400 0.72rem/1 var(--f-mono); color: var(--on-slate-muted) }
+.window-bar i { width: 9px; height: 9px; border-radius: 50%; background: #5b6470 }
+.window-bar span { margin-left: 8px }
+.window img { display: block; width: 100%; height: auto }
+
+section { padding-block: 4.5rem }
+
+/* Quick start */
+.qs { background: var(--surface); border-block: 1px solid var(--line) }
+.qs-grid { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 3rem; align-items: start }
+.steps { list-style: none; padding: 0; margin: 1.5rem 0 0; display: grid; gap: 1rem; counter-reset: s }
+.steps li { counter-increment: s; display: grid; grid-template-columns: 2rem 1fr; gap: 0.5rem; color: var(--muted) }
+.steps li::before { content: counter(s); font: 600 0.85rem/1.9 var(--f-mono); color: var(--magenta) }
+.steps b { color: var(--fg); font-weight: 600 }
+.term { background: var(--code-bg); color: var(--code-fg); border-radius: 8px; overflow: hidden; min-width: 0 }
+.term-head { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; font: 400 0.75rem/1 var(--f-mono); color: #93a0ad; border-bottom: 1px solid #2c3540 }
+.term-head button { font: 500 0.75rem/1 var(--f-mono); background: transparent; color: var(--cyan-bright); border: 1px solid #3a4652; border-radius: 4px; padding: 5px 9px; cursor: pointer }
+.term pre { margin: 0; padding: 1rem 1.1rem; overflow-x: auto; font: 400 0.82rem/1.65 var(--f-mono) }
+.term .c { color: #7d8a97 }
+.term .p { color: var(--magenta-bright) }
+.term-note { padding: 0 1.1rem 1rem; font: 400 0.8rem/1.5 var(--f-mono); color: #93a0ad }
+.platforms { margin-top: 1.5rem; font-size: 0.9rem; color: var(--muted) }
+
+/* Safety + footer */
+.safety { border-left: 3px solid var(--magenta); padding: 1rem 1.25rem; background: var(--surface); border-radius: 0 6px 6px 0; max-width: 48rem; color: var(--muted); font-size: 0.93rem }
+.safety b { color: var(--fg) }
+footer { background: var(--slate); color: var(--on-slate-muted); padding-block: 2.5rem; font-size: 0.9rem }
+.foot { display: flex; justify-content: space-between; gap: 1.5rem; flex-wrap: wrap }
+footer a { color: var(--on-slate) }
+
+@media (max-width: 860px) {
+  .hero-grid, .qs-grid { grid-template-columns: minmax(0, 1fr); gap: 2rem }
+  .hero-grid { margin-top: 2.25rem }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+<style>
+<!-- manyforge:overview-css -->
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <nav class="nav" aria-label="Main">
+      <a class="brand" href="#">
+        <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#2b3139"/><path d="M13 49 L21 17 L32 38 L43 17 L47 33" fill="none" stroke="#1fc6e8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="17" r="4.5" fill="#e0218a"/><circle cx="32" cy="38" r="4.5" fill="#e0218a"/><circle cx="43" cy="17" r="4.5" fill="#e0218a"/><rect x="7" y="48" width="12" height="6" rx="2" fill="#c3c9d1"/><path d="M42 37 H54 M42 37 V45 M54 37 V45 M42 45 L44.5 48.5 M54 45 L51.5 48.5" fill="none" stroke="#e0218a" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        ManyForge
+      </a>
+      <ul>
+        <li><a href="#quickstart">Get started</a></li>
+        <li><a href="https://github.com/pastoriomarco/manyforge/blob/main/docs/INDEX.md">Docs</a></li>
+        <li><a href="https://github.com/pastoriomarco/manyforge/tree/main/examples">Examples</a></li>
+        <li><a href="https://github.com/pastoriomarco/manyforge">GitHub</a></li>
+      </ul>
+    </nav>
+
+    <div class="hero-grid">
+      <div>
+        <h1>Open-source robot manipulation, <em>from simulation to the real arm.</em></h1>
+        <p class="lede">Program robot arms visually as behaviour trees. Rehearse in a mock cell or in NVIDIA Isaac Sim, then run the same Program on the robot, with collision-checked motion planning and operator Stops.</p>
+        <div class="ctas">
+          <a class="btn btn-primary" href="#quickstart">Try it in 5 minutes</a>
+          <a class="btn btn-ghost" href="https://github.com/pastoriomarco/manyforge">View on GitHub</a>
+        </div>
+        <div class="badges"><!-- manyforge:pills --><span>v{{VERSION}}</span></div>
+      </div>
+      <figure class="window" style="margin: 0">
+        <div class="window-bar"><i></i><i></i><i></i><span>Composer · mock_lite6_pick_and_place</span></div>
+        <img src="manyforge-preview.gif" alt="ManyForge Composer authoring and running a UFACTORY Lite 6 pick-and-place Program" width="900" height="506">
+      </figure>
+    </div>
+  </div>
+</header>
+
+<main>
+<!-- manyforge:overview -->
+
+  <section id="quickstart" class="qs">
+    <div class="wrap qs-grid">
+      <div>
+        <p class="eyebrow">Quick start</p>
+        <h2 style="margin-top: 0.75rem">A pick and place running in your browser</h2>
+        <ol class="steps">
+          <li><span><b>Copy the launcher kit</b> out of the prebuilt image. Nothing compiles.</span></li>
+          <li><span><b>Run the example Scenario</b> on the Mock lane.</span></li>
+          <li><span><b>Open localhost:9000</b>, press Execute, then Run. The Lite 6 picks the part and places it.</span></li>
+        </ol>
+        <p class="platforms">Needs Docker and Python 3 on Linux (amd64 or arm64, Jetson AGX Thor and Orin included).</p>
+      </div>
+      <div class="term">
+        <div class="term-head"><span>bash</span><button type="button" id="copy-qs">Copy</button></div>
+        <pre id="qs-code"><span class="c"># launcher kit from the release image</span>
+<span class="p">$</span> mkdir -p ~/manyforge &amp;&amp; cd ~/manyforge
+<span class="p">$</span> docker run --rm --entrypoint tar \
+    ghcr.io/pastoriomarco/manyforge:{{VERSION}} \
+    -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
+    manyforge_operator/run_session.py \
+    manyforge_headless_api/history_export.py | tar -x
+
+<span class="c"># start the Mock pick-and-place example</span>
+<span class="p">$</span> ./manyforge run --project examples/mock_lite6_pick_and_place.scenario</pre>
+        <p class="term-note">Then open http://localhost:9000 · ./manyforge status · ./manyforge stop</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <p class="safety"><b>Safety.</b> ManyForge does not implement functional safety. Its software Stops are not safety-rated. Before using it on real hardware, integrate hardware emergency stops and safety-rated controls that meet local regulations, and carry out a risk assessment.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <span>ManyForge · Apache 2.0 · pre-1.0: interfaces and file formats may still change</span>
+    <span><a href="https://github.com/pastoriomarco/manyforge">GitHub</a> · <a href="https://github.com/pastoriomarco/manyforge/blob/main/CHANGELOG.md">Changelog</a> · <a href="https://github.com/pastoriomarco/manyforge/blob/main/ROADMAP.md">Roadmap</a></span>
+  </div>
+</footer>
+
+<script>
+document.getElementById('copy-qs').addEventListener('click', function () {
+  var btn = this, text = document.getElementById('qs-code').innerText.replace(/^\$ /gm, '').replace(/^#.*\n/gm, '');
+  navigator.clipboard.writeText(text).then(function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); })
+    .catch(function () { var r = document.createRange(); r.selectNodeContents(document.getElementById('qs-code')); var s = getSelection(); s.removeAllRanges(); s.addRange(r); });
+});
+</script>
+</body>
+</html>

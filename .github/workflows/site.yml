@@ -1,0 +1,64 @@
+name: site
+
+# The manyforge.org landing page: site/template.html filled by
+# docs/media/src/overview_html.py (the README card content) and VERSION, with
+# the preview GIF, logo, first overview card, fonts, robots.txt and sitemap.xml
+# next to it. Deployed to GitHub Pages once manyforge-image has published
+# ghcr.io/<owner>/manyforge:<VERSION> for a release tag, so the page's quick
+# start works when it goes live.
+# GitHub runs workflow_run from this file on the default branch. Rerun by hand
+# on main (the latest release; the github-pages environment deploys from main
+# only) with
+#   gh workflow run site.yml --ref main
+on:
+  workflow_run:
+    workflows: [manyforge-image]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the page
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+          python3 -I docs/media/src/overview_html.py site/template.html VERSION _site/index.html
+          cp docs/media/manyforge-preview.gif docs/media/manyforge-logo.svg \
+            docs/media/manyforge-overview-1.png site/robots.txt site/sitemap.xml _site/
+          cp -r site/fonts _site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
