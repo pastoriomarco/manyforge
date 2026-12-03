@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace manyforge::component_manager {
@@ -142,6 +143,17 @@ struct ManagerComponentProcessOccurrenceDTO final {
   operator==(const ManagerComponentProcessOccurrenceDTO &,
              const ManagerComponentProcessOccurrenceDTO &) = default;
 };
+
+/// An inventory row's canonical order and identity: its component, launch and
+/// leader, then its local gripper target (one local owner per gripper target).
+[[nodiscard]] inline auto ComponentProcessOccurrenceKey(
+    const ManagerComponentProcessOccurrenceDTO &row) noexcept {
+  return std::make_tuple(std::string_view(row.controllable_component_id.value()),
+                         std::string_view(row.launch_identity), row.leader_pid,
+                         row.pneumatic_none_owner
+                             ? std::string_view(row.pneumatic_none_owner->command_target_id.value())
+                             : std::string_view());
+}
 
 /// Uses the existing MFNSRC4 collection bound, never a truncated union.
 inline constexpr std::size_t kMaximumComponentProcessInventoryEntries = 4096U;

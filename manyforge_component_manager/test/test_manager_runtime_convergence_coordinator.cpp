@@ -3966,6 +3966,85 @@ TEST(ManagerNamedApplyCoordinator, NoneFeedbackAliasRequiresItsExactVerifiedComm
   EXPECT_FALSE(ValidateManagerPneumaticNoneProcessOwner(*package.bundle, {}, request, forged).ok());
 }
 
+// A generated tool with two jaw pairs has one local owner per gripper target.
+// Each owner's proof qualifies its own target's route; the other target's
+// bindings are proven by that target's own owner, never a refusal here.
+TEST(ManagerNamedApplyCoordinator, NoneOwnerOfOneJawPairAcceptsTheOtherPairsBindings) {
+  ScopedPackageRoot root;
+  const auto package = MaterializeNoneInventoryPackage(root.path(), "none", "pneumatic", false, true);
+  const auto row = NoneInventoryOccurrence(*package.bundle);
+  const auto request = NoneInventoryRequest(*package.bundle);
+  const auto &graph = package.bundle->value().cell_graph;
+  const auto selected = deployment::ros2_control_execution_runtime_contract::require_component_configuration(
+      *package.bundle, request.runtime_unit_id, row.controllable_component_id);
+  ASSERT_EQ(selected.gripper_target_configurations.size(), 1U);
+  const auto command = std::find_if(graph.control_bindings.begin(), graph.control_bindings.end(),
+      [](const auto &entry) { return entry.capability_id == CapabilityId("tool.gripper.command"); });
+  ASSERT_NE(command, graph.control_bindings.end());
+  // Single target: the extracted qualification is the validator's.
+  ASSERT_TRUE(ValidateManagerPneumaticNoneProcessOwner(*package.bundle, {}, request, row).ok());
+  EXPECT_TRUE(PneumaticNoneComponentBindingsQualify(
+      graph.control_bindings, selected.gripper_target_configurations, *command));
+
+  // The second jaw pair: its own target, route resources and binding ids.
+  const CommandTargetId inner("inner");
+  auto bindings = graph.control_bindings;
+  auto targets = selected.gripper_target_configurations;
+  for (const auto &entry : graph.control_bindings) {
+    auto pair = entry;
+    pair.command_target_id = inner;
+    pair.control_binding_id = ControlBindingId(entry.control_binding_id.value() + ".inner");
+    pair.control_domain_id = ControlDomainId(entry.control_domain_id.value() + ".inner");
+    for (auto &resource : pair.resource_bindings)
+      resource.resource_id = ResourceId(resource.resource_id.value() + "_inner");
+    bindings.push_back(std::move(pair));
+  }
+  auto inner_target = targets.front();
+  inner_target.command_target_id = inner;
+  targets.push_back(inner_target);
+  const auto inner_command = std::find_if(bindings.begin(), bindings.end(), [&](const auto &entry) {
+    return entry.command_target_id == inner && entry.capability_id == CapabilityId("tool.gripper.command");
+  });
+  ASSERT_NE(inner_command, bindings.end());
+  ASSERT_NE(inner_command->resource_bindings, command->resource_bindings);
+  EXPECT_TRUE(PneumaticNoneComponentBindingsQualify(bindings, targets, *command));
+  EXPECT_TRUE(PneumaticNoneComponentBindingsQualify(bindings, targets, *inner_command));
+
+  // The other pair must still be a configured gripper target of this provider.
+  EXPECT_FALSE(PneumaticNoneComponentBindingsQualify(bindings, selected.gripper_target_configurations,
+                                                     *command));
+  auto foreign = bindings;
+  foreign.back().provider_runtime_unit_id = RuntimeUnitId("foreign-runtime");
+  EXPECT_FALSE(PneumaticNoneComponentBindingsQualify(foreign, targets, *command));
+  foreign = bindings;
+  foreign.back().capability_id = CapabilityId("io.digital_output.write");
+  EXPECT_FALSE(PneumaticNoneComponentBindingsQualify(foreign, targets, *command));
+  auto twice = targets;
+  twice.push_back(inner_target);
+  EXPECT_FALSE(PneumaticNoneComponentBindingsQualify(bindings, twice, *command));
+  // Its own pair's aliases still share its exact route.
+  auto split = bindings;
+  for (auto &entry : split)
+    if (entry.command_target_id == inner && entry.capability_id != CapabilityId("tool.gripper.command"))
+      entry.resource_bindings = command->resource_bindings;
+  EXPECT_FALSE(PneumaticNoneComponentBindingsQualify(split, targets, *inner_command));
+  EXPECT_TRUE(PneumaticNoneComponentBindingsQualify(split, targets, *command));
+
+  // Both owners form one valid inventory and count as one current owner;
+  // the same target twice does not.
+  auto inner_row = row;
+  inner_row.pneumatic_none_owner = ManagerPneumaticNoneProcessOwnerDTO{
+      inner, inner_command->control_binding_id, inner_command->control_binding_revision};
+  std::vector<ManagerComponentProcessOccurrenceDTO> rows{row, inner_row};
+  std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+    return ComponentProcessOccurrenceKey(a) < ComponentProcessOccurrenceKey(b);
+  });
+  EXPECT_TRUE((ManagerComponentProcessInventoryResultDTO{request, rows}.valid()));
+  EXPECT_EQ(CurrentComponentProcessOwners(row.controllable_component_id, row.installed_runtime_identity, rows),
+            std::optional<std::size_t>(1U));
+  EXPECT_FALSE((ManagerComponentProcessInventoryResultDTO{request, {row, row}}.valid()));
+}
+
 TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExactFenceWithoutChildProcessEffects) {
   for (const int variant : {0, 1, 2, 3}) {
     SCOPED_TRACE(variant);

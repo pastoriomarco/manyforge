@@ -1,10 +1,12 @@
 #pragma once
 
-// The status publication's rate bound (OD-415 NM-7): a change is published
-// at once, and then at most every 50 ms; changes inside the window are
-// coalesced into one publication of the latest state at its end. This is
-// the one decided timer of the run owner; it paces a display, never an
-// outcome (OD-214). Loop only, no lock; time is injected.
+// The status publication's rate bound for progress (OD-415 NM-7, refined by
+// OD-467 (f)): a change of progress alone is published at once, and then at
+// most every 50 ms; progress inside the window is coalesced into one
+// publication of the latest state at its end. A state transition is
+// published at once and restarts the window (Published). This is the one
+// decided timer of the run owner; it paces a display, never an outcome
+// (OD-214). Loop only, no lock; time is injected.
 
 #include "manyforge_program_engine/types.hpp"
 
@@ -28,9 +30,9 @@ class StatusRate {
     pending_ = true;
     return false;
   }
-  /// A publication made at `now` outside the window (OD-467: a command's
-  /// row before its reply): it carries every change so far, so nothing
-  /// waits, and the window restarts from it.
+  /// A transition published at `now` outside the window (OD-467 (f)): it
+  /// carries every change so far, so nothing waits, and the window restarts
+  /// from it.
   void Published(Nanoseconds now) noexcept {
     last_ = now;
     pending_ = false;

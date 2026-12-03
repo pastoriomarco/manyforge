@@ -33,9 +33,13 @@
 //   reload_initial_scene, reset_robot_position, reset_stored_values, all off
 //   by default. A failed phase leaves terminal_awaiting_reset with the typed
 //   cause.
-// - Status (R17, contract §6): the control state v6 frame with the run
-//   status v8, published at once on a change, then at most every 50 ms
-//   (NM-7, StatusRate) through StatusSink, a memory hand-off to P2's writer.
+// - Status (R17, contract §6; OD-467 (f)): the control state v6 frame with
+//   the run status v8, rebuilt at every change into the read model P1's
+//   reads answer from (StatusSink::Update), before anything observes the
+//   change. On P2 every state transition is sent at once, each as its own
+//   frame; a change of progress alone (a running wait's read value) is sent
+//   at once, then at most every 50 ms (NM-7 as refined by OD-467 (f),
+//   StatusRate).
 // - The cycle journal (OD-419, R16): its own writer, memory first.
 
 #include "manyforge_program_engine/cycle_journal.hpp"
@@ -108,12 +112,31 @@ struct CycleFrame {
   CanonicalValue::Object kernel_cycle_status;
 };
 
-/// P2's writer side (S2.5): a memory hand-off of one CycleFrame.
+/// The status's two hand-offs (S2.5; OD-467 (f)), both on the loop, both
+/// memory only.
 class StatusSink {
  public:
+  using Frame = std::shared_ptr<const CycleFrame>;
   virtual ~StatusSink() = default;
-  virtual void Publish(CycleFrame frame) = 0;
+  /// The read model: the frame after every change, before anything (a
+  /// command's reply, P1's reads) observes the change.
+  virtual void Update(Frame frame) = 0;
+  /// P2: `frame` (the newest Update) to send, after every frame sent
+  /// before it; none is replaced or dropped.
+  virtual void Send(Frame frame) = 0;
 };
+
+/// What a change of the frame is on P2 (OD-467 (f)).
+enum class StatusChange : std::uint8_t {
+  kNone,
+  /// Only progress moved: `run.node_wait_values` (each running wait's last
+  /// read value and the time it was read).
+  kProgress,
+  /// Anything else: the cycle's state, phase, rows, revisions, the named
+  /// run and its state, node statuses, holds, offers, the Kernel facts.
+  kTransition,
+};
+[[nodiscard]] StatusChange ClassifyStatusChange(const CycleFrame &previous, const CycleFrame &next);
 
 /// What S2.5 and S2.7 give a run start: the captured Program read into the
 /// owner's and the tree's setup. The starter keeps what it built (the store,
@@ -259,6 +282,9 @@ class CycleOwner final : public LoopClient,
   /// `runtime_controls`, `recovery_offer` and `run_end`), flat, as P2's
   /// `program_cycle` value; with KernelCycleStatus of the same instant.
   [[nodiscard]] CycleFrame Frame() const;
+  /// The current frame as the read model's first and P2's first frame (at
+  /// startup, before any socket answers).
+  void PublishInitial();
 
   // --- LoopClient. ---
   void OnOperatorCommand(OperatorCommand command) override;
@@ -430,13 +456,14 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] static CanonicalValue::Object StatusRow(const Row &row);
   [[nodiscard]] bool Allowed(std::string_view kind) const;
   void SetState(CycleState state);
+  /// Something changed (OD-467 (f)): the journal row, the read model (the
+  /// frame rebuilt now, so a reply after this finds its row, OD-467 (1)),
+  /// and P2: a transition at once, progress alone within NM-7's window.
   void Changed();
-  /// One status publication (frame and values); records the rows it shows.
-  void PublishStatus();
-  /// OD-467: an accepted command's reply (to `reply_id`: a resent key's
-  /// reply is another), sent only once a published frame shows its row
-  /// (published now, outside the NM-7 window, when none has yet): a status
-  /// read after the reply always finds the row.
+  /// `frame_` and the values to P2.
+  void Send();
+  /// An accepted command's reply (to `reply_id`: a resent key's reply is
+  /// another); its row is in the read model since the Changed() that made it.
   void ReplyAccepted(std::uint64_t reply_id, const Row &row);
   void Journal();
 
@@ -453,6 +480,8 @@ class CycleOwner final : public LoopClient,
   std::unique_ptr<ScenePreparation> scene_;
   SceneFor scene_for_{SceneFor::kCommand};
   StatusRate rate_;
+  /// The read model's frame (the newest Update).
+  StatusSink::Frame frame_;
   CycleState state_{CycleState::kIdleAfterReset};
   std::uint64_t generation_{1U};
   /// Accepted failure-hold releases not yet journaled: each advances the
@@ -584,10 +613,6 @@ class CycleOwner final : public LoopClient,
   std::deque<FailureRelease> failure_releases_;
   void RecordFailureRelease(FailureRelease release);
   std::uint64_t next_row_{1U};
-  /// Rows below this id were registered before the last status publication,
-  /// so that frame showed each listed one still kept (in progress or ended;
-  /// OD-467).
-  std::uint64_t published_rows_{1U};
   bool dirty_{false};
 };
 

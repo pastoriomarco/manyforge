@@ -65,12 +65,21 @@ class Replies final : public CommandReplies {
 
 class Frames final : public StatusSink {
  public:
-  void Publish(CycleFrame frame) override {
-    frames.push_back(frame.program_cycle.as_object());
-    kernels.push_back(std::move(frame.kernel_cycle_status));
+  void Update(Frame frame) override {
+    surface.SetFrame(frame);
+    read = std::move(frame);
   }
+  void Send(Frame frame) override {
+    frames.push_back(frame->program_cycle.as_object());
+    kernels.push_back(frame->kernel_cycle_status);
+  }
+  /// The read model's newest frame (OD-467 (f)), and the surface P1's
+  /// reads answer from.
+  Frame read;
+  SurfaceState surface;
+  /// The frames sent on P2, in order.
   std::vector<Object> frames;
-  /// The Kernel cycle facts published with each frame.
+  /// The Kernel cycle facts sent with each frame.
   std::vector<Object> kernels;
 };
 
@@ -153,6 +162,7 @@ class Starter final : public RunStarter {
     }
     described.owner.mock_lane = mock_lane;
     described.owner.capture = capture;
+    described.owner.utc = utc;
     return described;
   }
   std::variant<RunSetup, TypedError> Build(RunId, RunOwner &, RunnerKeyMinter &) override {
@@ -166,6 +176,8 @@ class Starter final : public RunStarter {
     setup.leaves = &engine_.leaves;
     return setup;
   }
+  /// The run's UTC clock (none: the waits' reads are not shown).
+  std::function<std::int64_t()> utc;
   /// S2.7: the `applied` Describe was given (with `rule_catalog`).
   Object described_applied;
   /// S2.7: a refusal at Build (after the claim and the capture).

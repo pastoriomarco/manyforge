@@ -272,7 +272,7 @@ int Serve(const engine::EngineOptions &options) {
   owner.SetModelLink(model);
   owner.SetStoredValues(stored_values.get(), &applied_values, &log);
   // The first frame is the surface's state before any socket answers.
-  status.Publish(owner.Frame());
+  owner.PublishInitial();
   static_cast<void>(status.WritePending());
   status.Start();
   if (options.manager_liveness_socket.has_value()) {

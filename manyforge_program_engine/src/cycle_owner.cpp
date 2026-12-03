@@ -2175,6 +2175,40 @@ Object CycleOwner::StatusRow(const Row &row) {
           {"end", row.finished_at.has_value() ? CanonicalValue(std::move(end)) : CanonicalValue()}};
 }
 
+StatusChange ClassifyStatusChange(const CycleFrame &previous, const CycleFrame &next) {
+  // Both frames are Frame()'s: the same members in the same order.
+  if (previous.kernel_cycle_status != next.kernel_cycle_status || !previous.program_cycle.is_object() ||
+      !next.program_cycle.is_object())
+    return StatusChange::kTransition;
+  const Object &before = previous.program_cycle.as_object();
+  const Object &after = next.program_cycle.as_object();
+  if (before.size() != after.size())
+    return StatusChange::kTransition;
+  bool progress = false;
+  for (std::size_t i = 0U; i < before.size(); ++i) {
+    if (before[i].first != after[i].first)
+      return StatusChange::kTransition;
+    if (before[i].second == after[i].second)
+      continue;
+    if (before[i].first != "run" || !before[i].second.is_object() || !after[i].second.is_object())
+      return StatusChange::kTransition;
+    const Object &run_before = before[i].second.as_object();
+    const Object &run_after = after[i].second.as_object();
+    if (run_before.size() != run_after.size())
+      return StatusChange::kTransition;
+    for (std::size_t j = 0U; j < run_before.size(); ++j) {
+      if (run_before[j].first != run_after[j].first)
+        return StatusChange::kTransition;
+      if (run_before[j].second == run_after[j].second)
+        continue;
+      if (run_before[j].first != "node_wait_values")
+        return StatusChange::kTransition;
+      progress = true;
+    }
+  }
+  return progress ? StatusChange::kProgress : StatusChange::kNone;
+}
+
 CycleFrame CycleOwner::Frame() const {
   // The operator commands only (runtime.py `_runner_commands`): Headless's
   // reconciliation after an Apply is the engine's own step, never a row.
@@ -2345,28 +2379,42 @@ CycleFrame CycleOwner::Frame() const {
   return CycleFrame{CanonicalValue(std::move(frame)), kernel};
 }
 
-void CycleOwner::Changed() {
-  Journal();
-  if (rate_.Changed(clock_.Now()))
-    PublishStatus();
+void CycleOwner::PublishInitial() {
+  frame_ = std::make_shared<const CycleFrame>(Frame());
+  status_.Update(frame_);
+  rate_.Published(clock_.Now());
+  Send();
 }
 
-void CycleOwner::PublishStatus() {
-  status_.Publish(Frame());  // readable by P1 at once (StatusPublication)
-  published_rows_ = next_row_;
+void CycleOwner::Changed() {
+  Journal();
+  // OD-467 (f): the read model follows every change at once (memory only:
+  // the frame built, one pointer swap under the surface's leaf lock).
+  auto next = std::make_shared<const CycleFrame>(Frame());
+  const StatusChange change = frame_ != nullptr ? ClassifyStatusChange(*frame_, *next) : StatusChange::kTransition;
+  if (change == StatusChange::kNone)
+    return;
+  frame_ = std::move(next);
+  status_.Update(frame_);
+  const Nanoseconds now = clock_.Now();
+  if (change == StatusChange::kTransition) {
+    // Sent at once as its own frame; the window restarts from it (a pending
+    // progress frame is older: this newer full state carries it).
+    rate_.Published(now);
+    Send();
+  } else if (rate_.Changed(now)) {
+    Send();
+  }
+}
+
+void CycleOwner::Send() {
+  status_.Send(frame_);
   PublishValues();
 }
 
 void CycleOwner::ReplyAccepted(const std::uint64_t reply_id, const Row &row) {
-  // OD-467: the client follows the row in `cycle_status` from the reply on,
-  // so the reply goes only after a published frame shows it; within the
-  // NM-7 window that frame is published now (once per command: one command
-  // at a time, G.11) and the window restarts from it. A change of the row
-  // was journaled by the caller's Changed().
-  if (row.id >= published_rows_) {
-    rate_.Published(clock_.Now());
-    PublishStatus();
-  }
+  // OD-467 (1): the client follows the row in `cycle_status` from the reply
+  // on; the Changed() that accepted or ended it put it in the read model.
   replies_.Accepted(reply_id, View(row));
 }
 
@@ -2380,7 +2428,7 @@ void CycleOwner::OnTurnEnd() {
     loop_.ForgetOwnerSink(*check);
   ended_checks_.clear();
   if (rate_.Due(clock_.Now()))
-    PublishStatus();
+    Send();  // the coalesced progress: the newest frame
   // OD-455: the counts whose period ended (a records deadline, never a
   // run's: no run is woken for it).
   if (history_ != nullptr)

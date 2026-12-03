@@ -10508,10 +10508,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                 std::sort(result.process_occurrences.begin(),
                           result.process_occurrences.end(),
                           [](const auto &a, const auto &b) {
-                            return std::tie(a.controllable_component_id,
-                                            a.launch_identity, a.leader_pid) <
-                                   std::tie(b.controllable_component_id,
-                                            b.launch_identity, b.leader_pid);
+                            return component_manager::ComponentProcessOccurrenceKey(a) <
+                                   component_manager::ComponentProcessOccurrenceKey(b);
                           });
                 if (!current_manager() ||
                     !same_publication(read_current_publication()))

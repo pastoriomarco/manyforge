@@ -42,7 +42,8 @@ class Replies final : public CommandReplies {
 
 class Frames final : public StatusSink {
  public:
-  void Publish(CycleFrame frame) override { frames.push_back(frame.program_cycle.as_object()); }
+  void Update(Frame) override {}
+  void Send(Frame frame) override { frames.push_back(frame->program_cycle.as_object()); }
   std::vector<Object> frames;
 };
 

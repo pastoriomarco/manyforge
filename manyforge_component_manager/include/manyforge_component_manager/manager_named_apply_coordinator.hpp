@@ -10,6 +10,7 @@
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/types/scene_transaction.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,19 @@
 #include <vector>
 
 namespace manyforge::component_manager {
+
+/// Whether a pneumatic None component's control bindings qualify the local
+/// owner of one gripper target, proven by its command binding `command`. A
+/// tool has one local owner per gripper target (one per jaw pair): every
+/// binding of the component is a gripper command/feedback binding of the same
+/// provider runtime unit on exactly one configured target; those of
+/// `command`'s target share its route, the other targets' are proven by their
+/// own owners.
+[[nodiscard]] bool PneumaticNoneComponentBindingsQualify(
+    const std::vector<manyforge::core::ControlBindingDTO> &component_graph_bindings,
+    const std::vector<manyforge::deployment::ros2_control_execution_runtime_contract::
+                          Configuration::GripperTargetConfiguration> &configured_targets,
+    const manyforge::core::ControlBindingDTO &command);
 
 /// Read-only semantic join for one actual local pneumatic+None occurrence.
 /// The caller first validates the actual inventory response against this exact

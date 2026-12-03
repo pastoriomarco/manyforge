@@ -98,13 +98,10 @@ bool ManagerComponentProcessInventoryResultDTO::valid() const noexcept {
             return !(a.controllable_component_id < b.controllable_component_id);
           }) != component_lifecycles.end())
     return false;
-  const auto key = [](const auto &row) {
-    return std::tie(row.controllable_component_id, row.launch_identity,
-                    row.leader_pid);
-  };
   if (std::adjacent_find(process_occurrences.begin(), process_occurrences.end(),
-                         [&](const auto &a, const auto &b) {
-                           return !(key(a) < key(b));
+                         [](const auto &a, const auto &b) {
+                           return !(ComponentProcessOccurrenceKey(a) <
+                                    ComponentProcessOccurrenceKey(b));
                          }) != process_occurrences.end())
     return false;
   return !error || (!error->code.empty() && !error->message.empty());

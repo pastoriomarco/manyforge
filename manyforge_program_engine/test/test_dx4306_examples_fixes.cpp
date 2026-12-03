@@ -195,6 +195,59 @@ TEST(Dx4306ExamplesFixes, InterventionEvidenceBeforeTheAssessmentStillRetries) {
   EXPECT_TRUE(after_close.wait()->deadline().has_value());  // the retry's delay
 }
 
+// OD-467 item 2: intervention evidence with the Kernel's first, still pending
+// current assessment (`waiting` / `terminal_cleanup_pending`, no close
+// permission) does not decide either: the node keeps waiting and retries once
+// the settled assessment arrives (seen in CI: zero retries instead of three).
+TEST(Dx4306ExamplesFixes, InterventionEvidenceWithAPendingAssessmentWaitsThenRetries) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose",
+                         {{"target", Target()},
+                          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+                          {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+                          {"goal", Pose()},
+                          {"velocity_scale", Num(1.0)},
+                          {"acceleration_scale", Num(1.0)},
+                          {"planning_timeout_s", Num(2.0)},
+                          {"execution_timeout_s", Num(10.0)},
+                          {"automatic_retries", Num(3.0)},
+                          {"automatic_retry_delay_s", Num(1.0)},
+                          {"preempted_result", Text("failure")}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef first = context.LastRef();
+  // Pending current assessment of the failure, operation in intervention.
+  ASSERT_TRUE(action
+                  ->Resume(context, FactOf(first, std::string(el::kFactOperationAssessment),
+                                           RetryAssessment(false, "planning_no_effect", true,
+                                                           "intervention_required")))
+                  .running());
+  const LeafStep after_result = action->Resume(
+      context, ResultOf(first, OperationResult(10, "failed",
+                                               {{"terminal_error", Obj({{"code", Text("ik_failed")},
+                                                                        {"message", Text("no solution")}})}})));
+  ASSERT_TRUE(after_result.running());  // waits for the settled assessment
+  EXPECT_EQ(context.sent.size(), 1U);
+  // A republication still pending keeps waiting.
+  ASSERT_TRUE(action
+                  ->Resume(context, FactOf(first, std::string(el::kFactOperationAssessment),
+                                           RetryAssessment(false, "planning_no_effect", true,
+                                                           "intervention_required")))
+                  .running());
+  EXPECT_EQ(context.sent.size(), 1U);
+  // The settled assessment: eligible to close and to retry.
+  const LeafStep after_f4 = action->Resume(
+      context, FactOf(first, std::string(el::kFactOperationAssessment),
+                      RetryAssessment(true, "planning_no_effect", false, "intervention_required")));
+  ASSERT_TRUE(after_f4.running());
+  ASSERT_EQ(context.sent.size(), 2U);
+  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  const LeafStep after_close = action->Resume(
+      context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
+  ASSERT_TRUE(after_close.running());
+  EXPECT_TRUE(after_close.wait()->deadline().has_value());  // the retry's delay
+}
+
 // =========================================================================
 // Item 4: `lite6_signal_moves` — interrupt trip waits for F4 and close_operation
 // before succeeding (preventing `participant_engine_busy` on the next motion).

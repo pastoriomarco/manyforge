@@ -292,9 +292,12 @@ def _node_attempt_records(
     stack: ProcessStack, program_run_id: int, nodes: set[str], timeout_seconds: float = 10.0
 ) -> dict[str, dict[str, Any]]:
     """The ``program_node_attempt_finished`` History payloads of ``nodes`` in
-    this run (one attempt each), read through the Headless History API. History
-    is written behind the run, so the read repeats until every node's record is
-    there or the bound passes."""
+    this run (one attempt each), read through the Headless History API. The
+    page rows are summaries without payloads; each record's payload (the
+    activity record: top-level ``outcome`` and ``error``, the node's facts
+    under ``attempt``) comes from the event's detail read. History is written behind
+    the run, so the read repeats until every node's record is there or the
+    bound passes."""
 
     deadline = time.monotonic() + timeout_seconds
     with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
@@ -304,10 +307,14 @@ def _node_attempt_records(
                 ("program_run_id", str(program_run_id)),
                 ("limit", 32),
             ))
-            found = {
-                row["event"]["payload"]["attempt"]["node_instance_id"]: row["event"]["payload"]
+            payloads = [
+                headless.history_detail(row["sequence"])["event"]["payload"]
                 for row in page.get("events", [])
-                if row["event"]["payload"]["attempt"]["node_instance_id"] in nodes
+            ]
+            found = {
+                payload["attempt"]["node_instance_id"]: payload
+                for payload in payloads
+                if payload["attempt"]["node_instance_id"] in nodes
             }
             if set(found) == nodes or time.monotonic() > deadline:
                 return found

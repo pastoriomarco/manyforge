@@ -47,6 +47,30 @@ def _serve_history(manager_run_root: Path, history_directory: Path, start: str) 
     )
 
 
+def _clock_anchor_sequences(client: Any, application_start_id: str) -> list[int]:
+    """The sequences of this start's ``clock_anchor`` rows, oldest first.
+
+    Each native core start writes one ``clock_anchor`` row (channel
+    ``manyforge.headless``) before anything else it records
+    (docs/operations/OBSERVABILITY.md, ``clock_anchor``); a reopened core
+    writes its own later.
+    """
+    page = client.get(
+        "/api/execution/history",
+        params={"event_types": "clock_anchor", "channel": "manyforge.headless",
+                "application_start_id": application_start_id},
+    )
+    assert page.status_code == 200, page.text
+    sequences = [row["sequence"] for row in page.json()["events"]]
+    assert sequences, page.json()
+    return sorted(sequences)
+
+
+def _first_clock_anchor_sequence(client: Any, application_start_id: str) -> int:
+    """The first native core's ``clock_anchor`` of this start."""
+    return _clock_anchor_sequences(client, application_start_id)[0]
+
+
 def _config(root: Path, application_start_id: str) -> HeadlessApiConfig:
     artifact_root = root / "artifacts"
     manager_run_root = root / "manager-run"
@@ -259,15 +283,23 @@ def test_native_failure_capture_protects_context_and_reports_its_limits(tmp_path
         core.shutdown()
 
     # The writer restarts inside the tail; the History is the same file.
+    # (The History writer is the Manager's HistoryService: replacing it
+    # closes the first one and reopens the same file.)
+    _serve_history(config.manager_run_root, config.historian_directory, FIRST_START)
     with TestClient(create_app(config)) as client:
         page = client.get("/api/execution/history/captures")
         assert page.status_code == 200, page.text
         # The restarted app (no Program runner here) may open its own capture
         # for its unavailable Program control source; this one is the first.
         capture, = [row for row in page.json()["captures"] if row["capture_id"] == "1"]
-        assert capture["first_sequence"] == 1
-        assert capture["trigger_sequence"] == 4
-        assert capture["last_sequence"] == 5
+        # The start's clock anchor, then the five incidents (index i at
+        # anchor + 1 + i); the capture's context reaches back to the anchor.
+        anchor, reopened = _clock_anchor_sequences(client, FIRST_START)
+        assert capture["first_sequence"] == anchor
+        assert capture["trigger_sequence"] == anchor + 1 + 3
+        # The restart closed the tail at the last row before it: incident 4,
+        # just before the reopened core's anchor, which stays outside.
+        assert capture["last_sequence"] == anchor + 1 + 4 == reopened - 1
         # The writer restarted inside the tail: the capture says so.
         assert capture["state"] == "closed_by_restart"
         assert capture["coverage"] == "uncertain"
@@ -276,7 +308,9 @@ def test_native_failure_capture_protects_context_and_reports_its_limits(tmp_path
         assert page.json()["retention"]["schema_version"] == "manyforge.historian_retention.v4"
         rows = client.get("/api/execution/history", params={"capture_id": 1})
         assert rows.status_code == 200, rows.text
-        assert [row["sequence"] for row in rows.json()["events"]] == [5, 4, 3, 2, 1]
+        assert [row["sequence"] for row in rows.json()["events"]] == list(
+            range(capture["last_sequence"], capture["first_sequence"] - 1, -1)
+        )
         exported = client.get("/api/execution/history/export", params={"capture_id": 1})
         assert exported.status_code == 200, exported.text
         assert exported.json()["capture"]["contents"] == "retained_event_context"
@@ -314,13 +348,16 @@ def test_native_history_discovery_exports_and_exact_context_survive_restart(tmp_
         )
         assert page.status_code == 200, page.text
         row, = page.json()["events"]
-        assert row["sequence"] == 1  # selection is before the 32-row page, not a browser scan
+        # The start's clock anchor, then the incidents: incident 0 follows it
+        # (selection is before the 32-row page, not a browser scan).
+        assert row["sequence"] == _first_clock_anchor_sequence(client, FIRST_START) + 1
         assert row["application_start_id"] == FIRST_START  # each row names its start
-        detail = client.get("/api/execution/history/1")
+        detail = client.get(f"/api/execution/history/{row['sequence']}")
         assert detail.status_code == 200, detail.text
         channels = client.get("/api/execution/history/discovery", params={"kind": "channel"})
         assert channels.status_code == 200, channels.text
-        assert channels.json()["values"] == ["manyforge.composer"]
+        # The incidents' channel and the clock anchor's.
+        assert channels.json()["values"] == ["manyforge.composer", "manyforge.headless"]
         runs = client.get("/api/execution/history/discovery", params={"kind": "program_run_id", "limit": 1})
         assert runs.json()["values"] == ["7"]
         assert runs.json()["next_after"] == "7"

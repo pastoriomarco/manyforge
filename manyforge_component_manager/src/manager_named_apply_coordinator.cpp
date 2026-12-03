@@ -664,6 +664,49 @@ bool ReleaseAdmission(
 
 } // namespace
 
+bool PneumaticNoneComponentBindingsQualify(
+    const std::vector<core::ControlBindingDTO> &bindings,
+    const std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::
+                          GripperTargetConfiguration> &targets,
+    const core::ControlBindingDTO &command) {
+  return std::all_of(bindings.begin(), bindings.end(), [&](const core::ControlBindingDTO &entry) {
+    if (entry.controllable_component_id != command.controllable_component_id) return true;
+    const bool owner_alias = entry.capability_id == core::CapabilityId("tool.gripper.command") ||
+                             entry.capability_id == core::CapabilityId("tool.gripper.feedback");
+    const auto configured = std::count_if(targets.begin(), targets.end(), [&](const auto &target) {
+      return target.command_target_id == entry.command_target_id;
+    });
+    if (!owner_alias || entry.provider_runtime_unit_id != command.provider_runtime_unit_id ||
+        configured != 1)
+      return false;
+    // One local owner per gripper target (one per jaw pair of a generated
+    // tool): another target's bindings are proven by that target's own
+    // occurrence.
+    if (entry.command_target_id != command.command_target_id) return true;
+    // Feedback is the same goal-fenced command-progress owner, never a
+    // physical observation. Its own binding/capability identities remain
+    // exact verified graph facts sealed by the installed runtime identity.
+    // Only those distinct identities may differ from the command route.
+    return entry.control_domain_id == command.control_domain_id &&
+           entry.resource_bindings == command.resource_bindings &&
+           entry.control_interface_contract_id == command.control_interface_contract_id &&
+           entry.control_interface_revision == command.control_interface_revision &&
+           entry.controller_topology_id == command.controller_topology_id &&
+           entry.topology_revision == command.topology_revision &&
+           entry.legal_control_route_ids == command.legal_control_route_ids &&
+           entry.route_endpoint_projections == command.route_endpoint_projections &&
+           entry.provider_instance_id == command.provider_instance_id &&
+           entry.provider_manifest_id == command.provider_manifest_id &&
+           entry.provider_manifest_revision == command.provider_manifest_revision &&
+           entry.state_authority_id == command.state_authority_id &&
+           entry.state_authority_class == command.state_authority_class &&
+           entry.stop_evidence_policy_id == command.stop_evidence_policy_id &&
+           entry.stop_evidence_policy_revision == command.stop_evidence_policy_revision &&
+           entry.containment_granularity == command.containment_granularity &&
+           entry.runtime_scale_route_qualifications == command.runtime_scale_route_qualifications;
+  });
+}
+
 core::Result<void> ValidateManagerPneumaticNoneProcessOwner(
     const deployment::RetainedBundle &predecessor, const deployment::SiteFacts &site_facts,
     const ManagerComponentProcessInventoryRequestDTO &request,
@@ -710,37 +753,9 @@ core::Result<void> ValidateManagerPneumaticNoneProcessOwner(
                               (target.pneumatic_io && selected.controller_profiles.empty()));
                     }),
             "actual_installed_state_unknown: pneumatic None occurrence has a physical controller requirement");
-    for (const auto &entry : graph.control_bindings) {
-      if (entry.controllable_component_id != row.controllable_component_id) continue;
-      const bool owner_alias = entry.capability_id == core::CapabilityId("tool.gripper.command") ||
-                               entry.capability_id == core::CapabilityId("tool.gripper.feedback");
-      // Feedback is the same goal-fenced command-progress owner, never a
-      // physical observation. Its own binding/capability identities remain
-      // exact verified graph facts sealed by installed_runtime_identity above.
-      // Only those distinct identities may differ from the command route.
-      Require(owner_alias && entry.provider_runtime_unit_id == request.runtime_unit_id &&
-                  entry.command_target_id == binding->command_target_id &&
-                  entry.control_domain_id == binding->control_domain_id &&
-                  entry.resource_bindings == binding->resource_bindings &&
-                  entry.control_interface_contract_id == binding->control_interface_contract_id &&
-                  entry.control_interface_revision == binding->control_interface_revision &&
-                  entry.controller_topology_id == binding->controller_topology_id &&
-                  entry.topology_revision == binding->topology_revision &&
-                  entry.legal_control_route_ids == binding->legal_control_route_ids &&
-                  entry.route_endpoint_projections == binding->route_endpoint_projections &&
-                  entry.provider_instance_id == binding->provider_instance_id &&
-                  entry.provider_manifest_id == binding->provider_manifest_id &&
-                  entry.provider_manifest_revision == binding->provider_manifest_revision &&
-                  entry.state_authority_id == binding->state_authority_id &&
-                  entry.state_authority_class == binding->state_authority_class &&
-                  entry.stop_evidence_policy_id == binding->stop_evidence_policy_id &&
-                  entry.stop_evidence_policy_revision == binding->stop_evidence_policy_revision &&
-                  entry.containment_granularity == binding->containment_granularity &&
-                  entry.runtime_scale_route_qualifications == binding->runtime_scale_route_qualifications &&
-                  std::count_if(selected.gripper_target_configurations.begin(), selected.gripper_target_configurations.end(),
-                      [&](const auto &target) { return target.command_target_id == entry.command_target_id; }) == 1,
-              "actual_installed_state_unknown: pneumatic None component has an unqualified target or provider binding");
-    }
+    Require(PneumaticNoneComponentBindingsQualify(graph.control_bindings,
+                                                  selected.gripper_target_configurations, *binding),
+            "actual_installed_state_unknown: pneumatic None component has an unqualified target or provider binding");
     return core::Result<void>::Ok();
   } catch (const std::exception &error) {
     return core::Result<void>::Err({"actual_installed_state_unknown", error.what(),

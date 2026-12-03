@@ -510,32 +510,65 @@ CycleFrame FrameObject(const std::string &state, const std::optional<double> run
   return *Frame(state, run, "running", revision);
 }
 
-TEST(StatusPublication, TheStreamIsChangeDrivenAndTheNewestFrameWins) {
+/// A frame handed to the read model and sent, as the cycle owner does.
+void UpdateAndSend(StatusPublication &status, const SurfaceState::Frame &frame) {
+  status.Update(frame);
+  status.Send(frame);
+}
+void UpdateAndSend(StatusPublication &status, CycleFrame frame) {
+  UpdateAndSend(status, std::make_shared<const CycleFrame>(std::move(frame)));
+}
+
+// OD-467 (f): every frame the loop sends is published, in order; a
+// transient one (sent and followed by another before the writer runs) is
+// its own publication, never replaced by the newer frame.
+TEST(StatusPublication, EveryFrameSentIsPublishedInOrderAndATransientOneIsKept) {
   RecordingOutlet outlet;
   SurfaceState state;
   StatusPublication status(outlet, state);
-  EXPECT_FALSE(status.WritePending());  // Nothing published, nothing sent.
-  status.Publish(FrameObject("idle_after_reset", std::nullopt));
-  status.Publish(FrameObject("starting", std::nullopt));
-  EXPECT_TRUE(status.WritePending());
-  EXPECT_FALSE(status.WritePending());
-  ASSERT_EQ(outlet.frames.size(), 1U);
-  EXPECT_EQ(*Parse(outlet.frames[0].first).find_object_member("state"), Str("starting"));
-  // The surface's reads see what was published, with its Kernel cycle facts.
-  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("starting"));
-  EXPECT_EQ(state.frame()->kernel_cycle_status.size(), 6U);
+  EXPECT_FALSE(status.WritePending());  // Nothing sent, nothing written.
+  UpdateAndSend(status, Frame("resetting", 4, "stopping", 1));
+  UpdateAndSend(status, Frame("resetting", 4, "stopped", 2));  // transient
+  UpdateAndSend(status, Frame("idle_after_reset", std::nullopt));
+  while (status.WritePending()) {
+  }
+  ASSERT_EQ(outlet.frames.size(), 3U);
+  const auto run_state = [&outlet](const std::size_t i) {
+    const CanonicalValue frame = Parse(outlet.frames[i].first);
+    const CanonicalValue *run = frame.find_object_member("run");
+    return run != nullptr && run->is_object() ? *run->find_object_member("state") : CanonicalValue();
+  };
+  EXPECT_EQ(run_state(0U), Str("stopping"));
+  EXPECT_EQ(run_state(1U), Str("stopped"));
+  EXPECT_TRUE(run_state(2U).is_null());
+  EXPECT_EQ(*Parse(outlet.frames[2].first).find_object_member("state"), Str("idle_after_reset"));
+  // The read model holds the newest, and the run's terminal status.
+  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("idle_after_reset"));
+  ASSERT_TRUE(state.RunStatus(4U).has_value());
+  EXPECT_EQ(*state.RunStatus(4U)->find_object_member("state"), Str("stopped"));
+}
+
+TEST(StatusPublication, AnUnchangedFrameIsNotPublishedAgain) {
+  RecordingOutlet outlet;
+  SurfaceState state;
+  StatusPublication status(outlet, state);
+  UpdateAndSend(status, FrameObject("running", 4, 1));
+  UpdateAndSend(status, FrameObject("running", 4, 1));
+  UpdateAndSend(status, FrameObject("running", 4, 2));
+  while (status.WritePending()) {
+  }
+  EXPECT_EQ(outlet.frames.size(), 2U);
 }
 
 TEST(StatusPublication, NodeProgressAloneIsNotCriticalAndAnythingElseIs) {
   RecordingOutlet outlet;
   SurfaceState state;
   StatusPublication status(outlet, state);
-  status.Publish(FrameObject("running", 4, 1));
-  status.WritePending();
-  status.Publish(FrameObject("running", 4, 2));  // Only node progress moved.
-  status.WritePending();
-  status.Publish(FrameObject("terminal_awaiting_reset", 4, 2));
-  status.WritePending();
+  UpdateAndSend(status, FrameObject("running", 4, 1));
+  UpdateAndSend(status, FrameObject("running", 4, 2));  // Only node progress moved.
+  UpdateAndSend(status, FrameObject("terminal_awaiting_reset", 4, 2));
+  while (status.WritePending()) {
+  }
   ASSERT_EQ(outlet.frames.size(), 3U);
   EXPECT_TRUE(outlet.frames[0].second);   // The first frame.
   EXPECT_FALSE(outlet.frames[1].second);  // node_progress.
@@ -561,33 +594,51 @@ TEST(StatusPublication, AGroupChangeIsCriticalAndARunMemberAloneIsNot) {
     frame.program_cycle = CanonicalValue(std::move(cycle));
     return frame;
   };
-  status.Publish(with_group("running", "a"));
-  status.WritePending();
-  status.Publish(with_group("running", "b"));
-  status.WritePending();
-  status.Publish(with_group("held", "b"));
-  status.WritePending();
+  UpdateAndSend(status, with_group("running", "a"));
+  UpdateAndSend(status, with_group("running", "b"));
+  UpdateAndSend(status, with_group("held", "b"));
+  while (status.WritePending()) {
+  }
   ASSERT_EQ(outlet.frames.size(), 3U);
   EXPECT_FALSE(outlet.frames[1].second);
   EXPECT_TRUE(outlet.frames[2].second);
 }
 
-// OD-467: the surface's reads see a frame from the loop's hand-off on,
-// before the writer has encoded or sent it, so a reply the loop sends after
-// publishing a command's row is never ahead of the row.
-TEST(StatusPublication, ReadsSeeTheFrameAtTheHandOverBeforeTheWriterRuns) {
+// C3: the FIFO's capacity is fixed at construction; full is the engine's
+// internal fault (the loop's turn ends with it), never a dropped frame.
+TEST(StatusPublication, AFullFifoIsAFaultAndNothingIsDropped) {
+  RecordingOutlet outlet;
+  SurfaceState state;
+  EXPECT_THROW(StatusPublication(outlet, state, 0U), std::invalid_argument);
+  StatusPublication status(outlet, state, 2U);
+  status.Send(Frame("idle_after_reset", std::nullopt));
+  status.Send(Frame("starting", std::nullopt));
+  EXPECT_THROW(status.Send(Frame("running", 4)), std::runtime_error);
+  while (status.WritePending()) {
+  }
+  ASSERT_EQ(outlet.frames.size(), 2U);
+  // Room again once the writer took them.
+  status.Send(Frame("running", 4));
+  EXPECT_TRUE(status.WritePending());
+  EXPECT_EQ(outlet.frames.size(), 3U);
+}
+
+// OD-467 (f): the surface's reads see a frame from the loop's read-model
+// hand-off on, before the writer has encoded or sent it, so a reply the
+// loop sends after a command's row changed is never ahead of the row.
+TEST(StatusPublication, ReadsSeeTheReadModelBeforeTheWriterRuns) {
   RecordingOutlet outlet;
   SurfaceState state;
   StatusPublication status(outlet, state);
-  status.Publish(FrameObject("idle_after_reset", std::nullopt));
+  status.Update(Frame("idle_after_reset", std::nullopt));
   ASSERT_NE(state.frame(), nullptr);
   EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("idle_after_reset"));
-  status.Publish(FrameObject("starting", std::nullopt));
+  UpdateAndSend(status, Frame("starting", std::nullopt));
   EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("starting"));
+  EXPECT_EQ(state.frame()->kernel_cycle_status.size(), 6U);
   EXPECT_TRUE(outlet.frames.empty());  // the writer has not run
   EXPECT_TRUE(status.WritePending());
   ASSERT_EQ(outlet.frames.size(), 1U);
-  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("starting"));
 }
 
 TEST(StatusPublication, TheWriterThreadPublishesWhatTheLoopHandsOver) {
@@ -609,12 +660,13 @@ TEST(StatusPublication, TheWriterThreadPublishesWhatTheLoopHandsOver) {
   {
     StatusPublication status(outlet, state);
     status.Start();
-    status.Publish(FrameObject("idle_after_reset", std::nullopt));
-    for (int i = 0; i < 500 && outlet.Sent() == 0; ++i)
+    UpdateAndSend(status, Frame("idle_after_reset", std::nullopt));
+    UpdateAndSend(status, Frame("starting", std::nullopt));
+    for (int i = 0; i < 500 && outlet.Sent() < 2; ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     status.Close();
   }
-  EXPECT_EQ(outlet.Sent(), 1);
+  EXPECT_EQ(outlet.Sent(), 2);
   EXPECT_NE(state.frame(), nullptr);
 }
 

@@ -30,7 +30,9 @@ void Emit(const std::string_view name, const CycleOwner &owner) {
   CapturedOutlet outlet;
   SurfaceState surface(1U);
   StatusPublication publication(outlet, surface);
-  publication.Publish(owner.Frame());
+  const auto frame = std::make_shared<const CycleFrame>(owner.Frame());
+  publication.Update(frame);
+  publication.Send(frame);
   if (!publication.WritePending() || outlet.text.empty())
     throw std::logic_error("the frame was not published");
   std::cout << name << '\t' << outlet.text << '\n';

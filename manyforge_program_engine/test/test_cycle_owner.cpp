@@ -458,19 +458,97 @@ TEST(StatusRateBound, AChangeIsPublishedAtOnceThenAtMostEveryFiftyMilliseconds) 
   EXPECT_TRUE(rate.Changed(200 * kMs));
 }
 
-TEST(StatusRateBound, TheCycleOwnerCoalescesChangesInsideTheWindow) {
+// OD-467 (f): every transition is in the read model and sent on P2 at
+// once, each as its own frame, in order; no status deadline waits.
+TEST(StatusRateBound, EveryTransitionIsSentAtOnceInOrder) {
   CycleRig rig;
   const std::size_t before = rig.frames.frames.size();
   // Accepted (`admitting`), then `starting_run`, `starting` and `claiming`,
-  // all at the same instant.
+  // all at the same instant: each step is a transition.
   rig.StartToClaim();
-  const std::size_t after_start = rig.frames.frames.size();
-  EXPECT_EQ(after_start - before, 1U);  // several changes, one frame at once
-  EXPECT_TRUE(rig.engine.loop.NextDeadline().has_value());
-  rig.engine.AdvanceAndSettle(50 * kMs);
-  EXPECT_EQ(rig.frames.frames.size(), after_start + 1U);  // the coalesced rest
+  ASSERT_GT(rig.frames.frames.size(), before + 1U);
+  for (std::size_t i = before + 1U; i < rig.frames.frames.size(); ++i)
+    EXPECT_NE(CanonicalValue(rig.frames.frames[i - 1U]), CanonicalValue(rig.frames.frames[i]));
+  EXPECT_FALSE(rig.engine.loop.NextDeadline().has_value());
+  ASSERT_NE(rig.frames.read, nullptr);
+  EXPECT_EQ(rig.frames.read->program_cycle, CanonicalValue(rig.frames.frames.back()));
   // The engine's cycle frame (Headless stamps `program_control_state.v6`).
   EXPECT_TRUE(Member(rig.frames.frames.back(), "cycle_generation").is_number());
+}
+
+// OD-467 (f), NM-7: progress alone (a running wait's read value) is in the
+// read model at once and sent at once, then at most every 50 ms (the newest).
+TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
+  CycleRig rig;
+  auto utc = std::make_shared<std::int64_t>(1'700'000'000'000'000'000);
+  rig.starter.utc = [utc] { return *utc += 1; };
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  ASSERT_FALSE(rig.engine.loop.NextDeadline().has_value());
+  RunOwner &owner = *rig.owner.run_owner();
+  const auto shown = [](const CanonicalValue &frame) {
+    const CanonicalValue &waits = Member(Member(frame.as_object(), "run").as_object(), "node_wait_values");
+    const CanonicalValue &wait = Member(waits.as_object(), "a");
+    return wait.is_object() ? Member(wait.as_object(), "value") : CanonicalValue();
+  };
+  const auto observe = [&](const std::int64_t value) {
+    owner.Observed(NodeAttempt{1U, "a", 1U}, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
+  };
+  const std::size_t before = rig.frames.frames.size();
+  observe(1);
+  ASSERT_EQ(rig.frames.frames.size(), before + 1U);  // the window was free: at once
+  EXPECT_EQ(shown(CanonicalValue(rig.frames.frames.back())), IntegerValue(1));
+  observe(2);
+  observe(3);
+  EXPECT_EQ(rig.frames.frames.size(), before + 1U);  // inside the window: batched
+  EXPECT_EQ(shown(rig.frames.read->program_cycle), IntegerValue(3));  // the read model is current
+  ASSERT_TRUE(rig.engine.loop.NextDeadline().has_value());
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  ASSERT_EQ(rig.frames.frames.size(), before + 2U);  // one frame, the newest
+  EXPECT_EQ(shown(CanonicalValue(rig.frames.frames.back())), IntegerValue(3));
+  // A transition inside a window is sent at once and carries the progress.
+  observe(4);
+  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+                      {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
+                                                       {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})}})},
+                       {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
+  rig.engine.Settle();
+  ASSERT_GT(rig.frames.frames.size(), before + 2U);
+  EXPECT_EQ(shown(CanonicalValue(rig.frames.frames.back())), IntegerValue(4));
+  EXPECT_FALSE(rig.engine.loop.NextDeadline().has_value());  // nothing left to send
+}
+
+// OD-467 (f), the defect: a run that ends inside the window during a Reset
+// (stopping -> stopped -> no longer named, all at one instant) keeps its
+// terminal status in the read model (`read_run`), and the stream carries the
+// transient terminal frame.
+TEST(StatusRateBound, ARunEndingInsideTheWindowDuringAResetKeepsItsTerminalStatus) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const std::size_t before = rig.frames.frames.size();
+  rig.Post(2U, "reset_cycle", {}, "50000000000000090000000000000002");
+  ASSERT_EQ(rig.owner.state(), CycleState::kResetting);
+  rig.ProgramEnd();
+  rig.AnswerReleases();
+  ASSERT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  // read_run: the run's last status is its terminal one.
+  const auto status = rig.frames.surface.RunStatus(1U);
+  ASSERT_TRUE(status.has_value());
+  EXPECT_EQ(Member(status->as_object(), "state"), Text("stopped"));
+  // cycle_status: the current frame, which no longer names the run.
+  EXPECT_TRUE(Member(rig.frames.surface.frame()->program_cycle.as_object(), "program_run_id").is_null());
+  // The stream: the run's terminal frame was sent, then the idle cycle.
+  bool terminal = false;
+  for (std::size_t i = before; i < rig.frames.frames.size(); ++i) {
+    const CanonicalValue &run = Member(rig.frames.frames[i], "run");
+    terminal = terminal || (run.is_object() && Member(run.as_object(), "state") == Text("stopped"));
+  }
+  EXPECT_TRUE(terminal) << "the run's end never reached the stream";
+  EXPECT_EQ(Member(rig.frames.frames.back(), "state"), Text("idle_after_reset"));
+  EXPECT_TRUE(Member(rig.frames.frames.back(), "program_run_id").is_null());
 }
 
 // OC-459: every run revision change reaches a published frame (its run and
@@ -527,9 +605,10 @@ TEST(StatusRateBound, EveryRunRevisionChangeReachesThePublishedFrame) {
                           [](const auto &reply) { return reply.first == 3U; }));
 }
 
-// OD-467: a command's reply is sent only once a published frame (P1's
-// `cycle_status` reads) shows its row, also inside the NM-7 window: the
-// client follows the row from the reply on and never finds it missing.
+// OD-467 (1), (f): a command's reply is sent only once the read model (P1's
+// `cycle_status` reads) and the stream show its row, also inside the NM-7
+// window: the client follows the row from the reply on and never finds it
+// missing.
 TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
   CycleRig rig;
   rig.Start();
@@ -544,14 +623,19 @@ TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
   rig.replies.on_accepted = [&rig, &checked](const std::uint64_t reply, const Object &row) {
     checked.push_back(reply);
     ASSERT_FALSE(rig.frames.frames.empty());
-    const Object &commands = Member(rig.frames.frames.back(), "runner_commands").as_object();
+    const auto read = rig.frames.surface.frame();
+    ASSERT_NE(read, nullptr);
     const CanonicalValue &key = Member(row, "request_key");
-    bool shown = false;
-    if (const CanonicalValue &current = Member(commands, "in_progress"); current.is_object())
-      shown = Member(current.as_object(), "request_key") == key;
-    for (const auto &ended : Member(commands, "ended").as_array())
-      shown = shown || Member(ended.as_object(), "request_key") == key;
-    EXPECT_TRUE(shown) << "the reply went before a frame showing its row";
+    const std::vector<const Object *> frames{&rig.frames.frames.back(), &read->program_cycle.as_object()};
+    for (const Object *frame : frames) {
+      const Object &commands = Member(*frame, "runner_commands").as_object();
+      bool shown = false;
+      if (const CanonicalValue &current = Member(commands, "in_progress"); current.is_object())
+        shown = Member(current.as_object(), "request_key") == key;
+      for (const auto &ended : Member(commands, "ended").as_array())
+        shown = shown || Member(ended.as_object(), "request_key") == key;
+      EXPECT_TRUE(shown) << "the reply went before a frame showing its row";
+    }
   };
   // A run change publishes at once and opens a window at this instant.
   const std::size_t before = rig.frames.frames.size();
