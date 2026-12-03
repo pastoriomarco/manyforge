@@ -102,7 +102,11 @@ std::string DescribeOwnerFailure(const std::string &message, const Object &detai
 }
 
 NodeFailure RefusalOf(const el::LinkError &error) {
-  return NodeFailure{error.code, DescribeOwnerFailure(error.message, error.details), error.details, error.producer};
+  // A refused request whose input script's START was acknowledged names it
+  // (`mock_simulation`): the run owner's History record, not the failure's.
+  Object details = error.details;
+  std::erase_if(details, [](const auto &member) { return member.first == "mock_simulation"; });
+  return NodeFailure{error.code, DescribeOwnerFailure(error.message, details), std::move(details), error.producer};
 }
 
 NodeFailure InterruptedReason(const Object *value, std::string message, const Object *assessment_fact) {

@@ -327,7 +327,9 @@ struct InstalledRetainedTransportMembership final {
   struct Entry final {
     std::string component;
     std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
-    std::shared_ptr<RetainedGripperRuntime> gripper;
+    /// Every gripper target's runtime on that handle (a generated tool has
+    /// one per jaw pair; OD-467 b).
+    std::vector<std::shared_ptr<RetainedGripperRuntime>> grippers;
   };
   std::vector<Entry> entries;
 };
@@ -503,6 +505,13 @@ StageAdapterTransportRecovery(
 void BindHostIoRuleEvidenceProcessor(
     ExecutionProduct &product,
     const std::shared_ptr<ExecutionCompositionAccess> &actual_access);
+
+// The installed cell's ROS transport membership: one entry per component
+// (its transport and its lifecycle are the component's). The views of a tool
+// with several gripper targets share their handle; its entry holds every
+// target's gripper runtime (OD-467 b).
+[[nodiscard]] std::shared_ptr<InstalledRetainedTransportMembership>
+RetainedTransportMembershipOf(const Composition &cell);
 
 // Use one snapshot of each installed membership and the existing recovery gate.
 [[nodiscard]] core::Result<std::shared_ptr<void>> EnterInstalledTransportEffect(

@@ -205,9 +205,15 @@ ExecutionCommandSurface::EngineFactGripperStatuses() const {
     // Only to pin the backends; never behind an Apply.
     std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
     if (!composition_lock.owns_lock()) return std::nullopt;
+    // Once per backend: the target views of a tool share theirs, and its
+    // statuses hold every target's (OD-467 b).
     const auto pin = [&](const Composition &composition) {
       if (composition.gripper_runtime != nullptr)
-        if (auto owner = composition.gripper_runtime->backend_owner()) backends.push_back(owner);
+        if (auto owner = composition.gripper_runtime->backend_owner();
+            owner && std::none_of(backends.begin(), backends.end(), [&](const auto &pinned) {
+              return pinned.get() == owner.get();
+            }))
+          backends.push_back(std::move(owner));
     };
     if (auto *current = composition_access_.current) {
       pin(*current);

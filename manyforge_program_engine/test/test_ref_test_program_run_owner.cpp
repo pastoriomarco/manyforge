@@ -6,7 +6,10 @@
 
 #include "owner_rig_support.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 
 namespace manyforge::program_engine::test {
@@ -1692,6 +1695,94 @@ TEST(RunOwnerReference, ARetryOfOneHoldReleasesEveryGroupNotOwnedByAnotherHold) 
   EXPECT_EQ(rig.Submits("arm_move"), 2U);
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
   EXPECT_EQ(rig.owner->Offers().size(), 1U);
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test
+
+namespace manyforge::program_engine::test {
+namespace {
+
+/// F4 of `node`'s operation stopped by an ordinary operator Stop, settled,
+/// offering `replan_from_stopped_state`; `acknowledged_non_moving` lets the
+/// offer carry `retry_runtime_step` too (OfferOf).
+void OperatorStoppedF4(OwnerRig &rig, const std::string &node) {
+  const std::uint64_t request = rig.Submit(node);
+  const CanonicalValue id = IntegerValue(static_cast<std::int64_t>(request));
+  rig.engine.PostFact(
+      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+      {{"operation", Obj({{"state", Text("stopped")},
+                          {"stop_event_id", IntegerValue(3)},
+                          {"operation_id", id},
+                          {"operation_revision", IntegerValue(2)},
+                          {"participants", Arr({Obj({{"state", Text("stopped")},
+                                                     {"resources", Arr({Text("arm")})},
+                                                     {"terminal_fact", Obj({{"kind", Text("stopped")},
+                                                                            {"effect", Text("effect_settled")}})}})})}})},
+       {"operation_id", id},
+       {"recovery_assessment", Obj({{"recovery_class", Text("ordinary_operator_stop")},
+                                    {"status", Text("action_required")},
+                                    {"reason_code", Text("")},
+                                    {"execution_state", Text("Stopped")},
+                                    {"stop_event_id", IntegerValue(3)},
+                                    {"assessment_revision", IntegerValue(2)},
+                                    {"control_command_epoch", IntegerValue(1)},
+                                    {"execution_id", IntegerValue(9)},
+                                    {"acknowledged_non_moving", CanonicalValue(true)},
+                                    {"allowed_actions", Arr({Text("replan_from_stopped_state")})}})},
+       {"recovery_participants", Arr({})}});
+  rig.engine.Settle();
+}
+
+// G7 (OD-467 (d)/(e)): two motion groups, each held by its own operator
+// Stop (arm at hold revision 2, then tools at 3). A recovery action on the
+// arm's held node (`retry_runtime_step` or `replan_from_stopped_state`)
+// resumes only the arm's own selection: the O5 check, the
+// `replan_from_stopped_state` recovery and the one release cover the arm
+// only; the tools, stopped by a separate operator Stop, stay held.
+TEST(RunOwnerReference, G7ARecoveryOfferOnOneOperatorStopHeldNodeResumesOnlyItsOwnSelection) {
+  for (const std::string action : {"retry_runtime_step", "replan_from_stopped_state"}) {
+    SCOPED_TRACE(action);
+    OwnerRigOptions options;
+    options.arm_policy = RecoveryPolicy::kPauseForOperator;  // Retry is offered (RetryPermitted)
+    OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+    // The first operator Stop: group `arm` only.
+    rig.Scope({"arm_move"}, {"arm_move"}, 2U);
+    OperatorStoppedF4(rig, "arm_move");
+    rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
+    rig.Scope({"arm_move"}, {}, 2U);
+    // The second, separate operator Stop: group `tools`.
+    rig.Scope(kBoth, {"tool_move"}, 3U);
+    OperatorStoppedF4(rig, "tool_move");
+    rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
+    rig.Scope(kBoth, {}, 3U);
+    ASSERT_EQ(rig.RecordedFor("arm_move"), 1U);
+    ASSERT_EQ(rig.RecordedFor("tool_move"), 1U);
+
+    const auto offers = rig.owner->Offers();
+    const auto arm = std::find_if(offers.begin(), offers.end(),
+                                  [](const RecoveryOffer &offer) { return offer.node_instance_id == "arm_move"; });
+    ASSERT_NE(arm, offers.end());
+    ASSERT_NE(std::find(arm->actions.begin(), arm->actions.end(), action), arm->actions.end());
+    rig.Command(1U, "apply_recovery_action", Press(*arm, action));
+
+    // The O5 attention check covers the arm's held motion only.
+    const auto checks = rig.Sent("check_program_node_motion_attention");
+    ASSERT_EQ(checks.size(), 1U);
+    rig.AnswerAttention();
+    // Only the arm's stopped operation is recovered; the tool's is not.
+    const auto recoveries = rig.Sent("apply_operation_recovery");
+    ASSERT_EQ(recoveries.size(), 1U);
+    EXPECT_EQ(Member(Member(recoveries[0]->members, "request").as_object(), "action"),
+              Text("replan_from_stopped_state"));
+    EXPECT_EQ(static_cast<std::int64_t>(Member(recoveries[0]->members, "operation_id").as_number()),
+              static_cast<std::int64_t>(rig.Submit("arm_move")));
+    EXPECT_TRUE(rig.Sent("release_program_selection").empty());
+    rig.Result(recoveries[0]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+    // One release of the arm's own selection; `tools` stays held.
+    ASSERT_EQ(rig.Sent("release_program_selection").size(), 1U);
+    EXPECT_EQ(ReleasedGroups(*rig.Sent("release_program_selection").back()), (CanonicalValue::Array{Text("arm")}));
+  }
 }
 
 }  // namespace

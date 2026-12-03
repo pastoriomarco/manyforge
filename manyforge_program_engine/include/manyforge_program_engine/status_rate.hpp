@@ -28,6 +28,13 @@ class StatusRate {
     pending_ = true;
     return false;
   }
+  /// A publication made at `now` outside the window (OD-467: a command's
+  /// row before its reply): it carries every change so far, so nothing
+  /// waits, and the window restarts from it.
+  void Published(Nanoseconds now) noexcept {
+    last_ = now;
+    pending_ = false;
+  }
   /// At a turn's end: true when a coalesced change is due now.
   [[nodiscard]] bool Due(Nanoseconds now) noexcept {
     if (!pending_ || now - *last_ < interval_)

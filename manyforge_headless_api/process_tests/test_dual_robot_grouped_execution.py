@@ -899,10 +899,10 @@ def test_reload_works_whatever_was_enabled(enabled: str) -> None:
         if enabled == "all":
             _activate_loaded_components(stack)
         elif enabled == "some":
-            for component_id in ("ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]):
-                with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
-                    headless.component_actions("enable", [component_id])
-                _wait_lifecycle(stack, [component_id], "enabled")
+            one_arm = ["ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]]
+            with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
+                headless.component_actions("enable", one_arm)
+            _wait_lifecycle(stack, one_arm, "enabled")
         stack.wait_authoring_admission(expected_allowed=True)
 
         reloaded = load()
@@ -1763,6 +1763,10 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
                 participant.pop("execution_scope", None)
                 participant.pop("automatic_retry_context", None)
                 participant["action_span"] = None
+                # The journal omits an empty collision_rules (since 0.4.0); the
+                # request model requires it on motion participants.
+                if participant["payload"]["kind"] == "motion":
+                    participant["payload"].setdefault("collision_rules", [])
             refused = native.submit(OperationIntentRequest.model_validate(refused_intent),
                                     trusted_principal_id=None)
             assert refused["ok"] is False, refused

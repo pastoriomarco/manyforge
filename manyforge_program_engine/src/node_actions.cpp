@@ -2305,21 +2305,25 @@ class MotionAction final : public ActionBase {
     return any != nullptr && TextOf(Find(*any, "execution_state")) == "InterventionRequired";
   }
 
-  /// v2_owner.py `_close_decidable` (560-640) for a failed execution: close
-  /// permission, positive retirement (`resident: false`), a settled status,
-  /// or intervention evidence. A null or predecessor assessment is not yet
-  /// decidable: the node waits for the Kernel's republication (OD-214).
+  /// v2_owner.py `_close_decidable` (560-640) for a failed execution with a
+  /// retry budget left (the only case that waits): positive retirement
+  /// (`resident: false`), else the Kernel's current assessment of this
+  /// failure with close permission, a settled status or intervention
+  /// evidence. Intervention evidence alone does not decide (OD-467): the
+  /// retry decision (RetryEligible) needs that assessment. A null or
+  /// predecessor assessment is not yet decidable: the node waits for the
+  /// Kernel's republication (OD-214, E6).
   [[nodiscard]] bool FailureDecidable() const {
     const Object *fact = RequestFact(el::kFactOperationAssessment);
     if (fact == nullptr)
       return false;
     if (BoolOf(Find(*fact, "resident")) == std::optional<bool>(false))
       return true;
-    if (InterventionEvidence(fact))
-      return true;
     const Object *current = CurrentFailureAssessment();
     if (current == nullptr)
       return false;
+    if (InterventionEvidence(fact))
+      return true;
     const std::string status = TextOf(Find(*current, "status"));
     return BoolOf(Find(*current, "eligible_close")).value_or(false) || status == "retry_ready" ||
            status == "action_required" || status == "reset_required";

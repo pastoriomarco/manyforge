@@ -1822,7 +1822,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
   static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
   ASSERT_TRUE(handle->BindGripperOnly(std::move(resources), *clock,
-      std::move(backend), tool,
+      std::move(backend), {tool},
       {prefix + "/controller_manager", "gripper_controller", "TestSystem"},
       clock, RetainedMeasuredJointStateLane{
           prefix + "/joint_states", 250'000'000,
@@ -1908,7 +1908,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
     made.handle = RetainedRos2ControlRuntimeHandle::Create();
     static_cast<void>(made.handle->SetOwnerShutdownTimeout(1'000'000'000));
     const auto bound = made.handle->BindGripperOnly(
-        std::move(resources), *clock, std::move(backend), tool,
+        std::move(resources), *clock, std::move(backend), {tool},
         {made.prefix + "/controller_manager", "gripper_controller", "TestSystem"}, clock,
         RetainedMeasuredJointStateLane{
             made.prefix + "/joint_states", 100'000'000,
@@ -2353,7 +2353,7 @@ TEST(RetainedRos2ControlRuntimeHandle, GripperOwnerFaultRebuildPreservesBackend)
   backend->configure_gripper_action(tool.value().command_target_id.value(), config, 1'000'000'000);
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
   static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
-  ASSERT_TRUE(handle->BindGripperOnly(owner, *clock, std::move(backend), tool, {}, clock).ok());
+  ASSERT_TRUE(handle->BindGripperOnly(owner, *clock, std::move(backend), {tool}, {}, clock).ok());
   handle->InstallTransportFactory([sink, clock] {
     return ros2_control_execution::Ros2TransportResources::create(
         "manyforge_gripper_rebuilt_" + fake::unique_suffix(), "/", 1U, sink, "gripper", *clock);
@@ -2383,6 +2383,190 @@ TEST(RetainedRos2ControlRuntimeHandle, GripperOwnerFaultRebuildPreservesBackend)
   EXPECT_EQ(RetainedRos2ControlRuntimeHandleTestAccess::GripperBackend(*handle), original_backend);
   EXPECT_FALSE(handle->ReadObservation(clock->now()).transport_fault.has_value());
   EXPECT_EQ(handle->PrepareGripperController({}, Soon()).outcome, Outcome::kSucceeded);
+}
+
+// OD-467 (b): a tool whose two jaw pairs are commanded through gripper
+// action servers (a bridge tool, no controller manager): one handle, one
+// backend, each pair its own action. The peer accepts and holds every goal
+// and accepts its cancel.
+class HeldJawPairActions final : public fake::PeerNode {
+public:
+  using Action = control_msgs::action::ParallelGripperCommand;
+  using Goal = rclcpp_action::ServerGoalHandle<Action>;
+  explicit HeldJawPairActions(const std::vector<std::string> &names)
+      : PeerNode("manyforge_held_jaw_pairs") {
+    for (const auto &name : names)
+      servers_.push_back(rclcpp_action::create_server<Action>(
+          node(), name,
+          [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal>) {
+            return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+          },
+          [this, name](const std::shared_ptr<Goal>) {
+            std::lock_guard lock(mutex_);
+            ++cancels_[name];
+            return rclcpp_action::CancelResponse::ACCEPT;
+          },
+          [this, name](const std::shared_ptr<Goal> goal) {
+            std::lock_guard lock(mutex_);
+            goals_[name] = goal;
+          }));
+    Start();
+  }
+  ~HeldJawPairActions() override { Stop(); }
+  [[nodiscard]] bool held(const std::string &name) {
+    std::lock_guard lock(mutex_);
+    return goals_.contains(name);
+  }
+  [[nodiscard]] std::size_t cancels(const std::string &name) {
+    std::lock_guard lock(mutex_);
+    return cancels_[name];
+  }
+  /// Ends the held goal as cancelled once its cancel was accepted.
+  [[nodiscard]] bool finish_cancelled(const std::string &name) {
+    std::shared_ptr<Goal> goal;
+    {
+      std::lock_guard lock(mutex_);
+      goal = goals_.at(name);
+    }
+    if (!fake::WaitUntil([&] { return goal->is_canceling(); })) return false;
+    goal->canceled(std::make_shared<Action::Result>());
+    return true;
+  }
+  /// Ends the held goal with its result.
+  void finish_succeeded(const std::string &name) {
+    std::shared_ptr<Goal> goal;
+    {
+      std::lock_guard lock(mutex_);
+      goal = goals_.at(name);
+    }
+    auto result = std::make_shared<Action::Result>();
+    result->state.position = {0.0};
+    goal->succeed(result);
+  }
+
+private:
+  std::mutex mutex_;
+  std::map<std::string, std::shared_ptr<Goal>> goals_;
+  std::map<std::string, std::size_t> cancels_;
+  std::vector<rclcpp_action::Server<Action>::SharedPtr> servers_;
+};
+
+[[nodiscard]] core::RuntimeParticipantBinding JawPairBinding(const std::string &pair) {
+  auto value = GripperBinding().value();
+  value.command_target_id = core::CommandTargetId(pair);
+  value.model_groups.front().compiled_group_name = "gripper_" + pair;
+  value.model_groups.front().expanded_compiled_joint_names = {pair + "_joint"};
+  value.resources.front().resource_id = core::ResourceId("robot.gripper." + pair);
+  value.resources.front().source_joint_name = "source_" + pair + "_joint";
+  value.resources.front().compiled_resource_name = pair + "_joint";
+  value.control_path->control_binding_id = core::ControlBindingId("binding." + pair);
+  auto sealed = core::verify_runtime_participant_binding(std::move(value));
+  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  return std::move(sealed.value());
+}
+
+struct TwoJawPairBridgeTool final {
+  TwoJawPairBridgeTool()
+      : prefix("/manyforge_jaw_pairs_" + fake::unique_suffix()),
+        actions({prefix + "/outer/gripper_cmd", prefix + "/inner/gripper_cmd"}) {
+    clock->set(1000);
+    auto sink = std::make_shared<NullSink>();
+    auto resources = ros2_control_execution::Ros2TransportResources::create(
+        "manyforge_jaw_pairs_" + fake::unique_suffix(), "/", 3U, sink, "gripper_outer", *clock);
+    auto backend = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
+        resources, sink, *clock, scheduler, true);
+    for (const auto *pair : {"outer", "inner"}) {
+      ros2_control_execution::Ros2GripperActionConfig config;
+      config.state_freshness_timeout_s = 1.0;
+      config.action_name = prefix + "/" + pair + "/gripper_cmd";
+      config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
+      config.completion_policy = "driver_result";
+      config.group_id = std::string("gripper_") + pair;
+      config.joint_name = std::string(pair) + "_joint";
+      config.wait_for_action_server_timeout_s = 1.0;
+      backend->configure_gripper_action(pair, config, 1'000'000'000);
+    }
+    gripper = backend.get();
+    static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
+    // No controller manager: the tool's lifecycle is its action bridge's.
+    const auto bound = handle->BindGripperOnly(std::move(resources), *clock, std::move(backend),
+                                               {JawPairBinding("outer"), JawPairBinding("inner")},
+                                               {}, clock);
+    if (!bound.ok()) throw std::logic_error(bound.error().message);
+    handle->StartBackend();
+  }
+  [[nodiscard]] bool Ready() {
+    return fake::WaitUntil([&] {
+      return gripper->gripper_transport_readiness("outer").ready &&
+             gripper->gripper_transport_readiness("inner").ready;
+    });
+  }
+  [[nodiscard]] bool Command(const std::string &pair) {
+    core::GripperCommandRequestDTO request;
+    request.gripper_id = pair;
+    request.group_id = "gripper_" + pair;
+    request.joint_name = pair + "_joint";
+    request.target_position = 0.0;
+    request.duration_s = 0.0;
+    request.max_effort = 1.0;
+    request.transport_kind = "ros_gripper_command";
+    request.completion_policy = "driver_result";
+    request.state_authority = "sim_observed";
+    request.completion_timeout_s = 5.0;
+    return gripper->command_gripper(request).accepted &&
+           fake::WaitUntil([&] { return actions.held(prefix + "/" + pair + "/gripper_cmd"); });
+  }
+  std::shared_ptr<core::FakeClock> clock{std::make_shared<core::FakeClock>()};
+  core::ManualScheduler scheduler;
+  std::string prefix;
+  HeldJawPairActions actions;
+  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle{RetainedRos2ControlRuntimeHandle::Create()};
+  ros2_control_execution::Ros2GripperCommandBackend *gripper{};
+};
+
+// A Prepare that fences the first jaw pair and is refused by the busy second
+// reports the effect it had: kUncertain, never kNotSent.
+TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareRefusedAfterAFencedTargetReportsItsEffect) {
+  TwoJawPairBridgeTool tool;
+  ASSERT_TRUE(tool.Ready());
+  ASSERT_TRUE(tool.Command("inner"));
+  const auto prepared = tool.handle->PrepareGripperController({}, Soon());
+  EXPECT_EQ(prepared.outcome, Outcome::kUncertain);
+  ASSERT_TRUE(prepared.error.has_value());
+  EXPECT_EQ(prepared.error->code, "ros2_control_gripper_bridge_busy");
+  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
+  // The held command ends before the tool is torn down.
+  tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
+  EXPECT_TRUE(fake::WaitUntil([&] {
+    return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
+  }));
+}
+
+// A Disable fences both jaw pairs and dispatches both cancels before it waits
+// for either: the second pair is never left admitting commands, or waiting to
+// be cancelled, while the first settles.
+TEST(RetainedRos2ControlRuntimeHandle, ToolDisableFencesAndCancelsEveryTargetBeforeWaiting) {
+  TwoJawPairBridgeTool tool;
+  ASSERT_TRUE(tool.Ready());
+  ASSERT_TRUE(tool.Command("outer"));
+  ASSERT_TRUE(tool.Command("inner"));
+  const auto outer = tool.prefix + "/outer/gripper_cmd";
+  const auto inner = tool.prefix + "/inner/gripper_cmd";
+  auto disable = std::async(std::launch::async, [&] {
+    return tool.handle->SwitchGripperController(false, {}, Soon());
+  });
+  // Neither goal has ended, yet both are fenced and both cancels are sent.
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return tool.actions.cancels(outer) == 1U && tool.actions.cancels(inner) == 1U;
+  }));
+  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
+  EXPECT_TRUE(tool.gripper->get_gripper_status("inner").admission_closed);
+  EXPECT_EQ(disable.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  ASSERT_TRUE(tool.actions.finish_cancelled(inner));
+  ASSERT_TRUE(tool.actions.finish_cancelled(outer));
+  const auto disabled = disable.get();
+  EXPECT_EQ(disabled.outcome, Outcome::kSucceeded)
+      << (disabled.error ? disabled.error->message : "");
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, InactiveJointStateSamplesAreMeasuredAndReadsNeverRefresh) {
@@ -3820,7 +4004,7 @@ TEST(Ros2ControlComponentAdapterTest, AnIsaacBridgeGripperNeedsNoControllerManag
     backend->configure_gripper_action(tool.value().command_target_id.value(), config, 1'000'000'000);
     auto handle = RetainedRos2ControlRuntimeHandle::Create();
     static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
-    EXPECT_TRUE(handle->BindGripperOnly(std::move(resources), clock, std::move(backend), tool,
+    EXPECT_TRUE(handle->BindGripperOnly(std::move(resources), clock, std::move(backend), {tool},
                                         RetainedRos2ControlArmController{}, owner, std::nullopt)
                     .ok());
     handle->StartBackend();

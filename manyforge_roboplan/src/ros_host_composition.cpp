@@ -13,11 +13,35 @@
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <set>
 #include <tuple>
 #include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
+
+std::shared_ptr<InstalledRetainedTransportMembership>
+RetainedTransportMembershipOf(const Composition &cell) {
+  auto retained = std::make_shared<InstalledRetainedTransportMembership>();
+  const auto include = [&](const Composition &view) {
+    if (!view.ros2_control_runtime_handle) return;
+    auto existing = std::find_if(retained->entries.begin(), retained->entries.end(),
+        [&](const auto &entry) { return entry.component == view.controllable_component_id.value(); });
+    if (existing != retained->entries.end()) {
+      Require(existing->handle == view.ros2_control_runtime_handle,
+              "the views of one component have different transport handles");
+    } else {
+      retained->entries.push_back({view.controllable_component_id.value(),
+          view.ros2_control_runtime_handle, {}});
+      existing = std::prev(retained->entries.end());
+    }
+    if (view.gripper_runtime) existing->grippers.push_back(view.gripper_runtime);
+  };
+  include(cell);
+  for (const auto &participant : cell.participant_compositions)
+    if (participant) include(*participant);
+  return retained;
+}
 
 core::Result<std::shared_ptr<void>> EnterInstalledTransportEffect(
     ExecutionCompositionAccess &access, const std::string &component_id,

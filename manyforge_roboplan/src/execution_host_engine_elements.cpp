@@ -645,7 +645,7 @@ void EngineElements::Serve(const CatalogRow &row, RoutedRequest request, Reply r
     const auto request_id = request.request.request_id;
     bool mock = false;
     if (const auto *script = Member(request.request.members, "mock_simulation")) {
-      if (auto refused = StartMock(request_id, request.request.program_run_id, *script)) {
+      if (auto refused = StartMock(request_id, request.request.program_run_id, *script, reply)) {
         static_cast<void>(reply.Refuse(std::move(*refused)));
         return;
       }
@@ -1106,7 +1106,7 @@ void EngineElements::ReleaseIoWatch(RoutedRequest request, Reply reply) {
 
 std::optional<LinkError> EngineElements::StartMock(const std::uint64_t request_id,
                                                    const std::optional<std::uint64_t> program_run_id,
-                                                   const CanonicalValue &script) {
+                                                   const CanonicalValue &script, Reply &reply) {
   const auto refused = [](LinkError error) {
     // production_ports.py `MockSimulationRefusedError`: the node fails
     // `mock_simulation_refused`, its details the start's, the start's code
@@ -1122,8 +1122,13 @@ std::optional<LinkError> EngineElements::StartMock(const std::uint64_t request_i
                           {{"attribution", InternalAttribution()}, {"request", script}},
                           Lane::kStableKernel, {});
   if (auto *error = std::get_if<LinkError>(&answer)) return refused(std::move(*error));
-  if (TextMember(std::get<CanonicalValue::Object>(answer), "status") != "accepted")
+  auto &acknowledged = std::get<CanonicalValue::Object>(answer);
+  if (TextMember(acknowledged, "status") != "accepted")
     return refused(HostRefusal("mock_simulation_invalid", "the Mock simulation start accepted nothing"));
+  // The START's answer to the engine on the request's first answer frame
+  // (spec 260: History records each acknowledged START with its applied and
+  // inactive rows).
+  reply.AddToFirstAnswer({{"mock_simulation", CanonicalValue(std::move(acknowledged))}});
   // The END is the START's occurrence with its own schema.
   CanonicalValue::Object end{{"schema_version", CanonicalValue("manyforge.mock_io_node_end.v2")}};
   for (const auto &[name, value] : script.as_object())

@@ -572,17 +572,49 @@ TEST(StatusPublication, AGroupChangeIsCriticalAndARunMemberAloneIsNot) {
   EXPECT_TRUE(outlet.frames[2].second);
 }
 
-TEST(StatusPublication, TheWriterThreadPublishesWhatTheLoopHandsOver) {
+// OD-467: the surface's reads see a frame from the loop's hand-off on,
+// before the writer has encoded or sent it, so a reply the loop sends after
+// publishing a command's row is never ahead of the row.
+TEST(StatusPublication, ReadsSeeTheFrameAtTheHandOverBeforeTheWriterRuns) {
   RecordingOutlet outlet;
+  SurfaceState state;
+  StatusPublication status(outlet, state);
+  status.Publish(FrameObject("idle_after_reset", std::nullopt));
+  ASSERT_NE(state.frame(), nullptr);
+  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("idle_after_reset"));
+  status.Publish(FrameObject("starting", std::nullopt));
+  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("starting"));
+  EXPECT_TRUE(outlet.frames.empty());  // the writer has not run
+  EXPECT_TRUE(status.WritePending());
+  ASSERT_EQ(outlet.frames.size(), 1U);
+  EXPECT_EQ(*state.frame()->program_cycle.find_object_member("state"), Str("starting"));
+}
+
+TEST(StatusPublication, TheWriterThreadPublishesWhatTheLoopHandsOver) {
+  class CountingOutlet final : public StatusOutlet {
+   public:
+    void Publish(std::string, bool) override {
+      const std::lock_guard lock(mutex);
+      ++sent;
+    }
+    [[nodiscard]] int Sent() {
+      const std::lock_guard lock(mutex);
+      return sent;
+    }
+    std::mutex mutex;
+    int sent{0};
+  };
+  CountingOutlet outlet;
   SurfaceState state;
   {
     StatusPublication status(outlet, state);
     status.Start();
     status.Publish(FrameObject("idle_after_reset", std::nullopt));
-    for (int i = 0; i < 500 && state.frame() == nullptr; ++i)
+    for (int i = 0; i < 500 && outlet.Sent() == 0; ++i)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     status.Close();
   }
+  EXPECT_EQ(outlet.Sent(), 1);
   EXPECT_NE(state.frame(), nullptr);
 }
 

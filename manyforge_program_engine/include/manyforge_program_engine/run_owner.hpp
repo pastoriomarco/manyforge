@@ -615,6 +615,9 @@ class RunOwner final : public RunObserver,
   /// One runtime-control audit event (runtime_controls.py `_event`): the
   /// revision moves, the ring keeps 256, History gets it as a run event.
   void Audit(std::string kind, CanonicalValue::Object facts);
+  /// Spec 260: `program_node_mock_simulation`, one per acknowledged Mock
+  /// START (`start`: the host's answer), with its applied and inactive rows.
+  void RecordMockStart(const std::string &node, const NodeRecord &record, const CanonicalValue &start);
   /// An explicit failure Retry released its hold: counted, audited.
   void NoteRetry(std::uint64_t row, const std::string &node);
   /// The captured recovery policy of a node (the capture's node policy, the

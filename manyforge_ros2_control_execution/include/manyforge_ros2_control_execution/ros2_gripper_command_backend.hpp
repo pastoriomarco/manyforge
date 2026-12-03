@@ -170,8 +170,9 @@ public:
   /// The host's one observer (the engine facts); memory only, never blocks.
   /// Called after the backend's locks are released.
   static void set_status_observer(std::shared_ptr<const GripperStatusObserver> observer);
-  /// The component and binding this backend's grippers belong to (the
-  /// status subject and the scope members). Before the first command.
+  /// The component and binding of the grippers configured after this call
+  /// (the status subject and the scope members): a backend serving several
+  /// gripper targets sets each target's identity before configuring it.
   void set_status_identity(GripperStatusIdentity identity);
   /// OD-422 (1): every gripper's current status (the facts' baseline),
   /// memory only: each gripper under its own mutex, one at a time.
@@ -226,6 +227,10 @@ public:
   get_gripper_status(const std::string &gripper_id) const override;
   void invalidate_gripper_commands(
       core::GripperInvalidationReason reason) noexcept override;
+  /// One gripper target only: its admission and its command. Another
+  /// target of this backend is never touched (each has its own admission).
+  void invalidate_gripper_target_commands(
+      const std::string &gripper_id, core::GripperInvalidationReason reason) noexcept override;
   [[nodiscard]] bool rebuilt_unknown_pending(const std::string &gripper_id,
       std::uint64_t command_id, std::uint64_t generation) const override;
   [[nodiscard]] std::shared_ptr<const void> rebuilt_unknown_owner(const std::string &gripper_id,
@@ -235,6 +240,9 @@ public:
       const std::shared_ptr<const void> &expected_owner) override;
   void authorize_gripper_commands() noexcept override;
   core::Result<void> try_authorize_gripper_commands() noexcept override;
+  /// One gripper target only (see the targeted invalidate).
+  core::Result<void> try_authorize_gripper_target_commands(
+      const std::string &gripper_id) noexcept override;
   [[nodiscard]] Ros2GripperLifecycleResult authorize_lifecycle_gripper(
       const std::string &gripper_id);
   [[nodiscard]] bool lifecycle_disable_pending(
@@ -242,6 +250,20 @@ public:
   [[nodiscard]] Ros2GripperLifecycleResult prepare_lifecycle_gripper(
       const std::string &gripper_id);
   [[nodiscard]] Ros2GripperLifecycleResult disable_lifecycle_gripper(
+      const std::string &gripper_id, std::stop_token cancellation,
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
+  /// A component's Disable of several gripper targets in steps, so no
+  /// target waits on another's cancel (OD-467 b): fence every target
+  /// (memory only, never waits), then dispatch every target's cancel, then
+  /// settle each with `disable_lifecycle_gripper`, which resumes the
+  /// pending disable. Each returns the target's outcome when it is already
+  /// decided, or nothing when its cancellation is still pending.
+  [[nodiscard]] std::optional<Ros2GripperLifecycleResult> fence_lifecycle_gripper(
+      const std::string &gripper_id,
+      std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::time_point::max());
+  [[nodiscard]] std::optional<Ros2GripperLifecycleResult> dispatch_lifecycle_disable(
       const std::string &gripper_id, std::stop_token cancellation,
       std::chrono::steady_clock::time_point deadline =
           std::chrono::steady_clock::time_point::max());
@@ -282,10 +304,24 @@ private:
   friend class Ros2GripperCommandBackendTestPeer;
   void invalidate_gripper_commands_impl(
       core::GripperInvalidationReason reason) noexcept;
+  /// Under `gripper_authority_mutex_`: close one gripper's admission.
+  static void close_admission_locked(GripperRuntime &runtime,
+                                     core::GripperInvalidationReason reason) noexcept;
+  /// Outside every lock: fence one gripper's command (its admission is
+  /// already closed by `close_admission_locked`).
+  void invalidate_runtime_commands(const std::shared_ptr<GripperRuntime> &runtime,
+                                   core::GripperInvalidationReason reason) noexcept;
   core::Result<void> try_authorize_gripper_commands_impl(
-      const std::shared_ptr<Ros2TransportResources> &owner) noexcept;
+      const std::shared_ptr<Ros2TransportResources> &owner,
+      const std::string *gripper_id = nullptr) noexcept;
   Ros2GripperLifecycleResult authorize_lifecycle_gripper_impl(
       const std::string &gripper_id, const std::shared_ptr<Ros2TransportResources> &owner);
+  enum class DisableStep : std::uint8_t { kFence, kDispatch, kSettle };
+  /// The disable up to `last`: nothing when it stopped before the target's
+  /// outcome was decided.
+  std::optional<Ros2GripperLifecycleResult> disable_lifecycle_gripper_until(
+      const std::string &gripper_id, std::stop_token cancellation,
+      std::chrono::steady_clock::time_point deadline, DisableStep last);
   Ros2GripperLifecycleResult prepare_lifecycle_gripper_impl(
       const std::string &gripper_id, const std::shared_ptr<Ros2TransportResources> &owner);
   core::GripperCommandResultDTO mark_gripper_grasp_lost_impl(
@@ -374,6 +410,15 @@ private:
     /// observer in their recording order without a lock across the call.
     std::string gripper_id;
     std::shared_ptr<const GripperStatusIdentity> status_identity;
+    /// This gripper's command admission, guarded by the backend's
+    /// `gripper_authority_mutex_` (not `mutex`). The SDK send leaf cannot
+    /// take that mutex: the generations publish the same invalidations to
+    /// it. Each gripper target has its own, so a Stop, Reset or lifecycle
+    /// fence of one target never closes another's.
+    std::atomic<std::uint64_t> authority_generation{1};
+    std::atomic<std::uint64_t> lifecycle_generation{1};
+    bool admission_blocked = false;         // Destructive lifecycle fence.
+    bool motion_admission_blocked = false;  // Stop affects motion only.
     std::deque<GripperStatusChange> status_ring;
     std::atomic<bool> status_draining{false};
   };
@@ -472,13 +517,9 @@ private:
   // per-runtime leaf lock.
   mutable std::mutex gripper_authority_mutex_;
   std::function<void()> retirement_wake_;
-  // Admission closes under the authority mutex, but the SDK send leaf cannot
-  // take that mutex. These generations publish the same invalidations to it.
-  std::atomic<std::uint64_t> gripper_authority_generation_{1};
-  std::atomic<std::uint64_t> gripper_lifecycle_generation_{1};
-  bool gripper_admission_blocked_ = false; // Destructive lifecycle fence.
+  // Each gripper's admission is its runtime's (GripperRuntime, under this
+  // mutex); only the terminal close is the backend's.
   bool gripper_terminally_closed_ = false; // Protected by gripper_authority_mutex_.
-  bool gripper_motion_admission_blocked_ = false; // Stop affects motion only.
   mutable std::mutex gripper_map_mutex_;
   std::unordered_map<std::string, std::shared_ptr<GripperRuntime>> grippers_;
 

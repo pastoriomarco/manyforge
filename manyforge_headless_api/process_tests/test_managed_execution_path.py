@@ -30,6 +30,7 @@ from manyforge_headless_api.app import TrustedPrincipal, create_app
 from manyforge_headless_api.cell_admission import CellAdmissionClient
 from manyforge_headless_api.client import HeadlessHttpClient
 from manyforge_headless_api.execution import EXECUTION_COMMAND_VERSION
+from manyforge_headless_api.identity import http_request_key
 from manyforge_headless_api.process_tests.host_probe import HostProbe
 from manyforge_headless_api.models import (
     OperationIntentRequest,
@@ -567,7 +568,9 @@ def test_internal_program_run_stop_uses_one_exact_priority_request(
         # part 1 of the Reset's request key, is its first step.
         cycle = headless.program_cycle_status()
         assert cycle["state"] == "running" and cycle["program_run_id"] == program_run_id, cycle
-        reset_key = _process_request_key()
+        # Headless keys a client's request as class 3, part 0 (contract 1.4):
+        # the key as the runner and the Kernel see it.
+        reset_key = format_request_key(http_request_key(_process_request_key()))
         reset = headless.program_cycle_reset({
             "request_key": reset_key,
             "application_start_id": stack.application_start_id,
@@ -859,7 +862,7 @@ def test_program_operation_query_rejects_wrong_or_missing_context(
             # The operation events, not the page's time-varying samples.
             reply = gateway.events({"after_sequence": 0, "limit": 16})
             assert reply["ok"] is True
-            return reply["events"]
+            return reply["event_page"]["events"]
 
         before = events()
         for change, code in [

@@ -386,8 +386,12 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
   ExecutionCommandSurface::Ros2ControlTransportDiagnosticValue(Composition &composition) const {
     Require(composition.ros2_control_runtime_handle != nullptr,
             "ROS transport diagnostics have no selected observer");
+    Require(composition.direct_control_gripper_binding.has_value(),
+            "ROS transport diagnostics have no bound gripper target");
     const auto sampled = composition.ros2_control_runtime_handle
-                             ->gripper_transport_readiness_snapshot();
+                             ->gripper_transport_readiness_snapshot(
+                                 composition.direct_control_gripper_binding->value()
+                                     .command_target_id.value());
     Require(sampled.has_value(),
             "ROS transport diagnostics have no bound gripper transport");
     const auto &snapshot = *sampled;

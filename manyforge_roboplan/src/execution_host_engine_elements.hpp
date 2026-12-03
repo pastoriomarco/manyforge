@@ -383,10 +383,13 @@ class EngineElements final {
   /// `start_mock_io_node_simulation` before the request, and ended
   /// (`end_mock_io_node_simulation`, the start's occurrence) once the request
   /// has its result. A refused start is the request's refusal
-  /// `mock_simulation_refused` with the start's reason.
+  /// `mock_simulation_refused` with the start's reason. An acknowledged
+  /// start's answer (its applied and inactive rows, `started_at_ns`) rides
+  /// as `mock_simulation` on the request's first answer frame: the run's
+  /// History record of it (spec 260).
   [[nodiscard]] std::optional<LinkError> StartMock(std::uint64_t request_id,
                                                    std::optional<std::uint64_t> program_run_id,
-                                                   const CanonicalValue &script);
+                                                   const CanonicalValue &script, Reply &reply);
   void EndMock(std::uint64_t request_id);
   void EndRunMocks(std::uint64_t program_run_id);
   void Run(std::stop_token stop);

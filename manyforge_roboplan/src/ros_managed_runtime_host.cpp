@@ -4257,63 +4257,76 @@ struct ToolLaunchSelection final {
   return tool;
 }
 
-/// What a tool's launch leaves for its gripper runtime: its backend
-/// configuration, its started launch (none when lane-free) and its
-/// ros2_control connection.
+/// One gripper target of a tool, as its launch reads it: its participant
+/// binding, its launch selection and its projected initial gripper position
+/// (seeds simulated hardware).
+struct ToolTargetLaunch final {
+  const core::RuntimeParticipantBinding *binding{};
+  ToolLaunchSelection tool;
+  double initial{};
+};
+
+/// What a tool's launch leaves for its gripper targets: each target's
+/// backend configuration (in target order), the component's started launch
+/// (none when lane-free) and its one ros2_control connection.
 struct ToolLaunch final {
-  RetainedRos2ControlBackendConfig config;
+  std::vector<RetainedRos2ControlBackendConfig> configs;
   PendingLaunch launch;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
 };
 
-/// From the tool's build input, its participant binding, its
-/// projected initial gripper position (seeds simulated hardware) and the
-/// runtime unit that runs it.
+/// From the tool's build input, its gripper targets and the runtime unit
+/// that runs it (OD-467 b): one ROS node, one handle and at most one
+/// controller launch per tool component, whatever its number of targets.
 [[nodiscard]] ToolLaunch LaunchTool(const ComponentBuildInput &build,
-                                    const ToolLaunchSelection &tool,
-                                    const core::RuntimeParticipantBinding &binding,
-                                    const double initial, const core::RuntimeUnitId &local) {
-  const auto &value = binding.value();
+                                    const std::vector<ToolTargetLaunch> &targets,
+                                    const core::RuntimeUnitId &local) {
   const auto &configuration = build.spec.host_configuration;
   const auto &host = build.host;
   ToolLaunch result;
-  auto &config = result.config;
-  config.node_name = "manyforge_ros2_control_execution_backend";
-  // A component's gripper targets share its namespace; with several, each
-  // target's backend node carries the target id.
-  if (std::count_if(configuration.gripper_target_configurations.begin(),
-                    configuration.gripper_target_configurations.end(), [&](const auto &row) {
-                      return row.controllable_component_id == value.controllable_component_id;
-                    }) > 1)
-    config.node_name += "_" + value.command_target_id.value();
-  config.node_namespace = controller_runtime_namespace(value.controllable_component_id.value());
-  config.executor_thread_count = 3U;
-  if (tool.no_output) {
-    ros2_control_execution::Ros2GripperActionConfig action;
-    action.group_id = value.model_groups.front().compiled_group_name;
-    action.joint_name = value.resources.front().compiled_resource_name;
-    action.state_joint_name = *value.resources.front().source_joint_name;
-    config.gripper = std::move(action);
-    configure_retained_gripper_output_mode(config, configuration, binding);
-    if (tool.profile != nullptr)
-      config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
-          configuration, value.controllable_component_id, config.node_namespace + "/joint_states");
-  } else {
-    const auto artifacts_root = host.execution_run_root / "controller-launch-artifacts" /
-        value.controllable_component_id.value();
-    // A tool with its own launch publishes its static frames there (its
-    // row's compiled description); a no-output tool has no process, and its
-    // parent's launch publishes them.
-    const auto command = tool.family->lane->tool(
-        Ros2ControlToolLaneInput{configuration, binding, *tool.profile, tool.lane->row,
-                                 artifacts_root, initial, config.node_namespace},
-        config);
-    result.launch.reset(new ControllerLaunchSupervisor::Ensured(
-        host_controller_launch_supervisor().ensure(command,
-            artifacts_root / value.controllable_component_id.value(),
-            host.controller_request_context.empty()
-                ? "Bootstrap runtime=" + local.value() + " epoch=" + host.runtime_epoch.value()
-                : host.controller_request_context)));
+  result.configs.reserve(targets.size());
+  for (const auto &target : targets) {
+    const auto &binding = *target.binding;
+    const auto &value = binding.value();
+    const auto &tool = target.tool;
+    auto &config = result.configs.emplace_back();
+    // The component's node, in its namespace: every target is a channel of it.
+    config.node_name = "manyforge_ros2_control_execution_backend";
+    config.node_namespace = controller_runtime_namespace(value.controllable_component_id.value());
+    config.executor_thread_count = 3U;
+    if (tool.no_output) {
+      ros2_control_execution::Ros2GripperActionConfig action;
+      action.group_id = value.model_groups.front().compiled_group_name;
+      action.joint_name = value.resources.front().compiled_resource_name;
+      action.state_joint_name = *value.resources.front().source_joint_name;
+      config.gripper = std::move(action);
+      configure_retained_gripper_output_mode(config, configuration, binding);
+      if (tool.profile != nullptr)
+        config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
+            configuration, value.controllable_component_id, config.node_namespace + "/joint_states");
+    } else {
+      const auto artifacts_root = host.execution_run_root / "controller-launch-artifacts" /
+          value.controllable_component_id.value();
+      // A tool with its own launch publishes its static frames there (its
+      // row's compiled description); a no-output tool has no process, and its
+      // parent's launch publishes them.
+      const auto command = tool.family->lane->tool(
+          Ros2ControlToolLaneInput{configuration, binding, *tool.profile, tool.lane->row,
+                                   artifacts_root, target.initial, config.node_namespace},
+          config);
+      // One controller launch per tool component: its first lane target
+      // starts (or keeps) it; a further target's configuration names it.
+      if (!result.launch) result.launch.reset(new ControllerLaunchSupervisor::Ensured(
+          host_controller_launch_supervisor().ensure(command,
+              artifacts_root / value.controllable_component_id.value(),
+              host.controller_request_context.empty()
+                  ? "Bootstrap runtime=" + local.value() + " epoch=" + host.runtime_epoch.value()
+                  : host.controller_request_context)));
+    }
+    config.defer_ros_start = host.defer_ros_start;
+    config.measured_receiver_clock = host.shared_clock;
+    config.ros_context_provider = host.ros_context_provider;
+    config.arm.adapter.motion_trace = host.motion_trace;
   }
   const auto &launch = result.launch;
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
@@ -4328,189 +4341,240 @@ struct ToolLaunch final {
   // An Isaac tool's launch is its bridge: no controllers to spawn.
   if (launch && launch->process->command().lane == ControllerLaunchLane::kRos2Control)
     InstallControllerLaunchSettle(*handle, launch->process, host.launch_settle_bound);
-  config.defer_ros_start = host.defer_ros_start;
-  config.measured_receiver_clock = host.shared_clock;
-  config.ros_context_provider = host.ros_context_provider;
-  config.arm.adapter.motion_trace = host.motion_trace;
   result.handle = std::move(handle);
   return result;
 }
 
-[[nodiscard]] std::unique_ptr<Composition>
-BuildGripperOnlyProductComposition(CompositionBuildInput input, NativePhysicalBindingSet physical) {
-  Require(!physical.motion && physical.gripper && physical.gripper_program &&
-              physical.status_gripper_target && input.shared_clock && input.shared_scheduler,
-          "ROS gripper-only component requires its exact physical target and stable cell time");
-  const auto binding = *physical.gripper;
-  const auto& value = binding.value();
-  Require(value.resources.size() == 1U && value.model_groups.size() == 1U &&
-              value.resources.front().source_joint_name && value.control_path,
-          "ROS gripper-only component requires one genuine model-backed scalar joint");
-  const auto local = input.runtime_unit_id.value_or(value.runtime_unit_epochs.front().runtime_unit_id);
+/// The views of one gripper-only component (OD-467 b): one view per gripper
+/// target (`inputs` each select one; a tool has one per jaw pair), all
+/// sharing the component's one ROS node, gripper backend, handle and
+/// controller launch. The first view carries the component's lifecycle
+/// adapter, launch and measured-source recovery; the further views none.
+[[nodiscard]] std::vector<std::unique_ptr<Composition>> BuildGripperOnlyProductCompositions(
+    std::vector<std::pair<CompositionBuildInput, NativePhysicalBindingSet>> inputs) {
+  Require(!inputs.empty(), "ROS gripper-only component has no gripper target");
+  // Each target's exact physical binding, model limits and observed state.
+  struct Target final {
+    CompositionBuildInput input;
+    NativePhysicalBindingSet physical;
+    core::RuntimeParticipantBinding binding;
+    std::shared_ptr<const RetainedPlanningModelStage> stage;
+    std::optional<deployment::VerifiedRetainedPlanningModel> model;
+    RetainedGripperPositionLimits limits;
+    std::shared_ptr<RetainedObservedStateChannel> channel;
+  };
+  std::vector<Target> targets;
+  std::vector<ToolTargetLaunch> launches;
+  targets.reserve(inputs.size());
+  launches.reserve(inputs.size());
+  for (auto &[input, physical] : inputs) {
+    Require(!physical.motion && physical.gripper && physical.gripper_program &&
+                physical.status_gripper_target && input.shared_clock && input.shared_scheduler,
+            "ROS gripper-only component requires its exact physical target and stable cell time");
+    const auto binding = *physical.gripper;
+    const auto& value = binding.value();
+    Require(value.resources.size() == 1U && value.model_groups.size() == 1U &&
+                value.resources.front().source_joint_name && value.control_path &&
+                (targets.empty() || value.controllable_component_id ==
+                                        targets.front().binding.value().controllable_component_id),
+            "ROS gripper-only component requires one genuine model-backed scalar joint");
+    const deployment::FilesystemVerifiedRetainedPlanningModelSource model_source(input.package_root);
+    auto model = model_source.get_verified({input.bundle->retained_bundle_id(),
+        input.bundle->value().compiled_products.planning_collision_model.product_id});
+    Require(model.has_value() && input.collision_shared_model,
+            "ROS gripper-only component has no verified cell geometry");
+    auto stage = std::make_shared<const RetainedPlanningModelStage>(
+        RetainedPlanningModelStage::create_verified(*model, input.execution_run_root));
+    auto state_config = retained_ros2_control_gripper_state_config(binding);
+    auto projected = BuildCandidateRetainedModelScene("manyforge_ros_gripper_host", *stage,
+        *model, *input.bundle, input.model_map, {binding}, {state_config.freshness_budget_ns});
+    const auto joint = projected.scene->getJointInfo(value.resources.front().compiled_resource_name);
+    Require(joint && joint->limits.min_position.size() == 1U && joint->limits.max_position.size() == 1U,
+            "ROS gripper-only component has no exact scalar model limits");
+    const RetainedGripperPositionLimits limits{value.resources.front().coordinate_kind,
+        joint->limits.min_position[0], joint->limits.max_position[0]};
+    auto channel = std::make_shared<RetainedObservedStateChannel>(binding, projected.state_projector,
+        std::move(state_config), input.shared_clock, input.observation_wake);
+    Require(channel->initialize_from_projection(input.shared_clock->now()).applied(),
+            "ROS gripper-only component could not seed its genuine model projection");
+    const auto observed = projected.state_projector->current_state(
+        value.control_path->control_binding_id, value.control_path->control_binding_revision);
+    Require(observed.ok() && observed.value().positions.size() == 1U,
+            "ROS gripper-only component has no exact projected initial scalar");
+    const auto& position = observed.value().positions.front();
+    const double initial = std::holds_alternative<core::AngularPositionDTO>(position)
+        ? std::get<core::AngularPositionDTO>(position).value_rad : std::get<core::LinearPositionDTO>(position).value_m;
+    targets.push_back({std::move(input), std::move(physical), binding, std::move(stage),
+                       std::move(model), limits, std::move(channel)});
+    launches.push_back({&targets.back().binding, {}, initial});
+  }
+  auto &first = targets.front();
+  const auto local = first.input.runtime_unit_id.value_or(
+      first.binding.value().runtime_unit_epochs.front().runtime_unit_id);
   // The tool is built from its build input; its rows of the host's
   // configuration are its own only.
-  const auto component = ComponentBuildInputOf(input, value.controllable_component_id);
+  const auto component = ComponentBuildInputOf(first.input, first.binding.value().controllable_component_id);
   const auto &configuration = component.spec.host_configuration;
-  const auto tool = SelectToolLaunch(component, binding);
-  const deployment::FilesystemVerifiedRetainedPlanningModelSource model_source(input.package_root);
-  const auto model = model_source.get_verified({input.bundle->retained_bundle_id(),
-      input.bundle->value().compiled_products.planning_collision_model.product_id});
-  Require(model.has_value() && input.collision_shared_model,
-          "ROS gripper-only component has no verified cell geometry");
-  auto stage = std::make_shared<const RetainedPlanningModelStage>(
-      RetainedPlanningModelStage::create_verified(*model, input.execution_run_root));
-  auto state_config = retained_ros2_control_gripper_state_config(binding);
-  auto projected = BuildCandidateRetainedModelScene("manyforge_ros_gripper_host", *stage,
-      *model, *input.bundle, input.model_map, {binding}, {state_config.freshness_budget_ns});
-  const auto joint = projected.scene->getJointInfo(value.resources.front().compiled_resource_name);
-  Require(joint && joint->limits.min_position.size() == 1U && joint->limits.max_position.size() == 1U,
-          "ROS gripper-only component has no exact scalar model limits");
-  const RetainedGripperPositionLimits limits{value.resources.front().coordinate_kind,
-      joint->limits.min_position[0], joint->limits.max_position[0]};
-  auto channel = std::make_shared<RetainedObservedStateChannel>(binding, projected.state_projector,
-      std::move(state_config), input.shared_clock, input.observation_wake);
-  Require(channel->initialize_from_projection(input.shared_clock->now()).applied(),
-          "ROS gripper-only component could not seed its genuine model projection");
-  const auto observed = projected.state_projector->current_state(
-      value.control_path->control_binding_id, value.control_path->control_binding_revision);
-  Require(observed.ok() && observed.value().positions.size() == 1U,
-          "ROS gripper-only component has no exact projected initial scalar");
-  const auto& position = observed.value().positions.front();
-  const double initial = std::holds_alternative<core::AngularPositionDTO>(position)
-      ? std::get<core::AngularPositionDTO>(position).value_rad : std::get<core::LinearPositionDTO>(position).value_m;
-  auto launched = LaunchTool(component, tool, binding, initial, local);
+  for (std::size_t index = 0; index < targets.size(); ++index)
+    launches[index].tool = SelectToolLaunch(component, targets[index].binding);
+  const auto tool = launches.front().tool;
+  auto launched = LaunchTool(component, launches, local);
   auto &handle = launched.handle;
   // The tool's own `measured_joints` stream row, set by its lane (an
   // Isaac tool reads its joints from the shared Isaac joint states). A
   // lane-free tool declares no streams and has no measured lane.
-  const auto measured_lane = launched.config.arm.measured_joint_state_lane;
+  const auto measured_lane = launched.configs.front().arm.measured_joint_state_lane;
   const auto shutdown_timeout = handle->SetOwnerShutdownTimeout(
       component.spec.lifecycle_command_timeout_ns);
   Require(shutdown_timeout.ok(), "ROS gripper shutdown timeout is invalid");
-  launched.config.gripper_lifecycle_timeout_ns = component.spec.lifecycle_command_timeout_ns;
-  auto backend = make_retained_ros2_control_gripper_backend(std::move(launched.config), binding, channel,
-      input.shared_clock, *input.shared_scheduler, handle);
-  RetainedGripperRuntimeInput gripper_input{
-      binding, std::move(backend), input.shared_clock, channel, nullptr, {}, true,
-      [handle](const auto& target, const auto& state, const auto&) {
-        return handle->RebindGripperRoute(target, state);
-      }, input.shared_scheduler, limits};
-  // A tool with a lane (pneumatic or not) stages its own descriptor, so the
-  // lane's `measured_joints` and `gripper_feedback` streams are declared and
-  // fed; only the lane-free tool has no measured source.
-  gripper_input.prepare_measured_sources = [handle, clock = input.shared_clock, measured_lane](
-      const core::RuntimeParticipantBinding& current, const core::ActiveControlConfigurationDTO& configuration)
-      -> core::Result<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>> {
-    using Result = core::Result<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>>;
-    if (!measured_lane)
-      return Result::Ok(std::make_shared<const RetainedPreparedRobotMeasuredSources>(
-          RetainedPreparedRobotMeasuredSources{{current.value().controllable_component_id, {}}, [] {}}));
-    auto descriptor = make_retained_ros2_control_measured_state_descriptor(current, configuration, *measured_lane);
-    if (!descriptor.ok()) return Result::Err(descriptor.error());
-    auto staged = handle->StageMeasuredStateSources({descriptor.value()}, clock,
-        std::optional<core::RuntimeParticipantBinding>{}, std::optional(current));
-    if (!staged.ok()) return Result::Err(staged.error());
-    if (!staged.value()) return Result::Ok(nullptr);
-    auto publication = std::move(staged.value());
-    core::RobotMeasuredStateSourceView sources{current.value().controllable_component_id, {}};
-    for (std::size_t index = 0; index < publication->descriptors().size(); ++index)
-      sources.sources.push_back({publication->descriptors()[index], publication->readers()[index]});
-    const std::weak_ptr<RetainedRos2ControlRuntimeHandle> transport = handle;
-    return Result::Ok(std::make_shared<const RetainedPreparedRobotMeasuredSources>(
-        RetainedPreparedRobotMeasuredSources{std::move(sources), [publication] { publication->EnablePublication(); }, publication,
-          [transport, publication] {
-            const auto current = transport.lock();
-            return current && current->OwnsPreparedMeasuredSource(publication);
-          }, MakeOwnerRebuildBoundaryReader(publication)}));
-  };
-  gripper_input.control_binding_representatives = physical.representatives;
-  auto owner = std::make_shared<RetainedGripperRuntime>(std::move(gripper_input));
-  const std::weak_ptr<RetainedGripperRuntime> measured_owner = owner;
-  owner->participant_engine()->InstallGripperOwnerRecoverySource(
-      [measured_owner, measured_lane = bool(measured_lane)](
-          const std::string &target, std::uint64_t, std::uint64_t,
-          const std::shared_ptr<const void> &transport_owner)
-          -> std::optional<core::GripperOwnerRecoveryEvidence> {
-        const auto current = measured_owner.lock();
-        return current ? current->GripperOwnerRecoveryEvidence(measured_lane, target, transport_owner)
-                       : std::nullopt;
-      });
-  handle->InstallMeasuredSourceRecoveryHooks(
-      [measured_owner] {
-        const auto current = measured_owner.lock();
-        return current ? current->SnapshotPreparedMeasuredSources() : nullptr;
-      },
-      [measured_owner](const auto &expected) {
-        const auto current = measured_owner.lock();
-        return current && current->MatchesPreparedMeasuredSources(expected);
-      });
-  handle->InstallMeasuredSourceCommitHook(
-      [measured_owner](const auto &expected, void (*commit)(void *) noexcept, void *context) {
-        const auto current = measured_owner.lock();
-        return current && current->WithExactPreparedMeasuredSources(expected, commit, context);
-      });
-  const auto srdf = model->srdf_bytes();
-  const auto documents = deployment::parse_model_documents_for_projection(model->urdf_bytes(),
-      srdf.empty() ? std::optional<std::string_view>{} : std::optional<std::string_view>{srdf});
-  auto descriptor = BuildManualControlGripperDescriptor(binding, limits,
-      configuration.gripper_target_configurations, input.model_map, documents);
-  const auto make_resolver = [package_root = input.package_root, bundle = input.bundle,
-      model_map = input.model_map, program_artifact_root = input.program_artifact_root,
-      program_id = physical.gripper_program->program_binding_id()](auto bindings) {
-    return std::make_shared<ProductBackedRuntimeParticipantResolver>(package_root, bundle,
-        model_map, std::move(bindings), std::vector<core::ProgramBindingId>{program_id}, program_artifact_root);
-  };
-  auto resolver = make_resolver(std::vector<core::RuntimeParticipantBinding>{binding});
-  std::vector<RetainedSceneFrameStateSourceInput> frame_sources;
-  frame_sources.push_back(SceneFrameSource(*channel,
-      std::shared_ptr<const core::IObservedStateProvider>(channel, channel->addressed_publication()),
-      SceneFrameCoordinateAuthority(*input.bundle, binding)));
-  auto frames = RetainedSceneFrameResolver::create_verified(input.collision_shared_model, *input.bundle,
-      input.model_map, *model, local, input.runtime_epoch, std::move(frame_sources),
-      input.selected_component_id,
-      // This view provides its own gripper target's state only.
-      input.selected_component_id.has_value()
-          ? std::optional<core::CommandTargetId>(value.command_target_id)
-          : std::nullopt);
-  auto composition = std::make_unique<Composition>(value.controllable_component_id, input.bundle,
-      input.status_program, input.status_program_binding, nullptr, physical.gripper_program,
-      std::nullopt, binding, std::nullopt, CanonicalValue(nullptr), std::move(descriptor),
-      stage, nullptr, input.projection_revision, input.publication_generation, std::nullopt,
-      physical.status_gripper_target);
-  composition->gripper_runtime = std::move(owner);
-  composition->ros2_control_runtime_handle = std::move(handle);
-  composition->measured_joint_state_lane = measured_lane;
-  composition->controller_request_context = input.controller_request_context;
-  if (launched.launch) {
-    composition->controller_process = launched.launch->process;
-    composition->prepared_controller_launch = *launched.launch;
-    delete launched.launch.release();
+  std::vector<RetainedRos2ControlGripperTarget> backend_targets;
+  backend_targets.reserve(targets.size());
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    auto &config = launched.configs[index];
+    config.gripper_lifecycle_timeout_ns = component.spec.lifecycle_command_timeout_ns;
+    backend_targets.push_back({std::move(config), targets[index].binding, targets[index].channel});
   }
-  composition->target_resolver = std::move(resolver);
-  composition->candidate_participant_resolver_factory =
-      MakeCandidateParticipantResolverFactory(make_resolver);
-  composition->scene_frame_resolver = std::move(frames);
-  // As the retained path: a mounted tool shares the cell's planner projection.
-  composition->planner_scene_projection = std::move(input.planner_scene_projection);
-  composition->candidate_control_representatives = std::move(physical.representatives);
-  composition->required_projection_pins = std::move(input.required_projection_pins);
-  // A lane-free tool (no output) runs no process; the host's
-  // passive adapter makes it a component that can be enabled.
-  if (tool.lane)
-    AdoptRos2ControlComponentAdapters(
-        *composition, MakeRos2ControlComponentAdapters(
-                          component, composition->ros2_control_runtime_handle,
-                          composition->runtime, *tool.lane, *tool.family, {}, {}));
-  else
-    composition->component_adapter = std::make_shared<PassiveComponentAdapter>();
-  return composition;
+  auto backends = make_retained_ros2_control_gripper_backends(
+      std::move(backend_targets), first.input.shared_clock, *first.input.shared_scheduler, handle);
+  std::vector<std::unique_ptr<Composition>> compositions;
+  compositions.reserve(targets.size());
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    auto &target = targets[index];
+    auto &input = target.input;
+    auto &physical = target.physical;
+    const auto &binding = target.binding;
+    const auto &value = binding.value();
+    const auto &model = target.model;
+    const auto &channel = target.channel;
+    const bool carries_component = index == 0U;
+    RetainedGripperRuntimeInput gripper_input{
+        binding, std::move(backends[index]), input.shared_clock, channel, nullptr, {}, true,
+        [handle](const auto& rebound, const auto& state, const auto&) {
+          return handle->RebindGripperRoute(rebound, state);
+        }, input.shared_scheduler, target.limits};
+    // A tool with a lane (pneumatic or not) stages its own descriptor, so the
+    // lane's `measured_joints` and `gripper_feedback` streams are declared and
+    // fed; only the lane-free tool has no measured source.
+    gripper_input.prepare_measured_sources = [handle, clock = input.shared_clock, measured_lane](
+        const core::RuntimeParticipantBinding& current, const core::ActiveControlConfigurationDTO& configuration)
+        -> core::Result<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>> {
+      using Result = core::Result<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>>;
+      if (!measured_lane)
+        return Result::Ok(std::make_shared<const RetainedPreparedRobotMeasuredSources>(
+            RetainedPreparedRobotMeasuredSources{{current.value().controllable_component_id, {}}, [] {}}));
+      auto descriptor = make_retained_ros2_control_measured_state_descriptor(current, configuration, *measured_lane);
+      if (!descriptor.ok()) return Result::Err(descriptor.error());
+      auto staged = handle->StageMeasuredStateSources({descriptor.value()}, clock,
+          std::optional<core::RuntimeParticipantBinding>{}, std::optional(current));
+      if (!staged.ok()) return Result::Err(staged.error());
+      if (!staged.value()) return Result::Ok(nullptr);
+      auto publication = std::move(staged.value());
+      core::RobotMeasuredStateSourceView sources{current.value().controllable_component_id, {}};
+      for (std::size_t index = 0; index < publication->descriptors().size(); ++index)
+        sources.sources.push_back({publication->descriptors()[index], publication->readers()[index]});
+      const std::weak_ptr<RetainedRos2ControlRuntimeHandle> transport = handle;
+      return Result::Ok(std::make_shared<const RetainedPreparedRobotMeasuredSources>(
+          RetainedPreparedRobotMeasuredSources{std::move(sources), [publication] { publication->EnablePublication(); }, publication,
+            [transport, publication] {
+              const auto current = transport.lock();
+              return current && current->OwnsPreparedMeasuredSource(publication);
+            }, MakeOwnerRebuildBoundaryReader(publication)}));
+    };
+    gripper_input.control_binding_representatives = physical.representatives;
+    auto owner = std::make_shared<RetainedGripperRuntime>(std::move(gripper_input));
+    const std::weak_ptr<RetainedGripperRuntime> measured_owner = owner;
+    owner->participant_engine()->InstallGripperOwnerRecoverySource(
+        [measured_owner, measured_lane = bool(measured_lane)](
+            const std::string &recovered, std::uint64_t, std::uint64_t,
+            const std::shared_ptr<const void> &transport_owner)
+            -> std::optional<core::GripperOwnerRecoveryEvidence> {
+          const auto current = measured_owner.lock();
+          return current ? current->GripperOwnerRecoveryEvidence(measured_lane, recovered, transport_owner)
+                         : std::nullopt;
+        });
+    // The component's measured source (its lane's, one target) recovers with
+    // its one transport: the first view installs its hooks.
+    if (carries_component) {
+      handle->InstallMeasuredSourceRecoveryHooks(
+          [measured_owner] {
+            const auto current = measured_owner.lock();
+            return current ? current->SnapshotPreparedMeasuredSources() : nullptr;
+          },
+          [measured_owner](const auto &expected) {
+            const auto current = measured_owner.lock();
+            return current && current->MatchesPreparedMeasuredSources(expected);
+          });
+      handle->InstallMeasuredSourceCommitHook(
+          [measured_owner](const auto &expected, void (*commit)(void *) noexcept, void *context) {
+            const auto current = measured_owner.lock();
+            return current && current->WithExactPreparedMeasuredSources(expected, commit, context);
+          });
+    }
+    const auto srdf = model->srdf_bytes();
+    const auto documents = deployment::parse_model_documents_for_projection(model->urdf_bytes(),
+        srdf.empty() ? std::optional<std::string_view>{} : std::optional<std::string_view>{srdf});
+    auto descriptor = BuildManualControlGripperDescriptor(binding, target.limits,
+        configuration.gripper_target_configurations, input.model_map, documents);
+    const auto make_resolver = [package_root = input.package_root, bundle = input.bundle,
+        model_map = input.model_map, program_artifact_root = input.program_artifact_root,
+        program_id = physical.gripper_program->program_binding_id()](auto bindings) {
+      return std::make_shared<ProductBackedRuntimeParticipantResolver>(package_root, bundle,
+          model_map, std::move(bindings), std::vector<core::ProgramBindingId>{program_id}, program_artifact_root);
+    };
+    auto resolver = make_resolver(std::vector<core::RuntimeParticipantBinding>{binding});
+    std::vector<RetainedSceneFrameStateSourceInput> frame_sources;
+    frame_sources.push_back(SceneFrameSource(*channel,
+        std::shared_ptr<const core::IObservedStateProvider>(channel, channel->addressed_publication()),
+        SceneFrameCoordinateAuthority(*input.bundle, binding)));
+    auto frames = RetainedSceneFrameResolver::create_verified(input.collision_shared_model, *input.bundle,
+        input.model_map, *model, local, input.runtime_epoch, std::move(frame_sources),
+        input.selected_component_id,
+        // This view provides its own gripper target's state only.
+        input.selected_component_id.has_value()
+            ? std::optional<core::CommandTargetId>(value.command_target_id)
+            : std::nullopt);
+    auto composition = std::make_unique<Composition>(value.controllable_component_id, input.bundle,
+        input.status_program, input.status_program_binding, nullptr, physical.gripper_program,
+        std::nullopt, binding, std::nullopt, CanonicalValue(nullptr), std::move(descriptor),
+        target.stage, nullptr, input.projection_revision, input.publication_generation, std::nullopt,
+        physical.status_gripper_target);
+    composition->gripper_runtime = std::move(owner);
+    // Every target view shares the component's one transport handle.
+    composition->ros2_control_runtime_handle = handle;
+    composition->measured_joint_state_lane = measured_lane;
+    composition->controller_request_context = input.controller_request_context;
+    if (carries_component && launched.launch) {
+      composition->controller_process = launched.launch->process;
+      composition->prepared_controller_launch = *launched.launch;
+      delete launched.launch.release();
+    }
+    composition->target_resolver = std::move(resolver);
+    composition->candidate_participant_resolver_factory =
+        MakeCandidateParticipantResolverFactory(make_resolver);
+    composition->scene_frame_resolver = std::move(frames);
+    // As the retained path: a mounted tool shares the cell's planner projection.
+    composition->planner_scene_projection = std::move(input.planner_scene_projection);
+    composition->candidate_control_representatives = std::move(physical.representatives);
+    composition->required_projection_pins = std::move(input.required_projection_pins);
+    // A component has one lifecycle adapter: its first view carries it. A
+    // lane-free tool (no output) runs no process; the host's passive adapter
+    // makes it a component that can be enabled.
+    if (carries_component) {
+      if (tool.lane)
+        AdoptRos2ControlComponentAdapters(
+            *composition, MakeRos2ControlComponentAdapters(
+                              component, composition->ros2_control_runtime_handle,
+                              composition->runtime, *tool.lane, *tool.family, {}, {}));
+      else
+        composition->component_adapter = std::make_shared<PassiveComponentAdapter>();
+    }
+    compositions.push_back(std::move(composition));
+  }
+  return compositions;
 }
 
-[[nodiscard]] std::unique_ptr<Composition>
-BuildSingleProductComposition(CompositionBuildInput input) {
-  if (input.selected_component_id.has_value() &&
-      input.retained_component_snapshots.contains(*input.selected_component_id))
-    return BuildRetainedProductComposition(std::move(input));
+/// The inputs of one native physical view share one active product.
+void RequireNativePhysicalInputs(const CompositionBuildInput &input) {
   if ((input.shared_clock == nullptr) != (input.shared_scheduler == nullptr)) {
     throw std::invalid_argument("execution host clock and scheduler "
                                 "capabilities must be supplied together");
@@ -4533,6 +4597,32 @@ BuildSingleProductComposition(CompositionBuildInput input) {
                !input.manager_run_root.empty()),
           "native physical composition inputs do not share one active "
           "product");
+}
+
+/// The views of one gripper-only component with several gripper targets
+/// (`inputs` each select one target): one transport for all (OD-467 b).
+[[nodiscard]] std::vector<std::unique_ptr<Composition>>
+BuildGripperTargetCompositions(std::vector<CompositionBuildInput> inputs) {
+  std::vector<std::pair<CompositionBuildInput, NativePhysicalBindingSet>> resolved;
+  resolved.reserve(inputs.size());
+  for (auto &input : inputs) {
+    RequireNativePhysicalInputs(input);
+    const deployment::FilesystemVerifiedCatalogArtifactSource catalog_store(
+        input.program_artifact_root.empty() ? input.package_root : input.program_artifact_root);
+    const auto inventory = deployment::compile_direct_control_program_binding_inventory(
+        *input.bundle, input.model_map, catalog_store);
+    auto physical = ResolveNativePhysicalBindings(input, inventory);
+    resolved.emplace_back(std::move(input), std::move(physical));
+  }
+  return BuildGripperOnlyProductCompositions(std::move(resolved));
+}
+
+[[nodiscard]] std::unique_ptr<Composition>
+BuildSingleProductComposition(CompositionBuildInput input) {
+  if (input.selected_component_id.has_value() &&
+      input.retained_component_snapshots.contains(*input.selected_component_id))
+    return BuildRetainedProductComposition(std::move(input));
+  RequireNativePhysicalInputs(input);
   const auto &products = input.bundle->value().compiled_products;
   const deployment::FilesystemVerifiedCatalogArtifactSource catalog_store(
       input.program_artifact_root.empty() ? input.package_root : input.program_artifact_root);
@@ -4541,8 +4631,11 @@ BuildSingleProductComposition(CompositionBuildInput input) {
           *input.bundle, input.model_map, catalog_store);
   auto physical_bindings =
       ResolveNativePhysicalBindings(input, direct_control_inventory);
-  if (!physical_bindings.motion && physical_bindings.gripper)
-    return BuildGripperOnlyProductComposition(std::move(input), std::move(physical_bindings));
+  if (!physical_bindings.motion && physical_bindings.gripper) {
+    std::vector<std::pair<CompositionBuildInput, NativePhysicalBindingSet>> target;
+    target.emplace_back(std::move(input), std::move(physical_bindings));
+    return std::move(BuildGripperOnlyProductCompositions(std::move(target)).front());
+  }
   Require(physical_bindings.motion.has_value() &&
               physical_bindings.status_motion_target.has_value(),
           "motion-backed native composition has no motion target");
@@ -5937,7 +6030,11 @@ BuildProductComposition(CompositionBuildInput input) {
   compositions.reserve(owners.size());
   if (input.observation_wake == nullptr)
     input.observation_wake = std::make_shared<RetainedObservationWake>();
-  for (const auto &[component_id, gripper_target] : owners) {
+  // A tool with several gripper targets (not retained) is built once, all
+  // its target views together over its one transport (OD-467 b).
+  std::vector<CompositionBuildInput> tool_targets;
+  for (std::size_t owner_index = 0; owner_index < owners.size(); ++owner_index) {
+    const auto &[component_id, gripper_target] = owners[owner_index];
     auto selected = input;
     selected.selected_component_id = component_id;
     selected.selected_gripper_target = gripper_target;
@@ -5964,14 +6061,25 @@ BuildProductComposition(CompositionBuildInput input) {
       });
     };
     retain_component(selected.motion_program_aliases);
-    if (selected.retained_component_snapshots.contains(component_id))
+    const bool retained = selected.retained_component_snapshots.contains(component_id);
+    const bool further_target = owner_index + 1U < owners.size() &&
+        owners[owner_index + 1U].first == component_id;
+    if (!retained && gripper_target && (further_target || !tool_targets.empty())) {
+      tool_targets.push_back(std::move(selected));
+      if (further_target) continue;
+      for (auto &view : BuildGripperTargetCompositions(std::move(tool_targets)))
+        compositions.push_back(std::move(view));
+      tool_targets.clear();
+      continue;
+    }
+    if (retained)
       compositions.push_back(
           BuildRetainedProductComposition(std::move(selected)));
     else
       compositions.push_back(
           BuildSingleProductComposition(std::move(selected)));
     // A component has one lifecycle adapter: the view of its first gripper
-    // target carries it, the views of its further targets none.
+    // target carries it, the views of its further (retained) targets none.
     if (compositions.size() > 1U &&
         compositions[compositions.size() - 2U]->controllable_component_id == component_id)
       compositions.back()->component_adapter.reset();
@@ -7572,7 +7680,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
               view.gripper_runtime->participant_engine()) {
             const std::weak_ptr<ExecutionCompositionAccess> access = execution_composition_owner;
             const std::weak_ptr<RetainedGripperRuntime> gripper = view.gripper_runtime;
+            // Each gripper target of the handle has its own journal hook.
             auto result = view.ros2_control_runtime_handle->InstallGripperLateCancelJournalHook(
+                view.gripper_runtime->binding().value().command_target_id.value(),
                 view.gripper_runtime->participant_engine(),
                 [access, gripper](const std::uint64_t preparation_id,
                                   const std::uint64_t command_id,
@@ -7718,25 +7828,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                       .lifecycle_command_timeout_ns);
         }
         installed_adapter_transport_membership.store(std::move(adapters));
-        auto retained = std::make_shared<InstalledRetainedTransportMembership>();
-        // One entry per component (its transport and its lifecycle are the
-        // component's): the views of a tool with several gripper targets
-        // share their handle, and the lookups by component find that one.
-        const auto include_retained = [&](const Composition &view) {
-          if (!view.ros2_control_runtime_handle) return;
-          const auto existing = std::find_if(retained->entries.begin(), retained->entries.end(),
-              [&](const auto &entry) { return entry.component == view.controllable_component_id.value(); });
-          if (existing != retained->entries.end()) {
-            Require(existing->handle == view.ros2_control_runtime_handle,
-                    "the views of one component have different transport handles");
-            return;
-          }
-          retained->entries.push_back({view.controllable_component_id.value(),
-              view.ros2_control_runtime_handle, view.gripper_runtime});
-        };
-        include_retained(*selected);
-        for (const auto &participant : selected->participant_compositions)
-          if (participant) include_retained(*participant);
+        auto retained = RetainedTransportMembershipOf(*selected);
         installed_retained_transport_membership.store(std::move(retained));
       };
   execution_composition.enter_transport_effect =
@@ -7969,10 +8061,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             const auto membership = installed_retained_transport_membership.load();
             if (membership)
               for (const auto &entry : membership->entries)
-                if (entry.gripper && entry.gripper->participant_engine()) {
-                  try { entry.gripper->participant_engine()->AdvanceGripperOwnerRecovery(); }
-                  catch (...) { /* The existing tick retries pending evidence. */ }
-                }
+                for (const auto &gripper : entry.grippers)
+                  if (gripper->participant_engine()) {
+                    try { gripper->participant_engine()->AdvanceGripperOwnerRecovery(); }
+                    catch (...) { /* The existing tick retries pending evidence. */ }
+                  }
           },
           [&installed_generic_io_membership, &installed_adapter_transport_membership,
            &installed_retained_transport_membership](const std::string &id) {

@@ -4305,5 +4305,70 @@ TEST(
   EXPECT_EQ(server->requests.load(), 1U);
 }
 
+// OD-467 (b): one backend serves every gripper target of a generated tool,
+// each target with its own admission and status identity. A targeted fence
+// (an engine's Stop or Reset of one target) never closes the other target;
+// the whole-backend fence and reopen still cover every target.
+TEST(Ros2GripperCommandBackendTest, EachGripperTargetHasItsOwnAdmission) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  std::vector<Ros2GripperCommandBackend::GripperStatusChange> pushed;
+  Ros2GripperCommandBackend::set_status_observer(
+      std::make_shared<const Ros2GripperCommandBackend::GripperStatusObserver>(
+          [&pushed](const std::vector<Ros2GripperCommandBackend::GripperStatusChange> &changes) {
+            pushed.insert(pushed.end(), changes.begin(), changes.end());
+          }));
+  {
+    Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+    TestTransportLifetime lifetime(*resources, backend);
+    backend.set_status_identity({"tool_component", "outer_binding", "rev-1", "epoch-1",
+                                 "config-1", 3U});
+    backend.configure_gripper_action("outer", pneumatic_none_config(), 1'000'000'000);
+    backend.set_status_identity({"tool_component", "inner_binding", "rev-1", "epoch-1",
+                                 "config-1", 3U});
+    backend.configure_gripper_action("inner", pneumatic_none_config(), 1'000'000'000);
+    const auto request = [](const std::string &id) {
+      auto row = pneumatic_none_request(0.0);
+      row.gripper_id = id;
+      return row;
+    };
+    const auto inner_before = backend.get_gripper_status("inner");
+
+    // A Reset of "outer" alone: "inner" keeps its admission and generations.
+    backend.invalidate_gripper_target_commands("outer", core::GripperInvalidationReason::kReset);
+    EXPECT_TRUE(backend.get_gripper_status("outer").admission_closed);
+    const auto inner_after = backend.get_gripper_status("inner");
+    EXPECT_FALSE(inner_after.admission_closed);
+    EXPECT_EQ(inner_after.admission_generation, inner_before.admission_generation);
+    EXPECT_EQ(inner_after.lifecycle_generation, inner_before.lifecycle_generation);
+    EXPECT_FALSE(backend.command_gripper(request("outer")).accepted);
+    pushed.clear();
+    const auto inner_command = backend.command_gripper(request("inner"));
+    ASSERT_TRUE(inner_command.accepted);
+    ASSERT_FALSE(pushed.empty());
+    // Each target's status names its own binding.
+    EXPECT_EQ(pushed.back().gripper_id, "inner");
+    EXPECT_EQ(pushed.back().identity.source_id, "inner_binding");
+
+    // Reopening "outer" leaves "inner" untouched.
+    ASSERT_TRUE(backend.try_authorize_gripper_target_commands("outer").ok());
+    EXPECT_FALSE(backend.get_gripper_status("outer").admission_closed);
+    EXPECT_EQ(backend.get_gripper_status("inner").admission_generation,
+              inner_before.admission_generation);
+    EXPECT_TRUE(backend.command_gripper(request("outer")).accepted);
+
+    // The whole-backend fence closes both; the whole-backend reopen opens both.
+    backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+    EXPECT_TRUE(backend.get_gripper_status("outer").admission_closed);
+    EXPECT_TRUE(backend.get_gripper_status("inner").admission_closed);
+    ASSERT_TRUE(backend.try_authorize_gripper_commands().ok());
+    EXPECT_FALSE(backend.get_gripper_status("outer").admission_closed);
+    EXPECT_FALSE(backend.get_gripper_status("inner").admission_closed);
+  }
+  Ros2GripperCommandBackend::set_status_observer(nullptr);
+}
+
 } // namespace
 } // namespace manyforge::ros2_control_execution

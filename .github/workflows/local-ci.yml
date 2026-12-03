@@ -53,6 +53,11 @@ jobs:
             suite: core-cpp
             image: manyforge-ros-lyrical-full
             command: ./scripts/test-all.sh cpp
+          # Headless API and process-boundary tests (ROS execution host).
+          - name: headless
+            suite: headless
+            image: manyforge-ros-lyrical-full
+            command: ./scripts/test-all.sh headless
           - name: roboplan
             suite: roboplan
             image: manyforge-ros-lyrical-full

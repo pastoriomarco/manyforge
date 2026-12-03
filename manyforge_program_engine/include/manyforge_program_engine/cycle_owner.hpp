@@ -431,6 +431,13 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] bool Allowed(std::string_view kind) const;
   void SetState(CycleState state);
   void Changed();
+  /// One status publication (frame and values); records the rows it shows.
+  void PublishStatus();
+  /// OD-467: an accepted command's reply (to `reply_id`: a resent key's
+  /// reply is another), sent only once a published frame shows its row
+  /// (published now, outside the NM-7 window, when none has yet): a status
+  /// read after the reply always finds the row.
+  void ReplyAccepted(std::uint64_t reply_id, const Row &row);
   void Journal();
 
   const MonotonicClock &clock_;
@@ -577,6 +584,10 @@ class CycleOwner final : public LoopClient,
   std::deque<FailureRelease> failure_releases_;
   void RecordFailureRelease(FailureRelease release);
   std::uint64_t next_row_{1U};
+  /// Rows below this id were registered before the last status publication,
+  /// so that frame showed each listed one still kept (in progress or ended;
+  /// OD-467).
+  std::uint64_t published_rows_{1U};
   bool dirty_{false};
 };
 

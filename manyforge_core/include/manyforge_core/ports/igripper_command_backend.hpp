@@ -99,6 +99,15 @@ class IGripperCommandBackend {
     authorize_gripper_commands();
     return Result<void>::Ok();
   }
+
+  /// The same for one gripper target only (OD-467 b): a backend serving
+  /// several targets of one component (a generated tool's jaw pairs) fences
+  /// and reopens only the addressed target; its other targets keep their
+  /// admission and commands.
+  virtual void invalidate_gripper_target_commands(const std::string& gripper_id,
+                                                  GripperInvalidationReason reason) noexcept = 0;
+  virtual Result<void> try_authorize_gripper_target_commands(
+      const std::string& gripper_id) noexcept = 0;
 };
 
 }  // namespace manyforge::core

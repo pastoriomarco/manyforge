@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.4.1 – 2026-12-03
+
+A patch of 0.4.0. Its end-to-end ROS suite, which first ran on the 0.4.0 tag,
+found the defects below; they are fixed, and those process tests now run before
+every release (OD-467).
+
+### Fixed
+
+- A status read right after a command's reply always shows that command: the
+  Program engine publishes the status holding the command before it replies.
+  Composer's Reset before Apply no longer fails on a slow or busy machine.
+- An automatic retry waits for the Kernel's assessment of the failed motion, so
+  a motion gets every retry it is configured for, whatever the timing.
+- A generated tool with several jaw pairs loads and runs: one ROS node and
+  transport per tool, each jaw pair with its own commands, Stop and admission.
+  Enabling or disabling such a tool fences every jaw pair before waiting for
+  any of them.
+- Retry or Replan on a node held by an operator Stop resumes only that node's
+  groups; a group held by a separate Stop stays held.
+- History records each acknowledged Mock simulation START with its applied and
+  inactive rows (`program_node_mock_simulation`), also when the request is
+  refused afterwards.
+
+### Changed
+
+- A gripper command naming a jaw pair the tool does not have is refused as
+  `gripper_not_configured`, also while the gripper's commands are closed.
+- The `program_node_mock_simulation_end_unconfirmed` and
+  `program_mock_simulation_pause_unconfirmed` History records are no longer
+  specified: a lost answer on the kept connection is a component fault.
+
 ## 0.4.0 – 2026-12-03
 
 ManyForge 0.4.0 replaces the Python Program runner with a C++ run engine built

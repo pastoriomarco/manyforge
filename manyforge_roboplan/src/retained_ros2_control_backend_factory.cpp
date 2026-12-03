@@ -463,84 +463,110 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
       };
 }
 
-std::shared_ptr<core::IGripperCommandBackend>
-make_retained_ros2_control_gripper_backend(
-    RetainedRos2ControlBackendConfig config,
-    const core::RuntimeParticipantBinding& binding,
-    const std::shared_ptr<RetainedObservedStateChannel>& channel,
+std::vector<std::shared_ptr<core::IGripperCommandBackend>>
+make_retained_ros2_control_gripper_backends(
+    std::vector<RetainedRos2ControlGripperTarget> targets,
     std::shared_ptr<core::IClock> clock, core::IScheduler& scheduler,
     const std::shared_ptr<RetainedRos2ControlRuntimeHandle>& handle) {
-  const bool no_output = config.gripper && config.gripper->output_mode == core::GripperOutputMode::kNone &&
-      config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
-  // A commanded owner either drives its own controller manager (Mock) or an
-  // Isaac transport with no controller-manager primitive (merge 6 tool).
-  if (!handle || !channel || !clock || !config.gripper ||
-      (!no_output && !config.arm.measured_joint_state_lane) ||
-      (no_output && config.arm.gripper_controller) || !binding.value().control_path ||
-      binding.value().control_path->state_authority_class != core::StateAuthorityClass::kCommanded ||
-      channel->binding().value() != binding.value() || binding.value().resources.size() != 1U)
+  if (targets.empty() || !handle || !clock)
     throw std::invalid_argument("ROS gripper-only backend requires its exact commanded binding/transport");
-  const auto group = sole_compiled_group(binding, "ROS gripper-only binding");
-  if (config.gripper->group_id != group ||
-      config.gripper->joint_name != binding.value().resources.front().compiled_resource_name)
-    throw std::invalid_argument("ROS gripper-only config differs from retained resources");
-  const bool pneumatic = config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
-  // The same sink publishes no-feedback pneumatic commanded positions;
-  // feedback paths retain their display-only callback.
-  std::vector<RetainedExecutionStateSinkBinding> sinks{{group, channel, true}};
-  if (pneumatic) {
-    // Gripper callbacks run on the handle's executor: internal lease.
-    const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
-        handle->weak_from_this();
-    config.gripper->publish_display_position = [owner](const double position) {
-      const auto current = owner.lock();
-      return current ? current->PublishGripperDisplayPosition(position)
-          : core::Result<void>::Err({"gripper_display_owner_unavailable",
-              "Display owner has retired", {}});
-    };
+  // Each target: its exact commanded binding and channel, its configuration.
+  std::vector<RetainedExecutionStateSinkBinding> sinks;
+  sinks.reserve(targets.size());
+  bool pneumatic_display = false;
+  for (auto &target : targets) {
+    auto &config = target.config;
+    const auto &binding = target.binding;
+    const auto &channel = target.state_channel;
+    const bool no_output = config.gripper && config.gripper->output_mode == core::GripperOutputMode::kNone &&
+        config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
+    // A commanded owner either drives its own controller manager (Mock) or an
+    // Isaac transport with no controller-manager primitive (merge 6 tool).
+    if (!channel || !config.gripper ||
+        (!no_output && !config.arm.measured_joint_state_lane) ||
+        (no_output && config.arm.gripper_controller) || !binding.value().control_path ||
+        binding.value().control_path->state_authority_class != core::StateAuthorityClass::kCommanded ||
+        channel->binding().value() != binding.value() || binding.value().resources.size() != 1U ||
+        binding.value().controllable_component_id !=
+            targets.front().binding.value().controllable_component_id)
+      throw std::invalid_argument("ROS gripper-only backend requires its exact commanded binding/transport");
+    const auto group = sole_compiled_group(binding, "ROS gripper-only binding");
+    if (config.gripper->group_id != group ||
+        config.gripper->joint_name != binding.value().resources.front().compiled_resource_name)
+      throw std::invalid_argument("ROS gripper-only config differs from retained resources");
+    // The same sink publishes no-feedback pneumatic commanded positions;
+    // feedback paths retain their display-only callback.
+    sinks.push_back({group, channel, true});
+    if (config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
+      pneumatic_display = true;
+      // Gripper callbacks run on the handle's executor: internal lease.
+      const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
+          handle->weak_from_this();
+      config.gripper->publish_display_position =
+          [owner, id = binding.value().command_target_id.value()](const double position) {
+        const auto current = owner.lock();
+        return current ? current->PublishGripperDisplayPosition(id, position)
+            : core::Result<void>::Err({"gripper_display_owner_unavailable",
+                "Display owner has retired", {}});
+      };
+    }
   }
+  // One sink, ROS node and backend for every target: the component's.
+  auto &component = targets.front().config;
   auto sink = std::make_shared<RetainedExecutionStateSink>(clock, std::move(sinks));
   auto transport_factory =
-      [sink, group, receiver_clock = clock, node_name = config.node_name,
-       node_namespace = config.node_namespace, threads = config.executor_thread_count,
-       provider = config.ros_context_provider] {
+      [sink, group = component.gripper->group_id, receiver_clock = clock,
+       node_name = component.node_name, node_namespace = component.node_namespace,
+       threads = component.executor_thread_count, provider = component.ros_context_provider] {
         return ros2_control_execution::Ros2TransportResources::create(
             node_name, node_namespace, threads, sink, group, *receiver_clock, provider);
       };
   auto resources = transport_factory();
   auto gripper = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
       resources, sink, *clock, scheduler, true);
-  declare_gripper_feedback_stream(config, binding);
-  // OD-422 (1): the subject of this backend's gripper status facts and the
-  // binding part of their command scope (as the status read reports it).
-  {
+  std::vector<core::RuntimeParticipantBinding> bindings;
+  bindings.reserve(targets.size());
+  for (auto &target : targets) {
+    auto &config = target.config;
+    const auto &binding = target.binding;
+    declare_gripper_feedback_stream(config, binding);
+    // OD-422 (1): the subject of this target's gripper status facts and the
+    // binding part of their command scope (as the status read reports it),
+    // taken by the target configured next.
     const auto &path = *binding.value().control_path;
     gripper->set_status_identity(ros2_control_execution::Ros2GripperCommandBackend::GripperStatusIdentity{
         binding.value().controllable_component_id.value(), path.control_binding_id.value(),
         path.control_binding_revision.value(), path.provider_runtime_epoch.value(),
         path.active_control_configuration_id.value(),
         static_cast<std::uint64_t>(path.active_control_configuration_generation.value())});
+    gripper->configure_gripper_action(binding.value().command_target_id.value(), *config.gripper,
+                                      config.gripper_lifecycle_timeout_ns);
+    bindings.push_back(binding);
   }
-  gripper->configure_gripper_action(binding.value().command_target_id.value(), *config.gripper,
-                                    config.gripper_lifecycle_timeout_ns);
+  const bool no_output = component.gripper->output_mode == core::GripperOutputMode::kNone &&
+      component.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
   auto* const backend = gripper.get();
   const auto bound = handle->BindGripperOnly(
-      std::move(resources), *clock, std::move(gripper), binding,
-      config.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}),
-      config.measured_receiver_clock
-          ? std::move(config.measured_receiver_clock)
+      std::move(resources), *clock, std::move(gripper), bindings,
+      component.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}),
+      component.measured_receiver_clock
+          ? std::move(component.measured_receiver_clock)
           : clock,
-      no_output ? std::nullopt : config.arm.measured_joint_state_lane);
+      no_output ? std::nullopt : component.arm.measured_joint_state_lane);
   if (!bound.ok()) throw std::invalid_argument(bound.error().message);
   handle->InstallTransportFactory(std::move(transport_factory));
-  if (pneumatic) {
-    const auto display = handle->BindGripperDisplayChannel(channel);
-    if (!display.ok()) throw std::invalid_argument(display.error().message);
-  }
-  if (!config.defer_ros_start) handle->StartBackend();
+  if (pneumatic_display)
+    for (const auto &target : targets)
+      if (target.config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
+        const auto display = handle->BindGripperDisplayChannel(target.state_channel);
+        if (!display.ok()) throw std::invalid_argument(display.error().message);
+      }
+  if (!component.defer_ros_start) handle->StartBackend();
   // Aliasing ownership keeps the actual transport, scheduler borrowing and
-  // controller observations alive until the component owner drains.
-  return std::shared_ptr<core::IGripperCommandBackend>(handle, backend);
+  // controller observations alive until the component owner drains. Every
+  // target addresses the same backend by its own gripper id.
+  return std::vector<std::shared_ptr<core::IGripperCommandBackend>>(
+      targets.size(), std::shared_ptr<core::IGripperCommandBackend>(handle, backend));
 }
 
 } // namespace manyforge::roboplan_backend

@@ -783,17 +783,30 @@ def _stack(root: Path) -> Iterator[ProcessStack]:
 
 
 @contextmanager
-def _program_surface_stack(root: Path) -> Iterator[ProcessStack]:
-    stack = ProcessStack(root, enable_program_runner=True)
-    try:
-        stack.start_manager()
-        stack.start_program_runner()
-        stack.start_api()
-        stack.wait_complete(True)
-        stack.wait_program_runner()
-        yield stack
-    finally:
-        stack.close()
+def _program_surface_stack() -> Iterator[ProcessStack]:
+    # The Program engine connects to the execution host's engine socket at its
+    # start: the Manager starts the host from the installed native package
+    # (prepare_native_manager_fixture). POSIX socket paths are bounded:
+    # pytest's tmp_path is too long for the host's sockets, so the root is short.
+    metadata = json.loads(_required_path("MANYFORGE_MANAGER_APPLY_METADATA").read_text("utf-8"))
+    with TemporaryDirectory(prefix="mf-surface-") as short_root:
+        stack_root = Path(short_root) / "stack"
+        stack_root.mkdir()
+        stack = ProcessStack(
+            stack_root,
+            package_root=_required_path("MANYFORGE_MANAGER_APPLY_PACKAGE_ROOT"),
+            cell_id=metadata["cell_id"], enable_program_runner=True,
+        )
+        try:
+            stack.prepare_native_manager_fixture()
+            stack.start_manager()
+            stack.start_program_runner()
+            stack.start_api()
+            stack.wait_manager_source()
+            stack.wait_program_runner()
+            yield stack
+        finally:
+            stack.close()
 
 
 @contextmanager
@@ -1421,10 +1434,8 @@ def test_real_assistant_callback_uses_headless_source_facts_and_only_edits_draft
             assert _plain_package_files(stack.package_root) == package_before
 
 
-def test_program_runner_headless_and_composer_are_independent_processes(
-    tmp_path: Path,
-) -> None:
-    with _program_surface_stack(tmp_path) as stack:
+def test_program_runner_headless_and_composer_are_independent_processes() -> None:
+    with _program_surface_stack() as stack:
         with HeadlessHttpClient(stack.base_url) as headless:
             manager_before = headless.manager_status()["status"]["active"]
             initial = headless.program_runs(active_only=True, limit=1)

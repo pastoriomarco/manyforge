@@ -362,5 +362,121 @@ TEST(MockSimulationReference, ARunThatNeverStartsAMockScriptMakesNoMockCall) {
   EXPECT_TRUE(rig.Sent("start_mock_io_node_simulation").empty());
 }
 
+/// The host's answer to a START (execution_host_engine_elements.cpp
+/// `StartMock`) as the scripted request's first answer carries it.
+[[nodiscard]] CanonicalValue::Object StartAnswer() {
+  return {{"mock_simulation",
+           Obj({{"status", Text("accepted")},
+                {"node_instance_id", Text("tool_move")},
+                {"node_start_index", Text("1")},
+                {"started_at_ns", Text("1000000")},
+                {"signals", Arr({Obj({{"signal", Signal("door")}, {"status", Text("inactive")}}),
+                                 Obj({{"signal", Signal("ready")}, {"status", Text("applied")}})})}})}};
+}
+
+/// The run's `program_node_mock_simulation` audit rows.
+[[nodiscard]] std::vector<CanonicalValue::Object> MockStartRecords(const OwnerRig &rig) {
+  const auto controls = Member(rig.owner->RuntimeControlsObject(), "runtime_controls").as_object();
+  std::vector<CanonicalValue::Object> records;
+  for (const auto &row : Member(controls, "audit").as_array())
+    if (Member(row.as_object(), "kind") == Text("program_node_mock_simulation"))
+      records.push_back(row.as_object());
+  return records;
+}
+
+// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_one_send_per_attempt_before_the_action
+// (its audit event; spec 260): each acknowledged START is recorded once,
+// `program_node_mock_simulation` with the runner's fields and the rows split
+// by the host's status.
+TEST(MockSimulationReference, AnAcknowledgedStartIsRecordedOnceWithItsRows) {
+  OwnerRig rig = MockRig();
+  const std::uint64_t id = rig.Submit("tool_move");
+  ASSERT_NE(id, 0U);
+  el::Accepted answer;
+  answer.seq = ++rig.engine.seq;
+  answer.request_id = id;
+  answer.value = {{"operation_id", Int(1)}};  // the request's own acceptance
+  for (auto &member : StartAnswer())
+    answer.value.push_back(std::move(member));
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, answer);
+  rig.engine.Settle();
+  const auto records = MockStartRecords(rig);
+  ASSERT_EQ(records.size(), 1U);
+  const auto &record = records[0];
+  // A canonical object keeps its members sorted: the field set is checked.
+  std::set<std::string> names;
+  for (const auto &[name, value] : record)
+    names.insert(name);
+  EXPECT_EQ(names, (std::set<std::string>{"event_revision", "kind", "node_instance_id", "node_attempt_id",
+                                          "node_start_index", "started_at_ns", "applied", "inactive"}));
+  EXPECT_EQ(Member(record, "node_instance_id"), Text("tool_move"));
+  EXPECT_TRUE(Member(record, "node_attempt_id").is_number());
+  EXPECT_EQ(Member(record, "node_start_index"), Text("1"));
+  EXPECT_EQ(Member(record, "started_at_ns"), Text("1000000"));
+  EXPECT_EQ(Member(record, "applied"), Arr({Signal("ready")}));
+  EXPECT_EQ(Member(record, "inactive"), Arr({Signal("door")}));
+}
+
+// A refused START (the request's `mock_simulation_refused`, no member)
+// records nothing; a request refused after its START was acknowledged
+// carries the START in its refusal's details: recorded once, and the node's
+// failure does not carry it.
+TEST(MockSimulationReference, ARefusedStartRecordsNothingARefusedRequestAfterItsStartRecordsOnce) {
+  {
+    OwnerRig rig = MockRig();
+    const std::uint64_t id = rig.Submit("tool_move");
+    ASSERT_NE(id, 0U);
+    rig.Refuse(id, "mock_simulation_refused");
+    EXPECT_TRUE(MockStartRecords(rig).empty());
+  }
+  OwnerRig rig = MockRig();
+  const std::uint64_t id = rig.Submit("tool_move");
+  ASSERT_NE(id, 0U);
+  el::Result refused;
+  refused.seq = ++rig.engine.seq;
+  refused.request_id = id;
+  refused.outcome = el::LinkError{"engine_request_not_available", "refused", StartAnswer(), "kernel"};
+  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  rig.engine.Settle();
+  const auto records = MockStartRecords(rig);
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(Member(records[0], "applied"), Arr({Signal("ready")}));
+  EXPECT_EQ(Member(records[0], "inactive"), Arr({Signal("door")}));
+}
+
+// The node's failure of such a refusal keeps the element's details without
+// the START (it is the run's History record).
+TEST(MockSimulationReference, ARefusalsStartIsNotTheNodesFailureDetail) {
+  Rig rig({OutcomeKey()});
+  rig.services.mock_lane = true;
+  auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"mock_simulation", Rows()}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  CanonicalValue::Object details = StartAnswer();
+  details.emplace_back("reason", Text("engine_request_not_available"));
+  const LeafStep failed =
+      action->Resume(context, RefusedWith(context.LastRef(), "engine_request_not_available", "refused", details));
+  ASSERT_TRUE(failed.failed());
+  for (const auto &[name, value] : failed.failure()->details)
+    EXPECT_NE(name, "mock_simulation");
+  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("engine_request_not_available"));
+}
+
+// A request answered without an acceptance carries the START's answer on
+// its result: recorded the same, once.
+TEST(MockSimulationReference, AStartAnswerOnTheResultIsRecordedOnce) {
+  OwnerRig rig = MockRig();
+  const std::uint64_t id = rig.Submit("tool_move");
+  ASSERT_NE(id, 0U);
+  CanonicalValue::Object result{{"outcome", Text("succeeded")}};
+  for (auto &member : StartAnswer())
+    result.push_back(std::move(member));
+  rig.Result(id, std::move(result));
+  const auto records = MockStartRecords(rig);
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(Member(records[0], "applied"), Arr({Signal("ready")}));
+  EXPECT_EQ(Member(records[0], "inactive"), Arr({Signal("door")}));
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

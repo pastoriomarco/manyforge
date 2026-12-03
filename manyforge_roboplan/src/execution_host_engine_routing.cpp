@@ -446,12 +446,16 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
 // ---------------------------------------------------------------------------
 
 bool Reply::Accepted(CanonicalValue::Object value) const {
+  for (auto &member : first_answer_) value.push_back(std::move(member));
+  first_answer_.clear();
   return state_->sink.accepted(request_id_, std::move(value));
 }
 
 bool Reply::Result(CanonicalValue::Object value) {
   if (finished_) return false;
   finished_ = true;
+  for (auto &member : first_answer_) value.push_back(std::move(member));
+  first_answer_.clear();
   Release();
   return state_->sink.result(request_id_, std::move(value));
 }
@@ -459,8 +463,16 @@ bool Reply::Result(CanonicalValue::Object value) {
 bool Reply::Refuse(LinkError error) {
   if (finished_) return false;
   finished_ = true;
+  // A request refused after the element did something for it (an
+  // acknowledged Mock START) names that in the refusal's details.
+  for (auto &member : first_answer_) error.details.push_back(std::move(member));
+  first_answer_.clear();
   Release();
   return state_->sink.refusal(request_id_, std::move(error));
+}
+
+void Reply::AddToFirstAnswer(CanonicalValue::Object members) {
+  for (auto &member : members) first_answer_.push_back(std::move(member));
 }
 
 void Reply::Release() {

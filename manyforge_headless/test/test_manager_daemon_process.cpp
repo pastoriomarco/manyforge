@@ -5451,8 +5451,6 @@ TEST(ManagerDaemonProcess,
       {"expected_assessment_revision", CanonicalValue(1.0)},
       {"expected_control_command_epoch", CanonicalValue(0.0)},
       {"expected_execution_id", CanonicalValue(1.0)},
-      {"expected_stop_certificate_id", CanonicalValue("")},
-      {"expected_stop_owner_generation", CanonicalValue(0.0)},
       {"reason", CanonicalValue("wire validation only")}};
   const auto apply_recovery = [&](CanonicalValue request_value,
                                   const CanonicalValue &operation_revision) {

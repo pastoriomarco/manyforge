@@ -1232,8 +1232,14 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
     return reject<Sources>(
         "measured_state_owner_mismatch",
         "Measured source requires the bound node and its exact owning clock.");
+  // The candidate's gripper is the bound target it names (a tool binds
+  // one per jaw pair, each staging its own measured source).
+  const auto *bound_gripper = candidate_gripper
+      ? FindGripperTargetLocked(candidate_gripper->value().command_target_id.value())
+      : nullptr;
   if (motion_binding_.has_value() != candidate_motion.has_value() ||
-      candidate_gripper.has_value() != gripper_binding_.has_value())
+      candidate_gripper.has_value() != (bound_gripper != nullptr) ||
+      (!candidate_gripper && !gripper_targets_.empty()))
     return reject<Sources>(
         "measured_state_candidate_owner_mismatch",
         "Measured candidate must retain the bound motion and tool owners.");
@@ -1241,9 +1247,9 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
       ? measured_candidate_physical_owner_difference(*motion_binding_, *candidate_motion)
       : std::string_view{};
   const auto gripper_difference =
-      candidate_gripper ? measured_candidate_physical_owner_difference(
-                              *gripper_binding_, *candidate_gripper)
-                        : std::string_view{};
+      bound_gripper ? measured_candidate_physical_owner_difference(
+                          bound_gripper->binding, *candidate_gripper)
+                    : std::string_view{};
   const auto difference =
       motion_difference.empty() ? gripper_difference : motion_difference;
   if (!difference.empty())
@@ -1315,7 +1321,7 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
                                                   : nullptr,
       std::move(render_wake), measured_stream_, gripper_feedback_stream_,
       gripper_feedback_stream_
-          ? *gripper_binding_->value().resources.front().source_joint_name
+          ? *gripper_targets_.front().binding.value().resources.front().source_joint_name
           : std::string());
   Readers readers;
   replacement->channels.reserve(replacement->descriptors.size());
@@ -1577,7 +1583,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources,
     core::IClock& clock,
     std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper,
-    const core::RuntimeParticipantBinding& binding,
+    const std::vector<core::RuntimeParticipantBinding>& bindings,
     RetainedRos2ControlArmController controller,
     std::shared_ptr<core::IClock> clock_owner,
     std::optional<RetainedMeasuredJointStateLane> measured_lane) {
@@ -1588,9 +1594,25 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
     resources.reset();
     return reject<void>(reason, message);
   };
-  const bool no_output = gripper &&
-      gripper->gripper_output_mode(binding.value().command_target_id.value()) == core::GripperOutputMode::kNone &&
-      gripper->gripper_actuation_kind(binding.value().command_target_id.value()) == core::GripperActuationKind::kPneumatic;
+  // Every target is one gripper of the same component, each its own target
+  // id with its own control path, all configured in `gripper`.
+  std::vector<GripperTarget> targets;
+  targets.reserve(bindings.size());
+  bool no_output = false;
+  for (const auto& binding : bindings) {
+    const auto& id = binding.value().command_target_id.value();
+    if (!gripper || !binding.value().control_path ||
+        binding.value().controllable_component_id !=
+            bindings.front().value().controllable_component_id ||
+        std::any_of(targets.begin(), targets.end(),
+                    [&](const auto& target) { return target.id == id; }))
+      return reject_owned("ros2_control_gripper_only_binding_invalid",
+                          "Gripper-only transport requires its exact binding/controller/clock");
+    no_output = no_output ||
+        (gripper->gripper_output_mode(id) == core::GripperOutputMode::kNone &&
+         gripper->gripper_actuation_kind(id) == core::GripperActuationKind::kPneumatic);
+    targets.push_back({binding, id, binding.value().control_path->control_domain_id, {}});
+  }
   // A commanded owner without a controller manager is an Isaac transport
   // (merge 6 tool): its lifecycle is the action bridge's, as for a robot that
   // carries its Isaac gripper.
@@ -1599,11 +1621,10 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
   const bool controller_valid = no_controller ||
       (!no_output && !controller.controller_manager.empty() &&
        !controller.controller_name.empty() && !controller.hardware_component_name.empty());
-  if (!resources || !gripper || !binding.value().control_path || !controller_valid ||
+  if (!resources || !gripper || targets.empty() || !controller_valid ||
       (clock_owner && clock_owner.get() != &clock))
     return reject_owned("ros2_control_gripper_only_binding_invalid",
                         "Gripper-only transport requires its exact binding/controller/clock");
-  const auto domain = binding.value().control_path->control_domain_id;
   auto owner = std::make_shared<GripperOnlyState>();
   owner->controller = std::move(controller);
   owner->physical_controller_required = !no_controller;
@@ -1624,7 +1645,9 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
     lock.unlock();
     return reject_owned("ros2_control_handle_already_bound", "ROS runtime handle is already bound");
   }
-  auto streams = declare_bound_component_streams(owner->measured_lane, binding, binding);
+  // The streams are the component's (a lane tool has one target).
+  auto streams = declare_bound_component_streams(owner->measured_lane, bindings.front(),
+                                                 bindings.front());
   if (!streams.ok()) {
     if (gripper) gripper->shutdown();
     if (resources) resources->quiesce();
@@ -1637,9 +1660,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
   clock_ = &clock;
   resources_ = std::move(resources);
   gripper_ = std::move(gripper);
-  gripper_binding_ = binding;
-  gripper_domain_id_ = domain;
-  gripper_id_ = binding.value().command_target_id.value();
+  gripper_targets_ = std::move(targets);
   gripper_only_ = std::move(owner);
   published_transport_owners_.store(std::move(published_owners), std::memory_order_release);
   return core::Result<void>::Ok();
@@ -1827,6 +1848,11 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
 
   auto published_owners = std::make_shared<const TransportOwners>(
       TransportOwners{resources, state->epoch_resources});
+  // The arm's gripper, if it carries one: its only gripper target.
+  std::vector<GripperTarget> gripper_targets;
+  if (gripper_binding.has_value())
+    gripper_targets.push_back({*gripper_binding, gripper_binding->value().command_target_id.value(),
+                               gripper_domain, {}});
   std::unique_lock lock(mutex_);
   if (closing_ || resources_ || arm_ || gripper_only_) {
     const bool closing = closing_;
@@ -1844,12 +1870,8 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
   participant_ = std::move(participant);
   gripper_ = std::move(gripper);
   motion_binding_ = motion_binding;
-  gripper_binding_ = gripper_binding;
+  gripper_targets_ = std::move(gripper_targets);
   motion_domain_id_ = motion_domain;
-  gripper_domain_id_ = gripper_domain;
-  if (gripper_binding.has_value()) {
-    gripper_id_ = gripper_binding->value().command_target_id.value();
-  }
   published_transport_owners_.store(std::move(published_owners), std::memory_order_release);
   return core::Result<void>::Ok();
 }
@@ -2760,25 +2782,48 @@ bool RetainedRos2ControlRuntimeHandle::OwnsBackend(
   return participant_ != nullptr && participant_.get() == backend &&
          motion_binding_.has_value() &&
          motion_binding_->value() == motion_binding.value() &&
-         gripper_binding_.has_value() == gripper_binding.has_value() &&
+         gripper_targets_.size() == (gripper_binding.has_value() ? 1U : 0U) &&
          (!gripper_binding.has_value() ||
-          gripper_binding_->value() == gripper_binding->value());
+          gripper_targets_.front().binding.value() == gripper_binding->value());
 }
 
 bool RetainedRos2ControlRuntimeHandle::OwnsGripper(
     const core::IGripperCommandBackend *gripper,
     const core::RuntimeParticipantBinding &gripper_binding) const {
   std::lock_guard lock(mutex_);
-  return gripper_ != nullptr && gripper_.get() == gripper &&
-         gripper_binding_.has_value() &&
-         gripper_binding_->value() == gripper_binding.value();
+  const auto *target =
+      FindGripperTargetLocked(gripper_binding.value().command_target_id.value());
+  return gripper_ != nullptr && gripper_.get() == gripper && target != nullptr &&
+         target->binding.value() == gripper_binding.value();
 }
 
 bool RetainedRos2ControlRuntimeHandle::OwnsBinding(
     const core::RuntimeParticipantBinding &binding) const {
   std::lock_guard lock(mutex_);
   return (motion_binding_ && motion_binding_->value() == binding.value()) ||
-         (gripper_binding_ && gripper_binding_->value() == binding.value());
+         std::any_of(gripper_targets_.begin(), gripper_targets_.end(),
+                     [&](const auto &target) { return target.binding.value() == binding.value(); });
+}
+
+RetainedRos2ControlRuntimeHandle::GripperTarget *
+RetainedRos2ControlRuntimeHandle::FindGripperTargetLocked(const std::string_view id) {
+  const auto found = std::find_if(gripper_targets_.begin(), gripper_targets_.end(),
+                                  [&](const auto &target) { return target.id == id; });
+  return found == gripper_targets_.end() ? nullptr : &*found;
+}
+
+const RetainedRos2ControlRuntimeHandle::GripperTarget *
+RetainedRos2ControlRuntimeHandle::FindGripperTargetLocked(const std::string_view id) const {
+  return const_cast<RetainedRos2ControlRuntimeHandle *>(this)->FindGripperTargetLocked(id);
+}
+
+bool RetainedRos2ControlRuntimeHandle::AllGripperTargetsLocalNoneLocked() const {
+  return gripper_ && !gripper_targets_.empty() &&
+         std::all_of(gripper_targets_.begin(), gripper_targets_.end(), [&](const auto &target) {
+           return gripper_->gripper_actuation_kind(target.id) ==
+                      core::GripperActuationKind::kPneumatic &&
+                  gripper_->gripper_output_mode(target.id) == core::GripperOutputMode::kNone;
+         });
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::RebindMotionRoute(
@@ -2808,21 +2853,26 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindMotionRoute(
 core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperDisplayChannel(
     const std::shared_ptr<RetainedObservedStateChannel>& channel) {
   std::lock_guard lock(mutex_);
-  if (!gripper_binding_ || !channel || channel->binding().value() != gripper_binding_->value())
+  auto *target = channel
+      ? FindGripperTargetLocked(channel->binding().value().command_target_id.value())
+      : nullptr;
+  if (!target || channel->binding().value() != target->binding.value())
     return reject<void>("ros2_control_gripper_display_binding_mismatch",
                         "Display channel must name the current exact gripper binding");
-  gripper_display_channel_ = channel;
+  target->display_channel = channel;
   return core::Result<void>::Ok();
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::PublishGripperDisplayPosition(
-    const double position) {
+    const std::string &gripper_id, const double position) {
   std::shared_ptr<RetainedObservedStateChannel> channel;
   std::optional<core::RuntimeParticipantBinding> binding;
   {
     std::lock_guard lock(mutex_);
-    channel = gripper_display_channel_.lock();
-    binding = gripper_binding_;
+    if (const auto *target = FindGripperTargetLocked(gripper_id)) {
+      channel = target->display_channel.lock();
+      binding = target->binding;
+    }
   }
   if (!channel || !binding || binding->value().resources.size() != 1U)
     return reject<void>("ros2_control_gripper_display_source_unavailable",
@@ -2838,10 +2888,11 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindGripperRoute(
     core::RuntimeParticipantBinding binding,
     std::shared_ptr<IRetainedObservedStateChannel> channel) {
   std::lock_guard lock(mutex_);
-  if (!gripper_ || !gripper_binding_ || !channel)
+  auto *target = FindGripperTargetLocked(binding.value().command_target_id.value());
+  if (!gripper_ || !target || !channel)
     return reject<void>("ros2_control_gripper_route_rebind_mismatch",
                         "ROS route publication has no physical gripper owner");
-  const auto difference = route_physical_owner_difference(*gripper_binding_, binding);
+  const auto difference = route_physical_owner_difference(target->binding, binding);
   if (!difference.empty())
     return reject<void>("ros2_control_gripper_route_rebind_mismatch",
                         "ROS route publication changed the physical gripper owner: " +
@@ -2852,14 +2903,14 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindGripperRoute(
     return reject<void>(
         "ros2_control_gripper_route_rebind_mismatch",
         "ROS gripper route crosses its addressed state authority");
-  if (!gripper_display_channel_.expired()) {
+  if (!target->display_channel.expired()) {
     auto display = std::dynamic_pointer_cast<RetainedObservedStateChannel>(channel);
     if (!display)
       return reject<void>("ros2_control_gripper_display_source_unavailable",
                           "Rebound display requires the actual retained channel");
-    gripper_display_channel_ = std::move(display);
+    target->display_channel = std::move(display);
   }
-  gripper_binding_ = std::move(binding);
+  target->binding = std::move(binding);
   return core::Result<void>::Ok();
 }
 
@@ -3284,18 +3335,16 @@ void RetainedRos2ControlRuntimeHandle::InstallLateCancelJournalHook(
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::InstallGripperLateCancelJournalHook(
-    const void *engine_identity,
+    const std::string &gripper_id, const void *engine_identity,
     ros2_control_execution::Ros2GripperCommandBackend::LateCancelJournalHook hook) {
   ros2_control_execution::Ros2GripperCommandBackend *gripper = nullptr;
-  std::optional<std::string> id;
   {
     std::lock_guard lock(mutex_);
-    gripper = gripper_.get();
-    id = gripper_id_;
+    if (FindGripperTargetLocked(gripper_id)) gripper = gripper_.get();
   }
-  if (!gripper || !id)
+  if (!gripper)
     return reject<void>("gripper_journal_owner_missing", "Gripper journal owner is unavailable");
-  return gripper->InstallGripperLateCancelJournalHook(*id, engine_identity, std::move(hook));
+  return gripper->InstallGripperLateCancelJournalHook(gripper_id, engine_identity, std::move(hook));
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::FlushLateCancelHandoff() {
@@ -4340,20 +4389,15 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
               return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
                                                      std::move(error)};
             ros2_control_execution::Ros2GripperCommandBackend *bridge_gripper = nullptr;
-            std::optional<std::string> bridge_id;
             std::shared_ptr<GripperOnlyState> bridge_owner;
             {
               std::lock_guard lock(mutex_);
-              if (gripper_ && gripper_id_ &&
-                  gripper_->gripper_actuation_kind(*gripper_id_) ==
-                      core::GripperActuationKind::kPneumatic &&
-                  gripper_->gripper_output_mode(*gripper_id_) == core::GripperOutputMode::kNone)
+              if (AllGripperTargetsLocalNoneLocked())
                 return std::nullopt;
               if ((!arm_ || !arm_->transport.gripper_controller) && !gripper_only_)
                 return std::nullopt;  // refused below, nothing to wait for
               if (gripper_only_ && !gripper_only_->physical_controller_required) {
                 bridge_gripper = gripper_.get();
-                bridge_id = gripper_id_;
                 bridge_owner = gripper_only_;
               } else {
                 if (!gripper_activity_.controller_manager_present ||
@@ -4369,11 +4413,15 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
               // server), no controller manager. Its state is a stream that
               // gates commands, never the lifecycle. Query outside mutex_: the
               // owner may be running a display callback that needs that mutex.
-              const auto ready =
-                  bridge_gripper->gripper_transport_readiness(*bridge_id).command_path_ready;
+              // Every target's command path: the targets' ids bind once,
+              // before start, and remain until handle destruction.
+              const bool ready = std::all_of(
+                  gripper_targets_.begin(), gripper_targets_.end(), [&](const auto &target) {
+                    return bridge_gripper->gripper_transport_readiness(target.id).command_path_ready;
+                  });
               std::lock_guard lock(mutex_);
               // These identities bind once and remain until handle destruction.
-              if (gripper_.get() != bridge_gripper || gripper_id_ != bridge_id ||
+              if (gripper_.get() != bridge_gripper ||
                   gripper_only_ != bridge_owner || bridge_owner->physical_controller_required)
                 throw std::logic_error("gripper bridge identity changed while bound");
               if (ready)
@@ -4387,13 +4435,13 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
     return *waited;
   {
     std::lock_guard lock(mutex_);
-    if (gripper_ && gripper_id_ &&
-        gripper_->gripper_actuation_kind(*gripper_id_) == core::GripperActuationKind::kPneumatic &&
-        gripper_->gripper_output_mode(*gripper_id_) == core::GripperOutputMode::kNone) {
-      const auto owner = gripper_->gripper_transport_readiness(*gripper_id_);
-      if (!owner.configured || !owner.logical_owner_ready)
-        return not_sent("ros2_control_gripper_logical_owner_unavailable",
-                        "The exact no-output gripper owner is not configured and ready");
+    if (AllGripperTargetsLocalNoneLocked()) {
+      for (const auto &target : gripper_targets_) {
+        const auto owner = gripper_->gripper_transport_readiness(target.id);
+        if (!owner.configured || !owner.logical_owner_ready)
+          return not_sent("ros2_control_gripper_logical_owner_unavailable",
+                          "The exact no-output gripper owner is not configured and ready");
+      }
       // This is the same configured logical owner, not a fabricated loaded CM
       // controller. The component coordinator already closed command
       // eligibility for this action.
@@ -4433,16 +4481,16 @@ RetainedRos2ControlRuntimeHandle::SwitchGripperController(
   bool bridge;
   {
     std::lock_guard lock(mutex_);
-    if (gripper_ && gripper_id_ &&
-        gripper_->gripper_actuation_kind(*gripper_id_) == core::GripperActuationKind::kPneumatic &&
-        gripper_->gripper_output_mode(*gripper_id_) == core::GripperOutputMode::kNone) {
+    if (AllGripperTargetsLocalNoneLocked()) {
       if (cancellation.stop_requested())
         return not_sent("ros2_control_switch_cancelled",
                         "No-output gripper lifecycle request was cancelled before its local change");
-      const auto owner = gripper_->gripper_transport_readiness(*gripper_id_);
-      if (!owner.configured || !owner.logical_owner_ready)
-        return not_sent("ros2_control_gripper_logical_owner_unavailable",
-                        "The exact no-output gripper owner is not configured and ready");
+      for (const auto &target : gripper_targets_) {
+        const auto owner = gripper_->gripper_transport_readiness(target.id);
+        if (!owner.configured || !owner.logical_owner_ready)
+          return not_sent("ros2_control_gripper_logical_owner_unavailable",
+                          "The exact no-output gripper owner is not configured and ready");
+      }
       gripper_requested_ = activate ? core::ComponentLifecycleStateDTO::kActive
                                     : core::ComponentLifecycleStateDTO::kDisabled;
       return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
@@ -4483,27 +4531,68 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
     const MockResetPositionStepDeadline deadline) {
   using Lifecycle = core::ComponentLifecycleStateDTO;
   // Bound at bind time and never rebound: no lock spans the backend's calls.
+  // The component's lifecycle is every gripper target's (OD-467 b). Its
+  // outcome is the combined one: it succeeds when every target did, and
+  // reports an effect when any target had one (kUncertain on a failure).
   auto &gripper = *gripper_;
-  const auto &id = *gripper_id_;
-  const auto result = [&]() -> ros2_control_execution::Ros2GripperLifecycleResult {
-    const auto transport = gripper.gripper_transport_readiness(id);
-    if (transport.transport_kind == "isaac_joint_state_effort") {
-      // No remote command owner to prepare, authorize or cancel: the
-      // lifecycle is the local request; transport readiness stays observed.
-      if (target != Lifecycle::kDisabled && !transport.command_path_ready)
-        return {false, false, core::ErrorDTO{"ros2_control_gripper_bridge_not_ready",
-                                             "The exact gripper command transport is not ready", {}}};
-      return {true, false, std::nullopt};
+  using Result = ros2_control_execution::Ros2GripperLifecycleResult;
+  Result combined{true, false, std::nullopt};
+  const auto record = [&](const Result &result) {
+    combined.effect_started = combined.effect_started || result.effect_started;
+    if (!result.succeeded && combined.succeeded) {
+      combined.succeeded = false;
+      combined.error = result.error;
     }
-    if (target == Lifecycle::kDisabled) return gripper.disable_lifecycle_gripper(id, cancellation, deadline);
-    auto prepared = gripper.prepare_lifecycle_gripper(id);
-    if (target == Lifecycle::kPrepared || !prepared.succeeded) return prepared;
-    return gripper.authorize_lifecycle_gripper(id);
-  }();
-  if (!result.succeeded)
-    return {result.effect_started ? RetainedRos2ControlSwitchOutcome::kUncertain
-                                  : RetainedRos2ControlSwitchOutcome::kNotSent,
-            result.error};
+  };
+  // An Isaac command transport has no remote command owner to prepare,
+  // authorize or cancel: its lifecycle is the local request; transport
+  // readiness stays observed.
+  const auto isaac = [&](const std::string &id) -> std::optional<Result> {
+    const auto transport = gripper.gripper_transport_readiness(id);
+    if (transport.transport_kind != "isaac_joint_state_effort") return std::nullopt;
+    if (target != Lifecycle::kDisabled && !transport.command_path_ready)
+      return Result{false, false, core::ErrorDTO{"ros2_control_gripper_bridge_not_ready",
+                                                 "The exact gripper command transport is not ready", {}}};
+    return Result{true, false, std::nullopt};
+  };
+  if (target == Lifecycle::kDisabled) {
+    // Fence every target first (memory only, never waits), then dispatch
+    // every target's cancel, then settle each: no target keeps admitting
+    // commands, or waits to be cancelled, while another settles.
+    std::vector<std::optional<Result>> outcome;
+    outcome.reserve(gripper_targets_.size());
+    for (const auto &gripper_target : gripper_targets_) {
+      auto decided = isaac(gripper_target.id);
+      outcome.push_back(decided ? decided
+                                : gripper.fence_lifecycle_gripper(gripper_target.id, deadline));
+    }
+    for (std::size_t index = 0; index < gripper_targets_.size(); ++index)
+      if (!outcome[index])
+        outcome[index] = gripper.dispatch_lifecycle_disable(gripper_targets_[index].id,
+                                                            cancellation, deadline);
+    for (std::size_t index = 0; index < gripper_targets_.size(); ++index)
+      record(outcome[index] ? *outcome[index]
+                            : gripper.disable_lifecycle_gripper(gripper_targets_[index].id,
+                                                                cancellation, deadline));
+  } else {
+    // Prepare every target, and only then authorize them: a target that
+    // refuses leaves none of them authorized.
+    for (const auto &gripper_target : gripper_targets_) {
+      if (!combined.succeeded) break;
+      const auto decided = isaac(gripper_target.id);
+      record(decided ? *decided : gripper.prepare_lifecycle_gripper(gripper_target.id));
+    }
+    if (target != Lifecycle::kPrepared)
+      for (const auto &gripper_target : gripper_targets_) {
+        if (!combined.succeeded) break;
+        if (!isaac(gripper_target.id))
+          record(gripper.authorize_lifecycle_gripper(gripper_target.id));
+      }
+  }
+  if (!combined.succeeded)
+    return {combined.effect_started ? RetainedRos2ControlSwitchOutcome::kUncertain
+                                    : RetainedRos2ControlSwitchOutcome::kNotSent,
+            combined.error};
   std::lock_guard lock(mutex_);
   gripper_requested_ = target;
   return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
@@ -4850,7 +4939,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
   std::function<std::optional<std::string>()> guard_fault;
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
-  std::optional<std::string> gripper_id;
   std::optional<std::pair<std::uint64_t, std::uint64_t>> recovery_marker;
   std::function<bool(std::uint64_t, std::uint64_t)> recovery_qualified;
   std::string pending_recovery_fault;
@@ -4880,7 +4968,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     if (guard_hooks_) guard_fault = guard_hooks_->fault;
     if (tool_context_fault_) observation.tool_context_fault = tool_context_fault_->message;
     gripper = gripper_.get();
-    gripper_id = gripper_id_;
     const auto &activity = arm_ ? arm_->activity : gripper_activity_;
     cm_controller = arm_ || gripper_only_->physical_controller_required;
     observation.controller_manager_present = activity.controller_manager_present;
@@ -4950,13 +5037,19 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
                                 [](const double velocity) { return velocity != 0.0; });
     }
   }
-  if (gripper && gripper_id) {
+  // Every gripper target of the component. The targets' ids bind once,
+  // before start, and remain until handle destruction (read without a lock).
+  if (gripper && !gripper_targets_.empty()) {
     if (!cm_controller) {
-      observation.local_owner_ready = gripper->cached_gripper_local_owner_ready(*gripper_id);
+      observation.local_owner_ready = std::all_of(
+          gripper_targets_.begin(), gripper_targets_.end(), [&](const auto &target) {
+            return gripper->cached_gripper_local_owner_ready(target.id);
+          });
     }
-    observation.goal_running =
-        observation.goal_running ||
-        gripper->get_gripper_status(*gripper_id).state == core::GripperCommandState::kExecuting;
+    for (const auto &target : gripper_targets_)
+      observation.goal_running =
+          observation.goal_running ||
+          gripper->get_gripper_status(target.id).state == core::GripperCommandState::kExecuting;
     if (gripper->gripper_late_cancel_failed()) {
       observation.goal_outcome_unknown = true;
       if (!observation.guard_fault)
@@ -4972,18 +5065,17 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
 }
 
 std::optional<ros2_control_execution::Ros2GripperTransportReadinessSnapshot>
-RetainedRos2ControlRuntimeHandle::gripper_transport_readiness_snapshot() const {
+RetainedRos2ControlRuntimeHandle::gripper_transport_readiness_snapshot(
+    const std::string &gripper_id) const {
   ros2_control_execution::Ros2GripperCommandBackend *gripper = nullptr;
-  std::optional<std::string> gripper_id;
   {
     std::lock_guard lock(mutex_);
-    gripper = gripper_.get();
-    gripper_id = gripper_id_;
+    if (FindGripperTargetLocked(gripper_id)) gripper = gripper_.get();
   }
-  if (!gripper || !gripper_id.has_value()) {
+  if (!gripper) {
     return std::nullopt;
   }
-  return gripper->gripper_transport_readiness(*gripper_id);
+  return gripper->gripper_transport_readiness(gripper_id);
 }
 
 } // namespace manyforge::roboplan_backend

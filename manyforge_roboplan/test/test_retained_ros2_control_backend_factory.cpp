@@ -1200,8 +1200,8 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
   auto config = gripper_only_factory_config();
   config.measured_receiver_clock = clock;
-  auto backend = make_retained_ros2_control_gripper_backend(
-      config, binding, channel, clock, scheduler, handle);
+  auto backend = make_retained_ros2_control_gripper_backends(
+      {{config, binding, channel}}, clock, scheduler, handle).front();
   const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner = handle;
   const std::weak_ptr<core::IClock> clock_lifetime = clock;
   config.measured_receiver_clock.reset();
@@ -1250,8 +1250,8 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   config.gripper->open_effort = 1.0;
   config.gripper->close_effort = -1.0;
 
-  auto backend = make_retained_ros2_control_gripper_backend(
-      config, binding, channel, clock, *scheduler, handle);
+  auto backend = make_retained_ros2_control_gripper_backends(
+      {{config, binding, channel}}, clock, *scheduler, handle).front();
   auto resource = handle->TransportOwnerSnapshot().machine;
   ASSERT_NE(resource, nullptr);
   scheduler->ObserveOwner(resource);
@@ -1459,25 +1459,25 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   none.gripper->action_name.clear();
   none.gripper->transport_kind.clear();
   none.gripper->completion_policy = "no_output";
-  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backend(
-                   none, tool, foreign_channel, clock, scheduler,
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{none, tool, foreign_channel}}, clock, scheduler,
                    RetainedRos2ControlRuntimeHandle::Create())),
                std::invalid_argument);
   auto physical = none;
   physical.arm.gripper_controller = RetainedRos2ControlArmController{};
-  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backend(
-                   physical, tool, channel, clock, scheduler,
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{physical, tool, channel}}, clock, scheduler,
                    RetainedRos2ControlRuntimeHandle::Create())),
                std::invalid_argument);
   auto commanded = none;
   commanded.gripper->output_mode = core::GripperOutputMode::kCommanded;
-  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backend(
-                   commanded, tool, channel, clock, scheduler,
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{commanded, tool, channel}}, clock, scheduler,
                    RetainedRos2ControlRuntimeHandle::Create())),
                std::invalid_argument);
   commanded.arm.gripper_controller = gripper_only_factory_config().arm.gripper_controller;
-  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backend(
-                   commanded, tool, channel, clock, scheduler,
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{commanded, tool, channel}}, clock, scheduler,
                    RetainedRos2ControlRuntimeHandle::Create())),
                std::invalid_argument);
 }
@@ -1532,6 +1532,122 @@ TEST(RetainedRos2ControlLaneConfigTest, ArmlessRobotControllersAreThoseNoArmMemb
   EXPECT_EQ(retained_ros2_control_armless_robot_controllers(configuration).size(), 2U);
   configuration.robot_controllers.clear();
   EXPECT_TRUE(retained_ros2_control_armless_robot_controllers(configuration).empty());
+}
+
+
+// OD-467 (b): a generated tool's jaw pairs are gripper targets of one
+// component, each with its own binding (target id, control binding and
+// joint).
+[[nodiscard]] core::RuntimeParticipantBinding jaw_pair_binding(const std::string &pair) {
+  auto value = commanded_gripper_binding("tool_1").value();
+  value.command_target_id = core::CommandTargetId(pair);
+  value.model_groups.front().compiled_group_name = "gripper_" + pair;
+  value.model_groups.front().expanded_compiled_joint_names = {pair + "_joint"};
+  value.resources.front().resource_id = core::ResourceId("tool_1." + pair);
+  value.resources.front().source_joint_name = "source_" + pair + "_joint";
+  value.resources.front().compiled_resource_name = pair + "_joint";
+  value.control_path->control_binding_id = core::ControlBindingId("binding." + pair);
+  auto sealed = core::verify_runtime_participant_binding(std::move(value));
+  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  return std::move(sealed.value());
+}
+
+[[nodiscard]] RetainedRos2ControlBackendConfig jaw_pair_config(const std::string &pair) {
+  auto config = gripper_only_factory_config("tool_1");
+  config.arm.gripper_controller.reset();
+  config.arm.measured_joint_state_lane.reset();
+  config.gripper->actuation_kind = core::GripperActuationKind::kPneumatic;
+  config.gripper->output_mode = core::GripperOutputMode::kNone;
+  config.gripper->action_name.clear();
+  config.gripper->transport_kind.clear();
+  config.gripper->completion_policy = "no_output";
+  config.gripper->group_id = "gripper_" + pair;
+  config.gripper->joint_name = pair + "_joint";
+  return config;
+}
+
+// OD-467 (b): a tool with two gripper targets has one transport handle, one
+// ROS node and one gripper backend; both targets bind on it, each fenced and
+// reopened on its own, and the installed membership has one entry for the
+// component holding both targets' gripper runtimes.
+TEST(RetainedRos2ControlBackendFactoryTest,
+     ATwoTargetToolBindsBothTargetsOnOneHandleEachOnItsOwn) {
+  using host_detail::Composition;
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const auto outer = jaw_pair_binding("outer");
+  const auto inner = jaw_pair_binding("inner");
+  const auto outer_channel = test_projected_channel(
+      outer, retained_ros2_control_gripper_state_config(outer), clock);
+  const auto inner_channel = test_projected_channel(
+      inner, retained_ros2_control_gripper_state_config(inner), clock);
+  auto handle = RetainedRos2ControlRuntimeHandle::Create();
+  ASSERT_TRUE(handle->SetOwnerShutdownTimeout(kTestLifecycleCommandTimeoutNs).ok());
+  auto backends = make_retained_ros2_control_gripper_backends(
+      {{jaw_pair_config("outer"), outer, outer_channel},
+       {jaw_pair_config("inner"), inner, inner_channel}},
+      clock, *scheduler, handle);
+  ASSERT_EQ(backends.size(), 2U);
+  // One backend, one ROS node: both targets are channels of it.
+  EXPECT_EQ(backends[0].get(), backends[1].get());
+  ASSERT_NE(handle->TransportOwnerSnapshot().machine, nullptr);
+  EXPECT_TRUE(handle->OwnsGripper(backends[0].get(), outer));
+  EXPECT_TRUE(handle->OwnsGripper(backends[1].get(), inner));
+  EXPECT_TRUE(handle->OwnsBinding(outer));
+  EXPECT_TRUE(handle->OwnsBinding(inner));
+  EXPECT_TRUE(handle->gripper_transport_readiness_snapshot("outer").has_value());
+  EXPECT_TRUE(handle->gripper_transport_readiness_snapshot("inner").has_value());
+  EXPECT_FALSE(handle->gripper_transport_readiness_snapshot("gripper.target").has_value());
+  // Each target rebinds its own route only.
+  EXPECT_FALSE(handle->RebindGripperRoute(jaw_pair_binding("other"), inner_channel).ok());
+  EXPECT_TRUE(handle->RebindGripperRoute(inner, inner_channel).ok());
+
+  // An engine's Stop or Reset of one target (the targeted fence) never
+  // closes the other; the target reopens on its own.
+  const auto inner_before = backends[1]->get_gripper_status("inner");
+  backends[0]->invalidate_gripper_target_commands("outer", core::GripperInvalidationReason::kReset);
+  EXPECT_TRUE(backends[0]->get_gripper_status("outer").admission_closed);
+  const auto inner_after = backends[1]->get_gripper_status("inner");
+  EXPECT_FALSE(inner_after.admission_closed);
+  EXPECT_EQ(inner_after.admission_generation, inner_before.admission_generation);
+  EXPECT_EQ(inner_after.lifecycle_generation, inner_before.lifecycle_generation);
+  EXPECT_TRUE(backends[0]->try_authorize_gripper_target_commands("outer").ok());
+  EXPECT_FALSE(backends[0]->get_gripper_status("outer").admission_closed);
+
+  // The installed membership: one entry for the component, both targets.
+  const auto make_runtime = [&](const core::RuntimeParticipantBinding &binding,
+                                const std::shared_ptr<core::IGripperCommandBackend> &backend,
+                                const std::shared_ptr<RetainedObservedStateChannel> &channel) {
+    return std::make_shared<RetainedGripperRuntime>(RetainedGripperRuntimeInput{
+        binding, backend, clock, channel, nullptr, std::nullopt, false, {}, scheduler,
+        std::nullopt});
+  };
+  auto view = [&](const std::shared_ptr<RetainedRos2ControlRuntimeHandle> &transport,
+                  std::shared_ptr<RetainedGripperRuntime> gripper) {
+    auto result = std::make_unique<Composition>(
+        core::ControllableComponentId("tool_1"), nullptr, nullptr, nullptr, nullptr, nullptr,
+        std::nullopt, std::nullopt, std::nullopt, host_detail::CanonicalValue(nullptr),
+        host_detail::CanonicalValue(nullptr), nullptr, nullptr, core::ProjectionRevisionDTO{},
+        core::ActiveBundlePublicationGeneration(1U), std::nullopt, std::nullopt);
+    result->ros2_control_runtime_handle = transport;
+    result->gripper_runtime = std::move(gripper);
+    return result;
+  };
+  const auto outer_runtime = make_runtime(outer, backends[0], outer_channel);
+  const auto inner_runtime = make_runtime(inner, backends[1], inner_channel);
+  auto cell = view(handle, outer_runtime);
+  cell->participant_compositions.push_back(view(handle, inner_runtime));
+  const auto membership = host_detail::RetainedTransportMembershipOf(*cell);
+  ASSERT_EQ(membership->entries.size(), 1U);
+  EXPECT_EQ(membership->entries.front().component, "tool_1");
+  EXPECT_EQ(membership->entries.front().handle, handle);
+  EXPECT_EQ(membership->entries.front().grippers,
+            (std::vector<std::shared_ptr<RetainedGripperRuntime>>{outer_runtime, inner_runtime}));
+  // The views of one component never have different transport handles.
+  auto split = view(handle, outer_runtime);
+  split->participant_compositions.push_back(
+      view(RetainedRos2ControlRuntimeHandle::Create(), inner_runtime));
+  EXPECT_ANY_THROW(static_cast<void>(host_detail::RetainedTransportMembershipOf(*split)));
 }
 
 } // namespace

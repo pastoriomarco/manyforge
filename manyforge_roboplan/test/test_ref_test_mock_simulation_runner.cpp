@@ -74,7 +74,7 @@ class Link {
           return true;
         },
         [this](std::uint64_t id, LinkError error) {
-          Push(Frame{Frame::kRefusal, id, {}, error.code});
+          Push(Frame{Frame::kRefusal, id, std::move(error.details), error.code});
           return true;
         },
         [](const std::string &) {}, [](const std::string &) {}};
@@ -513,6 +513,7 @@ const FakeHost::Call *Last(FakeHost &host, const std::string &command, std::vect
 
 using MockBench = Bench;
 
+
 // KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_one_send_per_attempt_before_the_action
 // and ::test_an_instant_read_invokes_on_the_same_tick_after_the_ack (io_read):
 // the script is started once, before the read; the read carries no script;
@@ -520,7 +521,7 @@ using MockBench = Bench;
 TEST_F(MockBench, OneStartBeforeTheReadThenItsEnd) {
   host.answers["start_mock_io_node_simulation"] = Accepted();
   router.Route(Req(2U, Io(), "query_target", Read(true)));
-  Expect(2U, Frame::kResult);
+  EXPECT_NE(Find(Expect(2U, Frame::kResult).value, "mock_simulation"), nullptr);  // the START's answer
   EXPECT_EQ(Commands(host),
             (std::vector<std::string>{"start_mock_io_node_simulation", "query_target",
                                       "end_mock_io_node_simulation"}));
@@ -540,7 +541,7 @@ TEST_F(MockBench, OneStartBeforeTheReadThenItsEnd) {
 TEST_F(MockBench, TheEndIsTheStartsOccurrenceWithItsSchema) {
   host.answers["start_mock_io_node_simulation"] = Accepted();
   router.Route(Req(2U, Io(), "query_target", Read(true)));
-  Expect(2U, Frame::kResult);
+  EXPECT_NE(Find(Expect(2U, Frame::kResult).value, "mock_simulation"), nullptr);  // the START's answer
   std::vector<FakeHost::Call> calls;
   const auto *end = Last(host, "end_mock_io_node_simulation", calls);
   ASSERT_NE(end, nullptr);
@@ -549,6 +550,54 @@ TEST_F(MockBench, TheEndIsTheStartsOccurrenceWithItsSchema) {
     if (name != "schema_version" && name != "signals") expected.emplace_back(name, value);
   EXPECT_EQ(*Find(end->members, "request"), CanonicalValue(expected));
   EXPECT_EQ(expected.size(), 7U);
+}
+
+// Spec 260: the acknowledged START's answer (its applied and inactive rows,
+// `started_at_ns`) rides as `mock_simulation` on the request's first answer
+// frame (a read's result, a watch's acceptance) and on no later one; a
+// refused START is the request's refusal.
+TEST_F(MockBench, TheAcknowledgedStartsAnswerRidesOnTheRequestsFirstAnswer) {
+  Object answer = Accepted();
+  for (auto &[name, value] : answer)
+    if (name == "signals")
+      value = CanonicalValue(CanonicalValue::Array{
+          CanonicalValue(Object{{"signal", CanonicalValue(Signal("ready"))}, {"status", CanonicalValue("applied")}}),
+          CanonicalValue(Object{{"signal", CanonicalValue(Signal("door"))}, {"status", CanonicalValue("inactive")}})});
+  host.answers["start_mock_io_node_simulation"] = answer;
+  router.Route(Req(2U, Io(), "query_target", Read(true)));
+  const Frame read = Expect(2U, Frame::kResult);
+  ASSERT_NE(Find(read.value, "mock_simulation"), nullptr);
+  EXPECT_EQ(*Find(read.value, "mock_simulation"), CanonicalValue(answer));
+  EXPECT_TRUE(link.Silent(2U));
+
+  Object watch{{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})},
+               {"mock_simulation", CanonicalValue(Script("2"))}};
+  router.Route(Req(3U, Io(), "register_io_watch", watch));
+  const Frame accepted = Expect(3U, Frame::kAccepted);
+  ASSERT_NE(Find(accepted.value, "mock_simulation"), nullptr);
+  EXPECT_NE(Find(accepted.value, "registration"), nullptr);  // its own value kept
+  router.Route(Req(4U, Io(), "release_io_watch",
+                   {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})}}));
+  EXPECT_EQ(Find(Expect(3U, Frame::kResult).value, "mock_simulation"), nullptr);
+  Expect(4U, Frame::kResult);
+
+  host.answers["start_mock_io_node_simulation"] =
+      HostRefusal("mock_simulation_stale", "stale", {{"reason", CanonicalValue("mock_simulation_stale")}});
+  router.Route(Req(5U, Io(), "query_target", Read(true)));
+  const Frame start_refused = Expect(5U, Frame::kRefusal);
+  EXPECT_EQ(start_refused.code, "mock_simulation_refused");
+  EXPECT_EQ(Find(start_refused.value, "mock_simulation"), nullptr);  // no START acknowledged
+  EXPECT_TRUE(link.Silent(5U));
+
+  // A request refused after its START was acknowledged names the START in
+  // its refusal's details.
+  host.answers["start_mock_io_node_simulation"] = answer;
+  host.answers["query_target"] = HostRefusal("io_source_unavailable", "no reading", {});
+  router.Route(Req(6U, Io(), "query_target", Read(true)));
+  const Frame refused = Expect(6U, Frame::kRefusal);
+  EXPECT_EQ(refused.code, "io_source_unavailable");
+  ASSERT_NE(Find(refused.value, "mock_simulation"), nullptr);
+  EXPECT_EQ(*Find(refused.value, "mock_simulation"), CanonicalValue(answer));
 }
 
 // KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_an_empty_or_absent_mock_simulation_sends_nothing
@@ -604,7 +653,7 @@ TEST_F(MockBench, AWatchsScriptEndsOnceAtItsRelease) {
   Object watch{{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})},
                {"mock_simulation", CanonicalValue(Script())}};
   router.Route(Req(2U, Io(), "register_io_watch", watch));
-  Expect(2U, Frame::kAccepted);
+  EXPECT_NE(Find(Expect(2U, Frame::kAccepted).value, "mock_simulation"), nullptr);  // the START's answer
   EXPECT_EQ(Commands(host), (std::vector<std::string>{"start_mock_io_node_simulation", "register_io_watch"}));
   router.Route(Req(3U, Io(), "release_io_watch",
                    {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})}}));
@@ -626,7 +675,7 @@ TEST_F(MockBench, AScriptIsKeptAcrossAWatchRegisteredAgainAfterAHalt) {
   Object watch{{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})},
                {"mock_simulation", CanonicalValue(Script())}};
   router.Route(Req(2U, Io(), "register_io_watch", watch));
-  Expect(2U, Frame::kAccepted);
+  EXPECT_NE(Find(Expect(2U, Frame::kAccepted).value, "mock_simulation"), nullptr);  // the START's answer
   router.Route(Req(3U, Io(), "release_io_watch",
                    {{"registration", CanonicalValue(Object{{"registration_id", CanonicalValue("1")}})},
                     {"keep_mock_simulation", CanonicalValue(true)}},
@@ -658,7 +707,7 @@ TEST_F(MockBench, AnInterruptMotionsScriptEndsWithItsOperation) {
                {"kind", CanonicalValue("robot")}};
   router.Route(Req(2U, robot, "submit",
                    {{"operation", CanonicalValue(Object{})}, {"mock_simulation", CanonicalValue(Script())}}));
-  Expect(2U, Frame::kAccepted);
+  EXPECT_NE(Find(Expect(2U, Frame::kAccepted).value, "mock_simulation"), nullptr);  // the START's answer
   auto commands = Commands(host);
   ASSERT_EQ(commands.size(), 2U);
   EXPECT_EQ(commands[0], "start_mock_io_node_simulation");
@@ -678,7 +727,7 @@ TEST_F(MockBench, CloseRunEndsAScriptStillRunning) {
   Object watch{{"request", CanonicalValue(Object{{"node_instance_id", CanonicalValue("n1")}})},
                {"mock_simulation", CanonicalValue(Script())}};
   router.Route(Req(2U, Io(), "register_io_watch", watch));
-  Expect(2U, Frame::kAccepted);
+  EXPECT_NE(Find(Expect(2U, Frame::kAccepted).value, "mock_simulation"), nullptr);  // the START's answer
   router.Route(Req(3U, Kind("run"), "close_run", {}, std::nullopt));
   Expect(3U, Frame::kAccepted);
   Expect(3U, Frame::kResult);

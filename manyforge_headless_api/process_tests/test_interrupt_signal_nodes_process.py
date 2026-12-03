@@ -288,6 +288,32 @@ def _runtime_controls(client: HeadlessHttpClient, program_run_id: int) -> dict[s
     )
 
 
+def _node_attempt_records(
+    stack: ProcessStack, program_run_id: int, nodes: set[str], timeout_seconds: float = 10.0
+) -> dict[str, dict[str, Any]]:
+    """The ``program_node_attempt_finished`` History payloads of ``nodes`` in
+    this run (one attempt each), read through the Headless History API. History
+    is written behind the run, so the read repeats until every node's record is
+    there or the bound passes."""
+
+    deadline = time.monotonic() + timeout_seconds
+    with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
+        while True:
+            page = headless.history(params=(
+                ("event_types", "program_node_attempt_finished"),
+                ("program_run_id", str(program_run_id)),
+                ("limit", 32),
+            ))
+            found = {
+                row["event"]["payload"]["attempt"]["node_instance_id"]: row["event"]["payload"]
+                for row in page.get("events", [])
+                if row["event"]["payload"]["attempt"]["node_instance_id"] in nodes
+            }
+            if set(found) == nodes or time.monotonic() > deadline:
+                return found
+            time.sleep(0.1)
+
+
 def _node_operations(stack: ProcessStack, program_run_id: int) -> dict[str, list[int]]:
     """Accepted native operation ids per Program node instance of this Run."""
 
@@ -364,24 +390,24 @@ def test_move_until_signal_trips_and_completes_over_the_real_wire() -> None:
             terminal_run = _wait_run_state(
                 client, program_run_id, {"succeeded", "failed", "stopped"}, timeout_seconds=90.0
             )
-            controls = _runtime_controls(client, program_run_id)
         # The authored logic.check_value nodes read node_outcome.search_trip ==
         # signal_trip and node_outcome.search_no_trip == no_signal_trip from
         # the Run's blackboard; the sequence succeeds only if both match.
         assert terminal_run["state"] == "succeeded", terminal_run
 
-        # The Runner's adapter mapped each terminal operation (no fake port).
-        results = {
-            row["node_instance_id"]: row
-            for row in controls["runtime_controls"]["audit"]
-            if row["kind"] == "program_node_interrupt_result"
-        }
-        assert set(results) == {"search_trip", "search_no_trip"}, results
-        assert results["search_trip"]["outcome"] == "signal_trip", results
-        assert results["search_trip"]["result"] == "success", results  # on_signal: success
-        assert results["search_no_trip"]["outcome"] == "no_signal_trip", results
-        assert results["search_no_trip"]["result"] == "success", results  # default on_no_signal
-        assert not any(row["effect_uncertain"] for row in results.values()), results
+        # Each node attempt's History record (OD-375, OD-467): how the move
+        # ended (`ended_by`) and the node's result.
+        attempts = _node_attempt_records(stack, program_run_id, {"search_trip", "search_no_trip"})
+        assert set(attempts) == {"search_trip", "search_no_trip"}, attempts
+        assert attempts["search_trip"]["attempt"]["ended_by"] == "condition", attempts
+        assert attempts["search_trip"]["outcome"] == "succeeded", attempts  # on_signal: success
+        assert attempts["search_no_trip"]["attempt"]["ended_by"] == "end_reached", attempts
+        assert attempts["search_no_trip"]["outcome"] == "succeeded", attempts  # default on_no_signal
+        # No operation failed or left its effect uncertain, and neither move
+        # carries an error (as trial D asserts on its terminal status).
+        assert not any(row["error"] for row in attempts.values()), attempts
+        assert terminal_run["active_operation_count"] == 0, terminal_run
+        assert terminal_run["operation_failures"] == [], terminal_run
 
         # The Kernel's typed rule result for the very operations the nodes ran.
         native = HostProbe(stack.execution_run_root, timeout_seconds=2.0)
@@ -861,9 +887,10 @@ def _generated_tool_scenario_writer(scenario_id: str):
 
 @pytest.mark.skipif(_skip_reason() is not None, reason=str(_skip_reason()))
 def test_each_jaw_pair_of_a_generated_tool_is_its_own_gripper_target() -> None:
-    """OD-352 slice 2: one tool component with two gripper targets. The host
-    runs one gripper backend per target, and a Program commands each pair by
-    component and target."""
+    """OD-352 slice 2, OD-467 (b): one tool component with two gripper targets.
+    The host runs one transport and gripper backend for the tool, each target
+    a channel of its own, and a Program commands each pair by component and
+    target."""
 
     scenario_id = "generated_tool_two_jaw_pairs_process"
     with _signal_stack(_generated_tool_scenario_writer(scenario_id)) as (stack, project):

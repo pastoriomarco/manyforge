@@ -216,6 +216,11 @@ class Reply final {
   bool Accepted(CanonicalValue::Object value) const;
   bool Result(CanonicalValue::Object value);
   bool Refuse(LinkError error);
+  /// Members the request's first answer frame carries besides its own
+  /// value (its first `Accepted`, else its `Result`, else its refusal's
+  /// details): what the element did for the request before serving it,
+  /// such as the acknowledged Mock START of its input script (O4).
+  void AddToFirstAnswer(CanonicalValue::Object members);
 
  private:
   friend class EngineRequestRouter;
@@ -228,6 +233,8 @@ class Reply final {
   ReplyTicket ticket_;
   bool counted_{};
   bool finished_{};
+  /// AddToFirstAnswer's members until the first answer frame takes them.
+  mutable CanonicalValue::Object first_answer_;
 };
 
 class EngineRequestRouter final {

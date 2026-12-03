@@ -17,8 +17,9 @@
 //   for socket room.
 // - P2 writer: takes the newest frame the loop handed over (StatusSink, a
 //   pointer swap), encodes it, classifies it and hands it to the status
-//   publisher; it also makes it the surface's state that P1 reads and P3's
-//   cycle projection read.
+//   publisher. The loop's hand-off itself makes the frame the surface's
+//   state that P1 reads and P3's cycle projection read (OD-467: before any
+//   reply the loop sends after it).
 // Each lock is a leaf held for a pointer copy, an append or a swap; no lock
 // is held across encoding, a socket or another lock.
 //
@@ -94,7 +95,8 @@ class SurfaceState final : public ValuesSink {
   explicit SurfaceState(std::size_t retained_runs = kMaximumRetainedRunStatuses);
   [[nodiscard]] std::size_t retained_runs() const noexcept { return retained_runs_; }
 
-  /// The newest publication (P2 writer). A frame whose `run` is set is also
+  /// The newest publication (the loop, StatusPublication::Publish). A frame
+  /// whose `run` is set is also
   /// retained as the status of its `program_run_id` (the frame's own).
   void SetFrame(Frame frame);
   [[nodiscard]] Frame frame() const;
@@ -149,7 +151,8 @@ class StatusPublication final : public StatusSink {
   StatusPublication(const StatusPublication &) = delete;
   StatusPublication &operator=(const StatusPublication &) = delete;
 
-  /// On the loop: one allocation and a pointer swap (newest wins).
+  /// On the loop: one allocation, the surface's frame set (P1's reads see
+  /// it at once, OD-467) and a pointer swap for the writer (newest wins).
   void Publish(CycleFrame frame) override;
   /// Starts the writer thread.
   void Start();

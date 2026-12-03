@@ -291,6 +291,10 @@ StatusPublication::~StatusPublication() { Close(); }
 
 void StatusPublication::Publish(CycleFrame frame) {
   auto value = std::make_shared<const CycleFrame>(std::move(frame));
+  // OD-467: P1's reads see the frame from here, on the loop and in its
+  // order, before any reply the loop sends after it; the socket's copy is
+  // the writer's. Two leaf locks, one after the other, never nested.
+  state_.SetFrame(value);
   {
     const std::lock_guard lock(mutex_);
     pending_ = std::move(value);
@@ -326,7 +330,6 @@ bool StatusPublication::WritePending() {
   }
   const bool critical = IsCriticalChange(
       previous_ != nullptr ? &previous_->program_cycle : nullptr, frame->program_cycle);
-  state_.SetFrame(frame);
   outlet_.Publish(std::move(text), critical);
   previous_ = std::move(frame);
   return true;

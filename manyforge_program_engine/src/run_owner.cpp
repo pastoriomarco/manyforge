@@ -971,9 +971,16 @@ void RunOwner::ApplyRecoveryAction(const RunCommand &command) {
              (action == "replan_from_stopped_state" || action == "retry_runtime_step")) {
     // The operator-Stop hold's motion resumes (runtime.py 6286-6300:
     // `resume_motion` at the selection's hold revision; the Resume's own
-    // checks apply; audit only once the release settles).
+    // checks apply; audit only once the release settles). OD-467 (G7): only
+    // the node's own selection, its motion groups (`all` for a node in no
+    // named group, which only a Stop of `all` holds); groups another Stop
+    // held stay held.
+    const std::vector<std::string> &own = setup_.leaves.at(node).groups;
+    CanonicalValue::Array own_ids;
+    for (const auto &group : own)
+      own_ids.push_back(Str(group));
     Object resume_members{
-        {"group_id", Str("all")},
+        {own.empty() ? "group_id" : "group_ids", own.empty() ? Str("all") : CanonicalValue(std::move(own_ids))},
         {"expected_hold_revision",
          scope_.hold_revision.has_value() ? Count(*scope_.hold_revision) : CanonicalValue()},
         {"_recovery_offer_id", Str(offer->offer_id)},
@@ -1995,13 +2002,21 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   if (!node.has_value())
     return;
   NodeRecord &record = *Node(*node);
-  if (std::holds_alternative<el::Accepted>(frame.frame)) {
+  if (const auto *accepted = std::get_if<el::Accepted>(&frame.frame)) {
+    // O4 with spec 260: the request's first answer carries its input
+    // script's acknowledged START.
+    if (const CanonicalValue *start = Member(accepted->value, "mock_simulation"))
+      RecordMockStart(*node, record, *start);
     record.phase = RequestPhase::kAnswered;
     return;
   }
   const auto &result = std::get<el::Result>(frame.frame);
   if (!result.ok()) {
     const auto &error = std::get<el::LinkError>(result.outcome);
+    // O4 with spec 260: a request refused after its input script's START
+    // was acknowledged carries that START in its details.
+    if (const CanonicalValue *start = Member(error.details, "mock_simulation"))
+      RecordMockStart(*node, record, *start);
     // The Stop's fence held the Start before admission (B's held
     // preparation): held before admission while the Stop holds the node.
     // An ending run (a Program Stop, Reset) records nothing for it: not
@@ -2017,6 +2032,10 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   }
   {
     record.result_value = std::get<Object>(result.outcome);
+    // O4 with spec 260: a request answered without an acceptance carries its
+    // input script's acknowledged START on its result.
+    if (const CanonicalValue *start = Member(*record.result_value, "mock_simulation"))
+      RecordMockStart(*node, record, *start);
     const std::string outcome = TextMember(*record.result_value, "outcome");
     if (outcome == "not_started" || outcome == "held_before_admission") {
       // A Start the element held before admission while the Stop holds the
@@ -3423,6 +3442,36 @@ void RunOwner::Audit(std::string kind, Object facts) {
     audit_.pop_front();
   ++control_revision_;
   Changed();
+}
+
+void RunOwner::RecordMockStart(const std::string &node, const NodeRecord &record, const CanonicalValue &start) {
+  // v2_owner.py `_mock_simulation_start`: one record per acknowledged START
+  // (the host sends it on the request's first answer only), its rows split
+  // by the host's status.
+  if (!start.is_object())
+    return;
+  const Object &answer = start.as_object();
+  CanonicalValue::Array applied;
+  CanonicalValue::Array inactive;
+  if (const CanonicalValue *signals = Member(answer, "signals"); signals != nullptr && signals->is_array())
+    for (const auto &row : signals->as_array()) {
+      if (!row.is_object())
+        continue;
+      const CanonicalValue *signal = Member(row.as_object(), "signal");
+      const std::string status = TextMember(row.as_object(), "status");
+      if (signal != nullptr && (status == "applied" || status == "inactive"))
+        (status == "applied" ? applied : inactive).push_back(*signal);
+    }
+  const auto member = [&answer](const char *name) {
+    const CanonicalValue *value = Member(answer, name);
+    return value != nullptr ? *value : CanonicalValue();
+  };
+  Audit("program_node_mock_simulation", {{"node_instance_id", Str(node)},
+                                         {"node_attempt_id", Count(record.attempt)},
+                                         {"node_start_index", member("node_start_index")},
+                                         {"started_at_ns", member("started_at_ns")},
+                                         {"applied", CanonicalValue(std::move(applied))},
+                                         {"inactive", CanonicalValue(std::move(inactive))}});
 }
 
 void RunOwner::MarkReset(const std::string &request_key, const CanonicalValue &source_label) {

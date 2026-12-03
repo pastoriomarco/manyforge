@@ -520,6 +520,14 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
     return {true, gripper_status.command_id, gripper_status.generation, std::nullopt};
   }
 
+  void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
+                                        GripperInvalidationReason reason) noexcept override {
+    invalidate_gripper_commands(reason);
+  }
+  Result<void> try_authorize_gripper_target_commands(
+      const std::string &/* gripper_id */) noexcept override {
+    return try_authorize_gripper_commands();
+  }
   void invalidate_gripper_commands(GripperInvalidationReason reason) noexcept override {
     std::lock_guard<std::mutex> lock(gripper_mutex);
     gripper_admission_blocked.store(true, std::memory_order_release);

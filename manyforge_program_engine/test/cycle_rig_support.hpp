@@ -18,6 +18,7 @@
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -44,13 +45,19 @@ using Object = CanonicalValue::Object;
 
 class Replies final : public CommandReplies {
  public:
-  void Accepted(const std::uint64_t reply, Object row) override { accepted.emplace_back(reply, std::move(row)); }
+  void Accepted(const std::uint64_t reply, Object row) override {
+    if (on_accepted)
+      on_accepted(reply, row);
+    accepted.emplace_back(reply, std::move(row));
+  }
   void Refused(const std::uint64_t reply, TypedError refusal) override {
     refused.emplace_back(reply, std::move(refusal));
   }
   void Answered(const std::uint64_t reply, CanonicalValue value) override {
     answered.emplace_back(reply, std::move(value));
   }
+  /// OD-467: called as each accepted reply is sent (what was published then).
+  std::function<void(std::uint64_t, const Object &)> on_accepted;
   std::vector<std::pair<std::uint64_t, Object>> accepted;
   std::vector<std::pair<std::uint64_t, TypedError>> refused;
   std::vector<std::pair<std::uint64_t, CanonicalValue>> answered;

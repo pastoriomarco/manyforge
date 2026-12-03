@@ -527,6 +527,54 @@ TEST(StatusRateBound, EveryRunRevisionChangeReachesThePublishedFrame) {
                           [](const auto &reply) { return reply.first == 3U; }));
 }
 
+// OD-467: a command's reply is sent only once a published frame (P1's
+// `cycle_status` reads) shows its row, also inside the NM-7 window: the
+// client follows the row from the reply on and never finds it missing.
+TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  // The start's coalesced rest is published at the first window's end (a
+  // publication at that instant); a second window then passes quietly, so
+  // the next change is published at once.
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  rig.engine.AdvanceAndSettle(50 * kMs);
+  ASSERT_FALSE(rig.engine.loop.NextDeadline().has_value());
+  std::vector<std::uint64_t> checked;  // the replies, each checked as it was sent
+  rig.replies.on_accepted = [&rig, &checked](const std::uint64_t reply, const Object &row) {
+    checked.push_back(reply);
+    ASSERT_FALSE(rig.frames.frames.empty());
+    const Object &commands = Member(rig.frames.frames.back(), "runner_commands").as_object();
+    const CanonicalValue &key = Member(row, "request_key");
+    bool shown = false;
+    if (const CanonicalValue &current = Member(commands, "in_progress"); current.is_object())
+      shown = Member(current.as_object(), "request_key") == key;
+    for (const auto &ended : Member(commands, "ended").as_array())
+      shown = shown || Member(ended.as_object(), "request_key") == key;
+    EXPECT_TRUE(shown) << "the reply went before a frame showing its row";
+  };
+  // A run change publishes at once and opens a window at this instant.
+  const std::size_t before = rig.frames.frames.size();
+  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+                      {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
+                                                       {"held_node_indices", CanonicalValue(CanonicalValue::Array{})}})},
+                       {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
+  rig.engine.Settle();
+  ASSERT_EQ(rig.frames.frames.size(), before + 1U);
+  // Two commands inside that window, at the same instant.
+  const auto write = [&rig](const std::uint64_t reply, const std::string &key) {
+    rig.Post(reply, "write_runtime_blackboard",
+             {{"program_run_id", IntegerValue(1)},
+              {"expected_run_revision", IntegerValue(static_cast<std::int64_t>(rig.owner.run_owner()->revision()))},
+              {"key", Text("not_declared")}, {"value", IntegerValue(1)}},
+             key);
+  };
+  write(2U, "40000000000000090000000000000002");
+  write(3U, "40000000000000090000000000000003");
+  // Both accepted, each once.
+  EXPECT_EQ(checked, (std::vector<std::uint64_t>{2U, 3U}));
+}
+
 // OD-419 / R16 (cycle_journal_writer.py): memory first, one commit of
 // explicit rows per change, written behind; a stalled disk delays no change.
 class LatchedJournal final : public JournalFile {

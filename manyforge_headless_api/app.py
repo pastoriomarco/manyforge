@@ -901,7 +901,7 @@ def create_app(
 
     app = FastAPI(
         title="ManyForge Headless Runtime API",
-        version="0.4.0",
+        version="0.4.1",
         lifespan=lifespan,
     )
     maximum_body = (

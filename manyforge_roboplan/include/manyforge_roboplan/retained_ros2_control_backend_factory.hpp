@@ -68,13 +68,24 @@ make_retained_ros2_control_backend_factory(
     RetainedRos2ControlBackendConfig config,
     std::shared_ptr<RetainedRos2ControlRuntimeHandle> runtime_handle = {});
 
-/// Same owned ROS transport for a component with only its scalar gripper.
-/// The actual gripper controller/profile facts are supplied without an arm.
-[[nodiscard]] std::shared_ptr<core::IGripperCommandBackend>
-make_retained_ros2_control_gripper_backend(
-    RetainedRos2ControlBackendConfig config,
-    const core::RuntimeParticipantBinding& binding,
-    const std::shared_ptr<RetainedObservedStateChannel>& state_channel,
+/// One gripper target of a gripper-only component: its own configuration
+/// (its action, output mode and identity), binding and state channel.
+struct RetainedRos2ControlGripperTarget final {
+  RetainedRos2ControlBackendConfig config;
+  core::RuntimeParticipantBinding binding;
+  std::shared_ptr<RetainedObservedStateChannel> state_channel;
+};
+
+/// Same owned ROS transport for a component with only its scalar grippers
+/// (OD-467 b): one ROS node and one gripper backend for every gripper
+/// target of the component (a generated tool has one per jaw pair), each
+/// target its own channel in that backend. The node, controller and lane
+/// facts are the component's (the first target's configuration); the
+/// actual gripper controller/profile facts are supplied without an arm.
+/// Returns each target's backend, in `targets` order.
+[[nodiscard]] std::vector<std::shared_ptr<core::IGripperCommandBackend>>
+make_retained_ros2_control_gripper_backends(
+    std::vector<RetainedRos2ControlGripperTarget> targets,
     std::shared_ptr<core::IClock> clock, core::IScheduler& scheduler,
     const std::shared_ptr<RetainedRos2ControlRuntimeHandle>& runtime_handle);
 

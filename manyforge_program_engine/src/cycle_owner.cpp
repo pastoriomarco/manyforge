@@ -317,7 +317,7 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   if (!key.empty()) {
     if (current_.has_value() && current_->request_key == key) {
       if (current_->replied)
-        replies_.Accepted(command.reply_id, View(*current_));
+        ReplyAccepted(command.reply_id, *current_);
       else
         replies_.Refused(command.reply_id, Error(codes::kExecutionControlCommandInProgress,
                                                  "the exact command is already in progress"));
@@ -328,7 +328,7 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
         if (row.refused_at_acceptance && row.refusal.has_value())
           replies_.Refused(command.reply_id, *row.refusal);
         else
-          replies_.Accepted(command.reply_id, View(row));
+          ReplyAccepted(command.reply_id, row);
         return;
       }
   }
@@ -2006,13 +2006,13 @@ void CycleOwner::Accept(Row &row, const std::string_view step) {
   // runtime.py `prepare_applied_scene` returns its preparation result to
   // Headless (the Scene clear and the Apply completion read it): its reply
   // waits for the end; every other command is answered at acceptance.
-  if (!row.replied && row.kind != "prepare_applied_scene") {
-    row.replied = true;
-    replies_.Accepted(row.reply_id, View(row));
-  }
   if (!row.request_key.empty())  // a keyed command, as the runner's in-flight rows
     journal_.AddInflight(InflightPut{row.request_key, row.kind, "{}", generation_});
   Changed();
+  if (!row.replied && row.kind != "prepare_applied_scene") {
+    row.replied = true;
+    ReplyAccepted(row.reply_id, row);
+  }
 }
 
 void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
@@ -2045,6 +2045,7 @@ void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
       replies_.Answered(row.reply_id, CanonicalValue(std::move(answer)));
     }
   }
+  bool accepted_at_end = false;
   if (!row.replied) {
     row.replied = true;
     if (refusal.has_value()) {
@@ -2052,7 +2053,7 @@ void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
       replies_.Refused(row.reply_id, *refusal);
     } else {
       row.accepted_at = row.finished_at;  // decided and done at once
-      replies_.Accepted(row.reply_id, View(row));
+      accepted_at_end = true;  // answered below, once a frame shows the row
     }
   }
   row.refusal = std::move(refusal);
@@ -2064,6 +2065,8 @@ void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
   while (ended_.size() > kMaximumEndedCommandRows)
     ended_.pop_back();
   Changed();
+  if (accepted_at_end)
+    ReplyAccepted(ended_.front().reply_id, ended_.front());
 }
 
 Object CycleOwner::View(const Row &row) {
@@ -2344,10 +2347,27 @@ CycleFrame CycleOwner::Frame() const {
 
 void CycleOwner::Changed() {
   Journal();
-  if (rate_.Changed(clock_.Now())) {
-    status_.Publish(Frame());
-    PublishValues();
+  if (rate_.Changed(clock_.Now()))
+    PublishStatus();
+}
+
+void CycleOwner::PublishStatus() {
+  status_.Publish(Frame());  // readable by P1 at once (StatusPublication)
+  published_rows_ = next_row_;
+  PublishValues();
+}
+
+void CycleOwner::ReplyAccepted(const std::uint64_t reply_id, const Row &row) {
+  // OD-467: the client follows the row in `cycle_status` from the reply on,
+  // so the reply goes only after a published frame shows it; within the
+  // NM-7 window that frame is published now (once per command: one command
+  // at a time, G.11) and the window restarts from it. A change of the row
+  // was journaled by the caller's Changed().
+  if (row.id >= published_rows_) {
+    rate_.Published(clock_.Now());
+    PublishStatus();
   }
+  replies_.Accepted(reply_id, View(row));
 }
 
 void CycleOwner::OnTurnEnd() {
@@ -2359,10 +2379,8 @@ void CycleOwner::OnTurnEnd() {
   for (const auto &check : ended_checks_)
     loop_.ForgetOwnerSink(*check);
   ended_checks_.clear();
-  if (rate_.Due(clock_.Now())) {
-    status_.Publish(Frame());
-    PublishValues();
-  }
+  if (rate_.Due(clock_.Now()))
+    PublishStatus();
   // OD-455: the counts whose period ended (a records deadline, never a
   // run's: no run is woken for it).
   if (history_ != nullptr)

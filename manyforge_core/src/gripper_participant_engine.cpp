@@ -425,7 +425,7 @@ Result<std::uint64_t> GripperParticipantEngine::stop_gripper(const std::string& 
     return Result<std::uint64_t>::Err(ErrorDTO{"stale_gripper_state",
                                                "Gripper changed before scoped Stop",
                                                {{"reason", "stale_gripper_state"}}});
-  backend_.invalidate_gripper_commands(GripperInvalidationReason::kStop);
+  backend_.invalidate_gripper_target_commands(id, GripperInvalidationReason::kStop);
   const auto after = backend_.get_gripper_status(id);
   if (after.gripper_id != id || after.command_id != command_id || after.generation == generation ||
       after.state != GripperCommandState::kIdle)
@@ -439,7 +439,7 @@ Result<void> GripperParticipantEngine::reset_gripper(const std::string& id,
                                                      const std::uint64_t generation) {
   auto closed = close_gripper_generation(id, command_id, generation);
   if (!closed.ok()) return closed;
-  return backend_.try_authorize_gripper_commands();
+  return backend_.try_authorize_gripper_target_commands(id);
 }
 Result<void> GripperParticipantEngine::close_gripper_generation(const std::string& id,
                                                                 const std::uint64_t command_id,
@@ -451,7 +451,7 @@ Result<void> GripperParticipantEngine::close_gripper_generation(const std::strin
     return Result<void>::Err(ErrorDTO{"stale_gripper_state",
                                       "Gripper changed before scoped Reset",
                                       {{"reason", "stale_gripper_state"}}});
-  backend_.invalidate_gripper_commands(GripperInvalidationReason::kReset);
+  backend_.invalidate_gripper_target_commands(id, GripperInvalidationReason::kReset);
   return Result<void>::Ok();
 }
 AddressedParticipantStopFenceResult GripperParticipantEngine::fence_addressed_participant_stop(
@@ -818,7 +818,7 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
   // enter this engine. No arbitrary backend implementation is assumed.
   // Close the genuine command generation and request cancel, without
   // awaiting its transport reply or the still-returning command dispatch.
-  backend_.invalidate_gripper_commands(GripperInvalidationReason::kStop);
+  backend_.invalidate_gripper_target_commands(id, GripperInvalidationReason::kStop);
   result.attempt_disposition = StopStageAttemptDispositionDTO::kDispatched;
   const auto after = backend_.get_gripper_status(id);
   const auto observed = clock_.now();
@@ -1003,7 +1003,8 @@ GripperParticipantEngine::settle_addressed_participant_stop(
       // Stop's recovery (apply_recovery_action) or the operation Reset
       // (reset_capability_command -> reset_gripper) reopens it, or reports
       // that typed refusal if it still applies.
-      (void)backend_.try_authorize_gripper_commands();
+      (void)backend_.try_authorize_gripper_target_commands(
+          command_session->authority.gripper().command_request.gripper_id);
     }
 
     KernelRecoveryAssessmentDTO assessment;
@@ -1128,7 +1129,8 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
                        command_session->state !=
                                ResolvedPreparedCapabilityCommandStateDTO::kDispatched
                            ? Result<void>::Ok()
-                           : backend_.try_authorize_gripper_commands();
+                           : backend_.try_authorize_gripper_target_commands(
+                                 command_session->authority.gripper().command_request.gripper_id);
                    !reopened.ok()) {
           // A dispatched command's Stop settlement may not have reopened
           // admission before its cancel terminal. Consuming that Stop

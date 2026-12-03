@@ -3501,6 +3501,14 @@ public:
       const std::string &, const std::string &, const std::string &) override {
     throw std::logic_error("selected-owner fixture does not mutate grasp evidence");
   }
+  void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
+                                        core::GripperInvalidationReason reason) noexcept override {
+    invalidate_gripper_commands(reason);
+  }
+  core::Result<void> try_authorize_gripper_target_commands(
+      const std::string &/* gripper_id */) noexcept override {
+    return try_authorize_gripper_commands();
+  }
   void invalidate_gripper_commands(core::GripperInvalidationReason) noexcept override {}
   void authorize_gripper_commands() noexcept override {}
   core::ParticipantStopStageResultDTO TranslateStopStage(

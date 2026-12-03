@@ -349,11 +349,14 @@ public:
   /// Bind a gripper-only component to its actual transport and controller.
   /// No arm participant, execution binding epoch or motion adapter is created.
   /// SetOwnerShutdownTimeout must already have received its authored timeout.
+  /// `bindings` are every gripper target of the component (a generated
+  /// tool has one per jaw pair), all configured in the one `gripper`
+  /// backend: one transport, one backend, each target its own channel.
   [[nodiscard]] core::Result<void> BindGripperOnly(
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources,
       core::IClock& clock,
       std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper,
-      const core::RuntimeParticipantBinding& binding,
+      const std::vector<core::RuntimeParticipantBinding>& bindings,
       RetainedRos2ControlArmController controller,
       std::shared_ptr<core::IClock> clock_owner = {},
       std::optional<RetainedMeasuredJointStateLane> measured_lane = {});
@@ -600,7 +603,7 @@ public:
   void InstallLateCancelJournalHook(const void *engine_identity,
                                     std::function<core::Result<void>(std::uint64_t)> hook);
   [[nodiscard]] core::Result<void> InstallGripperLateCancelJournalHook(
-      const void *engine_identity,
+      const std::string &gripper_id, const void *engine_identity,
       ros2_control_execution::Ros2GripperCommandBackend::LateCancelJournalHook hook);
   void InstallOwnerFaultWake(std::function<void()> wake);
   /// Host-owned non-blocking exclusion for direct TCP effects.
@@ -701,10 +704,13 @@ public:
   RebindMotionRoute(core::RuntimeParticipantBinding binding,
                     std::vector<core::RuntimeParticipantBinding> aliases);
   /// Display-only bridge follows the current verified route; it never feeds
-  /// authoritative state publication or readiness.
+  /// authoritative state publication or readiness. Per gripper target: the
+  /// channel names its target's binding.
   [[nodiscard]] core::Result<void> BindGripperDisplayChannel(
       const std::shared_ptr<RetainedObservedStateChannel>& channel);
-  [[nodiscard]] core::Result<void> PublishGripperDisplayPosition(double position);
+  [[nodiscard]] core::Result<void> PublishGripperDisplayPosition(
+      const std::string &gripper_id, double position);
+  /// Rebinds the bound gripper target that `binding` names.
   [[nodiscard]] core::Result<void>
   RebindGripperRoute(core::RuntimeParticipantBinding binding,
                      std::shared_ptr<IRetainedObservedStateChannel> channel);
@@ -808,10 +814,10 @@ public:
 
   [[nodiscard]] RetainedRos2ControlArmActivity arm_activity() const;
 
-  /// Read-only transport diagnostics for the exactly bound gripper target.
+  /// Read-only transport diagnostics for one bound gripper target.
   [[nodiscard]] std::optional<
       ros2_control_execution::Ros2GripperTransportReadinessSnapshot>
-  gripper_transport_readiness_snapshot() const;
+  gripper_transport_readiness_snapshot(const std::string &gripper_id) const;
 
   /// The arm's motion control domain, if bound.
   [[nodiscard]] std::optional<core::ControlDomainId> motion_domain() const;
@@ -994,7 +1000,21 @@ private:
   std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper_;
   std::optional<core::Duration> owner_shutdown_timeout_ns_;
   std::optional<core::RuntimeParticipantBinding> motion_binding_;
-  std::optional<core::RuntimeParticipantBinding> gripper_binding_;
+  /// One bound gripper target of `gripper_` (OD-467 b). Its id and domain
+  /// bind once; its binding and display channel follow route rebinds.
+  struct GripperTarget final {
+    core::RuntimeParticipantBinding binding;
+    std::string id;
+    std::optional<core::ControlDomainId> domain;
+    std::weak_ptr<RetainedObservedStateChannel> display_channel;
+  };
+  /// Bound once, before start, under `mutex_`: none (an arm without a
+  /// gripper), the arm's gripper, or every gripper target of a tool.
+  std::vector<GripperTarget> gripper_targets_;
+  [[nodiscard]] GripperTarget *FindGripperTargetLocked(std::string_view id);
+  [[nodiscard]] const GripperTarget *FindGripperTargetLocked(std::string_view id) const;
+  /// Under `mutex_`: every bound target is a no-output pneumatic one.
+  [[nodiscard]] bool AllGripperTargetsLocalNoneLocked() const;
   /// The `measured_joints` stream of the bound component instance, declared
   /// at bind (a replacement of the same component id starts from its own
   /// fresh slot) and recorded by every staged subscription.
@@ -1002,7 +1022,6 @@ private:
   /// The Mock `gripper_feedback` stream (lane `gripper_feedback_stream`),
   /// declared and recorded the same way.
   std::shared_ptr<core::StreamRecorder> gripper_feedback_stream_;
-  std::weak_ptr<RetainedObservedStateChannel> gripper_display_channel_;
   std::optional<RetainedRos2ControlArmGuardHooks> guard_hooks_;
   /// The vendor family's tool-context hook; none without a vendor driver.
   std::optional<ToolContextHook> tool_context_hook_;
@@ -1058,8 +1077,6 @@ private:
   bool start_attempted_{false};
   std::exception_ptr start_failure_;
   std::optional<core::ControlDomainId> motion_domain_id_;
-  std::optional<core::ControlDomainId> gripper_domain_id_;
-  std::optional<std::string> gripper_id_;
   RetainedRos2ControlArmActivity gripper_activity_{};
   core::ComponentLifecycleStateDTO gripper_requested_{
       core::ComponentLifecycleStateDTO::kDeclared};
