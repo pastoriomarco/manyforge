@@ -6449,6 +6449,42 @@ TEST(HeadlessApiCore, OperationWithoutStopEventIsOrdinaryProgramFailure) {
   }
 }
 
+// OD-463 (2): a runtime-monitor Stop raises its alarm once per Stop. Its
+// later revisions (`stopping`, then `stopped`) are no new occurrence; a
+// different Stop on the same operation is.
+TEST(HeadlessApiCore, RuntimeMonitorStopRaisesItsAlarmOncePerStop) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resource = ResourceIds(*configurations.single).front();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  const auto revision = [](const CanonicalValue &row, const double value) {
+    return JournalField(Member(row, "operation_state"), "operation_revision",
+                        CanonicalValue(value));
+  };
+  const auto observe = [&](const CanonicalValue &state) {
+    static_cast<void>(ObserveOperationTable(
+        core, {OperationTableEntry(state, CanonicalValue(nullptr), RuntimeMonitorStop())}));
+  };
+  observe(revision(StopStateRow("stop_accepted", "stopping", resource), 1.0));
+  observe(revision(StopStateRow("stop_terminal_committed", "stopped", resource), 2.0));
+  {
+    const auto snapshot = core.AlarmSnapshot();
+    const auto &alarm = OnlyAlarm(snapshot);
+    EXPECT_EQ(Text(alarm, "definition_id"), "manyforge.motion.runtime_collision");
+    EXPECT_EQ(Unsigned(alarm, "occurrence_count"), 1U);
+    EXPECT_EQ(Unsigned(alarm, "activation_count"), 1U);
+  }
+  // A second Stop of the same operation: a new occurrence.
+  observe(revision(StopStateRow("stop_terminal_committed", "stopped", resource, 3U), 3.0));
+  const auto snapshot = core.AlarmSnapshot();
+  const auto &alarm = OnlyAlarm(snapshot);
+  EXPECT_EQ(Unsigned(alarm, "occurrence_count"), 2U);
+  EXPECT_EQ(Unsigned(alarm, "activation_count"), 1U);
+  EXPECT_EQ(Unsigned(Member(alarm, "details"), "stop_event_id"), 3U);
+}
+
 TEST(HeadlessApiCore,
      AcceptedUnknownWatermarksBothRevisionsWithoutClearingTheCause) {
   TemporaryDirectory directory;

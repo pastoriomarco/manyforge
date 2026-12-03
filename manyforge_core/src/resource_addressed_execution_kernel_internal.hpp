@@ -2409,11 +2409,37 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
            });
   }
 
+  /// OD-463: a failure held for intervention whose every participant ended
+  /// with a local failure of known effect (none, or settled) and that no Stop
+  /// touched, with no Stop, control, recovery, dispatch, preparation or
+  /// reconciliation still open. Nothing is in flight, so its effect is known
+  /// and a Stop has nothing to contain (a motion whose controller aborted
+  /// its goal holds where it stopped).
+  [[nodiscard]] bool failed_with_known_effect() const noexcept {
+    return state.state == OperationStateKind::kInterventionRequired && !state.stop_event_id.has_value() &&
+           !stop_effect_in_flight && !recovery_effect_in_flight && !pre_dispatch_cancellation_in_flight &&
+           !pending_control.has_value() &&
+           std::all_of(participants.begin(), participants.end(),
+                       [](const auto& participant) {
+                         return !participant.dispatch_effect_in_flight && !participant.prepare_in_flight &&
+                                !participant.prepared_advance_in_flight &&
+                                !participant.reconciliation_in_flight &&
+                                participant.slot_state == ResourceSlotState::kTerminal;
+                       }) &&
+           !state.participants.empty() &&
+           std::all_of(state.participants.begin(), state.participants.end(), [](const auto& row) {
+             return terminal(row.state) && row.terminal_fact.has_value() &&
+                    row.terminal_fact->kind == ParticipantExecutionFactKind::kLocalFailure &&
+                    row.terminal_fact->effect != ParticipantEffectKnowledge::kEffectUncertain;
+           });
+  }
+
   [[nodiscard]] bool containment_effect_uncertain() const noexcept {
     return stop_effect_in_flight || dispatch_effect_in_flight() ||
            state.state == OperationStateKind::kInterrupted ||
            (state.state == OperationStateKind::kInterventionRequired &&
-            !held_without_physical_effect() && !failed_before_dispatch_under_preparation_claim());
+            !held_without_physical_effect() && !failed_before_dispatch_under_preparation_claim() &&
+            !failed_with_known_effect());
   }
 
   /// Keys of the requests the Kernel itself makes for this operation, stored

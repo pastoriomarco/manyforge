@@ -559,9 +559,12 @@ private:
   /// table's listed entries.
   std::map<std::string, std::string> observed_operation_table_entries_;
   /// A runtime-monitor Stop alarm: a collision, or lost measured robot state.
+  /// `stop_event_id` names the Stop that raised it: later revisions of the
+  /// same Stop are no new occurrence (OD-463 (2)).
   struct RuntimeMonitorStopCondition final {
     std::string definition_id;
     AlarmSubject subject;
+    manyforge::content_identity::CanonicalValue stop_event_id;
   };
   std::map<std::string, RuntimeMonitorStopCondition> active_runtime_collisions_;
   mutable std::mutex mutex_;

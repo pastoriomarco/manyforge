@@ -3465,20 +3465,28 @@ void HeadlessApiCore::ReconcileOperationTableEntryLocked(const CanonicalValue &e
     const auto request_key = RequiredString(monitor_stop, "request_key");
     Require(IsRequestKeyText(request_key), kOperationTableInvalid,
             "operations table Stop request key is invalid");
-    SubmitOperationTableConditionLocked(
-        std::string(alarm),
-        subject(), true,
-        CanonicalValue(CanonicalValue::Object{
-            {"reason", reason},
-            {"source_label", RequiredMember(monitor_stop, "source_label")},
-            {"stop_event_id", stop_event},
-        }),
-        CanonicalValue(CanonicalValue::Object{
-            {"operation_id", Number(operation_number, "operation_id")},
-            {"program_run_id", program_run_id},
-            {"request_key", CanonicalValue(request_key)},
-        }),
-        OperationConditionKind::kRuntimeCollision, operation_id);
+    // OD-463 (2): one alarm occurrence per Stop; a later revision of the
+    // same Stop (`stopping`, then `stopped`) is not submitted again.
+    const auto raised = active_runtime_collisions_.find(operation_id);
+    const bool same_stop = raised != active_runtime_collisions_.end() &&
+                           raised->second.definition_id == alarm &&
+                           raised->second.stop_event_id == stop_event;
+    if (!same_stop) {
+      SubmitOperationTableConditionLocked(
+          std::string(alarm),
+          subject(), true,
+          CanonicalValue(CanonicalValue::Object{
+              {"reason", reason},
+              {"source_label", RequiredMember(monitor_stop, "source_label")},
+              {"stop_event_id", stop_event},
+          }),
+          CanonicalValue(CanonicalValue::Object{
+              {"operation_id", Number(operation_number, "operation_id")},
+              {"program_run_id", program_run_id},
+              {"request_key", CanonicalValue(request_key)},
+          }),
+          OperationConditionKind::kRuntimeCollision, operation_id);
+    }
   }
   // 3. The motion fault. A runtime collision is its own condition; an
   //    ordinary proven Program failure with no Stop is annunciated by the Run.
@@ -3636,7 +3644,9 @@ void HeadlessApiCore::TrackAdmittedOperationConditionLocked(
     break;
   case OperationConditionKind::kRuntimeCollision:
     active_runtime_collisions_.insert_or_assign(
-        tracking_id, RuntimeMonitorStopCondition{update.definition_id, subject});
+        tracking_id,
+        RuntimeMonitorStopCondition{update.definition_id, subject,
+                                    RequiredMember(update.details, "stop_event_id")});
     break;
   case OperationConditionKind::kProgramFailure:
     break; // AlarmLifecycleOwner is the sole Program condition registry.

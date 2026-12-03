@@ -5143,6 +5143,78 @@ TEST(ResourceAddressedExecutionKernelTest,
   }
 }
 
+// OD-463: a dispatched motion that ended with a settled local failure (a
+// controller that aborted its goal) has a known effect. A Program Stop (the
+// Reset's or a Load's) starts no new Stop attempt on it: the Stop completes
+// at once, the operation keeps its revision and gets no Stop, and Reset then
+// retires it.
+TEST(ResourceAddressedExecutionKernelTest, ProgramStopLeavesSettledLocalFailureUncontained) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_heap_test_owner = make_claimed_kernel(
+      {registration(
+          make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+          engine)},
+      clock, scheduler, default_journal,
+      {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_heap_test_owner;
+  const auto operation = kernel.execute(motion_operation("request.settled-failure"));
+  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const ErrorDTO failure{"execution_aborted", "FollowJointTrajectory goal failed: aborted_path_tolerance",
+                         {{"reason", "controller_result_failed"}}};
+  const ParticipantExecutionFact fact{ParticipantExecutionFactKind::kLocalFailure,
+                                      ParticipantEffectKnowledge::kEffectSettled, failure};
+  {
+    std::lock_guard lock(engine.status_mutex_);
+    engine.status.state = ExecutionState::kFailed;
+    engine.status.fact = fact;
+    engine.status.execution_id = engine.next_execution_id;
+  }
+  KernelEvent settled{KernelEventType::kParticipantSettled,
+                      engine.next_execution_id,
+                      0,
+                      ExecutionState::kExecuting,
+                      ExecutionState::kFailed,
+                      failure,
+                      {}};
+  settled.participant_fact = fact;
+  engine.deliver_event(settled);
+  ASSERT_TRUE(wait_until([&] {
+    const auto state = kernel.get_operation_state(operation.value().operation_id);
+    return state.ok() && state.value().state == OperationStateKind::kInterventionRequired;
+  }));
+  const auto failed = kernel.get_operation_state(operation.value().operation_id);
+  ASSERT_TRUE(failed.ok()) << failed.error().message;
+  EXPECT_EQ(failed.value().participants.front().state, OperationStateKind::kFailed);
+  ASSERT_EQ(kernel.resource_snapshot().size(), 1U);
+  EXPECT_EQ(kernel.resource_snapshot().front().state, ResourceSlotState::kTerminal);
+
+  const auto stopped =
+      kernel.end_program_run(program_run_stop_request("request.settled-failure.stop", 1U));
+  EXPECT_TRUE(stopped.covered.empty());
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  const auto status = kernel.read_stop(stopped.event_id);
+  ASSERT_TRUE(status.ok()) << status.error().message;
+  EXPECT_EQ(status.value().result, StopEventResult::kNoEffect);
+  EXPECT_EQ(engine.translate_stop_stage_calls.load(), 0);
+  const auto after = kernel.get_operation_state(operation.value().operation_id);
+  ASSERT_TRUE(after.ok()) << after.error().message;
+  EXPECT_FALSE(after.value().stop_event_id.has_value());
+  EXPECT_EQ(after.value().state, OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(after.value().operation_revision, failed.value().operation_revision);
+
+  const auto reset =
+      kernel.reset(control_request("request.settled-failure.reset", operation.value(),
+                                   after.value().operation_revision.value()));
+  ASSERT_TRUE(reset.ok()) << reset.error().message;
+  ASSERT_TRUE(wait_until([&] {
+    const auto state = kernel.get_operation_projection(operation.value().operation_id);
+    return state.ok() && !state.value().resident;
+  }));
+}
+
 TEST(ResourceAddressedExecutionKernelTest,
      ProgramRunStopClosesKnownIdleRunUntilExactSuccessfulRelease) {
   FakeClock clock;
@@ -7708,19 +7780,13 @@ TEST(ResourceAddressedExecutionKernelTest,
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   const ErrorDTO original_error{"execution_aborted", "controller goal aborted",
                                 {{"reason", "aborted_path_tolerance"}}};
-  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed, original_error);
-  const auto failed = kernel.get_operation_state(accepted.value().operation_id);
-  ASSERT_TRUE(failed.ok()) << failed.error().message;
-  ASSERT_EQ(failed.value().participants.size(), 1U);
-  ASSERT_TRUE(failed.value().participants.front().terminal_fact.has_value());
-  const auto original_fact = *failed.value().participants.front().terminal_fact;
-  ASSERT_EQ(original_fact.kind, ParticipantExecutionFactKind::kLocalFailure);
-  ASSERT_EQ(original_fact.effect, ParticipantEffectKnowledge::kEffectSettled);
-  ASSERT_EQ(original_fact.error, std::optional(original_error));
-
-  const auto stopped = kernel.stop(stop_request(
-      "request.stop.failed-ack.stop", accepted.value(),
-      failed.value().operation_revision.value()));
+  // The participant fails while the Kernel has not yet observed it, and the
+  // Stop races that failure: its settlement returns the failure. (A failure
+  // the Kernel already holds with a settled effect gets no Stop, OD-463.)
+  static_cast<void>(
+      engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed, original_error));
+  const auto stopped =
+      kernel.stop(stop_request("request.stop.failed-ack.stop", accepted.value(), 1U));
   ASSERT_TRUE(wait_until([&] {
     const auto status = kernel.read_stop(stopped.event_id);
     return status.ok() && status.value().complete;
@@ -7735,8 +7801,11 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(after_stop.ok()) << after_stop.error().message;
   EXPECT_EQ(after_stop.value().state, OperationStateKind::kInterventionRequired);
   ASSERT_EQ(after_stop.value().participants.size(), 1U);
-  EXPECT_EQ(after_stop.value().participants.front().terminal_fact,
-            std::optional(original_fact));
+  ASSERT_TRUE(after_stop.value().participants.front().terminal_fact.has_value());
+  const auto original_fact = *after_stop.value().participants.front().terminal_fact;
+  EXPECT_EQ(original_fact.kind, ParticipantExecutionFactKind::kLocalFailure);
+  EXPECT_EQ(original_fact.effect, ParticipantEffectKnowledge::kEffectSettled);
+  EXPECT_EQ(original_fact.error, std::optional(original_error));
   EXPECT_EQ(after_stop.value().participants.front().terminal_error,
             std::optional(original_error));
 
@@ -7838,14 +7907,12 @@ TEST(ResourceAddressedExecutionKernelTest,
     const auto accepted = kernel.execute(motion_operation(request_prefix + ".execute"));
     ASSERT_TRUE(accepted.ok()) << accepted.error().message;
     engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-    engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed, original_error);
-    const auto failed = kernel.get_operation_state(accepted.value().operation_id);
-    ASSERT_TRUE(failed.ok()) << failed.error().message;
-    ASSERT_TRUE(failed.value().participants.front().terminal_fact.has_value());
-
-    const auto stopped = kernel.stop(stop_request(
-        request_prefix + ".stop", accepted.value(),
-        failed.value().operation_revision.value()));
+    // The Stop races a failure the Kernel has not yet observed (OD-463: a
+    // failure it already holds with a settled effect gets no Stop).
+    static_cast<void>(engine.record_transition(ExecutionState::kExecuting,
+                                               ExecutionState::kFailed, original_error));
+    const auto stopped =
+        kernel.stop(stop_request(request_prefix + ".stop", accepted.value(), 1U));
     ASSERT_TRUE(wait_until([&] {
       const auto status = kernel.read_stop(stopped.event_id);
       return status.ok() && status.value().complete;

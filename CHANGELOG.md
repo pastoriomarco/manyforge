@@ -982,6 +982,17 @@ aliases: an old name is unknown, and an old environment variable is ignored.
 
 ### Fixed
 
+- **A failed move no longer gets an extra Stop at Reset or Load.** When a
+  move had already failed on its own (for example the controller aborted it
+  on a path tolerance), the Reset or Load that followed stopped it again.
+  That Stop had nothing to stop, but it showed as "Stop n escalated" with a
+  motion trace, and the same failure sometimes raised
+  `manyforge.motion.execution_fault` on top of its Program failure alarm,
+  depending on timing. A Stop now leaves such a failed move alone: its
+  effect is already known (OD-463).
+- **A runtime collision counts one occurrence per Stop.** Its alarm showed
+  two occurrences for one collision, because the stopping and stopped states
+  of the same Stop each counted (OD-463).
 - **A Reset with both Reload initial scene and Reset robot position.** The
   robot-position step was refused `program_reset_effects_not_settled` because
   the stopped run's operations stayed open until the end of the Reset. The
