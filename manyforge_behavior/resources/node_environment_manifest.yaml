@@ -6,13 +6,13 @@
     "catalog_id": "manyforge_builtin",
     "content_version": "5.1.0"
   },
-  "environment_digest": "sha256:b6623fa8c1293b46004abdebcdbf3c3be9b3b0e4f561404c7db041664256c9cf",
+  "environment_digest": "sha256:6b4216f2f1182532aa82597b2f390eac3b521a8d81f629c0c2ee637341c5f05c",
   "executable_packages": [
     {
-      "content_digest": "sha256:e743b408d2687aa1c54e3918af82f7b5b1c3fcafc6828e7a901d8cdccd4e81a7",
+      "content_digest": "sha256:2f2f79b181353d6342cec0982638cbfed2940e8f713aab8d63b2a5f025d9b7dc",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
-      "package_version": "0.4.0"
+      "package_version": "0.4.1"
     }
   ],
   "executable_registry": [
@@ -497,7 +497,7 @@
       "source_id": "python-module:manyforge_behavior.value_path"
     },
     {
-      "content_digest": "sha256:02e1644276cd98a269d458243dce263816041ba9ac7dd5252d9f73f7572d3171",
+      "content_digest": "sha256:7b4829b43ec797eb344d9062c26def96f2bb8912c44e284f0beccec289aeca60",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-project:manyforge_behavior"
     },

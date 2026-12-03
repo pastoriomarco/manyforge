@@ -428,13 +428,16 @@ class WaitForValueAction final : public ActionBase {
   /// store (evaluated at once on the value now, then at each write).
   LeafStep Arm(LeafContext &context) {
     if (auto element = HostWatchElement(comparison_.key)) {
-      Object condition{{"operator", Str(comparison_.op)}, {"value", comparison_.value}};
+      // Contract §5.4: `watch_value` {key, operator, value, tolerance, trigger},
+      // flat, as the rules element reads them.
+      Object members{{"key", Str(comparison_.key)},
+                     {"operator", Str(comparison_.op)},
+                     {"value", comparison_.value},
+                     {"trigger", Str("level")}};
       if (comparison_.tolerance.has_value())
-        condition.emplace_back("tolerance", Num(*comparison_.tolerance));
+        members.emplace_back("tolerance", Num(*comparison_.tolerance));
       return SendAndWait(context, LinkId::kExecutionHost, std::move(*element), "watch_value",
-                         {{"key", Str(comparison_.key)},
-                          {"condition", Obj(std::move(condition))},
-                          {"trigger", Str("level")}});
+                         std::move(members));
     }
     const ComparisonInputs comparison = comparison_;
     auto watch = store().Watch(

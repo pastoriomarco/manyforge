@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manyforge_behavior"
-version = "0.4.0"
+version = "0.4.1"
 description = "ManyForge orchestration runner"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Marco Pastorio" }]

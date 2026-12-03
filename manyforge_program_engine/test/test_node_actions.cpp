@@ -3,6 +3,8 @@
 // area "Node semantics" and "Request sending"); the class is in each comment.
 // A fake link answers by hand; Program time is set by the test; no sleep.
 
+#include <algorithm>
+
 #include "node_action_test_support.hpp"
 
 namespace manyforge::program_engine::test {
@@ -488,6 +490,14 @@ TEST(WaitForValueNode, ARuleStateKeyIsWatchedAtTheRulesElement) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "watch_value");
   EXPECT_EQ(Member(context.Last().element, "kind"), Text("rules"));
+  // Contract §5.4: the members are flat, as the rules element reads them
+  // (execution_host_engine_elements.cpp WatchValue); no nested `condition`.
+  EXPECT_EQ(Member(context.Last().members, "key"), Text("interrupt_state.door"));
+  EXPECT_EQ(Member(context.Last().members, "operator"), Text("=="));
+  EXPECT_EQ(Member(context.Last().members, "value"), Text("clear"));
+  EXPECT_EQ(Member(context.Last().members, "trigger"), Text("level"));
+  EXPECT_TRUE(std::none_of(context.Last().members.begin(), context.Last().members.end(),
+                           [](const auto &member) { return member.first == "condition"; }));
   EXPECT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactWatchMatched))).succeeded());
 }
 
