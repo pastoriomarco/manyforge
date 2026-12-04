@@ -34,6 +34,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <span>
 #include <string>
 #include <stop_token>
 #include <unordered_map>
@@ -243,8 +244,13 @@ public:
       const std::string &gripper_id);
   [[nodiscard]] bool lifecycle_disable_pending(
       const std::string &gripper_id) const;
-  [[nodiscard]] Ros2GripperLifecycleResult prepare_lifecycle_gripper(
-      const std::string &gripper_id);
+  /// A component's Prepare (`authorize` false) or Enable (`authorize` true)
+  /// of its ROS action gripper targets, all or none (OD-467 aa, E4): every
+  /// target's preconditions are checked before any target is fenced, so a
+  /// refusal leaves every target unchanged. Prepare fences each target's
+  /// admission; Enable fences and reopens it (a new authority generation).
+  [[nodiscard]] Ros2GripperLifecycleResult prepare_lifecycle_grippers(
+      std::span<const std::string> gripper_ids, bool authorize);
   [[nodiscard]] Ros2GripperLifecycleResult disable_lifecycle_gripper(
       const std::string &gripper_id, std::stop_token cancellation,
       std::chrono::steady_clock::time_point deadline =
@@ -318,8 +324,13 @@ private:
   std::optional<Ros2GripperLifecycleResult> disable_lifecycle_gripper_until(
       const std::string &gripper_id, std::stop_token cancellation,
       std::chrono::steady_clock::time_point deadline, DisableStep last);
-  Ros2GripperLifecycleResult prepare_lifecycle_gripper_impl(
-      const std::string &gripper_id, const std::shared_ptr<Ros2TransportResources> &owner);
+  /// Under `gripper_authority_mutex_` and `gripper_map_mutex_`: why this
+  /// target cannot be prepared, or nothing. No effect.
+  [[nodiscard]] std::optional<core::ErrorDTO> lifecycle_prepare_refusal_locked(
+      const std::string &gripper_id) const;
+  /// Under `gripper_authority_mutex_` and the runtime's mutex: reopen one
+  /// gripper's lifecycle admission (a new authority generation).
+  static void open_lifecycle_admission_locked(GripperRuntime &runtime) noexcept;
   core::GripperCommandResultDTO mark_gripper_grasp_lost_impl(
       const std::string &gripper_id, std::uint64_t expected_command_id,
       std::uint64_t expected_generation, const std::string &evidence_label,

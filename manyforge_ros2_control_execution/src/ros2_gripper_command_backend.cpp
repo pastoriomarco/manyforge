@@ -1842,10 +1842,14 @@ Ros2GripperCommandBackend::authorize_lifecycle_gripper_impl(
     return {false, false, core::ErrorDTO{
         "ros2_control_gripper_bridge_disable_unsettled",
         "The prior gripper cancellation remains unsettled", {}}};
-  ++found->second->authority_generation;
-  found->second->admission_blocked = false;
-  found->second->motion_admission_blocked = false;
+  open_lifecycle_admission_locked(*found->second);
   return {true, true, std::nullopt};
+}
+
+void Ros2GripperCommandBackend::open_lifecycle_admission_locked(GripperRuntime &runtime) noexcept {
+  ++runtime.authority_generation;
+  runtime.admission_blocked = false;
+  runtime.motion_admission_blocked = false;
 }
 
 bool Ros2GripperCommandBackend::lifecycle_disable_pending(
@@ -1857,47 +1861,71 @@ bool Ros2GripperCommandBackend::lifecycle_disable_pending(
   return found->second->lifecycle_disable_pending;
 }
 
-Ros2GripperLifecycleResult Ros2GripperCommandBackend::prepare_lifecycle_gripper(
-    const std::string &gripper_id) {
+Ros2GripperLifecycleResult Ros2GripperCommandBackend::prepare_lifecycle_grippers(
+    const std::span<const std::string> gripper_ids, const bool authorize) {
+  // Every target's preconditions are checked before any target changes
+  // (OD-467 aa, E4); the first target in order that refuses gives the
+  // error. The readiness reads come first, outside every lock; they have no
+  // effect.
   const auto owner = resources_.load();
-  const auto readiness = gripper_transport_readiness(gripper_id);
-  if (!readiness.configured || !readiness.ready ||
-      readiness.transport_kind != "ros_gripper_command")
-    return {false, false, core::ErrorDTO{
-        "ros2_control_gripper_bridge_not_ready",
-        "The exact ROS action gripper command bridge is not ready", {}}};
+  std::size_t first_not_ready = gripper_ids.size();
+  for (std::size_t index = 0; index < gripper_ids.size(); ++index) {
+    const auto readiness = gripper_transport_readiness(gripper_ids[index]);
+    if (!readiness.configured || !readiness.ready ||
+        readiness.transport_kind != "ros_gripper_command") {
+      first_not_ready = index;
+      break;
+    }
+  }
   // State only (see try_authorize_gripper_target_commands): calling thread.
-  return prepare_lifecycle_gripper_impl(gripper_id, owner);
-}
-
-Ros2GripperLifecycleResult
-Ros2GripperCommandBackend::prepare_lifecycle_gripper_impl(
-    const std::string &gripper_id, const std::shared_ptr<Ros2TransportResources> &owner) {
+  // One authority lock spans every target's check and change: a target
+  // becomes busy (a command admitted), disable-pending or closed only under
+  // this lock, so no check goes stale before its change.
   std::lock_guard authority_lock(gripper_authority_mutex_);
   if (resources_.load() != owner)
     return {false, false, core::ErrorDTO{
         "ros2_control_gripper_bridge_not_ready",
         "The gripper transport changed during preparation", {}}};
   std::lock_guard map_lock(gripper_map_mutex_);
+  for (std::size_t index = 0; index < first_not_ready; ++index)
+    if (auto refusal = lifecycle_prepare_refusal_locked(gripper_ids[index]))
+      return {false, false, std::move(refusal)};
+  if (first_not_ready < gripper_ids.size())
+    return {false, false, core::ErrorDTO{
+        "ros2_control_gripper_bridge_not_ready",
+        "The exact ROS action gripper command bridge is not ready", {}}};
+  // Enable's authorization refusal follows every target's preparation
+  // refusal, as when each target was prepared before any was authorized.
+  if (authorize && gripper_terminally_closed_)
+    return {false, false, core::ErrorDTO{
+        "ros2_control_gripper_bridge_not_ready",
+        "The gripper transport has been closed", {}}};
+  for (const auto &gripper_id : gripper_ids) {
+    auto &runtime = *grippers_.find(gripper_id)->second;
+    std::lock_guard runtime_lock(runtime.mutex);
+    runtime.admission_blocked = true;
+    runtime.motion_admission_blocked = true;
+    ++runtime.authority_generation;
+    ++runtime.lifecycle_generation;
+    if (authorize) open_lifecycle_admission_locked(runtime);
+  }
+  return {true, true, std::nullopt};
+}
+
+std::optional<core::ErrorDTO> Ros2GripperCommandBackend::lifecycle_prepare_refusal_locked(
+    const std::string &gripper_id) const {
   const auto found = grippers_.find(gripper_id);
   if (found == grippers_.end())
-    return {false, false, core::ErrorDTO{
-        "ros2_control_gripper_bridge_not_configured",
-        "The exact gripper command bridge is not configured", {}}};
+    return core::ErrorDTO{"ros2_control_gripper_bridge_not_configured",
+                          "The exact gripper command bridge is not configured", {}};
   std::lock_guard runtime_lock(found->second->mutex);
   if (found->second->executing || found->second->goal_accepted ||
       found->second->active_goal_handle ||
       found->second->cancel_pending ||
       found->second->lifecycle_disable_pending)
-    return {false, false, core::ErrorDTO{
-        "ros2_control_gripper_bridge_busy",
-        "The gripper command bridge is not idle for lifecycle preparation",
-        {}}};
-  found->second->admission_blocked = true;
-  found->second->motion_admission_blocked = true;
-  ++found->second->authority_generation;
-  ++found->second->lifecycle_generation;
-  return {true, true, std::nullopt};
+    return core::ErrorDTO{"ros2_control_gripper_bridge_busy",
+                          "The gripper command bridge is not idle for lifecycle preparation", {}};
+  return std::nullopt;
 }
 
 Ros2GripperLifecycleResult Ros2GripperCommandBackend::disable_lifecycle_gripper(

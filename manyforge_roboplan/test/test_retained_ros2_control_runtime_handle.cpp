@@ -37,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <future>
@@ -2482,14 +2483,26 @@ private:
   return std::move(sealed.value());
 }
 
-struct TwoJawPairBridgeTool final {
+struct JawPairBridgeTool final {
   /// `hold_outer_acceptance`: the outer pair's server (its own node) holds
   /// each goal's acceptance until `outer_held->release_acceptance()`.
-  explicit TwoJawPairBridgeTool(const bool hold_outer_acceptance = false)
+  /// `pairs`: the tool's jaw pairs, each a target. `no_server`: a pair
+  /// whose action server never appears (its transport never becomes ready).
+  /// `unconfigured`: a bound pair the backend has no bridge for.
+  explicit JawPairBridgeTool(const bool hold_outer_acceptance = false,
+                             std::vector<std::string> tool_pairs = {"outer", "inner"},
+                             const std::string &no_server = {},
+                             const std::string &unconfigured = {})
       : prefix("/manyforge_jaw_pairs_" + fake::unique_suffix()),
-        actions(hold_outer_acceptance
-                    ? std::vector<std::string>{prefix + "/inner/gripper_cmd"}
-                    : std::vector<std::string>{prefix + "/outer/gripper_cmd", prefix + "/inner/gripper_cmd"}),
+        pairs(std::move(tool_pairs)),
+        actions([&] {
+          std::vector<std::string> names;
+          for (const auto &pair : pairs)
+            if (pair != no_server && pair != unconfigured &&
+                !(hold_outer_acceptance && pair == "outer"))
+              names.push_back(prefix + "/" + pair + "/gripper_cmd");
+          return names;
+        }()),
         outer_held(hold_outer_acceptance
                        ? std::make_unique<HeldJawPairActions>(
                              std::vector<std::string>{prefix + "/outer/gripper_cmd"}, true)
@@ -2497,17 +2510,20 @@ struct TwoJawPairBridgeTool final {
     clock->set(1000);
     auto sink = std::make_shared<NullSink>();
     auto resources = ros2_control_execution::Ros2TransportResources::create(
-        "manyforge_jaw_pairs_" + fake::unique_suffix(), "/", 3U, sink, "gripper_outer", *clock);
+        "manyforge_jaw_pairs_" + fake::unique_suffix(), "/", 3U, sink, "gripper_" + pairs.front(), *clock);
     auto backend = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
         resources, sink, *clock, scheduler, true);
-    for (const auto *pair : {"outer", "inner"}) {
+    std::vector<core::RuntimeParticipantBinding> bindings;
+    for (const auto &pair : pairs) {
+      bindings.push_back(JawPairBinding(pair));
+      if (pair == unconfigured) continue;
       ros2_control_execution::Ros2GripperActionConfig config;
       config.state_freshness_timeout_s = 1.0;
       config.action_name = prefix + "/" + pair + "/gripper_cmd";
       config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
       config.completion_policy = "driver_result";
-      config.group_id = std::string("gripper_") + pair;
-      config.joint_name = std::string(pair) + "_joint";
+      config.group_id = "gripper_" + pair;
+      config.joint_name = pair + "_joint";
       config.wait_for_action_server_timeout_s = 1.0;
       backend->configure_gripper_action(pair, config, 1'000'000'000);
     }
@@ -2515,15 +2531,18 @@ struct TwoJawPairBridgeTool final {
     static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
     // No controller manager: the tool's lifecycle is its action bridge's.
     const auto bound = handle->BindGripperOnly(std::move(resources), *clock, std::move(backend),
-                                               {JawPairBinding("outer"), JawPairBinding("inner")},
-                                               {}, clock);
+                                               std::move(bindings), {}, clock);
     if (!bound.ok()) throw std::logic_error(bound.error().message);
     handle->StartBackend();
+    excluded = {no_server, unconfigured};
   }
+  /// Every pair with an action server is ready.
   [[nodiscard]] bool Ready() {
     return fake::WaitUntil([&] {
-      return gripper->gripper_transport_readiness("outer").ready &&
-             gripper->gripper_transport_readiness("inner").ready;
+      return std::ranges::all_of(pairs, [&](const std::string &pair) {
+        return pair == excluded[0] || pair == excluded[1] ||
+               gripper->gripper_transport_readiness(pair).ready;
+      });
     });
   }
   [[nodiscard]] bool Command(const std::string &pair) {
@@ -2548,53 +2567,227 @@ struct TwoJawPairBridgeTool final {
   std::shared_ptr<core::FakeClock> clock{std::make_shared<core::FakeClock>()};
   core::ManualScheduler scheduler;
   std::string prefix;
+  std::vector<std::string> pairs;
+  std::array<std::string, 2> excluded;
   HeldJawPairActions actions;
   std::unique_ptr<HeldJawPairActions> outer_held;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle{RetainedRos2ControlRuntimeHandle::Create()};
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
 };
 
-// A Prepare that fences the first jaw pair and is refused by the busy second
-// reports the refusing step's own outcome: kNotSent (as 0.4.0 per target).
-TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareRefusedAfterAFencedTargetReportsTheRefusal) {
-  TwoJawPairBridgeTool tool;
-  ASSERT_TRUE(tool.Ready());
-  ASSERT_TRUE(tool.Command("inner"));
-  const auto prepared = tool.handle->PrepareGripperController({}, Soon());
-  EXPECT_EQ(prepared.outcome, Outcome::kNotSent);
-  ASSERT_TRUE(prepared.error.has_value());
-  EXPECT_EQ(prepared.error->code, "ros2_control_gripper_bridge_busy");
-  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
-  // The held command ends before the tool is torn down.
-  tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
-  EXPECT_TRUE(fake::WaitUntil([&] {
-    return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
-  }));
+// OD-467 (aa), E4: a multi-target Prepare or Enable checks every target's
+// preconditions before it fences any target. A refusal leaves every target's
+// admission and generations unchanged and is truthfully kNotSent.
+struct JawPairAdmission final {
+  bool closed{};
+  std::uint64_t admission_generation{};
+  std::uint64_t lifecycle_generation{};
+  bool operator==(const JawPairAdmission &) const = default;
+};
+
+[[nodiscard]] std::vector<JawPairAdmission> Admissions(JawPairBridgeTool &tool) {
+  std::vector<JawPairAdmission> admissions;
+  for (const auto &pair : tool.pairs) {
+    const auto status = tool.gripper->get_gripper_status(pair);
+    admissions.push_back({status.admission_closed, status.admission_generation,
+                          status.lifecycle_generation});
+  }
+  return admissions;
 }
 
-// An Enable whose second jaw pair refuses its preparation authorizes no
-// target and reports the refusal: kNotSent.
-TEST(RetainedRos2ControlRuntimeHandle, ToolEnableRefusedAtALaterPreparationAuthorizesNoTarget) {
-  TwoJawPairBridgeTool tool;
+enum class ToolLifecycleRequest { kPrepare, kEnable };
+
+/// `deadline`: how long the request waits for every target's command path.
+[[nodiscard]] RetainedRos2ControlSwitchResult RequestToolLifecycle(
+    JawPairBridgeTool &tool, const ToolLifecycleRequest request,
+    const MockResetPositionStepDeadline deadline = Soon()) {
+  return request == ToolLifecycleRequest::kPrepare
+             ? tool.handle->PrepareGripperController({}, deadline)
+             : tool.handle->SwitchGripperController(true, {}, deadline);
+}
+
+[[nodiscard]] const char *Name(const ToolLifecycleRequest request) {
+  return request == ToolLifecycleRequest::kPrepare ? "Prepare" : "Enable";
+}
+
+enum class JawPairRefusal { kBusyCommand, kPendingDisable, kTransportNotReady, kUnknownTarget };
+
+[[nodiscard]] const char *Name(const JawPairRefusal refusal) {
+  switch (refusal) {
+  case JawPairRefusal::kBusyCommand: return "busy command";
+  case JawPairRefusal::kPendingDisable: return "pending disable";
+  case JawPairRefusal::kTransportNotReady: return "transport not ready";
+  case JawPairRefusal::kUnknownTarget: return "unknown target";
+  }
+  return "";
+}
+
+[[nodiscard]] std::string RefusalCode(const JawPairRefusal refusal) {
+  return refusal == JawPairRefusal::kBusyCommand || refusal == JawPairRefusal::kPendingDisable
+             ? "ros2_control_gripper_bridge_busy"
+             : "ros2_control_gripper_bridge_not_ready";
+}
+
+[[nodiscard]] std::vector<std::vector<std::string>> TwoAndThreeJawPairs() {
+  return {{"outer", "inner"}, {"outer", "middle", "inner"}};
+}
+
+// Each refusal at the first, middle or last of two and three targets, for
+// Prepare and Enable.
+void ExpectRefusalAtAnyTargetChangesNoTarget(const JawPairRefusal refusal) {
+  for (const auto &pairs : TwoAndThreeJawPairs())
+    for (std::size_t refusing = 0; refusing < pairs.size(); ++refusing)
+      for (const auto request : {ToolLifecycleRequest::kPrepare, ToolLifecycleRequest::kEnable}) {
+        const auto &pair = pairs[refusing];
+        SCOPED_TRACE(std::string(Name(request)) + ", " + Name(refusal) + " at target " +
+                     std::to_string(refusing + 1U) + " of " + std::to_string(pairs.size()));
+        JawPairBridgeTool tool(false, pairs,
+                               refusal == JawPairRefusal::kTransportNotReady ? pair : std::string{},
+                               refusal == JawPairRefusal::kUnknownTarget ? pair : std::string{});
+        ASSERT_TRUE(tool.Ready());
+        const auto action = tool.prefix + "/" + pair + "/gripper_cmd";
+        if (refusal == JawPairRefusal::kBusyCommand) {
+          ASSERT_TRUE(tool.Command(pair));
+        }
+        if (refusal == JawPairRefusal::kPendingDisable) {
+          // A Stop cancels the running command; its cancellation stays
+          // pending (unconsumed by a Disable) after the goal ended.
+          ASSERT_TRUE(tool.Command(pair));
+          tool.gripper->invalidate_gripper_target_commands(pair, core::GripperInvalidationReason::kStop);
+          ASSERT_TRUE(tool.actions.finish_cancelled(action));
+          ASSERT_TRUE(fake::WaitUntil([&] {
+            return tool.gripper->get_gripper_status(pair).state != core::GripperCommandState::kExecuting;
+          }));
+          ASSERT_TRUE(tool.gripper->lifecycle_disable_pending(pair));
+        }
+        const auto before = Admissions(tool);
+        // A target whose command path never comes up is refused when
+        // the request's wait for it ends.
+        const bool never_ready = refusal == JawPairRefusal::kTransportNotReady ||
+                                 refusal == JawPairRefusal::kUnknownTarget;
+        const auto result = RequestToolLifecycle(
+            tool, request,
+            never_ready ? std::chrono::steady_clock::now() + std::chrono::milliseconds(200) : Soon());
+        EXPECT_EQ(result.outcome, Outcome::kNotSent);
+        ASSERT_TRUE(result.error.has_value());
+        EXPECT_EQ(result.error->code, RefusalCode(refusal));
+        EXPECT_EQ(Admissions(tool), before);
+        if (refusal == JawPairRefusal::kBusyCommand) {
+          tool.actions.finish_succeeded(action);
+          EXPECT_TRUE(fake::WaitUntil([&] {
+            return tool.gripper->get_gripper_status(pair).state != core::GripperCommandState::kExecuting;
+          }));
+        }
+      }
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByABusyTargetChangesNoTarget) {
+  ExpectRefusalAtAnyTargetChangesNoTarget(JawPairRefusal::kBusyCommand);
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByAPendingDisableChangesNoTarget) {
+  ExpectRefusalAtAnyTargetChangesNoTarget(JawPairRefusal::kPendingDisable);
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByANotReadyTransportChangesNoTarget) {
+  ExpectRefusalAtAnyTargetChangesNoTarget(JawPairRefusal::kTransportNotReady);
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByAnUnknownTargetChangesNoTarget) {
+  ExpectRefusalAtAnyTargetChangesNoTarget(JawPairRefusal::kUnknownTarget);
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareOrEnableChangesEveryTarget) {
+  for (const auto &pairs : TwoAndThreeJawPairs()) {
+    SCOPED_TRACE(std::to_string(pairs.size()) + " targets");
+    JawPairBridgeTool tool(false, pairs);
+    ASSERT_TRUE(tool.Ready());
+    // Prepare, Prepare again (already prepared), Enable, Enable again
+    // (already enabled), Prepare (from enabled): every step changes every
+    // target's admission generation.
+    for (const auto request : {ToolLifecycleRequest::kPrepare, ToolLifecycleRequest::kPrepare,
+                               ToolLifecycleRequest::kEnable, ToolLifecycleRequest::kEnable,
+                               ToolLifecycleRequest::kPrepare}) {
+      SCOPED_TRACE(Name(request));
+      const auto before = Admissions(tool);
+      const auto result = RequestToolLifecycle(tool, request);
+      ASSERT_EQ(result.outcome, Outcome::kSucceeded) << (result.error ? result.error->message : "");
+      const auto after = Admissions(tool);
+      for (std::size_t index = 0; index < pairs.size(); ++index) {
+        SCOPED_TRACE(pairs[index]);
+        EXPECT_EQ(after[index].closed, request == ToolLifecycleRequest::kPrepare);
+        EXPECT_GT(after[index].admission_generation, before[index].admission_generation);
+        EXPECT_GT(after[index].lifecycle_generation, before[index].lifecycle_generation);
+      }
+    }
+  }
+}
+
+// A target prepared before the request keeps its preparation when a later
+// target refuses: nothing is reopened or fenced again.
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedLeavesAnAlreadyPreparedTargetUnchanged) {
+  for (const auto request : {ToolLifecycleRequest::kPrepare, ToolLifecycleRequest::kEnable}) {
+    SCOPED_TRACE(Name(request));
+    JawPairBridgeTool tool(false, {"outer", "middle", "inner"});
+    ASSERT_TRUE(tool.Ready());
+    ASSERT_TRUE(tool.Command("inner"));
+    const std::vector<std::string> outer{"outer"};
+    ASSERT_TRUE(tool.gripper->prepare_lifecycle_grippers(outer, false).succeeded);
+    const auto before = Admissions(tool);
+    ASSERT_TRUE(before.front().closed);
+    const auto result = RequestToolLifecycle(tool, request);
+    EXPECT_EQ(result.outcome, Outcome::kNotSent);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, "ros2_control_gripper_bridge_busy");
+    EXPECT_EQ(Admissions(tool), before);
+    tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
+    EXPECT_TRUE(fake::WaitUntil([&] {
+      return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
+    }));
+  }
+}
+
+// An Enable after the transport closed is refused before any target is
+// fenced; the closure's own fence stays as it was.
+TEST(RetainedRos2ControlRuntimeHandle, ToolEnableAfterTransportCloseChangesNoTarget) {
+  for (const auto &pairs : TwoAndThreeJawPairs()) {
+    SCOPED_TRACE(std::to_string(pairs.size()) + " targets");
+    JawPairBridgeTool tool(false, pairs);
+    ASSERT_TRUE(tool.Ready());
+    ASSERT_EQ(tool.gripper->CloseGripperLateCancels(std::chrono::steady_clock::now() + std::chrono::seconds(1)),
+              ros2_control_execution::Ros2GripperCommandBackend::LateCancelShutdownStatus::kSettled);
+    const auto before = Admissions(tool);
+    const auto result = tool.handle->SwitchGripperController(true, {}, Soon());
+    EXPECT_EQ(result.outcome, Outcome::kNotSent);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, "ros2_control_gripper_bridge_not_ready");
+    EXPECT_EQ(Admissions(tool), before);
+  }
+}
+
+// A Disable after a refused Prepare is unaffected: it fences every target
+// and cancels the running command.
+TEST(RetainedRos2ControlRuntimeHandle, ToolDisableAfterARefusedPrepareFencesEveryTarget) {
+  JawPairBridgeTool tool(false, {"outer", "middle", "inner"});
   ASSERT_TRUE(tool.Ready());
-  ASSERT_TRUE(tool.Command("inner"));
-  const auto enabled = tool.handle->SwitchGripperController(true, {}, Soon());
-  EXPECT_EQ(enabled.outcome, Outcome::kNotSent);
-  ASSERT_TRUE(enabled.error.has_value());
-  EXPECT_EQ(enabled.error->code, "ros2_control_gripper_bridge_busy");
-  // The first pair was prepared (fenced) and never authorized.
-  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
-  tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
-  EXPECT_TRUE(fake::WaitUntil([&] {
-    return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
-  }));
+  ASSERT_TRUE(tool.Command("middle"));
+  ASSERT_EQ(tool.handle->PrepareGripperController({}, Soon()).outcome, Outcome::kNotSent);
+  auto disable = std::async(std::launch::async, [&] {
+    return tool.handle->SwitchGripperController(false, {}, Soon());
+  });
+  ASSERT_TRUE(tool.actions.finish_cancelled(tool.prefix + "/middle/gripper_cmd"));
+  const auto disabled = disable.get();
+  EXPECT_EQ(disabled.outcome, Outcome::kSucceeded) << (disabled.error ? disabled.error->message : "");
+  for (const auto &admission : Admissions(tool)) {
+    EXPECT_TRUE(admission.closed);
+  }
 }
 
 // A Disable fences both jaw pairs and dispatches both cancels before it waits
 // for either: the second pair is never left admitting commands, or waiting to
 // be cancelled, while the first settles.
 TEST(RetainedRos2ControlRuntimeHandle, ToolDisableFencesAndCancelsEveryTargetBeforeWaiting) {
-  TwoJawPairBridgeTool tool;
+  JawPairBridgeTool tool;
   ASSERT_TRUE(tool.Ready());
   ASSERT_TRUE(tool.Command("outer"));
   ASSERT_TRUE(tool.Command("inner"));
@@ -2620,7 +2813,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolDisableFencesAndCancelsEveryTargetBef
 // With the tool's admission closed, a command naming no target of the tool
 // is refused as not configured.
 TEST(RetainedRos2ControlRuntimeHandle, ToolCommandForAnUnknownTargetIsNotConfiguredWhileAdmissionIsClosed) {
-  TwoJawPairBridgeTool tool;
+  JawPairBridgeTool tool;
   ASSERT_TRUE(tool.Ready());
   const auto prepared = tool.handle->PrepareGripperController({}, Soon());
   ASSERT_EQ(prepared.outcome, Outcome::kSucceeded) << (prepared.error ? prepared.error->message : "");
@@ -2640,7 +2833,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolCommandForAnUnknownTargetIsNotConfigu
 // A position-commanded Stop of one jaw pair leaves the other pair's running
 // command untouched.
 TEST(RetainedRos2ControlRuntimeHandle, ToolStopOfOneTargetLeavesTheOtherTargetsCommandRunning) {
-  TwoJawPairBridgeTool tool;
+  JawPairBridgeTool tool;
   ASSERT_TRUE(tool.Ready());
   ASSERT_TRUE(tool.Command("outer"));
   ASSERT_TRUE(tool.Command("inner"));
@@ -2665,7 +2858,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolStopOfOneTargetLeavesTheOtherTargetsC
 // OD-467 (j), E5: a Disable dispatches a running pair's cancel without
 // waiting for another pair's goal acceptance; that wait is its settle step's.
 TEST(RetainedRos2ControlRuntimeHandle, ToolDisableCancelsWithoutWaitingForAnotherTargetsGoalAcceptance) {
-  TwoJawPairBridgeTool tool(true);
+  JawPairBridgeTool tool(true);
   ASSERT_TRUE(tool.Ready());
   ASSERT_TRUE(tool.Command("inner"));
   const auto outer = tool.prefix + "/outer/gripper_cmd";

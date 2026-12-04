@@ -34,6 +34,9 @@ every release (OD-467).
   the frame check reads the Manager's answer correctly.
 - Retry or Replan on a node held by an operator Stop resumes only that node's
   groups; a group held by a separate Stop stays held.
+- Preparing or enabling a tool with several gripper jaw pairs is all or
+  nothing: when one jaw pair refuses, no jaw pair is changed, so the reported
+  "not sent" is true.
 - History records each acknowledged Mock simulation START with its applied and
   inactive rows (`program_node_mock_simulation`), also when the request is
   refused afterwards.

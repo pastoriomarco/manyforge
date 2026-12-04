@@ -4529,9 +4529,8 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
   // Bound at bind time and never rebound: no lock spans the backend's calls.
   // The component's lifecycle is every gripper target's (OD-467 b): it
   // succeeds when every target did. A failed Disable reports an effect when
-  // any target had one (kUncertain); a failed Enable or Prepare stops at
-  // the refusing step and reports that step's own outcome, as each target's
-  // was before.
+  // any target had one (kUncertain); a refused Enable or Prepare changed no
+  // target (kNotSent).
   auto &gripper = *gripper_;
   using Result = ros2_control_execution::Ros2GripperLifecycleResult;
   Result combined{true, false, std::nullopt};
@@ -4577,23 +4576,20 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
                             : gripper.disable_lifecycle_gripper(gripper_targets_[index].id,
                                                                 cancellation, deadline));
   } else {
-    // All targets or none (E4): every target is prepared before any is
-    // authorized, and a target that refuses its preparation leaves none of
-    // them authorized. Preparation refuses everything that could make a
-    // later authorization fail, so once all are prepared, authorization
-    // does not fail part-way (a transport Recover cannot race this Enable:
-    // TryTransportRecovery gates it).
+    // All targets or none (E4, OD-467 aa): every target's preconditions are
+    // checked before any target changes, so a refusal leaves every target
+    // unchanged. An Isaac target's check has no effect; the backend checks
+    // every ROS action target, then prepares (and, for Enable, authorizes)
+    // them all under one authority lock.
+    std::vector<std::string> action_targets;
+    action_targets.reserve(gripper_targets_.size());
     for (const auto &gripper_target : gripper_targets_) {
+      if (const auto decided = isaac(gripper_target.id)) record(*decided);
+      else action_targets.push_back(gripper_target.id);
       if (!combined.succeeded) break;
-      const auto decided = isaac(gripper_target.id);
-      record(decided ? *decided : gripper.prepare_lifecycle_gripper(gripper_target.id));
     }
-    if (target != Lifecycle::kPrepared)
-      for (const auto &gripper_target : gripper_targets_) {
-        if (!combined.succeeded) break;
-        if (!isaac(gripper_target.id))
-          record(gripper.authorize_lifecycle_gripper(gripper_target.id));
-      }
+    if (combined.succeeded && !action_targets.empty())
+      record(gripper.prepare_lifecycle_grippers(action_targets, target != Lifecycle::kPrepared));
   }
   if (!combined.succeeded)
     return {combined.effect_started ? RetainedRos2ControlSwitchOutcome::kUncertain

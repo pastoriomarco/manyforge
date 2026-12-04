@@ -19,6 +19,7 @@
 #include <chrono>
 #include <future>
 #include <thread>
+#include <tuple>
 #include <manyforge_ros2_control_execution/ros2_gripper_command_backend.hpp>
 namespace manyforge::ros2_control_execution {
 class Ros2GripperCommandBackendTestPeer final {
@@ -2452,7 +2453,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto refused = disable.get();
   EXPECT_FALSE(refused.succeeded);
   EXPECT_TRUE(refused.effect_started);
-  EXPECT_FALSE(backend.prepare_lifecycle_gripper("tool").succeeded);
+  EXPECT_FALSE(backend.prepare_lifecycle_grippers(std::vector<std::string>{"tool"}, false).succeeded);
   server.result(0, true);
   ASSERT_TRUE(wait_for_gripper_fact([&] {
     const auto retried = backend.disable_lifecycle_gripper("tool", {});
@@ -3149,7 +3150,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto started = std::chrono::steady_clock::now();
   const auto readiness = backend.gripper_transport_readiness("tool");
   const auto authorized = backend.try_authorize_gripper_target_commands("tool");
-  const auto prepared = backend.prepare_lifecycle_gripper("tool");
+  const auto prepared = backend.prepare_lifecycle_grippers(std::vector<std::string>{"tool"}, false);
   const auto lifecycle_authorized = backend.authorize_lifecycle_gripper("tool");
   backend.shutdown();
   const auto elapsed = std::chrono::steady_clock::now() - started;
@@ -3163,6 +3164,87 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_TRUE(prepared.succeeded);
   EXPECT_TRUE(lifecycle_authorized.succeeded);
   EXPECT_TRUE(backend.get_gripper_status("tool").admission_closed);
+}
+
+// OD-467 (aa), E4: a multi-target preparation checks every target before it
+// changes any. A target with no action server, an unknown target or a closed
+// transport refuses the whole request and leaves every target unchanged.
+TEST(Ros2GripperCommandBackendTest, MultiTargetPreparationRefusalChangesNoTarget) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  const auto endpoint = "/manyforge_multi_target_prepare_" + unique_suffix();
+  ControlledPneumaticServer server(*resources, endpoint + "/a");
+  TestTransportLifetime lifetime(*resources, backend);
+  for (const auto *id : {"a", "b"}) {
+    auto config = pneumatic_mock_config(endpoint + "/" + id);
+    config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
+    config.completion_policy = "driver_result";
+    config.group_id = std::string("gripper_") + id;
+    config.joint_name = std::string(id) + "_joint";
+    backend.configure_gripper_action(id, config, 1'000'000'000);
+  }
+  backend.complete_ros_configuration();
+  lifetime.start();
+  ASSERT_TRUE(wait_for_gripper_fact([&] { return backend.gripper_transport_readiness("a").ready; }));
+  ASSERT_FALSE(backend.gripper_transport_readiness("b").ready);
+  const auto snapshot = [&] {
+    const auto status = backend.get_gripper_status("a");
+    return std::tuple{status.admission_closed, status.admission_generation,
+                      status.lifecycle_generation};
+  };
+  const auto refused = [&](const std::vector<std::string> &ids, const bool authorize) {
+    SCOPED_TRACE(std::string(authorize ? "Enable" : "Prepare") + " of " + std::to_string(ids.size()));
+    const auto before = snapshot();
+    const auto result = backend.prepare_lifecycle_grippers(ids, authorize);
+    EXPECT_FALSE(result.succeeded);
+    EXPECT_FALSE(result.effect_started);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, "ros2_control_gripper_bridge_not_ready");
+    EXPECT_EQ(snapshot(), before);
+  };
+  for (const bool authorize : {false, true}) {
+    refused({"a", "b"}, authorize);
+    refused({"b", "a"}, authorize);
+    refused({"a", "missing"}, authorize);
+    refused({"missing", "a"}, authorize);
+  }
+  // The first target in order that refuses gives the error.
+  auto busy = make_gripper_request(0.0, 0.2, 1.0, "ros_gripper_command", "driver_result");
+  busy.gripper_id = "a";
+  busy.group_id = "gripper_a";
+  busy.joint_name = "a_joint";
+  sink->set_joint_position("gripper_a", "a_joint", 0.7);
+  const auto admitted = backend.command_gripper(busy);
+  ASSERT_TRUE(admitted.accepted) << (admitted.error ? admitted.error->code : "");
+  ASSERT_TRUE(server.wait_for_goal());
+  for (const bool authorize : {false, true}) {
+    const auto before = snapshot();
+    const auto busy_first = backend.prepare_lifecycle_grippers(std::vector<std::string>{"a", "b"}, authorize);
+    ASSERT_TRUE(busy_first.error.has_value());
+    EXPECT_EQ(busy_first.error->code, "ros2_control_gripper_bridge_busy");
+    const auto not_ready_first =
+        backend.prepare_lifecycle_grippers(std::vector<std::string>{"b", "a"}, authorize);
+    ASSERT_TRUE(not_ready_first.error.has_value());
+    EXPECT_EQ(not_ready_first.error->code, "ros2_control_gripper_bridge_not_ready");
+    EXPECT_EQ(snapshot(), before);
+  }
+  server.result(0, true);
+  ASSERT_TRUE(wait_for_gripper_fact([&] {
+    return backend.get_gripper_status("a").state != core::GripperCommandState::kExecuting;
+  }));
+  // An already prepared target stays prepared, with its generations.
+  ASSERT_TRUE(backend.prepare_lifecycle_grippers(std::vector<std::string>{"a"}, false).succeeded);
+  ASSERT_TRUE(backend.get_gripper_status("a").admission_closed);
+  for (const bool authorize : {false, true}) refused({"a", "b"}, authorize);
+  ASSERT_TRUE(backend.prepare_lifecycle_grippers(std::vector<std::string>{"a"}, true).succeeded);
+  EXPECT_FALSE(backend.get_gripper_status("a").admission_closed);
+  ASSERT_EQ(backend.CloseGripperLateCancels(std::chrono::steady_clock::now() + 1s),
+            Ros2GripperCommandBackend::LateCancelShutdownStatus::kSettled);
+  ASSERT_TRUE(backend.gripper_transport_readiness("a").ready);
+  refused({"a"}, true);
 }
 
 core::AddressedGripperCommandIdentityDTO committed_identity() {
