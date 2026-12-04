@@ -76,6 +76,9 @@ ENDED_NODE_STATUSES = frozenset({"success", "failure", "interrupted"})
 STOPPED_GROUP_STATES = frozenset({"held", "mixed"})
 # The GUI's "Stopping": the group's Stop is still settling.
 STOP_SETTLING_REASON = "selected_motion_stop_settling"
+# A Stop that lands while the runner is admitting one of the group's nodes:
+# the Kernel refuses that admission at its barrier and publishes its end.
+ADMISSION_PENDING_REASON = "program_run_admission_pending"
 # A failure hold's Retry, in the GUI's order (ProgramRuntimePanel.tsx
 # FAILURE_RETRY_ACTION_IDS); an operator Stop's replan stays its Resume.
 FAILURE_RETRY_ACTION_IDS = (
@@ -630,11 +633,13 @@ def _stop_and_resume(
         f"{_group_rows(controls)!r}"
     )
 
-    # (b) No group stays "Stopping".
+    # (b) No group stays "Stopping", nor blocked by an admission the Stop
+    # interrupted (its end is published, so the block never stays).
     def settled(controls: dict[str, Any]) -> bool:
         rows = _group_rows(controls)
         return stopped_groups_held(controls) and all(
-            rows[group]["resume_unavailable_reason"] != STOP_SETTLING_REASON
+            rows[group]["resume_unavailable_reason"]
+            not in {STOP_SETTLING_REASON, ADMISSION_PENDING_REASON}
             for group in stopped_groups
         )
 
@@ -642,8 +647,9 @@ def _stop_and_resume(
         lambda: watch.controls(program_run_id), settled, deadline=stop_at + bound_s)
     settle_s = time.monotonic() - stop_at
     assert was_settled, (
-        f"(b) {label}: group(s) {stopped_groups} stayed Stopping "
-        f"(resume_unavailable_reason {STOP_SETTLING_REASON!r}) for the undisturbed "
+        f"(b) {label}: group(s) {stopped_groups} stayed Stopping or admission-blocked "
+        f"(resume_unavailable_reason {STOP_SETTLING_REASON!r} or "
+        f"{ADMISSION_PENDING_REASON!r}) for the undisturbed "
         f"cycle duration {bound_s:.1f} s after the Stop: {_group_rows(controls)!r}"
     )
 

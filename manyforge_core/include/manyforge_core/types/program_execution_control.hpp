@@ -110,6 +110,13 @@ enum class ProgramSelectionReleaseBlockReasonDTO : std::uint8_t {
   return "selection_release_unavailable";
 }
 
+/// One captured group's advisory release block: the release check over the
+/// group's nodes that are not running (what that group's Resume releases).
+struct ProgramGroupReleaseBlockDTO final {
+  std::string group_id;
+  std::optional<ProgramSelectionReleaseBlockReasonDTO> reason{};
+};
+
 /// The scope read (`manyforge.program_execution_scope.v4`): one memory read
 /// of the claimed run's hold state.
 struct ProgramExecutionScopeStateDTO final {
@@ -131,6 +138,9 @@ struct ProgramExecutionScopeStateDTO final {
   std::optional<StopEventId> frozen_by{};
   /// A Stop arrived after the claim and before the capture.
   bool all_groups_held{};
+  /// Per captured group, in capture order; `selection_release_block_reason`
+  /// is the built-in `all` group's.
+  std::vector<ProgramGroupReleaseBlockDTO> group_release_block_reasons{};
 };
 
 /// The claimed run's hold facts for the event stream `state` (K18,

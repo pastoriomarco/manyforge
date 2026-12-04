@@ -928,8 +928,10 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
         assert malformed["ok"] is False
         assert malformed["error"]["code"] == "execution_command_invalid"
 
+        # The cell-admission codec answers its commands on every lane, with
+        # its own response version (kCellAdmissionResponseApiVersion).
         assert client._exchange_on(get, run_root / "execution-control.sock") == {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v5",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_control_command_unsupported",
@@ -944,7 +946,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         assert client._exchange_on(get, run_root / "execution-component.sock") == {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v5",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_component_command_unsupported",
@@ -957,7 +959,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         assert client._exchange_on(get, run_root / "execution-observation.sock") == {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v5",
             "command": "cell_admission_get",
             "error": {
                 "code": "execution_observation_command_unsupported",

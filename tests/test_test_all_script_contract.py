@@ -161,12 +161,12 @@ def test_headless_required_process_cases_name_the_current_semantic_tests() -> No
         "run_headless_python_tests() {", 1
     )[0]
 
-    # OD-120 (4), OD-121 (4): a late host is faulted, stopped once and kept;
+    # OD-120 (4), OD-121 (4): a late host reply is logged, never halts, and the host is kept;
     # OD-122 (1), (2): any component exit ends the application and a Manager
     # start on a run folder holding a previous run is refused, so the
     # replacement and fresh-epoch cases are gone.
     for current in (
-        "ManagerDaemonProcess.ALateExecutionHostIsFaultedStoppedOnceAndKeptUntilItExits",
+        "ManagerDaemonProcess.ALateExecutionHostReplyIsLoggedNeverHaltsAndTheHostIsKept",
         "ManagerDaemonProcess.NamedApplyUsesTheRealManagedFenceAndAPreviousRunIsRefused",
         "ManagerDaemonProcess.AnExecutionHostExitEndsTheApplication",
     ):
@@ -316,7 +316,7 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "  printf '%s\\n' 'Test #1: ManagerDaemonProcess.RejectsPreManifestRootWithTypedStartupErrorBeforeIngress'\n"
         '  if [ "${FAKE_CTEST_OMIT_NATIVE:-0}" != 1 ]; then\n'
         "    printf '%s\\n' \\\n"
-        "      'Test #2: ManagerDaemonProcess.ALateExecutionHostIsFaultedStoppedOnceAndKeptUntilItExits' \\\n"
+        "      'Test #2: ManagerDaemonProcess.ALateExecutionHostReplyIsLoggedNeverHaltsAndTheHostIsKept' \\\n"
         "      'Test #3: ManagerDaemonProcess.NamedApplyUsesTheRealManagedFenceAndAPreviousRunIsRefused' \\\n"
         "      'Test #4: ManagerDaemonProcess.AnExecutionHostExitEndsTheApplication'\n"
         "  fi\n"

@@ -289,12 +289,15 @@ void prepare_upstream_log_directory(
   if (artifacts_root.empty() || !artifacts_root.is_absolute())
     fail("the artifacts root must be a nonempty absolute directory");
   const auto upstream_logs = artifacts_root / "ros";
+  const auto ros_home = artifacts_root / "ros-home";
   std::error_code directory_error;
-  std::filesystem::create_directories(upstream_logs, directory_error);
-  if (directory_error)
-    fail("cannot prepare upstream log directory " + upstream_logs.string() +
-         ": " + directory_error.message());
-  for (const auto &directory : {artifacts_root, upstream_logs}) {
+  for (const auto &directory : {upstream_logs, ros_home}) {
+    std::filesystem::create_directories(directory, directory_error);
+    if (directory_error)
+      fail("cannot prepare upstream directory " + directory.string() + ": " +
+           directory_error.message());
+  }
+  for (const auto &directory : {artifacts_root, upstream_logs, ros_home}) {
     if (!std::filesystem::is_directory(directory, directory_error) ||
         directory_error)
       fail("not a usable artifact directory: " + directory.string());
@@ -330,14 +333,16 @@ spawn_now(const std::vector<std::string> &argv,
   }
   const auto upstream_logs = artifacts_root / "ros";
   // Prepare complete private exec inputs before fork; never mutate host
-  // environ.
+  // environ. The launch's own ROS home holds the upstream spawner lock: one
+  // component's spawners never wait on another component's.
   std::vector<std::string> environment;
   for (auto entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
     const std::string_view value(*entry);
-    if (value.substr(0U, 12U) != "ROS_LOG_DIR=")
+    if (value.substr(0U, 12U) != "ROS_LOG_DIR=" && value.substr(0U, 9U) != "ROS_HOME=")
       environment.emplace_back(value);
   }
   environment.push_back("ROS_LOG_DIR=" + upstream_logs.string());
+  environment.push_back("ROS_HOME=" + (artifacts_root / "ros-home").string());
   std::vector<char *> environment_args;
   for (auto &entry : environment)
     environment_args.push_back(entry.data());

@@ -571,7 +571,7 @@ run_headless_cpp_tests() {
     build_manyforge_headless "$build" "$ros_execution_host"
     cd "$build"
     if ! require_ctest_tests "manyforge_headless" \
-        "ManagerDaemonProcess.ALateExecutionHostIsFaultedStoppedOnceAndKeptUntilItExits" \
+        "ManagerDaemonProcess.ALateExecutionHostReplyIsLoggedNeverHaltsAndTheHostIsKept" \
         "ManagerDaemonProcess.NamedApplyUsesTheRealManagedFenceAndAPreviousRunIsRefused" \
         "ManagerDaemonProcess.AnExecutionHostExitEndsTheApplication"; then
         FAIL=$((FAIL + 1))

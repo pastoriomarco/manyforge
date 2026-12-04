@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+import json
 import logging
 import math
 from threading import Condition, Event, Lock, Thread
@@ -567,6 +568,20 @@ def _assistant_mode(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _BuiltAssistantMode:
+    """One mode's joined projection (without ``source``) and its digest.
+
+    ``key`` is what the join reads that can change while Headless runs: the
+    native mode projection without its source envelope and the offer set that
+    chooses the node set. Never mutated once stored.
+    """
+
+    key: tuple[str, tuple[str, ...]]
+    projection: dict[str, Any]
+    source_content_digest: str
+
+
 def warm_builtin_node_environment() -> None:
     """Build the immutable built-in node environment once, before serving.
 
@@ -719,6 +734,11 @@ class HeadlessService:
         self._prepared_activations_lock = Lock()
         self._node_previews_lock = Lock()
         self._node_previews_in_flight: set[tuple[str, str]] = set()
+        # The last joined projection of each assistant mode (OD-93): joined
+        # and hashed again only when its inputs change, so an unchanged read
+        # is an identity read. A leaf lock around the swap only.
+        self._assistant_modes: dict[str, _BuiltAssistantMode] = {}
+        self._assistant_modes_lock = Lock()
         # One group action runs at a time; held by its thread.
         self._group_action_lock = Lock()
         # Each Apply Headless forwards is followed to its committed outcome,
@@ -1731,8 +1751,49 @@ class HeadlessService:
                 "native core returned an unsupported assistant-mode context",
             )
         offers = _strip_palette_offers(context["node_environment"])
-        context["assistant_mode"] = _assistant_mode(context["assistant_mode"], offers)
+        context["assistant_mode"] = self._joined_assistant_mode(
+            context["assistant_mode"], offers
+        )
         return context
+
+    def _joined_assistant_mode(
+        self,
+        native: dict[str, Any],
+        offers: Any,
+    ) -> dict[str, Any]:
+        """The catalog join of ``native``, built once per change of its inputs.
+
+        Racing rebuilds build the same value; the last one is kept.
+        """
+
+        # The key is exactly what the join and its digests read that can
+        # change while Headless runs: the native projection without its source
+        # envelope (that envelope carries the Manager section digest, which
+        # moves with every report and is not part of the digest) and the offer
+        # set. The catalog is built once per process.
+        source = native["source"]
+        key = (
+            json.dumps(
+                {name: value for name, value in native.items() if name != "source"},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            tuple(sorted(set(offers))),
+        )
+        mode_id = native["mode"]
+        with self._assistant_modes_lock:
+            built = self._assistant_modes.get(mode_id)
+        if built is None or built.key != key:
+            projection = _assistant_mode(native, offers)
+            built = _BuiltAssistantMode(
+                key, projection, projection.pop("source")["source_content_digest"]
+            )
+            with self._assistant_modes_lock:
+                self._assistant_modes[mode_id] = built
+        return {
+            **built.projection,
+            "source": {**source, "source_content_digest": built.source_content_digest},
+        }
 
     def _applied_read(self, kind: str) -> dict[str, Any]:
         """One of the Manager's applied reads with its artifacts put back
@@ -3024,7 +3085,7 @@ class HeadlessService:
                 "native core returned an unsupported assistant mode projection",
             )
         offers = self.core.node_environment_projection().get("capability_offers")
-        return _assistant_mode(projection, offers)
+        return self._joined_assistant_mode(projection, offers)
 
     def assistant_modes(self) -> dict[str, Any]:
         projection = self.core.assistant_mode_index()

@@ -322,7 +322,9 @@ public:
   /// Start, keep or restart the component's launch for `command`. The child's
   /// stdout/stderr enter bounded memory and best-effort tagged host output.
   /// Upstream ROS_LOG_DIR is `artifacts_root/ros`; no bulk file is written
-  /// here. The optional context names the existing Apply/request or honest
+  /// here. ROS_HOME is the launch's own `artifacts_root/ros-home`, so the
+  /// upstream spawner lock (`$ROS_HOME/locks`) orders only this component's
+  /// spawners, never another component's. The optional context names the existing Apply/request or honest
   /// Bootstrap context. Throws ControllerLaunchProcessError when the launch
   /// cannot be started. A new launch requires a nonempty absolute writable
   /// root, checked before retiring a predecessor. Retain keeps its old root.

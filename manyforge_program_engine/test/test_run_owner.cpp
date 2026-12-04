@@ -1477,6 +1477,43 @@ TEST(RunStatus, TheNodeStatusesAreRunStatusV6sNames) {
   return {};
 }
 
+// A group's row carries its own Kernel release block (F3
+// `group_release_block_reasons`): an admission pending for the arm's node
+// withholds the arm's and `all`'s Resume, never the tools' Resume.
+TEST(RunStatus, AGroupsResumeIsWithheldOnlyByItsOwnReleaseBlock) {
+  OwnerRig rig;
+  rig.OperatorStop({"arm_move", "tool_move"}, 2U);
+  const auto index = [&rig](const std::string &node) {
+    return IntegerValue(static_cast<std::int64_t>(
+        std::find(rig.nodes.begin(), rig.nodes.end(), node) - rig.nodes.begin()));
+  };
+  const CanonicalValue pending = Text("program_run_admission_pending");
+  rig.engine.PostFact(
+      std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+      {{"scope", Obj({{"hold_revision", IntegerValue(2)},
+                      {"held_node_indices", Arr({index("arm_move"), index("tool_move")})},
+                      {"stopping_node_indices", Arr({})},
+                      {"faulted_node_indices", Arr({})},
+                      {"ready_node_indices", Arr({})},
+                      {"program_held_nodes", Arr({})},
+                      {"selection_release_block_reason", pending},
+                      {"group_release_block_reasons",
+                       Arr({Obj({{"group_id", Text("arm")}, {"reason", pending}}),
+                            Obj({{"group_id", Text("tools")}, {"reason", CanonicalValue()}})})}})},
+       {"program_run_hold", Obj({{"frozen", Text("none")}})},
+       {"last_stop_event_id", CanonicalValue()}});
+  rig.engine.Settle();
+  const Object tools = GroupRow(rig, "tools");
+  EXPECT_EQ(Member(tools, "state"), Text("held"));
+  EXPECT_EQ(Member(tools, "resume_allowed"), CanonicalValue(true));
+  EXPECT_TRUE(Member(tools, "resume_unavailable_reason").is_null());
+  for (const char *group : {"arm", "all"}) {
+    const Object row = GroupRow(rig, group);
+    EXPECT_EQ(Member(row, "resume_allowed"), CanonicalValue(false)) << group;
+    EXPECT_EQ(Member(row, "resume_unavailable_reason"), pending) << group;
+  }
+}
+
 // OD-447 (live: Stop during planning, stopmatrix-stop-dispatch.json): from
 // the Stop's acceptance (F3 holds the node, the Kernel no longer stopping)
 // until its stopped operation is reported, the node is `stopping` and its

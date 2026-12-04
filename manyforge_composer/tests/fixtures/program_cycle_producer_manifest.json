@@ -10,7 +10,7 @@
     "manyforge_program_engine/src/cycle_owner.cpp": "sha256:a7fcab298e54c4b605962467e0c465481de04dfd39e1b3df4df701bb0975abb7",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:fe527139fbb44f5fb3db28c7393df239a97de3beed462329c8e09110fb2985f8",
     "manyforge_program_engine/src/run.cpp": "sha256:2c910c085b0f7744e57a403104b85508a354969d68fff9465112491860dcca59",
-    "manyforge_program_engine/src/run_owner.cpp": "sha256:f0dd525affea4932b87b2c779ea67610e161711639e3733cd697e3f2a919f95c",
+    "manyforge_program_engine/src/run_owner.cpp": "sha256:e41f22820735fb694454b62fed7c89c088c67e5263378251a14ac18ca885da5f",
     "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:bbe75e063a8473c0d545f92073e319eab267978af4bb365eb5e20859983eb192",
     "manyforge_program_engine/test/engine_test_support.hpp": "sha256:1f4f91c1115dbf7a328a72c57fd7f80114cf2fe21852fd707c451163b285dbe5",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json": "sha256:1d33daf572845a2a03c704b735b2ead1caeae4e19e5197ee004889414e927687",

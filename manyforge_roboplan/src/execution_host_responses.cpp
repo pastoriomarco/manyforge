@@ -824,6 +824,17 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
     program_held.emplace_back(CanonicalValue(CanonicalValue::Array{
         CanonicalValue(static_cast<double>(hold.node_index)),
         CanonicalValue(static_cast<double>(hold.stopped_by_node_index))}));
+  const auto block_reason =
+      [](const std::optional<core::ProgramSelectionReleaseBlockReasonDTO> &reason) {
+        return reason.has_value() ? CanonicalValue(std::string(
+                                        core::program_selection_release_block_reason_token(*reason)))
+                                  : CanonicalValue(nullptr);
+      };
+  // Each captured group's own release block, in capture order.
+  CanonicalValue::Array group_blocks;
+  for (const auto &group : value.group_release_block_reasons)
+    group_blocks.emplace_back(CanonicalValue(CanonicalValue::Object{
+        {"group_id", CanonicalValue(group.group_id)}, {"reason", block_reason(group.reason)}}));
   return CanonicalValue(CanonicalValue::Object{
       {"schema_version",
        CanonicalValue(std::string(core::kProgramExecutionScopeSchema))},
@@ -835,12 +846,8 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
       {"held_node_indices", CanonicalValue(std::move(held))},
       {"stopping_node_indices", CanonicalValue(std::move(stopping))},
       {"faulted_node_indices", CanonicalValue(std::move(faulted))},
-      {"selection_release_block_reason",
-       value.selection_release_block_reason.has_value()
-           ? CanonicalValue(std::string(
-                 core::program_selection_release_block_reason_token(
-                     *value.selection_release_block_reason)))
-           : CanonicalValue(nullptr)},
+      {"selection_release_block_reason", block_reason(value.selection_release_block_reason)},
+      {"group_release_block_reasons", CanonicalValue(std::move(group_blocks))},
       // A rule's `hold` held the run (stopped_by: rule).
       {"stopped_by", value.stopped_by_rule_id ? CanonicalValue("rule") : CanonicalValue(nullptr)},
       {"rule_id", value.stopped_by_rule_id ? CanonicalValue(*value.stopped_by_rule_id)

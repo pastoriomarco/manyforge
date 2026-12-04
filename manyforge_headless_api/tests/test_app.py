@@ -6789,6 +6789,97 @@ def test_node_environment_etag_covers_the_runner_joined_availability() -> None:
     assert joined.headers["etag"] != etag
 
 
+def _counted_assistant_mode_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import manyforge_headless_api.service as service_module
+
+    builds: list[str] = []
+    build = service_module._assistant_mode
+
+    def counted(native: dict[str, Any], offers: Any) -> dict[str, Any]:
+        builds.append(native["mode"])
+        return build(native, offers)
+
+    monkeypatch.setattr(service_module, "_assistant_mode", counted)
+    return builds
+
+
+def test_an_unchanged_assistant_mode_is_built_once_and_answered_304(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OD-93 / OD-467 (ac): an unchanged read neither joins nor hashes the mode.
+    builds = _counted_assistant_mode_builds(monkeypatch)
+    client = TestClient(create_app(service=_service(FakeCore(), FakeManager())))
+    context_path = "/api/assistant/modes/composer-assistant/context"
+    mode_path = "/api/assistant/modes/composer-assistant"
+
+    first = client.get(context_path)
+    assert first.status_code == 200
+    etag = first.headers["etag"]
+    mode = client.get(mode_path)
+    assert mode.status_code == 200
+    assert builds == ["composer-assistant"]
+
+    for _ in range(3):
+        again = client.get(context_path, headers={"If-None-Match": etag})
+        assert again.status_code == 304
+        assert again.headers["etag"] == etag
+        assert client.get(mode_path).json() == mode.json()
+    assert builds == ["composer-assistant"]
+
+
+def test_a_changed_assistant_mode_input_builds_again_with_a_new_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builds = _counted_assistant_mode_builds(monkeypatch)
+    core = FakeCore()
+    client = TestClient(create_app(service=_service(core, FakeManager())))
+    path = "/api/assistant/modes/composer-assistant/context"
+    tags = [client.get(path).headers["etag"]]
+
+    # A new offer set (the assistant nodes need the model-query offer).
+    core.capability_offers = ["assistant.model.query"]
+    changed = client.get(path, headers={"If-None-Match": tags[-1]})
+    assert changed.status_code == 200
+    tags.append(changed.headers["etag"])
+
+    # A new native mode projection (another bundle).
+    native = core.assistant_mode_projection
+
+    def moved(mode_id: str) -> dict[str, Any]:
+        projection = native(mode_id)
+        projection["retained_bundle_id"] = "bundle.2"
+        projection["source"]["source_content_digest"] = "sha256:" + "e" * 64
+        return projection
+
+    core.assistant_mode_projection = moved  # type: ignore[method-assign]
+    changed = client.get(path, headers={"If-None-Match": tags[-1]})
+    assert changed.status_code == 200
+    tags.append(changed.headers["etag"])
+
+    assert len(builds) == 3
+    assert len(set(tags)) == 3
+
+
+def test_the_built_assistant_mode_is_byte_identical_to_a_fresh_join() -> None:
+    core = FakeCore()
+    service = _service(core, FakeManager())
+    service.assistant_mode_context("composer-assistant")
+    kept = service.assistant_mode_context("composer-assistant")["assistant_mode"]
+    fresh = _assistant_mode(
+        core.assistant_mode_projection("composer-assistant"),
+        core.node_environment_projection()["capability_offers"],
+    )
+    assert rfc8785.dumps(kept) == rfc8785.dumps(fresh)
+    assert rfc8785.dumps(service.assistant_mode("composer-assistant")) == (
+        rfc8785.dumps(fresh)
+    )
+    # A new service (a restarted Headless) builds the same bytes.
+    restarted = _service(FakeCore(), FakeManager())
+    assert rfc8785.dumps(
+        restarted.assistant_mode_context("composer-assistant")["assistant_mode"]
+    ) == rfc8785.dumps(kept)
+
+
 def test_headless_client_conditional_reads_return_none_on_304() -> None:
     from manyforge_headless_api.client import HeadlessHttpClient
 

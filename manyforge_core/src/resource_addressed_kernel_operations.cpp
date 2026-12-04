@@ -595,6 +595,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       if (pending_program_run_admission_ == intent.program_run_id) {
         pending_program_run_admission_.reset();
         pending_program_run_admission_node_.reset();
+        state_mutex_.owe_change_signal();  // F3's release block reasons
       }
     }
     // Runs after pending work is cleared, but while Execute still owns
@@ -675,6 +676,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           break;
         }
       pending_program_run_registered = true;
+      state_mutex_.owe_change_signal();  // F3's release block reasons
     }
   }
 
@@ -1407,6 +1409,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
         operation->participants.front().prepare_in_flight = false;
         settle_completed_control_locked(operation_id);
         wake_stop_after_preparation_borrow_locked(operation_id);
+        note_completed_retirement_locked(*operation);
       }
       return;
     }
@@ -1883,7 +1886,8 @@ void ResourceAddressedExecutionKernel::note_completed_retirement_locked(
   // Stop still in flight) decide when; each site that clears one of them
   // marks the operation again.
   if (operation.pending_control.has_value() || operation.retirement_due) return;
-  if (operation.state.state != OperationStateKind::kCompleted && !operation.pneumatic_final_failure())
+  if (operation.state.state != OperationStateKind::kCompleted && !operation.pneumatic_final_failure() &&
+      !operation.stopped_before_subordinate_preparation())
     return;
   operation.retirement_due = true;
 }
@@ -1906,6 +1910,7 @@ void ResourceAddressedExecutionKernel::retire_completed_operations() noexcept {
       OperationRevision revision{0U};
       RequestKey key{};
       bool manual = false;
+      OperationControlKind control = OperationControlKind::kAcknowledgeCompleted;
       {
         std::lock_guard state_lock(state_mutex_);
         for (auto& [id, operation] : active_operations_) {
@@ -1921,14 +1926,17 @@ void ResourceAddressedExecutionKernel::retire_completed_operations() noexcept {
           if (operation->retirement_pass == pass) continue;
           operation->retirement_pass = pass;
           operation->retirement_due = false;
+          const bool stopped_unprepared = operation->stopped_before_subordinate_preparation();
           if (operation->pending_control.has_value() ||
               (operation->state.state != OperationStateKind::kCompleted &&
-               !operation->pneumatic_final_failure()))
+               !operation->pneumatic_final_failure() && !stopped_unprepared))
             continue;
           operation_id = id;
           revision = operation->state.operation_revision;
           key = owned_kernel_request_key(operation->manual_settlement_key, revision);
           manual = operation->manual;
+          control = stopped_unprepared ? OperationControlKind::kReset
+                                       : OperationControlKind::kAcknowledgeCompleted;
           break;
         }
       }
@@ -1937,12 +1945,14 @@ void ResourceAddressedExecutionKernel::retire_completed_operations() noexcept {
           {key, manual ? "kernel.manual_settlement" : "kernel.completion_settlement"},
           *operation_id,
           revision,
-          "retire the controller-completed operation",
+          control == OperationControlKind::kReset
+              ? "retire the pre-preparation stopped operation"
+              : "retire the controller-completed operation",
           {}};
       // A refusal leaves the operation marked (its commit gate's release
       // marks it again) for a later pass: the site that clears its gate
       // (effect, I/O-rule response, reconciliation or Stop in flight) runs one.
-      static_cast<void>(apply_control(request, OperationControlKind::kAcknowledgeCompleted, manual, true));
+      static_cast<void>(apply_control(request, control, manual, true));
     }
   }
 }
@@ -3433,6 +3443,21 @@ ProgramExecutionScopeStateDTO ResourceAddressedExecutionKernel::program_executio
   // (recovery, then release) of those nodes is accepted.
   result.selection_release_block_reason =
       program_release_blocker_locked(run, releasable, false, true);
+  // The same check per captured group, over the group's releasable nodes:
+  // one group's block never withholds another group's Resume.
+  if (run.capture && run.capture->table) {
+    const auto& selections = run.capture->table->named_selections;
+    result.group_release_block_reasons.reserve(selections.size());
+    std::vector<std::uint32_t> group_releasable;
+    for (const auto& group : selections) {
+      group_releasable.clear();
+      for (const auto index : group.node_indices)
+        if (std::binary_search(releasable.begin(), releasable.end(), index))
+          group_releasable.push_back(index);
+      result.group_release_block_reasons.push_back(
+          {group.group_id, program_release_blocker_locked(run, group_releasable, false, true)});
+    }
+  }
   return result;
 }
 

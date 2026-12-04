@@ -40,6 +40,19 @@ every release (OD-467).
 - History records each acknowledged Mock simulation START with its applied and
   inactive rows (`program_node_mock_simulation`), also when the request is
   refused afterwards.
+- A robot's Resume is no longer refused as `program_run_admission_pending`
+  because of another robot's admission, or after the admission ended: each
+  group's Resume shows only its own groups' block, and the end of an admission
+  is published at once.
+- Component launches no longer wait for each other: each launch has its own ROS
+  home, so a component whose controller manager is slow to answer no longer
+  holds up every other component's controller spawners.
+- An unchanged assistant-mode read is cheap again: Headless builds the mode's
+  catalog join once per change of its inputs instead of on every read, so the
+  assistant's callbacks no longer take up to a second on a busy machine.
+- A Stop that lands while a newly admitted motion's preparation is still queued
+  retires that unprepared operation at once instead of leaving its group stuck
+  in `stopping` (`selected_motion_is_stopping`).
 
 ### Changed
 

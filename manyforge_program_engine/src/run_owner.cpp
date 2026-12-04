@@ -3959,9 +3959,15 @@ Object RunOwner::ExecutionSelections() const {
   // F3's scope: the Program-node Stop holds (`program_held_nodes`: [held
   // node index, requesting node index]) and the Kernel's release block.
   std::map<std::string, std::string, std::less<>> program_holds;
+  // The built-in `all` group's block, and each captured group's own.
   std::string release_block;
+  std::map<std::string, std::string, std::less<>> group_blocks;
   if (scope_fact_.has_value()) {
     release_block = TextMember(*scope_fact_, "selection_release_block_reason");
+    if (const CanonicalValue *rows = Member(*scope_fact_, "group_release_block_reasons"); rows != nullptr && rows->is_array())
+      for (const auto &row : rows->as_array())
+        if (row.is_object())
+          group_blocks.emplace(TextMember(row.as_object(), "group_id"), TextMember(row.as_object(), "reason"));
     if (const CanonicalValue *pairs = Member(*scope_fact_, "program_held_nodes"); pairs != nullptr && pairs->is_array())
       for (const auto &pair : pairs->as_array()) {
         if (!pair.is_array() || pair.as_array().size() != 2U)
@@ -4015,10 +4021,14 @@ Object RunOwner::ExecutionSelections() const {
     }
     bool release = eligible && !row.reason.has_value() &&
                    (row.state == "ready" || row.state == "held" || row.state == "mixed");
-    // The Kernel's own block of every release (F3 `scope.selection_release_block_reason`).
-    if (release && !release_block.empty()) {
+    // The Kernel's own block of this group's release (F3 `scope`: the group's
+    // `group_release_block_reasons` row; `all`: `selection_release_block_reason`).
+    // A Resume of `all` releases every node, also when a captured group is named `all`.
+    const auto group_block = group != "all" ? group_blocks.find(group) : group_blocks.end();
+    const std::string &block = group_block != group_blocks.end() ? group_block->second : release_block;
+    if (release && !block.empty()) {
       release = false;
-      row.reason = release_block;
+      row.reason = block;
     }
     const CanonicalValue release_reason =
         release ? CanonicalValue() : Str(row.reason.value_or("selection_not_releasable"));

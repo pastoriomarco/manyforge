@@ -1765,8 +1765,11 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
             component = next(row for row in status["targets"]["components"]
                              if row["controllable_component_id"]
                              == recorded_target["component_id"])
+            # A command target lists one row per capability; the motion row
+            # is the one with a direct command and an observed joint state.
             target = next(row for row in component["targets"]
-                          if row["command_target_id"] == recorded_target["command_target_id"])
+                          if row["command_target_id"] == recorded_target["command_target_id"]
+                          and row["presentation"] == "motion" and row["command"] is not None)
             command = target["command"]
             observed = next(
                 row["observed"] for row in status["control_state"]["observed_targets"]

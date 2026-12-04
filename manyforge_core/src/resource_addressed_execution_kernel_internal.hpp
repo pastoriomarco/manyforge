@@ -2303,6 +2303,31 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     return failed;
   }
 
+  /// A motion Stop that ended the operation before any subordinate
+  /// preparation existed (`preparation_id == 0 && subordinate_id == 0`,
+  /// `cancelled_before_dispatch` / `no_effect`). The subordinate engine never
+  /// saw this operation, so it has no local execution to recover or retire;
+  /// the Kernel retires it itself (like a stopped take-over newcomer,
+  /// `resident: false`, `StoppedUnstarted` -> `kHoldAdmission`).
+  [[nodiscard]] bool stopped_before_subordinate_preparation() const noexcept {
+    if (state.state != OperationStateKind::kStopped || !state.stop_event_id.has_value() ||
+        !terminal_stop_result().has_value() || participants.empty() ||
+        participants.size() != state.participants.size())
+      return false;
+    for (std::size_t index = 0U; index < participants.size(); ++index) {
+      const auto& row = participants[index];
+      const auto& pstate = state.participants[index];
+      if (row.preparation_id != 0U || row.subordinate_id != 0U ||
+          row.prepared_dispatch_released || row.ownership_transferred ||
+          !row.stop_cancelled_pre_dispatch || row.stop.phase != StopPhase::kStopped ||
+          !pstate.terminal_fact.has_value() ||
+          pstate.terminal_fact->kind != ParticipantExecutionFactKind::kCancelledBeforeDispatch ||
+          pstate.terminal_fact->effect != ParticipantEffectKnowledge::kNoEffect)
+        return false;
+    }
+    return true;
+  }
+
   [[nodiscard]] bool has_pending_io_rule_response() const noexcept {
     return std::any_of(state.participants.begin(), state.participants.end(), [](const auto& row) {
       return std::any_of(row.io_rule_outcomes.begin(), row.io_rule_outcomes.end(),

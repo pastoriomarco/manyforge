@@ -16,14 +16,28 @@ from typing import Any
 import manyforge_headless_py as core  # type: ignore[import-not-found]
 import rfc8785
 
+from manyforge_headless_api.cell_admission import (
+    EXECUTION_RESPONSE_VERSION as CELL_ADMISSION_RESPONSE_VERSION,
+)
 from manyforge_headless_api.execution import (
     MAX_EXECUTION_RESPONSE_BYTES,
     ExecutionCommandClient,
     _decode_observation_response,
     _events_page,
 )
-from manyforge_headless_api.native import HeadlessApiError
+from manyforge_headless_api.native import HeadlessApiError, strict_json_object
 from manyforge_headless_api.private_transport import PinnedRunRoot
+
+# The commands the host's cell-admission codec answers
+# (cell_admission_command_codec.cpp IsCommand).
+CELL_ADMISSION_COMMANDS = frozenset({
+    "cell_admission_get",
+    "cell_admission_update_readiness",
+    "cell_admission_acquire",
+    "cell_admission_release",
+    "cell_admission_recovery_receipt",
+    "cell_admission_publish_operator_alarm_attention",
+})
 
 
 class HostProbe(ExecutionCommandClient):
@@ -96,7 +110,40 @@ class HostProbe(ExecutionCommandClient):
             raise HeadlessApiError(
                 "execution_owner_unavailable", f"probe transport failed: {error}"
             ) from error
-        return _decode_observation_response(payload, flags)
+        return _decode_probe_response(payload, flags)
+
+
+def _decode_probe_response(payload: bytes, flags: int) -> dict[str, Any]:
+    """The host's answer to one raw packet, checked against the version the
+    host sends for it: its cell-admission codec answers the cell-admission
+    commands with the cell-admission response version
+    (``kCellAdmissionResponseApiVersion``); every other answer carries the
+    execution response version."""
+
+    if not flags & socket.MSG_TRUNC and payload:
+        try:
+            response = strict_json_object(
+                payload.decode("utf-8", errors="strict"), label="execution command response"
+            )
+        except (UnicodeDecodeError, HeadlessApiError):
+            response = None
+        if (
+            response is not None
+            and response.get("command") in CELL_ADMISSION_COMMANDS
+            and response.get("api_version") == CELL_ADMISSION_RESPONSE_VERSION
+        ):
+            if rfc8785.dumps(response) != payload:
+                raise HeadlessApiError(
+                    "execution_command_response_invalid",
+                    "execution response is not canonical JSON",
+                )
+            if type(response.get("ok")) is not bool:
+                raise HeadlessApiError(
+                    "execution_command_response_invalid",
+                    "execution response has no boolean result",
+                )
+            return response
+    return _decode_observation_response(payload, flags)
 
 
 __all__ = ["HostProbe"]

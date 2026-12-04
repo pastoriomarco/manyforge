@@ -895,9 +895,9 @@ class Workbench:
         for path in paths.values():
             path.mkdir(parents=True, exist_ok=True)
         if self.ros2_control:
-            # One runtime-wide ROS home preserves controller-manager spawner
-            # lock coordination across controllers, replacements and epochs.
-            # Controller child logs still use their existing artifact root.
+            # One runtime-wide ROS home for the Manager and the processes it
+            # starts. Each component launch has its own ROS home and log
+            # directory below its artifact root (its spawner lock is its own).
             ros_home = paths["execution_run"] / "ros-home"
             ros_home.mkdir(parents=True, exist_ok=True)
             os.environ["ROS_HOME"] = str(ros_home)
@@ -1037,7 +1037,7 @@ class Workbench:
                 )
         if self.ros2_control:
             # One actual workbench session owns host logs. Controller children
-            # retain their per-artifact override; ROS_HOME remains runtime-wide.
+            # retain their per-artifact ROS_LOG_DIR and ROS_HOME overrides.
             # Session-local lock, distinct from the installation root flock
             # held by this launcher for its entire owner lifetime.
             ros_logs = create_host_ros_log_session(self.runtime_root)

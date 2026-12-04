@@ -824,8 +824,9 @@ class RunOwner final : public RunObserver,
   std::map<std::string, std::int64_t, std::less<>> running_since_;
   /// Each wait's last read (attempt, observation with `observed_at_utc_ns`).
   std::map<std::string, std::pair<std::uint64_t, CanonicalValue::Object>, std::less<>> wait_seen_;
-  /// F3's latest `scope` value (its `program_held_nodes` and
-  /// `selection_release_block_reason` for the group rows).
+  /// F3's latest `scope` value (its `program_held_nodes`, and the
+  /// `group_release_block_reasons` and `selection_release_block_reason`
+  /// for the group rows).
   std::optional<CanonicalValue::Object> scope_fact_;
   /// The latest leaf failure (a failed run's terminal failure).
   std::optional<std::pair<std::string, NodeFailure>> last_failure_;

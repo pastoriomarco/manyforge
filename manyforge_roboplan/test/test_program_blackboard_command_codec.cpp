@@ -1817,7 +1817,7 @@ TEST(StopResponseCodec, ScopeReadCarriesHoldRevisionAndFrozenLevel) {
                     "ready_node_indices", "held_node_indices", "stopping_node_indices",
                     "faulted_node_indices", "selection_release_block_reason", "stopped_by",
                     "rule_id", "program_held_nodes", "frozen", "frozen_by",
-                    "all_groups_held"}));
+                    "all_groups_held", "group_release_block_reasons"}));
   for (const auto *removed : {"stop_id", "stop_generation", "selection_revision",
                               "request_key", "releasable", "ended"})
     EXPECT_EQ(value.find_object_member(removed), nullptr) << removed;
@@ -1843,6 +1843,19 @@ TEST(StopResponseCodec, ScopeReadCarriesHoldRevisionAndFrozenLevel) {
   EXPECT_EQ(value.find_object_member("frozen")->as_string(), "none");
   EXPECT_TRUE(value.find_object_member("frozen_by")->is_null());
   EXPECT_FALSE(value.find_object_member("all_groups_held")->as_bool());
+  EXPECT_TRUE(value.find_object_member("group_release_block_reasons")->as_array().empty());
+
+  // Each captured group's own block, in capture order.
+  scope.group_release_block_reasons = {
+      {"arm", core::ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending},
+      {"tools", std::nullopt}};
+  value = ProgramExecutionScopeValue(scope);
+  const auto &groups = value.find_object_member("group_release_block_reasons")->as_array();
+  ASSERT_EQ(groups.size(), 2U);
+  EXPECT_EQ(groups[0].find_object_member("group_id")->as_string(), "arm");
+  EXPECT_EQ(groups[0].find_object_member("reason")->as_string(), "program_run_admission_pending");
+  EXPECT_EQ(groups[1].find_object_member("group_id")->as_string(), "tools");
+  EXPECT_TRUE(groups[1].find_object_member("reason")->is_null());
 
   scope.selection_release_block_reason = core::ProgramSelectionReleaseBlockReasonDTO::kStopping;
   scope.stopped_by_rule_id = "rule.door";

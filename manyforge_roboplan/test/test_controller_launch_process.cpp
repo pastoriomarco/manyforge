@@ -862,8 +862,10 @@ TEST(ControllerLaunchSupervisor,
   ASSERT_TRUE(fake.wait_for(fake.out(first.process->pid(), ".roshome")));
   EXPECT_EQ(read_file(fake.out(first.process->pid(), ".roslog")),
             (first_root / "ros").string());
+  // The launch's own ROS home, below its artifact root; the host's stays.
   EXPECT_EQ(read_file(fake.out(first.process->pid(), ".roshome")),
-            shared_home.string());
+            (first_root / "ros-home").string());
+  EXPECT_TRUE(std::filesystem::is_directory(first_root / "ros-home"));
   const auto kept = supervisor.ensure(command, second_root);
   EXPECT_EQ(kept.process, first.process);
   EXPECT_FALSE(std::filesystem::exists(second_root));
@@ -881,12 +883,32 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_EQ(read_file(fake.out(restarted.process->pid(), ".roslog")),
             (second_root / "ros").string());
   EXPECT_EQ(read_file(fake.out(restarted.process->pid(), ".roshome")),
-            shared_home.string());
+            (second_root / "ros-home").string());
   ASSERT_NE(std::getenv("ROS_HOME"), nullptr);
   EXPECT_EQ(std::string(std::getenv("ROS_HOME")), shared_home.string());
   EXPECT_TRUE(supervisor.discard_candidate(restarted));
   EXPECT_EQ(first.process->exit_evidence()->upstream_log_directory,
             first_root / "ros");
+}
+
+// Each component's launch has its own ROS home: the upstream spawner lock
+// ($ROS_HOME/locks) of one component never holds up another's spawners.
+TEST(ControllerLaunchSupervisor, EachComponentLaunchHasItsOwnRosHome) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(100ms);
+  const std::vector<std::string> components{"dual_lite6", "dual_ur5e", "robotiq_2f_85"};
+  std::set<std::string> homes;
+  for (const auto &component : components) {
+    const auto root = fake.root() / "artifacts" / component;
+    const auto launched = supervisor.ensure(
+        ros2_control_launch_command(mock_artifacts(fake.root(), "sha256:aa", component)), root);
+    ASSERT_TRUE(fake.wait_for(fake.out(launched.process->pid(), ".roshome"))) << component;
+    const auto home = read_file(fake.out(launched.process->pid(), ".roshome"));
+    EXPECT_EQ(home, (root / "ros-home").string()) << component;
+    homes.insert(home);
+  }
+  EXPECT_EQ(homes.size(), components.size());
+  supervisor.stop_all();
 }
 
 TEST(ControllerLaunchSupervisor,

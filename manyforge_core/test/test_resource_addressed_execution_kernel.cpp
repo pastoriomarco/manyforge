@@ -763,15 +763,20 @@ TEST(ResourceAddressedExecutionKernelTest,
 
 /// OD-451: a Program-run admission held inside Execute (node "move", index
 /// 0, group "arm"), and while it is pending the scope read and a Resume of
-/// `resume_group` under the captured groups `selections`.
+/// `resume_group` under the captured groups `selections`; first a Stop of
+/// `stop_group`, when given (Execute is then refused at its admission barrier).
 struct PendingAdmissionResume {
   std::optional<Result<ProgramExecutionScopeStateDTO>> pending;
   std::optional<Result<ProgramExecutionScopeStateDTO>> resumed;
   std::optional<Result<ProgramExecutionScopeStateDTO>> settled;
+  bool executed{};
+  /// The fact marks the admission's end posted (after the Resume's).
+  std::vector<ExecutionFactMarks::Mark> admission_end_marks;
 };
 
 PendingAdmissionResume resume_while_admission_pending(
-    std::vector<ProgramExecutionSelectionDTO> selections, const std::string& resume_group) {
+    std::vector<ProgramExecutionSelectionDTO> selections, const std::string& resume_group,
+    const std::optional<std::string>& stop_group = std::nullopt) {
   PendingAdmissionResume out;
   // Execute's first clock read (the acceptance time) is inside admission,
   // after the Program-run admission is registered and outside every lock.
@@ -829,16 +834,58 @@ PendingAdmissionResume resume_while_admission_pending(
   if (!entered) dispatch.Release();
   EXPECT_TRUE(entered);
 
+  if (stop_group) {
+    const auto stopped =
+        kernel.stop_program_selection(program_selection_request("stop.while.pending", *stop_group));
+    EXPECT_EQ(stopped.stop.widen_reason, StopWidenReason::kNone);
+  }
   out.pending.emplace(kernel.get_program_execution_scope(ProgramRunNumber(1U)));
   if (out.pending->ok())
     out.resumed.emplace(kernel.release_program_selection(
         program_selection_request("resume.while.pending", resume_group),
         out.pending->value().hold_revision));
+  static_cast<void>(TakeFactMarks());
   dispatch.Release();
-  const auto executed = execution.get();
-  EXPECT_TRUE(executed.ok()) << executed.error().message;
+  out.executed = execution.get().ok();
+  out.admission_end_marks = TakeFactMarks();
   out.settled.emplace(kernel.get_program_execution_scope(ProgramRunNumber(1U)));
   return out;
+}
+
+/// The captured group `group_id`'s advisory release block in `scope`.
+[[nodiscard]] std::optional<ProgramSelectionReleaseBlockReasonDTO> group_release_block(
+    const ProgramExecutionScopeStateDTO& scope, const std::string& group_id) {
+  for (const auto& row : scope.group_release_block_reasons)
+    if (row.group_id == group_id) return row.reason;
+  ADD_FAILURE() << "no release block row for group " << group_id;
+  return std::nullopt;
+}
+
+// An admission pending for a node of group "arm", which a Stop held while
+// it was being admitted: the scope read withholds the Resume of "arm" and of
+// `all`, never of the other group "arm.second", whose Resume is accepted.
+// The Kernel refuses the admission at its barrier (its node is held); the
+// end of the pending admission is published (the F3 run scope is marked),
+// so no reader keeps the stale block.
+TEST(ResourceAddressedExecutionKernelTest,
+     PendingAdmissionBlocksOnlyItsOwnGroupsResumeAndItsEndIsPublished) {
+  const auto run = resume_while_admission_pending(
+      {{"arm", {0U}}, {"arm.second", {1U}}, {"supervision", {2U}}}, "arm.second", "arm");
+  ASSERT_TRUE(run.pending.has_value() && run.pending->ok());
+  const auto& pending = run.pending->value();
+  EXPECT_EQ(pending.selection_release_block_reason,
+            std::optional(ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending));
+  ASSERT_EQ(pending.group_release_block_reasons.size(), 3U);
+  EXPECT_EQ(group_release_block(pending, "arm"),
+            std::optional(ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending));
+  EXPECT_EQ(group_release_block(pending, "arm.second"), std::nullopt);
+  ASSERT_TRUE(run.resumed.has_value());
+  EXPECT_TRUE(run.resumed->ok()) << run.resumed->error().message;
+  EXPECT_FALSE(run.executed);
+  EXPECT_TRUE(MarksKind(run.admission_end_marks, kFactMarkRunScope));
+  ASSERT_TRUE(run.settled.has_value() && run.settled->ok());
+  EXPECT_FALSE(run.settled->value().selection_release_block_reason.has_value());
+  EXPECT_EQ(group_release_block(run.settled->value(), "arm"), std::nullopt);
 }
 
 // OD-451: an admission pending for a node of another group no longer blocks
@@ -852,6 +899,7 @@ TEST(ResourceAddressedExecutionKernelTest,
             std::optional(ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending));
   ASSERT_TRUE(run.resumed.has_value());
   EXPECT_TRUE(run.resumed->ok()) << run.resumed->error().message;
+  EXPECT_TRUE(run.executed);
 }
 
 // OD-451: an admission pending for a node of the Resume's groups still blocks
@@ -871,6 +919,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(run.resumed->error().details.at("reason"), "program_selection_not_releasable");
   EXPECT_EQ(run.resumed->error().details.at("selection_release_block_reason"),
             "program_run_admission_pending");
+  EXPECT_TRUE(run.executed);
   ASSERT_TRUE(run.settled.has_value());
   ASSERT_TRUE(run.settled->ok()) << run.settled->error().message;
   EXPECT_FALSE(run.settled->value().selection_release_block_reason.has_value());
@@ -35449,5 +35498,70 @@ TEST(ResourceAddressedExecutionKernelTest, AMultiGroupRunSucceedsForRunningGroup
   ASSERT_FALSE(stale.ok());
   EXPECT_EQ(stale.error().code, "program_selection_revision_stale");
   EXPECT_EQ(stale.error().details.at("reason"), "program_selection_revision_stale");
+}
+
+// Regression (OD-467 (ae) / sx-e2e-2): a scoped Stop landing while a newly
+// admitted motion's Prepare is still queued (`kResolving`, `preparation_id == 0`,
+// `subordinate_id == 0`) cancels it pre-dispatch without touching the
+// subordinate engine. The Kernel must retire that unprepared stopped operation
+// (`resident == false`, slots freed) so the RunOwner classifies it as
+// `StoppedUnstarted` (`kHoldAdmission`) instead of stalling in `stopping`
+// waiting on the Idle subordinate engine's `execution_state == "Idle"` F4.
+TEST(ResourceAddressedExecutionKernelTest,
+     StopWhilePrepareIsQueuedRetiresUnpreparedOperationAndAllowsResume) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 8U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto owner = make_uncaptured_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, std::move(config));
+  auto& kernel = *owner;
+  auto pool = std::make_shared<HeldPlanningPool>(clock);
+  kernel.SetPlanningPool(pool);
+  ASSERT_TRUE(claim_program_execution(kernel).ok());
+  ASSERT_TRUE(kernel.register_program_run_capture(takeover_capture()).ok());
+  start_program_motion(kernel);
+
+  const auto accepted = kernel.execute(takeover_intent(0U, "stop.queued.prepare"));
+  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  EXPECT_EQ(engine.prepare_motion_calls, 0);
+  EXPECT_EQ(pool->held(), 1U);
+
+  const auto stopped =
+      kernel.stop_program_selection(program_selection_request("stop.queued.arm", "arm"));
+  ASSERT_EQ(stopped.stop.widen_reason, StopWidenReason::kNone);
+  pool->Release();
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.stop.event_id));
+  EXPECT_EQ(kernel.read_stop(stopped.stop.event_id).value().result, StopEventResult::kStopped);
+  EXPECT_EQ(engine.prepare_motion_calls, 0);
+
+  ASSERT_TRUE(wait_until([&] {
+    const auto proj = kernel.get_operation_projection(accepted.value().operation_id);
+    return proj.ok() && !proj.value().resident;
+  }));
+  const auto projection = kernel.get_operation_projection(accepted.value().operation_id);
+  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  EXPECT_FALSE(projection.value().resident);
+  EXPECT_EQ(projection.value().operation.state, OperationStateKind::kStopped);
+  ASSERT_TRUE(projection.value().operation.participants.front().terminal_fact.has_value());
+  EXPECT_EQ(projection.value().operation.participants.front().terminal_fact->kind,
+            ParticipantExecutionFactKind::kCancelledBeforeDispatch);
+  EXPECT_EQ(projection.value().operation.participants.front().terminal_fact->effect,
+            ParticipantEffectKnowledge::kNoEffect);
+  EXPECT_EQ(kernel.resource_snapshot().front().state, ResourceSlotState::kFree);
+
+  const auto scope = kernel.get_program_execution_scope(ProgramRunNumber(1U));
+  ASSERT_TRUE(scope.ok()) << scope.error().message;
+  EXPECT_TRUE(std::none_of(scope.value().held_nodes.begin(), scope.value().held_nodes.end(),
+                           [](const auto& node) {
+                             return node.state == ProgramNodeHoldStateDTO::kStopping;
+                           }));
+  const auto resumed = kernel.release_program_selection(
+      program_selection_request("resume.queued.arm", "arm"), scope.value().hold_revision);
+  ASSERT_TRUE(resumed.ok()) << resumed.error().message;
 }
 }  // namespace
