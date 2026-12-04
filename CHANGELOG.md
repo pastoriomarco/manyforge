@@ -24,6 +24,14 @@ every release (OD-467).
   transport per tool, each jaw pair with its own commands, Stop and admission.
   Enabling or disabling such a tool fences every jaw pair before waiting for
   any of them.
+- A run's end is never missing from `read_run` or the cycle status: both are
+  answered from the engine's current state, not from the batched status frames.
+- Wait for value on an interrupt rule's state (`interrupt_state.<rule>`) works
+  again: the engine sends the condition in the flat form the rules element
+  accepts.
+- A model node whose answer names a pose in a component frame (for example the
+  robot's TCP) no longer fails with `assistant_task_failed` when the frame exists:
+  the frame check reads the Manager's answer correctly.
 - Retry or Replan on a node held by an operator Stop resumes only that node's
   groups; a group held by a separate Stop stays held.
 - History records each acknowledged Mock simulation START with its applied and
@@ -37,6 +45,14 @@ every release (OD-467).
 - The `program_node_mock_simulation_end_unconfirmed` and
   `program_mock_simulation_pause_unconfirmed` History records are no longer
   specified: a lost answer on the kept connection is a component fault.
+
+### Known issues
+
+- Values written by Program nodes are checked only for their type: a frame outside a
+  key's allowed frames, or a scene resource or target frame that does not exist, is
+  not refused when written (0.3 refused it). The error appears when the value is used.
+- Setting a persistent stored pose that refers to a target frame by hand (Composer or
+  API) is refused as `frame_missing`. Both are fixed in 0.4.2.
 
 ## 0.4.0 – 2026-12-03
 

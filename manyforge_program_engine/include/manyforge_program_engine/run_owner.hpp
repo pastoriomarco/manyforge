@@ -410,7 +410,6 @@ class RunOwner final : public RunObserver,
   /// The open operator questions as `manyforge.program_operator_question.v1`
   /// offers (runtime_controls.py `operator_question_offer`).
   [[nodiscard]] std::vector<CanonicalValue::Object> QuestionOffers() const;
-
   // --- RunObserver. ---
   void OnEvent(const RunEvent &event) override;
   void OnTickStart() override;
@@ -628,6 +627,19 @@ class RunOwner final : public RunObserver,
   /// `recovery_offer`; memoized per node by its semantic material).
   [[nodiscard]] std::optional<RecoveryOffer> OfferOf(const std::string &node,
                                                      const NodeRecord &record) const;
+  /// The node's memo entry (its semantic material, its offer) and its one
+  /// revision counter (RefreshOffers).
+  using OfferMemo = std::pair<CanonicalValue::Object, CanonicalValue::Object>;
+  /// `refresh` set (RefreshOffers): the memo entry moved to the current
+  /// semantic material, `offer_revision` advanced when it changed; unset
+  /// (every read): the memo as last refreshed.
+  [[nodiscard]] std::optional<RecoveryOffer> OfferOf(const std::string &node, const NodeRecord &record,
+                                                     OfferMemo *refresh, std::uint64_t *revision) const;
+  /// OD-467 (h): the offers' and questions' memo and `offer_revision`
+  /// follow the run's current state, at every change (Changed()); the reads
+  /// (Offers, QuestionOffers, so Frame()) only read the memo.
+  void RefreshOffers();
+  void RefreshQuestions();
   [[nodiscard]] std::optional<RecoveryOffer> FocusedOffer() const;
   [[nodiscard]] std::string ApplicationStartId() const;
   [[nodiscard]] CanonicalValue::Object Fences() const;
@@ -792,11 +804,11 @@ class RunOwner final : public RunObserver,
   std::vector<RecordedStop> recorded_;
   std::uint64_t next_offer_{1U};
   /// The offers' and questions' memo (runtime_controls.py `_offers`,
-  /// `_question_offers`): node -> (semantic key, offer), and their one
-  /// revision counter. Filled by the status reads on the loop.
-  mutable std::map<std::string, std::pair<std::string, CanonicalValue::Object>, std::less<>> offer_memo_;
-  mutable std::map<std::string, std::pair<std::string, CanonicalValue::Object>, std::less<>> question_memo_;
-  mutable std::uint64_t offer_revision_{0U};
+  /// `_question_offers`): node -> (semantic material, offer), and their one
+  /// revision counter. Moved only by RefreshOffers (OD-467 (h)).
+  std::map<std::string, OfferMemo, std::less<>> offer_memo_;
+  std::map<std::string, OfferMemo, std::less<>> question_memo_;
+  std::uint64_t offer_revision_{0U};
   /// The runtime controls (`manyforge.program_runtime_controls.v4`): the
   /// revision, the last 256 audit events and the explicit failure Retries.
   std::uint64_t control_revision_{1U};

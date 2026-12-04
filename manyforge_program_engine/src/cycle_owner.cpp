@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <set>
 #include <utility>
 
@@ -1120,9 +1121,13 @@ void CycleOwner::StartReset(Row &row, const OperatorCommand &command) {
   // its phase").
   phase_ = Phase::kStopping;
   SetState(CycleState::kResetting);
-  Accept(row, "stopping");
   if (owner_ != nullptr &&
       (!RunStateTerminal(owner_->state()) || (claim_.has_value() && !reset_containment_settled_))) {
+    // Accepted, but answered only once its Stop is sent: the Stop goes to
+    // the host before the status is built and before the reply, which then
+    // follows the read model (OD-467 (1)).
+    row.replied = true;
+    Accept(row, "stopping");
     // The engine's own Program Stop: the host ends the run (F3
     // `program_end`), the run owner ends the tree and reports its end.
     // Today's members (production_ports.py 3857-3865): the Reset's key with
@@ -1136,8 +1141,12 @@ void CycleOwner::StartReset(Row &row, const OperatorCommand &command) {
                                                                                .value_or(reset_request_key_))},
                                                        {"source_label", Str("manyforge_behavior")}})},
                                 {"program_run_id", Count(*run_)}})}});
+    // A refused send ended the row (ResetFailed): it is the newest ended.
+    const Row &answered = current_.has_value() ? *current_ : ended_.front();
+    ReplyAccepted(answered.reply_id, answered);
     return;
   }
+  Accept(row, "stopping");
   ResetNext();
 }
 
@@ -1194,7 +1203,9 @@ void CycleOwner::ResetNext() {
       // 7130-7133); with no effect selected its refusal leaves the cycle
       // Idle (S2.8).
       if (reset_stored_values_ && !run_.has_value() && !reset_applied_.has_value()) {
-        // An idle Reset reads the committed Applied Program first.
+        // An idle Reset reads the committed Applied Program first, in its
+        // `restoring_scene` phase (the read model follows it).
+        Changed();
         if (reset_reads_ == nullptr) {
           reset_reads_ = std::make_unique<AppliedReads>(
               requests_, std::nullopt, false, [this](std::variant<AppliedReads::Result, TypedError> outcome) {
@@ -2242,7 +2253,7 @@ CycleFrame CycleOwner::Frame() const {
     /// The run's refinement: nullopt when the kind does not depend on it.
     std::optional<bool> exact;
   };
-  const std::vector<Permission> permissions{
+  const Permission permissions[]{
       {"execution_recovery", running, std::nullopt},
       {"halt", true, std::nullopt},
       {"operation_reset", st != CycleState::kStarting, std::nullopt},
@@ -2263,6 +2274,7 @@ CycleFrame CycleOwner::Frame() const {
       {"stop_all", true, std::nullopt},
   };
   CanonicalValue::Array allowed;
+  allowed.reserve(std::size(permissions));
   for (const auto &permission : permissions) {
     const bool ok = permission.exact.value_or(permission.base);
     std::string reason;
@@ -2270,10 +2282,14 @@ CycleFrame CycleOwner::Frame() const {
       reason = permission.exact.has_value()            ? run_reason
                : permission.kind == "program_run" && scene_failed ? std::string(codes::kProgramScenePreparationFailed)
                                                                  : state_reason;
-    allowed.emplace_back(Object{{"command_kind", Str(permission.kind)},
-                                {"semantic_target", target},
-                                {"allowed", CanonicalValue(ok)},
-                                {"disabled_reason", ok ? CanonicalValue() : Str(reason)}});
+    // Built in place (an initializer list would copy each member again).
+    Object row;
+    row.reserve(4U);
+    row.emplace_back("command_kind", Str(permission.kind));
+    row.emplace_back("semantic_target", target);
+    row.emplace_back("allowed", CanonicalValue(ok));
+    row.emplace_back("disabled_reason", ok ? CanonicalValue() : Str(reason));
+    allowed.emplace_back(std::move(row));
   }
   std::string_view phase;
   switch (phase_) {
@@ -2380,26 +2396,33 @@ CycleFrame CycleOwner::Frame() const {
 }
 
 void CycleOwner::PublishInitial() {
-  frame_ = std::make_shared<const CycleFrame>(Frame());
-  status_.Update(frame_);
-  rate_.Published(clock_.Now());
-  Send();
+  dirty_ = true;
+  BuildStatus();
 }
 
 void CycleOwner::Changed() {
   Journal();
-  // OD-467 (f): the read model follows every change at once (memory only:
+  dirty_ = true;
+}
+
+void CycleOwner::BuildStatus() {
+  if (!dirty_)
+    return;
+  dirty_ = false;
+  // OD-467 (f): the read model follows the changes (memory only:
   // the frame built, one pointer swap under the surface's leaf lock).
   auto next = std::make_shared<const CycleFrame>(Frame());
   const StatusChange change = frame_ != nullptr ? ClassifyStatusChange(*frame_, *next) : StatusChange::kTransition;
-  if (change == StatusChange::kNone)
+  if (change == StatusChange::kNone) {
+    PublishValues();  // a value-only change (the run's keys) still reaches P2
     return;
+  }
   frame_ = std::move(next);
   status_.Update(frame_);
   const Nanoseconds now = clock_.Now();
   if (change == StatusChange::kTransition) {
-    // Sent at once as its own frame; the window restarts from it (a pending
-    // progress frame is older: this newer full state carries it).
+    // Sent at once; the window restarts from it (a pending progress frame
+    // is older: this newer full state carries it).
     rate_.Published(now);
     Send();
   } else if (rate_.Changed(now)) {
@@ -2414,7 +2437,9 @@ void CycleOwner::Send() {
 
 void CycleOwner::ReplyAccepted(const std::uint64_t reply_id, const Row &row) {
   // OD-467 (1): the client follows the row in `cycle_status` from the reply
-  // on; the Changed() that accepted or ended it put it in the read model.
+  // on, so the read model shows it first (built now when this turn changed
+  // it; a resent key's row is shown already).
+  BuildStatus();
   replies_.Accepted(reply_id, View(row));
 }
 
@@ -2427,6 +2452,10 @@ void CycleOwner::OnTurnEnd() {
   for (const auto &check : ended_checks_)
     loop_.ForgetOwnerSink(*check);
   ended_checks_.clear();
+  // OD-467 (f): when the loop has nothing left to run (it goes idle),
+  // after the turns' requests were sent.
+  if (!loop_.RunReady())
+    BuildStatus();
   if (rate_.Due(clock_.Now()))
     Send();  // the coalesced progress: the newest frame
   // OD-455: the counts whose period ended (a records deadline, never a

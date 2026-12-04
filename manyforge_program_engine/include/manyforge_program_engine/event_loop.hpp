@@ -158,6 +158,9 @@ class EventLoop final : private RunServices {
 
   /// One turn; false when no run was ready (the loop would wait).
   bool Turn();
+  /// Read only: a run is ready for another turn (the loop does not go idle
+  /// after this one).
+  [[nodiscard]] bool RunReady() const { return !ready_line_.empty(); }
   /// The monotonic time the loop waits until with no run ready: the earliest
   /// deadline of the scheduled runs; nullopt when there is none.
   [[nodiscard]] std::optional<Nanoseconds> NextDeadline() const;

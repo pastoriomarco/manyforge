@@ -473,7 +473,6 @@ make_retained_ros2_control_gripper_backends(
   // Each target: its exact commanded binding and channel, its configuration.
   std::vector<RetainedExecutionStateSinkBinding> sinks;
   sinks.reserve(targets.size());
-  bool pneumatic_display = false;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
@@ -486,9 +485,7 @@ make_retained_ros2_control_gripper_backends(
         (!no_output && !config.arm.measured_joint_state_lane) ||
         (no_output && config.arm.gripper_controller) || !binding.value().control_path ||
         binding.value().control_path->state_authority_class != core::StateAuthorityClass::kCommanded ||
-        channel->binding().value() != binding.value() || binding.value().resources.size() != 1U ||
-        binding.value().controllable_component_id !=
-            targets.front().binding.value().controllable_component_id)
+        channel->binding().value() != binding.value() || binding.value().resources.size() != 1U)
       throw std::invalid_argument("ROS gripper-only backend requires its exact commanded binding/transport");
     const auto group = sole_compiled_group(binding, "ROS gripper-only binding");
     if (config.gripper->group_id != group ||
@@ -498,7 +495,6 @@ make_retained_ros2_control_gripper_backends(
     // feedback paths retain their display-only callback.
     sinks.push_back({group, channel, true});
     if (config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
-      pneumatic_display = true;
       // Gripper callbacks run on the handle's executor: internal lease.
       const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
           handle->weak_from_this();
@@ -555,12 +551,11 @@ make_retained_ros2_control_gripper_backends(
       no_output ? std::nullopt : component.arm.measured_joint_state_lane);
   if (!bound.ok()) throw std::invalid_argument(bound.error().message);
   handle->InstallTransportFactory(std::move(transport_factory));
-  if (pneumatic_display)
-    for (const auto &target : targets)
-      if (target.config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
-        const auto display = handle->BindGripperDisplayChannel(target.state_channel);
-        if (!display.ok()) throw std::invalid_argument(display.error().message);
-      }
+  for (const auto &target : targets)
+    if (target.config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
+      const auto display = handle->BindGripperDisplayChannel(target.state_channel);
+      if (!display.ok()) throw std::invalid_argument(display.error().message);
+    }
   if (!component.defer_ros_start) handle->StartBackend();
   // Aliasing ownership keeps the actual transport, scheduler borrowing and
   // controller observations alive until the component owner drains. Every

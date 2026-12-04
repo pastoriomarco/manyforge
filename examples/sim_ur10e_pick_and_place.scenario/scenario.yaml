@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:d148493c68938d5ffd7de2f5896f4acb6ebb02251a087bba8e8c617df7688c71",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.0"
+    "manyforge_version": "0.4.1"
   },
   "scenario_id": "sim_ur10e_pick_and_place",
   "source_snapshot": {

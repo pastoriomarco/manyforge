@@ -1595,9 +1595,12 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   EXPECT_TRUE(handle->OwnsGripper(backends[1].get(), inner));
   EXPECT_TRUE(handle->OwnsBinding(outer));
   EXPECT_TRUE(handle->OwnsBinding(inner));
-  EXPECT_TRUE(handle->gripper_transport_readiness_snapshot("outer").has_value());
-  EXPECT_TRUE(handle->gripper_transport_readiness_snapshot("inner").has_value());
-  EXPECT_FALSE(handle->gripper_transport_readiness_snapshot("gripper.target").has_value());
+  const auto *ros_backend =
+      dynamic_cast<const ros2_control_execution::Ros2GripperCommandBackend *>(backends[0].get());
+  ASSERT_NE(ros_backend, nullptr);
+  EXPECT_TRUE(ros_backend->gripper_transport_readiness("outer").configured);
+  EXPECT_TRUE(ros_backend->gripper_transport_readiness("inner").configured);
+  EXPECT_FALSE(ros_backend->gripper_transport_readiness("gripper.target").configured);
   // Each target rebinds its own route only.
   EXPECT_FALSE(handle->RebindGripperRoute(jaw_pair_binding("other"), inner_channel).ok());
   EXPECT_TRUE(handle->RebindGripperRoute(inner, inner_channel).ok());

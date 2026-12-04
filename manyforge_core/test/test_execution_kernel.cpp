@@ -520,15 +520,16 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
     return {true, gripper_status.command_id, gripper_status.generation, std::nullopt};
   }
 
-  void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
+  // The targets the engine fenced and reopened, in call order.
+  std::mutex targets_mutex;
+  std::vector<std::string> fenced_targets;
+  std::vector<std::string> reopened_targets;
+  void invalidate_gripper_target_commands(const std::string &gripper_id,
                                         GripperInvalidationReason reason) noexcept override {
-    invalidate_gripper_commands(reason);
-  }
-  Result<void> try_authorize_gripper_target_commands(
-      const std::string &/* gripper_id */) noexcept override {
-    return try_authorize_gripper_commands();
-  }
-  void invalidate_gripper_commands(GripperInvalidationReason reason) noexcept override {
+    {
+      std::lock_guard target_lock(targets_mutex);
+      fenced_targets.push_back(gripper_id);
+    }
     std::lock_guard<std::mutex> lock(gripper_mutex);
     gripper_admission_blocked.store(true, std::memory_order_release);
     last_gripper_invalidation_reason.store(reason, std::memory_order_release);
@@ -537,10 +538,15 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
     ++gripper_status.generation;
     ++gripper_status.revision;
   }
-
-  void authorize_gripper_commands() noexcept override {
+  Result<void> try_authorize_gripper_target_commands(
+      const std::string &gripper_id) noexcept override {
+    {
+      std::lock_guard target_lock(targets_mutex);
+      reopened_targets.push_back(gripper_id);
+    }
     std::lock_guard<std::mutex> lock(gripper_mutex);
     gripper_admission_blocked.store(false, std::memory_order_release);
+    return Result<void>::Ok();
   }
 
 };
@@ -2939,6 +2945,9 @@ TEST_F(ExecutionKernelTest, IndependentGripperParticipantHasNoMotionLifecycleOrW
   }
   EXPECT_EQ(context.gripper_invalidation_count.load(), invalidations);
   EXPECT_EQ(context.gripper_command_count.load(), 1);
+  // No target of the gripper was fenced or reopened by the arm.
+  EXPECT_TRUE(context.fenced_targets.empty());
+  EXPECT_TRUE(context.reopened_targets.empty());
 }
 
 TEST_F(ExecutionKernelTest, MotionParticipantRejectsPreparedCommandLifecycleWithoutEffect) {

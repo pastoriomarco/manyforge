@@ -58,6 +58,10 @@ jobs:
             suite: headless
             image: manyforge-ros-lyrical-full
             command: ./scripts/test-all.sh headless
+          # Program engine, standalone graph with its tests (ROS-free).
+          - name: program-engine
+            suite: program-engine
+            command: ./scripts/test-all.sh engine
           - name: roboplan
             suite: roboplan
             image: manyforge-ros-lyrical-full

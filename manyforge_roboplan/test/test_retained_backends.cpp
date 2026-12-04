@@ -1466,19 +1466,14 @@ class GripperRuntimeOwnerTestBackend final : public IGripperCommandBackend,
   }
 
   void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
-                                        GripperInvalidationReason reason) noexcept override {
-    invalidate_gripper_commands(reason);
-  }
-  Result<void> try_authorize_gripper_target_commands(
-      const std::string &/* gripper_id */) noexcept override {
-    return try_authorize_gripper_commands();
-  }
-  void invalidate_gripper_commands(GripperInvalidationReason) noexcept override {
+                                        GripperInvalidationReason) noexcept override {
     std::lock_guard lock(mutex);
     status.state = GripperCommandState::kIdle;
   }
-
-  void authorize_gripper_commands() noexcept override {}
+  Result<void> try_authorize_gripper_target_commands(
+      const std::string &/* gripper_id */) noexcept override {
+    return Result<void>::Ok();
+  }
 
   ParticipantStopStageResultDTO TranslateStopStage(
       const ResolvedParticipantStopStageDTO&, const RemainingStopBudgetDTO&,

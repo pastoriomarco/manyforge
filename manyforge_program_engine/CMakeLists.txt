@@ -189,6 +189,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_stop_outcome
       test_run_owner
       test_cycle_owner
+      test_frame_bytes
       test_scene_preparation)
     # Prefixed: the targets stay unique inside the Headless graph.
     set(_target program_engine_${_engine_test})

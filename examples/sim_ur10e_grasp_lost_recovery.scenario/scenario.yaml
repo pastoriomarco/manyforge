@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:559b028516e339701a836d78324309077cbeb8559d3f49c21f13556321f2d86b",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.0"
+    "manyforge_version": "0.4.1"
   },
   "scenario_id": "sim_ur10e_grasp_lost_recovery",
   "source_snapshot": {

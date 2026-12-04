@@ -146,6 +146,37 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryWaitsForLateF4AssessmentBeforeDeci
   EXPECT_TRUE(after_close.wait()->deadline().has_value());
 }
 
+// OD-467 (2): a Stop or End arriving while the node waits for the Kernel's
+// assessment of its failed attempt (Result before F4) ends the node at once:
+// nothing is left to cancel and nothing more is sent.
+TEST(Dx4306ExamplesFixes, AnEndWhileWaitingForTheAssessmentEndsTheNodeAtOnce) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose",
+                         {{"target", Target()},
+                          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+                          {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+                          {"goal", Pose()},
+                          {"velocity_scale", Num(1.0)},
+                          {"acceleration_scale", Num(1.0)},
+                          {"planning_timeout_s", Num(2.0)},
+                          {"execution_timeout_s", Num(10.0)},
+                          {"automatic_retries", Num(3.0)},
+                          {"automatic_retry_delay_s", Num(1.0)},
+                          {"preempted_result", Text("failure")}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef first = context.LastRef();
+  ASSERT_TRUE(action
+                  ->Resume(context, ResultOf(first, OperationResult(
+                                                        10, "failed",
+                                                        {{"terminal_error", Obj({{"code", Text("ik_failed")},
+                                                                                 {"message", Text("no solution")}})}})))
+                  .running());  // waiting for the assessment
+  const std::size_t sent = context.sent.size();
+  EXPECT_TRUE(action->End(context).ended());
+  EXPECT_EQ(context.sent.size(), sent);
+}
+
 // OD-467 item 2: intervention evidence (the operation's own state) pushed
 // before the Kernel's current assessment of the failure does not decide
 // while the retry budget remains: the node waits for that assessment, which

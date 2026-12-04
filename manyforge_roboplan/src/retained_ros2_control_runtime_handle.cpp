@@ -1601,11 +1601,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
   bool no_output = false;
   for (const auto& binding : bindings) {
     const auto& id = binding.value().command_target_id.value();
-    if (!gripper || !binding.value().control_path ||
-        binding.value().controllable_component_id !=
-            bindings.front().value().controllable_component_id ||
-        std::any_of(targets.begin(), targets.end(),
-                    [&](const auto& target) { return target.id == id; }))
+    if (!gripper || !binding.value().control_path)
       return reject_owned("ros2_control_gripper_only_binding_invalid",
                           "Gripper-only transport requires its exact binding/controller/clock");
     no_output = no_output ||
@@ -4531,18 +4527,24 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
     const MockResetPositionStepDeadline deadline) {
   using Lifecycle = core::ComponentLifecycleStateDTO;
   // Bound at bind time and never rebound: no lock spans the backend's calls.
-  // The component's lifecycle is every gripper target's (OD-467 b). Its
-  // outcome is the combined one: it succeeds when every target did, and
-  // reports an effect when any target had one (kUncertain on a failure).
+  // The component's lifecycle is every gripper target's (OD-467 b): it
+  // succeeds when every target did. A failed Disable reports an effect when
+  // any target had one (kUncertain); a failed Enable or Prepare stops at
+  // the refusing step and reports that step's own outcome, as each target's
+  // was before.
   auto &gripper = *gripper_;
   using Result = ros2_control_execution::Ros2GripperLifecycleResult;
   Result combined{true, false, std::nullopt};
   const auto record = [&](const Result &result) {
-    combined.effect_started = combined.effect_started || result.effect_started;
     if (!result.succeeded && combined.succeeded) {
       combined.succeeded = false;
       combined.error = result.error;
+      if (target != Lifecycle::kDisabled) {
+        combined.effect_started = result.effect_started;
+        return;
+      }
     }
+    combined.effect_started = combined.effect_started || result.effect_started;
   };
   // An Isaac command transport has no remote command owner to prepare,
   // authorize or cancel: its lifecycle is the local request; transport
@@ -4575,8 +4577,12 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
                             : gripper.disable_lifecycle_gripper(gripper_targets_[index].id,
                                                                 cancellation, deadline));
   } else {
-    // Prepare every target, and only then authorize them: a target that
-    // refuses leaves none of them authorized.
+    // All targets or none (E4): every target is prepared before any is
+    // authorized, and a target that refuses its preparation leaves none of
+    // them authorized. Preparation refuses everything that could make a
+    // later authorization fail, so once all are prepared, authorization
+    // does not fail part-way (a transport Recover cannot race this Enable:
+    // TryTransportRecovery gates it).
     for (const auto &gripper_target : gripper_targets_) {
       if (!combined.succeeded) break;
       const auto decided = isaac(gripper_target.id);
@@ -5062,20 +5068,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
       observation.guard_fault = "A required old-epoch goal cancel remains unresolved";
   }
   return observation;
-}
-
-std::optional<ros2_control_execution::Ros2GripperTransportReadinessSnapshot>
-RetainedRos2ControlRuntimeHandle::gripper_transport_readiness_snapshot(
-    const std::string &gripper_id) const {
-  ros2_control_execution::Ros2GripperCommandBackend *gripper = nullptr;
-  {
-    std::lock_guard lock(mutex_);
-    if (FindGripperTargetLocked(gripper_id)) gripper = gripper_.get();
-  }
-  if (!gripper) {
-    return std::nullopt;
-  }
-  return gripper->gripper_transport_readiness(gripper_id);
 }
 
 } // namespace manyforge::roboplan_backend

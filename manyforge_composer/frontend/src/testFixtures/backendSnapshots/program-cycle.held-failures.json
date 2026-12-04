@@ -203,7 +203,7 @@
     "node_attempt_id": 1,
     "node_instance_id": "a",
     "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-    "offer_revision": 1,
+    "offer_revision": 5,
     "operation_id": 4,
     "operation_revision": 1,
     "origin": {
@@ -495,7 +495,7 @@
       "node_attempt_id": 1,
       "node_instance_id": "a",
       "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-      "offer_revision": 1,
+      "offer_revision": 5,
       "operation_id": 4,
       "operation_revision": 1,
       "origin": {
@@ -567,7 +567,7 @@
           "node_attempt_id": 1,
           "node_instance_id": "a",
           "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-          "offer_revision": 1,
+          "offer_revision": 5,
           "operation_id": 4,
           "operation_revision": 1,
           "origin": {
@@ -639,7 +639,7 @@
           "node_attempt_id": 2,
           "node_instance_id": "b",
           "offer_id": "sha256:d9fbc5d02f34d939d53337a6731e496ab568e02af12d338a25ba18d22f0acb44",
-          "offer_revision": 2,
+          "offer_revision": 6,
           "operation_id": 5,
           "operation_revision": 1,
           "origin": {

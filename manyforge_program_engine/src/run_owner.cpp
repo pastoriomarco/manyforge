@@ -357,6 +357,9 @@ void RunOwner::PauseStop() {
   const std::string first = pause_stops_.front();
   pause_stops_.clear();
   StopGroups(stopped, "failure_pause", first);
+  // The Stop sent makes the pauses' offers `containment_pending` (its
+  // answer ends it, Pending::For::kStopGroups): the run status is published.
+  Changed();
 }
 
 void RunOwner::OnTickStart() {
@@ -1692,8 +1695,10 @@ void RunOwner::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
                 {{"node_instance_id", Str(pending.node)}, {"code", Str(cause.code)}});
         return;
       }
-      if (NodeRecord *record = Node(pending.node); record != nullptr && record->attempt == pending.attempt)
+      if (NodeRecord *record = Node(pending.node); record != nullptr && record->attempt == pending.attempt) {
         NoteRecoveryRetirement(record->assessment_fact, pending.request);
+        Changed();  // OD-467 (h): the offer and the status follow the retirement
+      }
       if (scope_.hold_revision != pending.hold_revision) {
         // A newer Stop meanwhile: nothing is released (its own Resume does).
         if (pending.row.has_value())
@@ -3036,10 +3041,10 @@ namespace {
 
 /// runtime_controls.py `_digest`: SHA-256 of the domain, a NUL and the RFC
 /// 8785 bytes of the value.
-[[nodiscard]] std::string DomainDigest(const std::string_view domain, const Object &value) {
+[[nodiscard]] std::string DomainDigestOfBytes(const std::string_view domain, const std::string_view canonical) {
   std::string bytes(domain);
   bytes.push_back('\0');
-  bytes += content_identity::canonical_json(CanonicalValue(value));
+  bytes += canonical;
   return content_identity::sha256_digest(bytes);
 }
 
@@ -3147,6 +3152,11 @@ bool RunOwner::RetryPermitted(const std::string &node) const {
 }
 
 std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const NodeRecord &record) const {
+  return OfferOf(node, record, nullptr, nullptr);
+}
+
+std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const NodeRecord &record,
+                                               OfferMemo *const refresh, std::uint64_t *const revision) const {
   // runtime_controls.py `recovery_offer`, member for member.
   RecoveryOffer offer;
   offer.node_instance_id = node;
@@ -3181,39 +3191,18 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
   if (operator_stop && assessment != nullptr && TextMember(*assessment, "recovery_class") == "none" &&
       TextMember(*assessment, "status") == "unavailable")
     return std::nullopt;  // a released ordinary Stop's stale row
-  // The held node's own failure: details and origin only for a failure.
-  CanonicalValue details;
-  CanonicalValue origin;
   if (operator_stop) {
     offer.reason_code = record.hold->outcome.reason_code.value_or("");
     offer.message = record.hold->outcome.message.value_or("");
   } else {
     offer.reason_code = record.failure_hold->code;
     offer.message = record.failure_hold->message;
-    if (!record.failure_hold->details.empty())
-      details = CanonicalValue(record.failure_hold->details);
-    const auto leaf_it = setup_.leaves.find(node);
-    origin = NodeFailureOrigin(node, leaf_it != setup_.leaves.end() ? &leaf_it->second : nullptr,
-                               *record.failure_hold);
   }
   const Object policy = RecoveryPolicyOf(node);
   const bool intervention_allowed = True(&policy, "allow_intervention");
   const auto used = retry_counts_.find(node);
   const std::uint64_t retries_used = used != retry_counts_.end() ? used->second : 0U;
   const bool retry_available = RetryPermitted(node);
-  // `manual_result_availability`.
-  bool manual_enabled = false;
-  std::string manual_reason = "operator_stop_requires_owner_recovery";
-  if (!operator_stop) {
-    if (!intervention_allowed) {
-      manual_reason = "manual_result_forbidden_by_captured_policy";
-    } else if (owner_task && !True(assessment, "acknowledged_non_moving")) {
-      manual_reason = "manual_result_owner_not_acknowledged";
-    } else {
-      manual_enabled = true;
-      manual_reason.clear();
-    }
-  }
   std::vector<Object> rows;
   if (const CanonicalValue *allowed = assessment != nullptr ? Member(*assessment, "allowed_actions") : nullptr;
       allowed != nullptr && allowed->is_array())
@@ -3272,82 +3261,120 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
       }
     actions.emplace_back(std::move(row));
   }
-  const Object manual{{"enabled", CanonicalValue(manual_enabled)},
-                      {"disabled_reason_code", manual_enabled ? CanonicalValue() : Str(manual_reason)}};
-  // The semantic material: the owner's observation deadline is freshness,
-  // not offer semantics.
-  CanonicalValue owner_material;
-  if (assessment != nullptr) {
-    Object trimmed;
-    for (const auto &[name, value] : *assessment)
-      if (name != "observed_state_valid_until_ns")
-        trimmed.emplace_back(name, value);
-    owner_material = CanonicalValue(std::move(trimmed));
+  // OD-467 (h): a read never moves the memo or the revision; RefreshOffers
+  // does, at every change of the running cycle (only it needs the
+  // semantic material).
+  if (refresh == nullptr) {
+    offer.wire = offer_memo_.at(node).second;
+  } else {
+    // The held node's own failure: details and origin only for a failure.
+    CanonicalValue details;
+    CanonicalValue origin;
+    if (!operator_stop) {
+      if (!record.failure_hold->details.empty())
+        details = CanonicalValue(record.failure_hold->details);
+      const auto leaf_it = setup_.leaves.find(node);
+      origin = NodeFailureOrigin(node, leaf_it != setup_.leaves.end() ? &leaf_it->second : nullptr,
+                                 *record.failure_hold);
+    }
+    // `manual_result_availability`.
+    bool manual_enabled = false;
+    std::string manual_reason = "operator_stop_requires_owner_recovery";
+    if (!operator_stop) {
+      if (!intervention_allowed) {
+        manual_reason = "manual_result_forbidden_by_captured_policy";
+      } else if (owner_task && !True(assessment, "acknowledged_non_moving")) {
+        manual_reason = "manual_result_owner_not_acknowledged";
+      } else {
+        manual_enabled = true;
+        manual_reason.clear();
+      }
+    }
+    const Object manual{{"enabled", CanonicalValue(manual_enabled)},
+                        {"disabled_reason_code", manual_enabled ? CanonicalValue() : Str(manual_reason)}};
+    // The semantic material: the owner's observation deadline is freshness,
+    // not offer semantics.
+    CanonicalValue owner_material;
+    if (assessment != nullptr) {
+      Object trimmed;
+      for (const auto &[name, value] : *assessment)
+        if (name != "observed_state_valid_until_ns")
+          trimmed.emplace_back(name, value);
+      owner_material = CanonicalValue(std::move(trimmed));
+    }
+    const Object fences = Fences();
+    Object material{{"cycle_generation", Count(CycleGeneration())},
+                    {"program_run_id", Count(setup_.program_run_id)},
+                    {"node_instance_id", Str(node)},
+                    {"node_attempt_id", Count(record.attempt)},
+                    {"application_start_id", Str(ApplicationStartId())},
+                    {"owner_assessment", owner_material},
+                    {"actions", CanonicalValue(actions)},
+                    {"manual_result", CanonicalValue(manual)},
+                    {"policy", CanonicalValue(policy)},
+                    {"retries_used", Count(retries_used)},
+                    {"recovery_fences", CanonicalValue(fences)},
+                    {"reason_code", Str(offer.reason_code)},
+                    {"message", Str(offer.message)},
+                    {"details", details},
+                    {"origin", origin}};
+    // The opaque offer also fences a newer selection Stop.
+    if (operator_stop && scope_.held_nodes.contains(node) && scope_.hold_revision.has_value())
+      material.emplace_back("hold_revision", Count(*scope_.hold_revision));
+    // A new offer when the material's canonical bytes changed (equal
+    // material: equal bytes, no encoding).
+    auto &memo = *refresh;
+    if (memo.first != material) {
+      std::string bytes = content_identity::canonical_json(CanonicalValue(material));
+      if (bytes == content_identity::canonical_json(CanonicalValue(memo.first))) {
+        memo.first = std::move(material);
+      } else {
+        ++*revision;
+        std::string status = assessment != nullptr ? TextMember(*assessment, "status") : std::string();
+        if (True(assessment, "acknowledged_non_moving"))
+          status = "retry_ready";
+        else if (status.empty())
+          status = "action_required";
+        const std::string recovery_class =
+            assessment != nullptr && !TextMember(*assessment, "recovery_class").empty()
+                ? TextMember(*assessment, "recovery_class")
+                : std::string("unknown_fault");
+        Object wire{{"schema_version", Str("manyforge.cycle_recovery_offer.v6")},
+                    {"offer_id", Str(DomainDigestOfBytes("manyforge.cycle_recovery_offer.v6", bytes))},
+                    {"offer_revision", Count(*revision)},
+                    {"generated_at_ns",
+                     Count(setup_.clock != nullptr ? static_cast<std::uint64_t>(setup_.clock->Now()) : 0U)},
+                    {"kernel_assessment_revision", MemberOr(assessment, "assessment_revision", Count(0U))},
+                    {"control_command_epoch", MemberOr(assessment, "control_command_epoch", Count(0U))},
+                    {"operation_id", operation_id},
+                    {"operation_revision", MemberOr(assessment, "operation_revision", CanonicalValue())},
+                    {"program_run_id", Count(setup_.program_run_id)},
+                    {"program_binding_id", MemberOr(&setup_.capture, "program_binding_id", CanonicalValue())},
+                    {"node_instance_id", Str(node)},
+                    {"node_attempt_id", Count(record.attempt)},
+                    {"participants", MemberOr(assessment, "participants", CanonicalValue(CanonicalValue::Array{}))},
+                    {"graph_revision", MemberOr(&setup_.capture, "graph_revision", CanonicalValue())},
+                    {"retained_bundle_id", MemberOr(&setup_.capture, "retained_bundle_id", CanonicalValue())},
+                    {"cycle_generation", Count(CycleGeneration())}};
+        for (const auto &fence : fences)
+          wire.push_back(fence);
+        wire.insert(wire.end(),
+                    {{"status", Str(status)},
+                     {"recovery_class", Str(recovery_class)},
+                     {"actions", CanonicalValue(actions)},
+                     {"manual_result", CanonicalValue(manual)},
+                     {"reason_code", Str(offer.reason_code)},
+                     {"message", Str(offer.message)},
+                     {"details", details},
+                     {"origin", origin},
+                     {"evidence_refs", MemberOr(assessment, "evidence_refs", CanonicalValue(CanonicalValue::Array{}))},
+                     {"policy", CanonicalValue(policy)},
+                     {"retries_used", Count(retries_used)}});
+        memo = {std::move(material), std::move(wire)};
+      }
+    }
+    offer.wire = memo.second;
   }
-  const Object fences = Fences();
-  Object material{{"cycle_generation", Count(CycleGeneration())},
-                  {"program_run_id", Count(setup_.program_run_id)},
-                  {"node_instance_id", Str(node)},
-                  {"node_attempt_id", Count(record.attempt)},
-                  {"application_start_id", Str(ApplicationStartId())},
-                  {"owner_assessment", owner_material},
-                  {"actions", CanonicalValue(actions)},
-                  {"manual_result", CanonicalValue(manual)},
-                  {"policy", CanonicalValue(policy)},
-                  {"retries_used", Count(retries_used)},
-                  {"recovery_fences", CanonicalValue(fences)},
-                  {"reason_code", Str(offer.reason_code)},
-                  {"message", Str(offer.message)},
-                  {"details", details},
-                  {"origin", origin}};
-  // The opaque offer also fences a newer selection Stop.
-  if (operator_stop && scope_.held_nodes.contains(node) && scope_.hold_revision.has_value())
-    material.emplace_back("hold_revision", Count(*scope_.hold_revision));
-  const std::string key = DomainDigest("manyforge.cycle_recovery_offer.semantic.v4", material);
-  auto &memo = offer_memo_[node];
-  if (memo.first != key) {
-    ++offer_revision_;
-    std::string status = assessment != nullptr ? TextMember(*assessment, "status") : std::string();
-    if (True(assessment, "acknowledged_non_moving"))
-      status = "retry_ready";
-    else if (status.empty())
-      status = "action_required";
-    const std::string recovery_class =
-        assessment != nullptr && !TextMember(*assessment, "recovery_class").empty()
-            ? TextMember(*assessment, "recovery_class")
-            : std::string("unknown_fault");
-    Object wire{{"schema_version", Str("manyforge.cycle_recovery_offer.v6")},
-                {"offer_id", Str(DomainDigest("manyforge.cycle_recovery_offer.v6", material))},
-                {"offer_revision", Count(offer_revision_)},
-                {"generated_at_ns", Count(setup_.clock != nullptr ? static_cast<std::uint64_t>(setup_.clock->Now()) : 0U)},
-                {"kernel_assessment_revision", MemberOr(assessment, "assessment_revision", Count(0U))},
-                {"control_command_epoch", MemberOr(assessment, "control_command_epoch", Count(0U))},
-                {"operation_id", operation_id},
-                {"operation_revision", MemberOr(assessment, "operation_revision", CanonicalValue())},
-                {"program_run_id", Count(setup_.program_run_id)},
-                {"program_binding_id", MemberOr(&setup_.capture, "program_binding_id", CanonicalValue())},
-                {"node_instance_id", Str(node)},
-                {"node_attempt_id", Count(record.attempt)},
-                {"participants", MemberOr(assessment, "participants", CanonicalValue(CanonicalValue::Array{}))},
-                {"graph_revision", MemberOr(&setup_.capture, "graph_revision", CanonicalValue())},
-                {"retained_bundle_id", MemberOr(&setup_.capture, "retained_bundle_id", CanonicalValue())},
-                {"cycle_generation", Count(CycleGeneration())}};
-    for (const auto &fence : fences)
-      wire.push_back(fence);
-    wire.insert(wire.end(), {{"status", Str(status)},
-                             {"recovery_class", Str(recovery_class)},
-                             {"actions", CanonicalValue(actions)},
-                             {"manual_result", CanonicalValue(manual)},
-                             {"reason_code", Str(offer.reason_code)},
-                             {"message", Str(offer.message)},
-                             {"details", details},
-                             {"origin", origin},
-                             {"evidence_refs", MemberOr(assessment, "evidence_refs", CanonicalValue(CanonicalValue::Array{}))},
-                             {"policy", CanonicalValue(policy)},
-                             {"retries_used", Count(retries_used)}});
-    memo = {key, std::move(wire)};
-  }
-  offer.wire = memo.second;
   offer.offer_id = TextMember(offer.wire, "offer_id");
   offer.offer_revision = CountMember(offer.wire, "offer_revision").value_or(0U);
   offer.status = TextMember(offer.wire, "status");
@@ -3371,20 +3398,51 @@ std::vector<RecoveryOffer> RunOwner::Offers() const {
   return offers;
 }
 
-std::optional<RecoveryOffer> RunOwner::FocusedOffer() const {
-  // runtime.py `_recovery_offer`: a failure hold first, else an operator
-  // Stop hold.
-  auto offers = Offers();
+namespace {
+
+/// runtime.py `_recovery_offer`: a failure hold first, else an operator
+/// Stop hold.
+[[nodiscard]] std::optional<std::size_t> Focused(const std::vector<RecoveryOffer> &offers) {
   for (const std::string_view kind : {"failure", "operator_stop"})
-    for (auto &offer : offers)
-      if (offer.kind == kind)
-        return std::move(offer);
+    for (std::size_t at = 0U; at < offers.size(); ++at)
+      if (offers[at].kind == kind)
+        return at;
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<RecoveryOffer> RunOwner::FocusedOffer() const {
+  auto offers = Offers();
+  if (const auto at = Focused(offers))
+    return std::move(offers[*at]);
   return std::nullopt;
 }
 
 std::vector<Object> RunOwner::QuestionOffers() const {
-  // runtime_controls.py `operator_question_offer`, one per asking node.
+  // OD-467 (h): as RefreshOffers last left them.
   std::vector<Object> offers;
+  for (const auto &[node, record] : nodes_)
+    if (record.question.has_value())
+      offers.push_back(question_memo_.at(node).second);
+  return offers;
+}
+
+void RunOwner::RefreshOffers() {
+  // OD-467 (h): in the order the frame reads them (Offers(), then the
+  // questions), so the revisions advance as a frame built now would show.
+  bool asked = false;
+  for (const auto &[node, record] : nodes_) {
+    if (record.offer_id != 0U)
+      static_cast<void>(OfferOf(node, record, &offer_memo_[node], &offer_revision_));
+    asked = asked || record.question.has_value();
+  }
+  if (asked)  // no question: nothing to refresh (no fences, no second walk)
+    RefreshQuestions();
+}
+
+void RunOwner::RefreshQuestions() {
+  // runtime_controls.py `operator_question_offer`, one per asking node.
   const Object fences = Fences();
   for (const auto &[node, record] : nodes_) {
     if (!record.question.has_value())
@@ -3411,20 +3469,24 @@ std::vector<Object> RunOwner::QuestionOffers() const {
                     {"application_start_id", Str(ApplicationStartId())},
                     {"recovery_fences", CanonicalValue(fences)}};
     material.insert(material.end(), question.begin(), question.end());
-    const std::string key = DomainDigest("manyforge.program_operator_question.semantic.v1", material);
+    // A new offer when the material's canonical bytes changed (equal
+    // material: equal bytes, no encoding).
     auto &memo = question_memo_[node];
-    if (memo.first != key) {
-      ++offer_revision_;
-      Object wire{{"schema_version", Str("manyforge.program_operator_question.v1")},
-                  {"offer_id", Str(DomainDigest("manyforge.program_operator_question.v1", material))},
-                  {"offer_revision", Count(offer_revision_)},
-                  {"program_run_id", Count(setup_.program_run_id)}};
-      wire.insert(wire.end(), question.begin(), question.end());
-      memo = {key, std::move(wire)};
+    if (memo.first == material)
+      continue;
+    std::string bytes = content_identity::canonical_json(CanonicalValue(material));
+    if (bytes == content_identity::canonical_json(CanonicalValue(memo.first))) {
+      memo.first = std::move(material);
+      continue;
     }
-    offers.push_back(memo.second);
+    ++offer_revision_;
+    Object wire{{"schema_version", Str("manyforge.program_operator_question.v1")},
+                {"offer_id", Str(DomainDigestOfBytes("manyforge.program_operator_question.v1", bytes))},
+                {"offer_revision", Count(offer_revision_)},
+                {"program_run_id", Count(setup_.program_run_id)}};
+    wire.insert(wire.end(), question.begin(), question.end());
+    memo = {std::move(material), std::move(wire)};
   }
-  return offers;
 }
 
 void RunOwner::Audit(std::string kind, Object facts) {
@@ -3448,15 +3510,11 @@ void RunOwner::RecordMockStart(const std::string &node, const NodeRecord &record
   // v2_owner.py `_mock_simulation_start`: one record per acknowledged START
   // (the host sends it on the request's first answer only), its rows split
   // by the host's status.
-  if (!start.is_object())
-    return;
   const Object &answer = start.as_object();
   CanonicalValue::Array applied;
   CanonicalValue::Array inactive;
   if (const CanonicalValue *signals = Member(answer, "signals"); signals != nullptr && signals->is_array())
     for (const auto &row : signals->as_array()) {
-      if (!row.is_object())
-        continue;
       const CanonicalValue *signal = Member(row.as_object(), "signal");
       const std::string status = TextMember(row.as_object(), "status");
       if (signal != nullptr && (status == "applied" || status == "inactive"))
@@ -3638,12 +3696,12 @@ namespace {
   return status;  // idle, running, stopping, held
 }
 
-[[nodiscard]] std::map<std::string, std::string, std::less<>> V6NodeStatuses(
-    const std::map<std::string, std::string, std::less<>> &statuses, const StopScope &scope) {
-  std::map<std::string, std::string, std::less<>> mapped;
-  for (const auto &[node, status] : statuses)
-    mapped.emplace(node, std::string(V6NodeStatus(status, scope.held_nodes.contains(node))));
-  return mapped;
+/// The engine's statuses in their v6 names, in place.
+void ToV6NodeStatuses(std::map<std::string, std::string, std::less<>> &statuses, const StopScope &scope) {
+  for (auto &[node, status] : statuses)
+    if (const std::string_view shown = V6NodeStatus(status, scope.held_nodes.contains(node));
+        shown.data() != status.data())
+      status.assign(shown);
 }
 
 }  // namespace
@@ -3773,9 +3831,11 @@ Object RunOwner::StatusObject() const {
           break;
       }
   }
+  const auto shown = NodeStatuses();
   Object statuses;
-  for (const auto &[node, status] : V6NodeStatuses(NodeStatuses(), scope_))
-    statuses.emplace_back(node, Str(status));
+  statuses.reserve(shown.size());
+  for (const auto &[node, status] : shown)
+    statuses.emplace_back(node, Str(V6NodeStatus(status, scope_.held_nodes.contains(node))));
   // B's `tree_status`: the root's status (invalid before the run's tree and
   // once it was ended).
   std::string_view tree = run_ != nullptr ? "running" : "invalid";
@@ -3896,12 +3956,6 @@ Object RunOwner::ExecutionSelections() const {
   // to a held or mixed selection of a running run with no blocking reason.
   const bool eligible = state_ == RunState::kRunning || state_ == RunState::kInterventionRequired;
   const bool halted = state_ == RunState::kHalting || state_ == RunState::kHalted;
-  auto selections = setup_.groups;
-  if (!selections.contains("all")) {
-    // The built-in `all`: every node of the tree (program.py
-    // `_resolve_execution_selections`, 1300-1322), named groups or not.
-    selections.emplace("all", setup_.node_ids);
-  }
   // F3's scope: the Program-node Stop holds (`program_held_nodes`: [held
   // node index, requesting node index]) and the Kernel's release block.
   std::map<std::string, std::string, std::less<>> program_holds;
@@ -3918,9 +3972,12 @@ Object RunOwner::ExecutionSelections() const {
           program_holds.emplace(setup_.node_ids[*held_at], setup_.node_ids[*by_at]);
       }
   }
-  std::set<std::string, std::less<>> effectful;
+  // No Program motion is active and none can start until a release: every
+  // effectful node (of any selection) is held and settled (B `motion_held`).
+  bool effectful = false;
+  bool motion_settled = true;
   CanonicalValue::Array groups;
-  for (const auto &[group, nodes] : selections) {
+  const auto select = [&](const std::string &group, const std::vector<std::string> &nodes) {
     GroupState row = GroupStateOf(nodes);
     // program_run_owner.py `_selection_observation`: a run that is not
     // running names why (`program_run_not_running`); its groups are
@@ -3931,13 +3988,29 @@ Object RunOwner::ExecutionSelections() const {
       if (!halted)
         row.state = "unavailable";
     }
+    // OD-342 `_program_stop_fields`: `program` when the whole group is held
+    // and each stopped node is held by a Program node's own Stop; the first
+    // such node's (by id) requester.
     std::size_t held = 0U;
     std::size_t ordinary = 0U;
+    bool all_held = true;
+    bool program_held = true;
+    const std::string *first_stopped = nullptr;
     for (const auto &node : nodes) {
-      effectful.insert(node);
-      if (scope_.held_nodes.contains(node)) {
+      const bool node_held = scope_.held_nodes.contains(node);
+      const bool ready = scope_.ready_nodes.contains(node);
+      if (node_held) {
         ++held;
-        ordinary += scope_.ready_nodes.contains(node) ? 0U : 1U;
+        ordinary += ready ? 0U : 1U;
+      }
+      all_held = all_held && node_held;
+      effectful = true;
+      motion_settled = motion_settled && node_held && !scope_.stopping_nodes.contains(node) &&
+                       !scope_.faulted_nodes.contains(node);
+      if (!ready) {
+        program_held = program_held && program_holds.contains(node);
+        if (first_stopped == nullptr || node < *first_stopped)
+          first_stopped = &node;
       }
     }
     bool release = eligible && !row.reason.has_value() &&
@@ -4012,26 +4085,11 @@ Object RunOwner::ExecutionSelections() const {
     CanonicalValue::Array resource_ids;
     for (const auto &resource : resources)
       resource_ids.push_back(Str(resource));
-    // OD-342 `_program_stop_fields`: `program` when the whole group is held
-    // and each stopped node is held by a Program node's own Stop; the first
-    // such node's requester.
     CanonicalValue stopped_by;
     CanonicalValue stopped_by_node;
-    {
-      std::vector<std::string> sorted(nodes.begin(), nodes.end());
-      std::sort(sorted.begin(), sorted.end());
-      std::vector<std::string> stopped;
-      for (const auto &node : sorted)
-        if (!scope_.ready_nodes.contains(node))
-          stopped.push_back(node);
-      const bool all_held = std::all_of(nodes.begin(), nodes.end(),
-                                        [this](const auto &node) { return scope_.held_nodes.contains(node); });
-      const bool program_held = std::all_of(stopped.begin(), stopped.end(),
-                                            [&program_holds](const auto &node) { return program_holds.contains(node); });
-      if (!stopped.empty() && all_held && program_held) {
-        stopped_by = Str("program");
-        stopped_by_node = Str(program_holds.at(stopped.front()));
-      }
+    if (first_stopped != nullptr && all_held && program_held) {
+      stopped_by = Str("program");
+      stopped_by_node = Str(program_holds.at(*first_stopped));
     }
     // A halted run holds every node (the Halt's freeze); during a Halt the
     // stopped work per group is not known.
@@ -4053,14 +4111,22 @@ Object RunOwner::ExecutionSelections() const {
         {"resource_ids", CanonicalValue(std::move(resource_ids))},
         {"stopped_by", stopped_by},
         {"stopped_by_node_instance_id", stopped_by_node}}));
+  };
+  // The named groups, and the built-in `all` (every node of the tree,
+  // program.py `_resolve_execution_selections`, 1300-1322) in its place
+  // among them by id, unless a named group is `all`.
+  static const std::string kAll = "all";
+  bool all_listed = setup_.groups.contains(kAll);
+  for (const auto &[group, nodes] : setup_.groups) {
+    if (!all_listed && kAll < group) {
+      select(kAll, setup_.node_ids);
+      all_listed = true;
+    }
+    select(group, nodes);
   }
-  // No Program motion is active and none can start until a release: every
-  // effectful node is held and settled (B `motion_held`).
-  const bool motion_held =
-      eligible && !effectful.empty() && std::all_of(effectful.begin(), effectful.end(), [this](const auto &node) {
-        return scope_.held_nodes.contains(node) && !scope_.stopping_nodes.contains(node) &&
-               !scope_.faulted_nodes.contains(node);
-      });
+  if (!all_listed)
+    select(kAll, setup_.node_ids);
+  const bool motion_held = eligible && effectful && motion_settled;
   return {{"hold_revision", Count(scope_.hold_revision.value_or(0U))},
           {"motion_held", CanonicalValue(motion_held)},
           {"groups", CanonicalValue(std::move(groups))}};
@@ -4073,12 +4139,13 @@ Object RunOwner::RuntimeControlsObject(const bool cycle_running) const {
   CanonicalValue::Array holds;
   CanonicalValue::Array questions;
   if (cycle_running) {
-    if (const auto offer = FocusedOffer())
-      focused = CanonicalValue(offer->wire);
+    const auto offers = Offers();
+    if (const auto at = Focused(offers))
+      focused = CanonicalValue(offers[*at].wire);
     // Every failure hold with its own motion groups and captured Stop scope
     // (`_recovery_offers`, program_runtime.py `node_motion_groups`: the named
     // groups containing the node, or `all`).
-    for (const auto &offer : Offers()) {
+    for (const auto &offer : offers) {
       if (offer.kind != "failure")
         continue;
       CanonicalValue::Array groups;
@@ -4158,11 +4225,15 @@ void RunOwner::PublishMotionGroupStates() {
 }
 
 void RunOwner::Changed() {
+  // OD-467 (h): the offers and `offer_revision` follow the run's state here;
+  // building the status only reads them.
+  RefreshOffers();
   PublishMotionGroupStates();
   // The status's `node_status_revision` moves with the shown statuses.
   if (run_ != nullptr)
     composite_revision_seen_ = run_->composite_revision();
-  auto statuses = V6NodeStatuses(NodeStatuses(), scope_);
+  auto statuses = NodeStatuses();
+  ToV6NodeStatuses(statuses, scope_);
   if (statuses != node_statuses_seen_) {
     node_statuses_seen_ = std::move(statuses);
     ++node_status_revision_;

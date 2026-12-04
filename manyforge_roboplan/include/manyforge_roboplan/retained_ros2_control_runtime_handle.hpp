@@ -814,11 +814,6 @@ public:
 
   [[nodiscard]] RetainedRos2ControlArmActivity arm_activity() const;
 
-  /// Read-only transport diagnostics for one bound gripper target.
-  [[nodiscard]] std::optional<
-      ros2_control_execution::Ros2GripperTransportReadinessSnapshot>
-  gripper_transport_readiness_snapshot(const std::string &gripper_id) const;
-
   /// The arm's motion control domain, if bound.
   [[nodiscard]] std::optional<core::ControlDomainId> motion_domain() const;
 

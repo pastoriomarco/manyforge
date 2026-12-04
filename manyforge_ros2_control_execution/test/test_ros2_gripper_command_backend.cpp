@@ -161,8 +161,8 @@ TEST(Ros2GripperCommandBackendTest, TerminalCloseRefusesReauthorizationAndPneuma
             Ros2GripperCommandBackend::LateCancelShutdownStatus::kSettled);
   for (const auto reason : {core::GripperInvalidationReason::kReset,
                             core::GripperInvalidationReason::kStop}) {
-    backend.invalidate_gripper_commands(reason);
-    const auto reopened = backend.try_authorize_gripper_commands();
+    backend.invalidate_gripper_target_commands("tool", reason);
+    const auto reopened = backend.try_authorize_gripper_target_commands("tool");
     ASSERT_FALSE(reopened.ok());
     EXPECT_EQ(reopened.error().code, "ros2_control_gripper_bridge_not_ready");
   }
@@ -638,7 +638,7 @@ TEST(Ros2GripperCommandBackendTest,
             ros2_control_fault_reason::kGripperNotConfigured);
 
   sink->set_joint_position("gripper", "finger_joint", 0.7);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   const auto closed = backend.validate_gripper_command(request);
   ASSERT_FALSE(closed.ok());
   EXPECT_EQ(closed.error().details.at("reason"),
@@ -788,8 +788,8 @@ TEST(Ros2GripperCommandBackendTest,
   const auto old_command = backend.command_gripper(make_gripper_request(
       0.0, 0.2, 0.0, "isaac_joint_state_effort", "dwell_elapsed"));
   ASSERT_TRUE(old_command.accepted);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
-  backend.authorize_gripper_commands();
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
+  static_cast<void>(backend.try_authorize_gripper_target_commands("tool"));
   const auto replacement = backend.command_gripper(make_gripper_request(
       0.7, 0.2, 0.0, "isaac_joint_state_effort", "dwell_elapsed"));
   ASSERT_TRUE(replacement.accepted);
@@ -892,7 +892,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto command = backend.command_gripper(make_gripper_request(
       0.0, 0.2, 0.0, "isaac_joint_state_effort", "dwell_elapsed"));
   ASSERT_TRUE(command.accepted);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
 
   clock.advance(1'000'000'000);
   scheduler.advance_to(clock.now());
@@ -906,7 +906,7 @@ TEST(Ros2GripperCommandBackendTest,
   ASSERT_FALSE(blocked.accepted);
   ASSERT_TRUE(blocked.error.has_value());
   EXPECT_EQ(blocked.error->code, "gripper_command_not_authorized");
-  backend.authorize_gripper_commands();
+  static_cast<void>(backend.try_authorize_gripper_target_commands("tool"));
   EXPECT_TRUE(
       backend
           .command_gripper(make_gripper_request(
@@ -984,8 +984,8 @@ TEST(
       << "controller-command progression must only enqueue scene projection";
 
   auto invalidate = std::async(std::launch::async, [&]() {
-    backend.invalidate_gripper_commands(
-        core::GripperInvalidationReason::kReset);
+    backend.invalidate_gripper_target_commands(
+        "tool", core::GripperInvalidationReason::kReset);
   });
   EXPECT_EQ(invalidate.wait_for(20ms), std::future_status::ready)
       << "stop/reset invalidation must not wait behind NRT scene projection";
@@ -1116,7 +1116,7 @@ TEST(Ros2GripperCommandBackendTest,
   });
   ASSERT_TRUE(sink->wait_for_read());
   const auto started = std::chrono::steady_clock::now();
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   EXPECT_LT(std::chrono::steady_clock::now() - started, 50ms);
   sink->release_read();
 
@@ -1191,7 +1191,7 @@ TEST(Ros2GripperCommandBackendTest,
   ASSERT_TRUE(admitted.accepted);
   ASSERT_EQ(scheduler.queued.size(), 1U);
 
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   EXPECT_EQ(scheduler.cancel_attempts, 1U);
   clock.advance(1'000'000'000);
   scheduler.queued.front()();
@@ -1546,7 +1546,7 @@ TEST(Ros2GripperCommandBackendTest, FaultedOwnerRetiresTimeoutWithoutSettlingGoa
       [&] { return Ros2GripperCommandBackendTestPeer::goal_accepted(backend, "tool"); }));
   ASSERT_TRUE(resources->notify_owner());
   ASSERT_TRUE(wait_for_gripper_fact([&] { return resources->executor_fault().has_value(); }));
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   const auto after_stop = backend.get_gripper_status("tool");
   EXPECT_EQ(after_stop.command_id, sent.command_id);
   EXPECT_EQ(after_stop.generation, sent.generation);
@@ -2046,7 +2046,7 @@ TEST(Ros2GripperCommandBackendTest,
   });
   ASSERT_TRUE(wait_for_gripper_fact([&] { scheduler.advance_to(clock.now()); return server.cancels.load() == 1U; }));
   EXPECT_EQ(disable.wait_for(20ms), std::future_status::timeout);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   std::this_thread::sleep_for(20ms);
   EXPECT_EQ(server.cancels.load(), 1U);
   server.result(0, true);
@@ -2092,7 +2092,7 @@ TEST(Ros2GripperCommandBackendTest,
         at_target ? 0.68 : 0.0, 0.2, 1.0, "ros_gripper_command",
         "driver_result")).accepted);
     ASSERT_TRUE(server.wait_for_goal());
-    backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+    backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
     const auto stopped = backend.get_gripper_status("tool");
     EXPECT_NE(stopped.state, core::GripperCommandState::kExecuting);
     EXPECT_TRUE(stopped.cancellation_pending);
@@ -2110,7 +2110,7 @@ TEST(Ros2GripperCommandBackendTest,
     }
     ASSERT_TRUE(wait_for_gripper_fact(
         [&] { return !backend.get_gripper_status("tool").cancellation_pending; }));
-    EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+    EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
   }
 }
 
@@ -2148,7 +2148,7 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_TRUE(with_effort.command.velocity.empty());
   // A goal is cancelled only after its cancel request (rcl_action refuses
   // EXECUTING -> CANCELED): a Stop sends it, the server then cancels.
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   ASSERT_TRUE(wait_for_gripper_fact([&] {
     scheduler.advance_to(clock.now());
     return server.cancels.load() == 1U;
@@ -2158,7 +2158,7 @@ TEST(Ros2GripperCommandBackendTest,
       [&] { return !backend.get_gripper_status("tool").cancellation_pending; }));
   EXPECT_NE(backend.get_gripper_status("tool").current_position,
             std::optional<double>{0.0});
-  ASSERT_TRUE(backend.try_authorize_gripper_commands().ok());
+  ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
 
   auto no_effort = make_gripper_request(0.0, 0.2, 0.0, "ros_gripper_command",
                                         "driver_result");
@@ -2230,14 +2230,14 @@ TEST(Ros2GripperCommandBackendTest,
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(state(), core::GripperCommandState::kExecuting);
     if (order == Case::kStopWhileWaiting) {
-      backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+      backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
       const auto stopped = backend.get_gripper_status("tool");
       EXPECT_NE(stopped.state, core::GripperCommandState::kExecuting);
       EXPECT_FALSE(stopped.cancellation_pending);
       EXPECT_TRUE(has_gripper_fact(stopped, "completed_by_natural_completion"));
       std::this_thread::sleep_for(20ms);
       EXPECT_EQ(server.cancels.load(), 0U);
-      EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+      EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
       continue;
     }
     clock.advance(150'000'000);
@@ -2296,14 +2296,14 @@ TEST(Ros2GripperCommandBackendTest,
       // The result deadline stays unscheduled: only the clock moves.
       clock.advance(200'000'000);
     }
-    backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+    backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
     const auto stopped = backend.get_gripper_status("tool");
     EXPECT_NE(stopped.state, core::GripperCommandState::kExecuting);
     if (which == Case::kReachedGoal) {
       EXPECT_FALSE(stopped.cancellation_pending);
       std::this_thread::sleep_for(20ms);
       EXPECT_EQ(server.cancels.load(), 0U);
-      EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+      EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
       continue;
     }
     if (which == Case::kDurationElapsed) {
@@ -2315,7 +2315,7 @@ TEST(Ros2GripperCommandBackendTest,
       server.result(0, true);
       ASSERT_TRUE(wait_for_gripper_fact(
           [&] { return !backend.get_gripper_status("tool").cancellation_pending; }));
-      EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+      EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
       continue;
     }
     // The server accepts the cancel and never sends a result.
@@ -2330,7 +2330,7 @@ TEST(Ros2GripperCommandBackendTest,
     EXPECT_FALSE(settled.cancellation_pending);
     EXPECT_EQ(settled.state, core::GripperCommandState::kIdle);
     EXPECT_FALSE(has_gripper_fact(settled, "completed_by_natural_completion"));
-    ASSERT_TRUE(backend.try_authorize_gripper_commands().ok());
+    ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
     ASSERT_TRUE(backend.command_gripper(make_gripper_request(
         0.7, 0.2, 1.0, "ros_gripper_command", "driver_result")).accepted);
     ASSERT_TRUE(server.wait_for_goal(2U));
@@ -2402,16 +2402,16 @@ TEST(Ros2GripperCommandBackendTest,
       0.0, 0.2, 1.0, "ros_gripper_command", "driver_result")).accepted);
   ASSERT_TRUE(server.wait_for_goal());
 
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   ASSERT_TRUE(wait_for_gripper_fact([&] { scheduler.advance_to(clock.now()); return server.cancels.load() == 1U; }));
   // The server's ACCEPT of the fenced command's cancel is its terminal;
   // no result is needed, and a later one changes nothing.
   ASSERT_TRUE(wait_for_gripper_fact([&] {
-    return backend.try_authorize_gripper_commands().ok();
+    return backend.try_authorize_gripper_target_commands("tool").ok();
   }));
   server.result(0, false);
   std::this_thread::sleep_for(50ms);
-  EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+  EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
   EXPECT_FALSE(backend.get_gripper_status("tool").admission_closed);
   EXPECT_EQ(server.cancels.load(), 1U);
 }
@@ -2589,7 +2589,7 @@ TEST(Ros2GripperCommandBackendTest,
       [&] { return server.accepted_goals.load() == 2U; }));
   // Pneumatic output is exempt from motion Stop. Reset closes its lifecycle
   // and cancels this goal whether its response has arrived or is still pending.
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   // The lifecycle cancel is queued on the StopControl lane (DX-4018), so the
   // manual scheduler must drive that lane for the cancel to be issued.
   ASSERT_TRUE(wait_for_gripper_fact([&] {
@@ -2599,7 +2599,7 @@ TEST(Ros2GripperCommandBackendTest,
            !backend.get_gripper_status("tool").cancellation_pending;
   }));
   EXPECT_TRUE(backend.get_gripper_status("tool").admission_closed);
-  EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+  EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
   lifetime.close();
   EXPECT_FALSE(
       resources->node()->get_node_base_interface()->get_context()->is_valid());
@@ -2630,7 +2630,7 @@ TEST(
   const auto before = backend.get_gripper_status("tool");
   EXPECT_EQ(before.state, core::GripperCommandState::kExecuting);
   EXPECT_FALSE(has_gripper_fact(before, "pneumatic_output_delivery_confirmed"));
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   const auto held = backend.get_gripper_status("tool");
   EXPECT_FALSE(held.admission_closed);
   EXPECT_GT(held.admission_generation, before.admission_generation);
@@ -2797,7 +2797,7 @@ TEST(Ros2GripperCommandBackendTest,
                       0.7, 0.2, 0.0, "ros_gripper_command", "output_delivery"))
                   .accepted);
   ASSERT_TRUE(server.wait_for_goal());
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   server.result(0, false);
   ASSERT_TRUE(wait_for_gripper_fact([&] {
     return backend.get_gripper_status("tool").state ==
@@ -2843,7 +2843,7 @@ TEST(Ros2GripperCommandBackendTest,
       has_gripper_fact(delivered, "pneumatic_output_delivery_confirmed"));
   ASSERT_EQ(display.size(), 1U);
   EXPECT_DOUBLE_EQ(display.front(), 0.0);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   EXPECT_EQ(clock.now(), 0);
   EXPECT_EQ(scheduler.pending_count(core::SchedulerPriority::ControllerCommand),
             0U);
@@ -2917,7 +2917,7 @@ TEST(
   ASSERT_TRUE(wait_for_gripper_fact(
       [&] { return backend.gripper_transport_readiness("tool").ready; }));
   const auto idle = backend.get_gripper_status("tool");
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   const auto stopped_idle = backend.get_gripper_status("tool");
   EXPECT_EQ(stopped_idle.generation, idle.generation);
   EXPECT_EQ(stopped_idle.revision, idle.revision);
@@ -2954,7 +2954,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto command = backend.command_gripper(make_gripper_request(
       0.0, 0.2, 0.0, "isaac_joint_state_effort", "dwell_elapsed"));
   ASSERT_TRUE(command.accepted);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   clock.advance(1'000'000'000);
   scheduler.advance_to(clock.now());
   const auto stopped = backend.get_gripper_status("tool");
@@ -3039,7 +3039,7 @@ TEST(Ros2GripperCommandBackendTest,
       0.0, 0.2, 0.0, "ros_gripper_command", "position_reached"));
   ASSERT_TRUE(command.accepted);
   ASSERT_TRUE(server.wait_for_goal());
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   const auto stopped = backend.get_gripper_status("tool");
   EXPECT_EQ(stopped.state, core::GripperCommandState::kIdle);
   EXPECT_NE(stopped.generation, command.generation);
@@ -3077,7 +3077,7 @@ TEST(Ros2GripperCommandBackendTest, PositionActionStopSendsCancelWithoutSchedule
       [&] { return Ros2GripperCommandBackendTestPeer::goal_accepted(backend, "tool"); }));
   const auto stop_control_before =
       scheduler.pending_count(core::SchedulerPriority::StopControl);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   EXPECT_EQ(scheduler.pending_count(core::SchedulerPriority::StopControl),
             stop_control_before);
   EXPECT_TRUE(wait_for_gripper_fact([&] { return server.cancels.load() == 1U; }));
@@ -3148,7 +3148,7 @@ TEST(Ros2GripperCommandBackendTest,
   ASSERT_TRUE(blocked.entered);
   const auto started = std::chrono::steady_clock::now();
   const auto readiness = backend.gripper_transport_readiness("tool");
-  const auto authorized = backend.try_authorize_gripper_commands();
+  const auto authorized = backend.try_authorize_gripper_target_commands("tool");
   const auto prepared = backend.prepare_lifecycle_gripper("tool");
   const auto lifecycle_authorized = backend.authorize_lifecycle_gripper("tool");
   backend.shutdown();
@@ -3200,7 +3200,7 @@ TEST(Ros2GripperCommandBackendTest,
     ++checks;
     return supplied == identity;
   };
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   const auto held = backend.get_gripper_status("tool");
   EXPECT_EQ(held.lifecycle_generation, before.lifecycle_generation);
   auto address_only = request;
@@ -3259,8 +3259,8 @@ TEST(
   request.owner_lifecycle_generation =
       backend.get_gripper_status("tool").lifecycle_generation;
   request.committed_owner_is_current = [](const auto &) { return true; };
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   EXPECT_GT(backend.get_gripper_status("tool").lifecycle_generation,
             *request.owner_lifecycle_generation);
   EXPECT_FALSE(backend.command_gripper(request).accepted);
@@ -3270,7 +3270,7 @@ TEST(
   request.committed_owner_is_current = [](const auto &) { return true; };
   EXPECT_FALSE(backend.command_gripper(request).accepted);
   EXPECT_TRUE(backend.get_gripper_status("tool").admission_closed);
-  backend.authorize_gripper_commands();
+  static_cast<void>(backend.try_authorize_gripper_target_commands("tool"));
   request.committed_owner_is_current = [](const auto &) { return false; };
   EXPECT_FALSE(backend.command_gripper(request).accepted);
   request.committed_owner_is_current = [](const auto &) -> bool {
@@ -3319,7 +3319,7 @@ TEST(
   ASSERT_TRUE(rejected.error);
   EXPECT_EQ(rejected.error->code,
             ros2_control_fault_reason::kGripperActionServerUnavailable);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   server = std::make_unique<ControlledPneumaticServer>(*resources, endpoint);
   ASSERT_TRUE(wait_for_gripper_fact(
       [&] { return backend.gripper_transport_readiness("tool").ready; }));
@@ -3378,7 +3378,9 @@ TEST(Ros2GripperCommandBackendTest,
         0.0, 0.0, 0.0, "ros_gripper_command", "output_delivery"));
     ASSERT_TRUE(command.accepted);
     ASSERT_TRUE(pneumatic.wait_for_goal());
-    backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+    backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
+    backend.invalidate_gripper_target_commands("position",
+                                               core::GripperInvalidationReason::kStop);
     const auto position_fenced = backend.get_gripper_status("position");
     EXPECT_TRUE(position_fenced.admission_closed);
     EXPECT_EQ(position_fenced.state, core::GripperCommandState::kIdle);
@@ -3425,10 +3427,13 @@ TEST(Ros2GripperCommandBackendTest,
     // A cancelled position goal must reach its terminal before Reset can
     // re-authorize (lifecycle-disable settlement).
     if (position_was_active) position.canceled(0);
-    backend.invalidate_gripper_commands(
-        core::GripperInvalidationReason::kReset);
-    ASSERT_TRUE(wait_for_gripper_fact(
-        [&] { return backend.try_authorize_gripper_commands().ok(); }));
+    backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
+    backend.invalidate_gripper_target_commands("position",
+                                               core::GripperInvalidationReason::kReset);
+    ASSERT_TRUE(wait_for_gripper_fact([&] {
+      return backend.try_authorize_gripper_target_commands("tool").ok() &&
+             backend.try_authorize_gripper_target_commands("position").ok();
+    }));
     const auto recovered = backend.command_gripper(position_request);
     ASSERT_TRUE(recovered.accepted);
     EXPECT_FALSE(backend.get_gripper_status("position").admission_closed);
@@ -3655,7 +3660,7 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_EQ(clock.now(), 150'000'000);
   EXPECT_EQ(scheduler.pending_count(core::SchedulerPriority::ControllerCommand),
             0U);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   EXPECT_FALSE(backend.get_gripper_status("tool").admission_closed);
   EXPECT_TRUE(backend.command_gripper(pneumatic_none_request(0.0)).accepted);
   EXPECT_FALSE(completed.error.has_value());
@@ -3730,14 +3735,14 @@ TEST(Ros2GripperCommandBackendTest,
   request.committed_owner_is_current = [exact](const auto &identity) {
     return identity == exact;
   };
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kStop);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   auto address_only = request;
   address_only.owner_lifecycle_generation.reset();
   address_only.committed_owner_is_current = {};
   EXPECT_TRUE(backend.validate_gripper_command(address_only).ok());
   const auto command = backend.command_gripper(request);
   ASSERT_TRUE(command.accepted);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   EXPECT_FALSE(backend.command_gripper(request).accepted);
   clock.advance(1'000'000'000);
   scheduler.advance_to(clock.now());
@@ -3789,10 +3794,10 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_EQ(pending.state, core::GripperCommandState::kExecuting);
   EXPECT_FALSE(pending.observed_position.has_value());
   EXPECT_EQ(command.wait_for(50ms), std::future_status::timeout);
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
   EXPECT_EQ(backend.get_gripper_status("tool").state,
             core::GripperCommandState::kIdle);
-  EXPECT_TRUE(backend.try_authorize_gripper_commands().ok());
+  EXPECT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
 
   sink->release_single_update();
   ASSERT_TRUE(command.get().accepted);
@@ -4079,8 +4084,8 @@ TEST(Ros2GripperCommandBackendTest,
       backend.configure_gripper_action("tool", config, 1'000'000'000);
       backend.complete_ros_configuration();
       lifetime.start();
-      backend.invalidate_gripper_commands(
-          core::GripperInvalidationReason::kReset);
+      backend.invalidate_gripper_target_commands(
+          "tool", core::GripperInvalidationReason::kReset);
       EXPECT_FALSE(
           backend.command_gripper(pneumatic_none_request(dwell)).accepted);
       {
@@ -4088,9 +4093,9 @@ TEST(Ros2GripperCommandBackendTest,
         EXPECT_TRUE(display_positions.empty());
       }
       EXPECT_FALSE(callback_read_owner.load());
-      backend.invalidate_gripper_commands(
-          core::GripperInvalidationReason::kReset);
-      backend.authorize_gripper_commands();
+      backend.invalidate_gripper_target_commands(
+          "tool", core::GripperInvalidationReason::kReset);
+      static_cast<void>(backend.try_authorize_gripper_target_commands("tool"));
       std::unique_ptr<JointStatePublisher> publisher;
       if (named_feedback) {
         publisher = std::make_unique<JointStatePublisher>(state_topic);
@@ -4118,8 +4123,8 @@ TEST(Ros2GripperCommandBackendTest,
       auto status = backend.get_gripper_status("tool");
       EXPECT_EQ(status.state, core::GripperCommandState::kCompleted);
       EXPECT_EQ(clock.now(), 0);
-      backend.invalidate_gripper_commands(
-          core::GripperInvalidationReason::kStop);
+      backend.invalidate_gripper_target_commands(
+          "tool", core::GripperInvalidationReason::kStop);
       status = backend.get_gripper_status("tool");
       EXPECT_EQ(status.state, core::GripperCommandState::kCompleted);
       EXPECT_EQ(status.command_id, command.command_id);
@@ -4358,14 +4363,6 @@ TEST(Ros2GripperCommandBackendTest, EachGripperTargetHasItsOwnAdmission) {
     EXPECT_EQ(backend.get_gripper_status("inner").admission_generation,
               inner_before.admission_generation);
     EXPECT_TRUE(backend.command_gripper(request("outer")).accepted);
-
-    // The whole-backend fence closes both; the whole-backend reopen opens both.
-    backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
-    EXPECT_TRUE(backend.get_gripper_status("outer").admission_closed);
-    EXPECT_TRUE(backend.get_gripper_status("inner").admission_closed);
-    ASSERT_TRUE(backend.try_authorize_gripper_commands().ok());
-    EXPECT_FALSE(backend.get_gripper_status("outer").admission_closed);
-    EXPECT_FALSE(backend.get_gripper_status("inner").admission_closed);
   }
   Ros2GripperCommandBackend::set_status_observer(nullptr);
 }

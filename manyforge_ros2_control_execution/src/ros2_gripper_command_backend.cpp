@@ -230,7 +230,7 @@ void Ros2GripperCommandBackend::shutdown() noexcept {
   if (shutdown_started_.exchange(true, std::memory_order_acq_rel))
     return;
   // State fence plus a scheduled cancel: no owner dispatch (it already runs
-  // off-owner from invalidate_gripper_commands and CloseGripperLateCancels).
+  // off-owner from invalidate_gripper_target_commands and CloseGripperLateCancels).
   invalidate_gripper_commands_impl(core::GripperInvalidationReason::kShutdown);
   core::WaitForDrain("gripper_backend.scheduler_controller_command_lane",
                      std::chrono::seconds(1),
@@ -1325,11 +1325,6 @@ void Ros2GripperCommandBackend::invalidate_gripper_target_commands(
   invalidate_runtime_commands(runtime, reason);
 }
 
-void Ros2GripperCommandBackend::invalidate_gripper_commands(
-    core::GripperInvalidationReason reason) noexcept {
-  invalidate_gripper_commands_impl(reason);
-}
-
 bool Ros2GripperCommandBackend::rebuilt_unknown_pending(
     const std::string &id, std::uint64_t command_id, std::uint64_t generation) const {
   return static_cast<bool>(rebuilt_unknown_owner(id, command_id, generation));
@@ -1773,26 +1768,17 @@ void Ros2GripperCommandBackend::dispatch_disable_cancel(
   }
 }
 
-void Ros2GripperCommandBackend::authorize_gripper_commands() noexcept {
-  (void)try_authorize_gripper_commands();
-}
-
-core::Result<void>
-Ros2GripperCommandBackend::try_authorize_gripper_commands() noexcept {
-  // Pure authority/runtime state under their own mutexes, which no gripper
-  // callback or send holds across a ROS call: run on the calling thread.
-  return try_authorize_gripper_commands_impl(resources_.load());
-}
-
 core::Result<void> Ros2GripperCommandBackend::try_authorize_gripper_target_commands(
     const std::string &gripper_id) noexcept {
-  return try_authorize_gripper_commands_impl(resources_.load(), &gripper_id);
+  // Pure authority/runtime state under their own mutexes, which no gripper
+  // callback or send holds across a ROS call: run on the calling thread.
+  return try_authorize_gripper_target_commands_impl(resources_.load(), gripper_id);
 }
 
 core::Result<void>
-Ros2GripperCommandBackend::try_authorize_gripper_commands_impl(
+Ros2GripperCommandBackend::try_authorize_gripper_target_commands_impl(
     const std::shared_ptr<Ros2TransportResources> &owner,
-    const std::string *const gripper_id) noexcept {
+    const std::string &gripper_id) noexcept {
   std::lock_guard<std::mutex> lock(gripper_authority_mutex_);
   if (gripper_terminally_closed_)
     return core::Result<void>::Err(core::ErrorDTO{
@@ -1802,26 +1788,23 @@ Ros2GripperCommandBackend::try_authorize_gripper_commands_impl(
     return core::Result<void>::Err(core::ErrorDTO{
         "ros2_control_gripper_bridge_disable_unsettled",
         "The gripper transport changed during authorization", {}});
-  // Every gripper (or the one addressed) must have settled its prior
-  // cancellation before any of them reopens.
+  // The addressed gripper must have settled its prior cancellation before
+  // it reopens.
   std::lock_guard map_lock(gripper_map_mutex_);
-  for (const auto &row : grippers_) {
-    if (gripper_id && row.first != *gripper_id) continue;
-    std::lock_guard runtime_lock(row.second->mutex);
-    if (!row.second->lifecycle_disable_pending) continue;
-    if (row.second->lifecycle_disable_terminal &&
-        !row.second->lifecycle_disable_failed) {
-      row.second->lifecycle_disable_pending = false;
-      continue;
+  const auto found = grippers_.find(gripper_id);
+  if (found == grippers_.end()) return core::Result<void>::Ok();
+  auto &runtime = *found->second;
+  {
+    std::lock_guard runtime_lock(runtime.mutex);
+    if (runtime.lifecycle_disable_pending) {
+      if (!runtime.lifecycle_disable_terminal || runtime.lifecycle_disable_failed)
+        return core::Result<void>::Err(core::ErrorDTO{
+            "ros2_control_gripper_bridge_disable_unsettled",
+            "The prior gripper cancellation remains unsettled", {}});
+      runtime.lifecycle_disable_pending = false;
     }
-    return core::Result<void>::Err(core::ErrorDTO{
-        "ros2_control_gripper_bridge_disable_unsettled",
-        "The prior gripper cancellation remains unsettled", {}});
   }
-  for (const auto &row : grippers_) {
-    if (gripper_id && row.first != *gripper_id) continue;
-    auto &runtime = *row.second;
-    if (!runtime.admission_blocked && !runtime.motion_admission_blocked) continue;
+  if (runtime.admission_blocked || runtime.motion_admission_blocked) {
     ++runtime.authority_generation;
     runtime.admission_blocked = false;
     runtime.motion_admission_blocked = false;
@@ -1832,7 +1815,7 @@ Ros2GripperCommandBackend::try_authorize_gripper_commands_impl(
 Ros2GripperLifecycleResult
 Ros2GripperCommandBackend::authorize_lifecycle_gripper(
     const std::string &gripper_id) {
-  // State only (see try_authorize_gripper_commands): calling thread.
+  // State only (see try_authorize_gripper_target_commands): calling thread.
   return authorize_lifecycle_gripper_impl(gripper_id, resources_.load());
 }
 
@@ -1883,7 +1866,7 @@ Ros2GripperLifecycleResult Ros2GripperCommandBackend::prepare_lifecycle_gripper(
     return {false, false, core::ErrorDTO{
         "ros2_control_gripper_bridge_not_ready",
         "The exact ROS action gripper command bridge is not ready", {}}};
-  // State only (see try_authorize_gripper_commands): calling thread.
+  // State only (see try_authorize_gripper_target_commands): calling thread.
   return prepare_lifecycle_gripper_impl(gripper_id, owner);
 }
 
@@ -2037,6 +2020,9 @@ Ros2GripperCommandBackend::disable_lifecycle_gripper_until(
                                   [&wait_stop] { wait_stop.request_stop(); });
   std::unique_lock runtime_lock(runtime->mutex);
   if (!goal) {
+    // The goal's acceptance is pending: the settle step waits for it, so
+    // another target's cancel never waits on this goal's reply (E5).
+    if (last == DisableStep::kDispatch) return std::nullopt;
     runtime->lifecycle_condition.wait_until(runtime_lock, wait_stop.get_token(), deadline, [&] {
       return shutdown_started_.load() ||
              runtime->lifecycle_disable_terminal ||
@@ -3276,7 +3262,7 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
       std::lock_guard<std::mutex> lock(runtime->mutex);
       if (runtime->command_id != command_id || runtime->generation != generation) {
         // A Stop that let this goal finish never cancels it (see
-        // invalidate_gripper_commands); every other stale goal is cancelled.
+        // invalidate_runtime_commands); every other stale goal is cancelled.
         if (!(runtime->stop_lets_goal_finish &&
               runtime->lifecycle_disable_command_id == command_id &&
               runtime->lifecycle_disable_generation == generation)) {

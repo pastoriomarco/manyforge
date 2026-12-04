@@ -2393,12 +2393,17 @@ class HeldJawPairActions final : public fake::PeerNode {
 public:
   using Action = control_msgs::action::ParallelGripperCommand;
   using Goal = rclcpp_action::ServerGoalHandle<Action>;
-  explicit HeldJawPairActions(const std::vector<std::string> &names)
-      : PeerNode("manyforge_held_jaw_pairs") {
+  /// `hold_acceptance`: each goal's acceptance waits for
+  /// release_acceptance() (this node's executor only).
+  explicit HeldJawPairActions(const std::vector<std::string> &names, const bool hold_acceptance = false)
+      : PeerNode("manyforge_held_jaw_pairs"), acceptance_(release_.get_future().share()) {
+    if (!hold_acceptance) release_.set_value();
     for (const auto &name : names)
       servers_.push_back(rclcpp_action::create_server<Action>(
           node(), name,
-          [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal>) {
+          [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal>) {
+            ++goal_requests_;
+            acceptance_.wait();
             return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
           },
           [this, name](const std::shared_ptr<Goal>) {
@@ -2412,7 +2417,15 @@ public:
           }));
     Start();
   }
-  ~HeldJawPairActions() override { Stop(); }
+  ~HeldJawPairActions() override {
+    release_acceptance();
+    Stop();
+  }
+  void release_acceptance() {
+    if (!released_.exchange(true) && acceptance_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      release_.set_value();
+  }
+  [[nodiscard]] std::size_t goal_requests() const { return goal_requests_.load(); }
   [[nodiscard]] bool held(const std::string &name) {
     std::lock_guard lock(mutex_);
     return goals_.contains(name);
@@ -2445,6 +2458,10 @@ public:
   }
 
 private:
+  std::promise<void> release_;
+  std::shared_future<void> acceptance_;
+  std::atomic<bool> released_{false};
+  std::atomic<std::size_t> goal_requests_{0U};
   std::mutex mutex_;
   std::map<std::string, std::shared_ptr<Goal>> goals_;
   std::map<std::string, std::size_t> cancels_;
@@ -2466,9 +2483,17 @@ private:
 }
 
 struct TwoJawPairBridgeTool final {
-  TwoJawPairBridgeTool()
+  /// `hold_outer_acceptance`: the outer pair's server (its own node) holds
+  /// each goal's acceptance until `outer_held->release_acceptance()`.
+  explicit TwoJawPairBridgeTool(const bool hold_outer_acceptance = false)
       : prefix("/manyforge_jaw_pairs_" + fake::unique_suffix()),
-        actions({prefix + "/outer/gripper_cmd", prefix + "/inner/gripper_cmd"}) {
+        actions(hold_outer_acceptance
+                    ? std::vector<std::string>{prefix + "/inner/gripper_cmd"}
+                    : std::vector<std::string>{prefix + "/outer/gripper_cmd", prefix + "/inner/gripper_cmd"}),
+        outer_held(hold_outer_acceptance
+                       ? std::make_unique<HeldJawPairActions>(
+                             std::vector<std::string>{prefix + "/outer/gripper_cmd"}, true)
+                       : nullptr) {
     clock->set(1000);
     auto sink = std::make_shared<NullSink>();
     auto resources = ros2_control_execution::Ros2TransportResources::create(
@@ -2502,6 +2527,11 @@ struct TwoJawPairBridgeTool final {
     });
   }
   [[nodiscard]] bool Command(const std::string &pair) {
+    return Send(pair) &&
+           fake::WaitUntil([&] { return actions.held(prefix + "/" + pair + "/gripper_cmd"); });
+  }
+  /// The command accepted by the bridge (its goal sent; not yet accepted).
+  [[nodiscard]] bool Send(const std::string &pair) {
     core::GripperCommandRequestDTO request;
     request.gripper_id = pair;
     request.group_id = "gripper_" + pair;
@@ -2513,29 +2543,47 @@ struct TwoJawPairBridgeTool final {
     request.completion_policy = "driver_result";
     request.state_authority = "sim_observed";
     request.completion_timeout_s = 5.0;
-    return gripper->command_gripper(request).accepted &&
-           fake::WaitUntil([&] { return actions.held(prefix + "/" + pair + "/gripper_cmd"); });
+    return gripper->command_gripper(request).accepted;
   }
   std::shared_ptr<core::FakeClock> clock{std::make_shared<core::FakeClock>()};
   core::ManualScheduler scheduler;
   std::string prefix;
   HeldJawPairActions actions;
+  std::unique_ptr<HeldJawPairActions> outer_held;
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle{RetainedRos2ControlRuntimeHandle::Create()};
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
 };
 
 // A Prepare that fences the first jaw pair and is refused by the busy second
-// reports the effect it had: kUncertain, never kNotSent.
-TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareRefusedAfterAFencedTargetReportsItsEffect) {
+// reports the refusing step's own outcome: kNotSent (as 0.4.0 per target).
+TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareRefusedAfterAFencedTargetReportsTheRefusal) {
   TwoJawPairBridgeTool tool;
   ASSERT_TRUE(tool.Ready());
   ASSERT_TRUE(tool.Command("inner"));
   const auto prepared = tool.handle->PrepareGripperController({}, Soon());
-  EXPECT_EQ(prepared.outcome, Outcome::kUncertain);
+  EXPECT_EQ(prepared.outcome, Outcome::kNotSent);
   ASSERT_TRUE(prepared.error.has_value());
   EXPECT_EQ(prepared.error->code, "ros2_control_gripper_bridge_busy");
   EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
   // The held command ends before the tool is torn down.
+  tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
+  EXPECT_TRUE(fake::WaitUntil([&] {
+    return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
+  }));
+}
+
+// An Enable whose second jaw pair refuses its preparation authorizes no
+// target and reports the refusal: kNotSent.
+TEST(RetainedRos2ControlRuntimeHandle, ToolEnableRefusedAtALaterPreparationAuthorizesNoTarget) {
+  TwoJawPairBridgeTool tool;
+  ASSERT_TRUE(tool.Ready());
+  ASSERT_TRUE(tool.Command("inner"));
+  const auto enabled = tool.handle->SwitchGripperController(true, {}, Soon());
+  EXPECT_EQ(enabled.outcome, Outcome::kNotSent);
+  ASSERT_TRUE(enabled.error.has_value());
+  EXPECT_EQ(enabled.error->code, "ros2_control_gripper_bridge_busy");
+  // The first pair was prepared (fenced) and never authorized.
+  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
   tool.actions.finish_succeeded(tool.prefix + "/inner/gripper_cmd");
   EXPECT_TRUE(fake::WaitUntil([&] {
     return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
@@ -2564,6 +2612,83 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolDisableFencesAndCancelsEveryTargetBef
   EXPECT_EQ(disable.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
   ASSERT_TRUE(tool.actions.finish_cancelled(inner));
   ASSERT_TRUE(tool.actions.finish_cancelled(outer));
+  const auto disabled = disable.get();
+  EXPECT_EQ(disabled.outcome, Outcome::kSucceeded)
+      << (disabled.error ? disabled.error->message : "");
+}
+
+// With the tool's admission closed, a command naming no target of the tool
+// is refused as not configured.
+TEST(RetainedRos2ControlRuntimeHandle, ToolCommandForAnUnknownTargetIsNotConfiguredWhileAdmissionIsClosed) {
+  TwoJawPairBridgeTool tool;
+  ASSERT_TRUE(tool.Ready());
+  const auto prepared = tool.handle->PrepareGripperController({}, Soon());
+  ASSERT_EQ(prepared.outcome, Outcome::kSucceeded) << (prepared.error ? prepared.error->message : "");
+  ASSERT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
+  core::GripperCommandRequestDTO request;
+  request.gripper_id = "middle";
+  request.target_position = 0.0;
+  request.duration_s = 0.0;
+  request.max_effort = 1.0;
+  request.completion_timeout_s = 5.0;
+  const auto refused = tool.gripper->command_gripper(request);
+  EXPECT_FALSE(refused.accepted);
+  ASSERT_TRUE(refused.error.has_value());
+  EXPECT_EQ(refused.error->code, "gripper_not_configured");
+}
+
+// A position-commanded Stop of one jaw pair leaves the other pair's running
+// command untouched.
+TEST(RetainedRos2ControlRuntimeHandle, ToolStopOfOneTargetLeavesTheOtherTargetsCommandRunning) {
+  TwoJawPairBridgeTool tool;
+  ASSERT_TRUE(tool.Ready());
+  ASSERT_TRUE(tool.Command("outer"));
+  ASSERT_TRUE(tool.Command("inner"));
+  const auto outer = tool.prefix + "/outer/gripper_cmd";
+  const auto inner = tool.prefix + "/inner/gripper_cmd";
+  const auto inner_before = tool.gripper->get_gripper_status("inner");
+  tool.gripper->invalidate_gripper_target_commands("outer", core::GripperInvalidationReason::kStop);
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.actions.cancels(outer) == 1U; }));
+  EXPECT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
+  const auto inner_after = tool.gripper->get_gripper_status("inner");
+  EXPECT_EQ(tool.actions.cancels(inner), 0U);
+  EXPECT_EQ(inner_after.state, core::GripperCommandState::kExecuting);
+  EXPECT_FALSE(inner_after.admission_closed);
+  EXPECT_EQ(inner_after.admission_generation, inner_before.admission_generation);
+  ASSERT_TRUE(tool.actions.finish_cancelled(outer));
+  tool.actions.finish_succeeded(inner);
+  EXPECT_TRUE(fake::WaitUntil([&] {
+    return tool.gripper->get_gripper_status("inner").state != core::GripperCommandState::kExecuting;
+  }));
+}
+
+// OD-467 (j), E5: a Disable dispatches a running pair's cancel without
+// waiting for another pair's goal acceptance; that wait is its settle step's.
+TEST(RetainedRos2ControlRuntimeHandle, ToolDisableCancelsWithoutWaitingForAnotherTargetsGoalAcceptance) {
+  TwoJawPairBridgeTool tool(true);
+  ASSERT_TRUE(tool.Ready());
+  ASSERT_TRUE(tool.Command("inner"));
+  const auto outer = tool.prefix + "/outer/gripper_cmd";
+  const auto inner = tool.prefix + "/inner/gripper_cmd";
+  ASSERT_TRUE(tool.Send("outer"));
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.outer_held->goal_requests() == 1U; }));
+  auto disable = std::async(std::launch::async, [&] {
+    return tool.handle->SwitchGripperController(false, {}, Soon());
+  });
+  // The outer goal is still unaccepted, yet the inner cancel is sent.
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.actions.cancels(inner) == 1U; }));
+  EXPECT_FALSE(tool.outer_held->held(outer));
+  EXPECT_EQ(disable.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  ASSERT_TRUE(tool.actions.finish_cancelled(inner));
+  tool.outer_held->release_acceptance();
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.outer_held->held(outer); }));
+  // Its acceptance under the pending Disable dispatches its cancel on the
+  // Stop scheduler.
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return tool.scheduler.pending_count(core::SchedulerPriority::StopControl) > 0U;
+  }));
+  tool.scheduler.advance_to(tool.clock->now(), core::SchedulerPriority::StopControl);
+  ASSERT_TRUE(tool.outer_held->finish_cancelled(outer));
   const auto disabled = disable.get();
   EXPECT_EQ(disabled.outcome, Outcome::kSucceeded)
       << (disabled.error ? disabled.error->message : "");

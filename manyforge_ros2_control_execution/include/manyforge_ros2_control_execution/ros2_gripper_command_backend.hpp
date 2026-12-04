@@ -225,8 +225,6 @@ public:
       const std::string &reason_code = "grasp_confirmation_lost") override;
   core::GripperCommandStatusDTO
   get_gripper_status(const std::string &gripper_id) const override;
-  void invalidate_gripper_commands(
-      core::GripperInvalidationReason reason) noexcept override;
   /// One gripper target only: its admission and its command. Another
   /// target of this backend is never touched (each has its own admission).
   void invalidate_gripper_target_commands(
@@ -238,8 +236,6 @@ public:
   [[nodiscard]] core::Result<void> retire_rebuilt_unknown(const std::string &gripper_id,
       std::uint64_t command_id, std::uint64_t generation,
       const std::shared_ptr<const void> &expected_owner) override;
-  void authorize_gripper_commands() noexcept override;
-  core::Result<void> try_authorize_gripper_commands() noexcept override;
   /// One gripper target only (see the targeted invalidate).
   core::Result<void> try_authorize_gripper_target_commands(
       const std::string &gripper_id) noexcept override;
@@ -311,9 +307,9 @@ private:
   /// already closed by `close_admission_locked`).
   void invalidate_runtime_commands(const std::shared_ptr<GripperRuntime> &runtime,
                                    core::GripperInvalidationReason reason) noexcept;
-  core::Result<void> try_authorize_gripper_commands_impl(
+  core::Result<void> try_authorize_gripper_target_commands_impl(
       const std::shared_ptr<Ros2TransportResources> &owner,
-      const std::string *gripper_id = nullptr) noexcept;
+      const std::string &gripper_id) noexcept;
   Ros2GripperLifecycleResult authorize_lifecycle_gripper_impl(
       const std::string &gripper_id, const std::shared_ptr<Ros2TransportResources> &owner);
   enum class DisableStep : std::uint8_t { kFence, kDispatch, kSettle };

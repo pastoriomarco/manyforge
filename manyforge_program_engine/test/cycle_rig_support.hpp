@@ -9,6 +9,7 @@
 
 #include "engine_test_support.hpp"
 
+#include "manyforge_content_identity/canonical_value.hpp"
 #include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/cycle_owner.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
@@ -85,6 +86,50 @@ class Frames final : public StatusSink {
 
 /// The flat control state v6 frame the owner would publish now.
 [[nodiscard, maybe_unused]] Object FrameOf(const CycleOwner &owner) { return owner.Frame().program_cycle.as_object(); }
+
+/// Review audit (test only): the cycle owner builds its read model `frame_`
+/// from what Changed() marked, at the end of a turn after which no run is
+/// ready (BuildStatus). This loop client stands between the loop and the
+/// owner, forwards every call, and at each such turn end (where the frame
+/// is built) checks that the stored frame (the sink's newest, or the
+/// owner's frame when the rig began, as PublishInitial would have stored
+/// it) equals a freshly built Frame(), in canonical JSON. A difference is a
+/// state change that missed its Changed(): a product defect.
+class FrameAudit final : public LoopClient {
+ public:
+  FrameAudit(CycleOwner &owner, const EventLoop &loop, const Frames &frames)
+      : owner_(owner), loop_(loop), frames_(frames), initial_(owner.Frame()) {}
+  void OnOperatorCommand(OperatorCommand command) override { Owner().OnOperatorCommand(std::move(command)); }
+  void OnUnroutedRunFact(const RunId run, const engine_link::Fact &fact) override {
+    Owner().OnUnroutedRunFact(run, fact);
+  }
+  void OnGlobalFact(const engine_link::Fact &fact) override { Owner().OnGlobalFact(fact); }
+  void OnTurnEnd() override {
+    Owner().OnTurnEnd();
+    if (loop_.RunReady())
+      return;  // not built at this turn end
+    const CycleFrame &stored = frames_.read != nullptr ? *frames_.read : initial_;
+    const CycleFrame fresh = owner_.Frame();
+    const std::string stored_cycle = content_identity::canonical_json(stored.program_cycle);
+    const std::string fresh_cycle = content_identity::canonical_json(fresh.program_cycle);
+    EXPECT_EQ(stored_cycle, fresh_cycle) << "the stored program_cycle frame differs from a fresh Frame(): a state "
+                                            "change missed its Changed()";
+    const std::string stored_kernel = content_identity::canonical_json(CanonicalValue(stored.kernel_cycle_status));
+    const std::string fresh_kernel = content_identity::canonical_json(CanonicalValue(fresh.kernel_cycle_status));
+    EXPECT_EQ(stored_kernel, fresh_kernel) << "the stored kernel_cycle_status differs from a fresh Frame(): a state "
+                                              "change missed its Changed()";
+  }
+  [[nodiscard]] std::optional<Nanoseconds> Deadline() const override {
+    return static_cast<const LoopClient &>(owner_).Deadline();
+  }
+
+ private:
+  LoopClient &Owner() { return owner_; }
+  CycleOwner &owner_;
+  const EventLoop &loop_;
+  const Frames &frames_;
+  const CycleFrame initial_;
+};
 
 class MemoryJournal final : public JournalFile {
  public:
@@ -270,7 +315,10 @@ class NoScene final : public SceneTargetSource {
 
 struct CycleRig {
   CycleRig() : requests(engine.loop), starter(engine), journal(file, engine.log),
-               owner(engine.clock, engine.loop, requests, starter, replies, frames, journal, scenes) {
+               owner(engine.clock, engine.loop, requests, starter, replies, frames, journal, scenes),
+               audit(owner, engine.loop, frames) {
+    // Every turn of every rig user ends with the frame audit (FrameAudit).
+    engine.loop.SetClient(audit);
     engine.loop.AttachLink(LinkId::kManager, manager);
     engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitCommand);
     Cell(true);
@@ -654,6 +702,7 @@ struct CycleRig {
   HistorySink records;
   std::unique_ptr<HistoryRecorder> history;
   CycleOwner owner;
+  FrameAudit audit;
 };
 
 }  // namespace

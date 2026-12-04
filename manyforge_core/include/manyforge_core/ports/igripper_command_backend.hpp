@@ -81,31 +81,20 @@ class IGripperCommandBackend {
                                                           const std::string& message,
                                                           const std::string& reason_code) = 0;
 
-  /// Invalidate every admitted generation before reset, replacement, or
-  /// teardown can retire its resources. Late callbacks must become no-ops.
-  /// This also closes command admission until `authorize_gripper_commands()`
-  /// establishes a new lifecycle boundary.
-  virtual void invalidate_gripper_commands(GripperInvalidationReason reason) noexcept = 0;
-
-  /// Open command admission after a successful reset or new execute
-  /// admission. Implementations must invalidate any preflight work captured
-  /// before the preceding close/open boundary.
-  virtual void authorize_gripper_commands() noexcept = 0;
-
-  /// Atomically open command admission, or report why the preceding
-  /// invalidation has not settled enough to reopen it. Legacy backends whose
-  /// authorization is unconditional retain their existing behavior.
-  virtual Result<void> try_authorize_gripper_commands() noexcept {
-    authorize_gripper_commands();
-    return Result<void>::Ok();
-  }
-
-  /// The same for one gripper target only (OD-467 b): a backend serving
-  /// several targets of one component (a generated tool's jaw pairs) fences
-  /// and reopens only the addressed target; its other targets keep their
-  /// admission and commands.
+  /// Invalidate every admitted generation of one gripper target before
+  /// reset, replacement, or teardown can retire its resources. Late callbacks
+  /// must become no-ops. This also closes that target's command admission
+  /// until `try_authorize_gripper_target_commands()` establishes a new
+  /// lifecycle boundary. A backend serving several targets of one component
+  /// (a generated tool's jaw pairs, OD-467 b) fences only the addressed
+  /// target; its other targets keep their admission and commands.
   virtual void invalidate_gripper_target_commands(const std::string& gripper_id,
                                                   GripperInvalidationReason reason) noexcept = 0;
+
+  /// Atomically open one target's command admission after a successful reset
+  /// or new execute admission, or report why the preceding invalidation has
+  /// not settled enough to reopen it. Implementations must invalidate any
+  /// preflight work captured before the preceding close/open boundary.
   virtual Result<void> try_authorize_gripper_target_commands(
       const std::string& gripper_id) noexcept = 0;
 };

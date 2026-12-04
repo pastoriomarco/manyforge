@@ -458,9 +458,11 @@ TEST(StatusRateBound, AChangeIsPublishedAtOnceThenAtMostEveryFiftyMilliseconds) 
   EXPECT_TRUE(rate.Changed(200 * kMs));
 }
 
-// OD-467 (f): every transition is in the read model and sent on P2 at
-// once, each as its own frame, in order; no status deadline waits.
-TEST(StatusRateBound, EveryTransitionIsSentAtOnceInOrder) {
+// OD-467 (f): the rig's P2 sink receives the transition frames of a start
+// without a status deadline, each different from the one before, and the
+// read model is the last of them. (The product's P2 slot may replace a frame
+// not yet written: every transition reaches readers only with 0.4.2 deltas.)
+TEST(StatusRateBound, TransitionFramesReachTheSinkWithoutAStatusDeadline) {
   CycleRig rig;
   const std::size_t before = rig.frames.frames.size();
   // Accepted (`admitting`), then `starting_run`, `starting` and `claiming`,
@@ -495,6 +497,7 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
   };
   const auto observe = [&](const std::int64_t value) {
     owner.Observed(NodeAttempt{1U, "a", 1U}, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
+    rig.engine.Settle();  // the status is built when the loop goes idle
   };
   const std::size_t before = rig.frames.frames.size();
   observe(1);
@@ -522,9 +525,11 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
 
 // OD-467 (f), the defect: a run that ends inside the window during a Reset
 // (stopping -> stopped -> no longer named, all at one instant) keeps its
-// terminal status in the read model (`read_run`), and the stream carries the
-// transient terminal frame.
-TEST(StatusRateBound, ARunEndingInsideTheWindowDuringAResetKeepsItsTerminalStatus) {
+// terminal status in the read model (`read_run`), and the rig's P2 sink
+// received the transient terminal frame. (The product's P2 slot may replace
+// that frame before it is written; readers keep the terminal status through
+// `read_run`.)
+TEST(StatusRateBound, ARunEndingInsideTheWindowDuringAResetKeepsItsTerminalStatusInTheReadModel) {
   CycleRig rig;
   rig.Start();
   ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
@@ -546,9 +551,58 @@ TEST(StatusRateBound, ARunEndingInsideTheWindowDuringAResetKeepsItsTerminalStatu
     const CanonicalValue &run = Member(rig.frames.frames[i], "run");
     terminal = terminal || (run.is_object() && Member(run.as_object(), "state") == Text("stopped"));
   }
-  EXPECT_TRUE(terminal) << "the run's end never reached the stream";
+  EXPECT_TRUE(terminal) << "the run's end never reached the rig's sink";
   EXPECT_EQ(Member(rig.frames.frames.back(), "state"), Text("idle_after_reset"));
   EXPECT_TRUE(Member(rig.frames.frames.back(), "program_run_id").is_null());
+}
+
+// OD-467 (1): the Stop the engine sends for a Reset of a running run leaves
+// the loop before the status is built and before the command's reply.
+TEST(CycleOwner, AResetsStopIsSentBeforeTheStatusBuildAndTheReply) {
+  CycleRig rig;
+  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const CycleFrame *const before_read = rig.frames.read.get();
+  const std::size_t before_replies = rig.replies.accepted.size();
+  bool sent = false;
+  rig.engine.host.on_send = [&](const el::Request &request) {
+    if (request.command != "stop_program_run")
+      return;
+    sent = true;
+    EXPECT_EQ(rig.frames.read.get(), before_read) << "the status was built before the Stop was sent";
+    EXPECT_EQ(rig.replies.accepted.size(), before_replies) << "the reply was sent before the Stop";
+  };
+  rig.Post(2U, "reset_cycle", {}, "50000000000000090000000000000003");
+  rig.engine.host.on_send = nullptr;
+  EXPECT_TRUE(sent);
+  EXPECT_NE(rig.frames.read.get(), before_read);
+  EXPECT_EQ(rig.replies.accepted.size(), before_replies + 1U);
+}
+
+// OD-467 (1): a failure pause's Stop leaves the loop before the status that
+// shows the pause is built.
+TEST(CycleOwner, AFailurePausesStopIsSentBeforeTheStatusBuild) {
+  CycleRig rig;
+  rig.starter.policy = RecoveryPolicy::kPauseForOperator;
+  rig.starter.groups = {{"a", {"arm"}}};  // the pause stops the leaf's own group
+  LeafScript script;
+  script.kind = LeafScript::Kind::kWaitRequest;
+  rig.engine.leaves.scripts["a"] = script;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const CycleFrame *const before_read = rig.frames.read.get();
+  bool sent = false;
+  rig.engine.host.on_send = [&](const el::Request &request) {
+    if (request.command != "stop_program_selection")
+      return;
+    sent = true;
+    EXPECT_EQ(rig.frames.read.get(), before_read) << "the status was built before the pause's Stop was sent";
+  };
+  rig.FailOperations({rig.Last("test_command")->request_id});
+  rig.engine.host.on_send = nullptr;
+  EXPECT_TRUE(sent);
+  EXPECT_NE(rig.frames.read.get(), before_read);
 }
 
 // OC-459: every run revision change reaches a published frame (its run and
@@ -1475,6 +1529,34 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     rig.owner.SetStoredValues(nullptr, nullptr);
   }
   std::filesystem::remove_all(directory);
+}
+
+// OD-467 (h): building the status never changes state: a held node's
+// offer (and `offer_revision`) is computed when the run changes, so two
+// frames built in a row with no change in between show the same offer.
+TEST(CycleOwner, BuildingTheFrameTwiceLeavesTheOfferRevisionEqual) {
+  CycleRig rig;
+  rig.starter.policy = RecoveryPolicy::kPauseForOperator;
+  LeafScript script;
+  script.kind = LeafScript::Kind::kWaitRequest;
+  rig.engine.leaves.scripts["a"] = script;
+  rig.Start();
+  rig.FailOperations({rig.Last("test_command")->request_id});
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const auto offer_of = [](const Object &frame) {
+    const CanonicalValue &offer = Member(frame, "recovery_offer");
+    EXPECT_TRUE(offer.is_object());
+    return offer.is_object() ? offer.as_object() : Object{};
+  };
+  const Object first = offer_of(FrameOf(rig.owner));
+  const Object second = offer_of(FrameOf(rig.owner));
+  ASSERT_TRUE(Member(first, "offer_revision").is_number());
+  EXPECT_EQ(Member(second, "offer_revision"), Member(first, "offer_revision"));
+  EXPECT_EQ(Member(second, "offer_id"), Member(first, "offer_id"));
+  // The read model's frame (built when the loop went idle) shows the same offer.
+  ASSERT_NE(rig.frames.read, nullptr);
+  EXPECT_EQ(Member(offer_of(rig.frames.read->program_cycle.as_object()), "offer_revision"),
+            Member(first, "offer_revision"));
 }
 
 // RP-11 (test_node_correction_preview.py) end to end on P1: the held

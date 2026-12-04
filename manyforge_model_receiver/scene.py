@@ -9,11 +9,8 @@ gateway's binding (``manyforge_headless_py.Gateway``):
 - ``scene_owner_read`` -> the projection revision and the snapshot (what the
   selection nodes and the ``state_json`` attachment read);
 - ``scene_pose_query`` -> the carried objects' resolved poses;
-- ``component_frame_lookup`` -> a model-supplied target frame's existence.
-  NOT YET A MANAGER KIND (Headless's ``HeadlessApiCore::LookupComponentFrame``
-  only): until the Manager serves it, the gateway refuses it
-  (``manager_command_invalid``) and a ``stored_pose`` output naming a
-  target frame fails typed.
+- ``component_frame_lookup`` -> a model-supplied target frame's existence,
+  a run-start read: the result is the reply's ``value`` (OD-467 (v)).
 
 The port's checks are kept, read from the owner: the snapshot names the
 captured deployment and its revision is the projection's; a pose answer of
@@ -81,10 +78,16 @@ class _ManagerSceneTransport:
             failure = RuntimeError(error.get("message", "component frame lookup refused"))
             failure.code = error.get("code")  # type: ignore[attr-defined]
             raise failure
-        value = dict(reply)
-        value.pop("ok", None)
-        value.pop("api_version", None)
-        return value
+        # The Manager's run-start read envelope {api_version, ok, read, value}.
+        if not (
+            isinstance(reply, Mapping)
+            and reply.get("read") == "component_frame_lookup"
+            and isinstance(reply.get("value"), Mapping)
+        ):
+            raise ProgramAssistantPortError(
+                "Manager component_frame_lookup refused: manager_command_response_invalid"
+            )
+        return dict(reply["value"])
 
 
 def _project_vector(raw: Any) -> dict[str, Any]:

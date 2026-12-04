@@ -3,6 +3,7 @@ name: cpp-unit
 # ROS-free C++ packages, Release, built and tested on the runner with ccache,
 # configured as scripts/test-all.sh cpp does (its headless leg needs the ROS
 # image). manyforge_core is built once and its ctest cases run in 4 shards.
+# The Program engine is built as its own top-level graph so its tests exist.
 # Deployment's own tests need the expression binding; they run under
 # ASan/UBSan in the heavy tier and in local-ci. The nightly schedule runs this
 # on dev and seeds the ccache that pushes and PRs restore.
@@ -19,6 +20,7 @@ on:
       - "manyforge_behavior/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
+      - "manyforge_program_engine/**"
       - "tests/cpp/**"
       - ".github/workflows/cpp-unit.yml"
   push:
@@ -34,6 +36,7 @@ on:
       - "manyforge_behavior/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
+      - "manyforge_program_engine/**"
       - "tests/cpp/**"
       - ".github/workflows/cpp-unit.yml"
   schedule:
@@ -164,6 +167,15 @@ jobs:
             testing: -DBUILD_TESTING=ON -DMANYFORGE_SCENE_GTEST_TIMEOUT_SECONDS=60
           - package: manyforge_component_manager
             testing: -DBUILD_TESTING=ON -DMANYFORGE_GTEST_TIMEOUT_SECONDS=60
+          # Standalone (top-level) graph, as scripts/test-all.sh engine; its
+          # fixture-freshness tests import the headless API and model receiver.
+          - package: manyforge_program_engine
+            testing: >-
+              -DMANYFORGE_PROGRAM_ENGINE_BUILD_TESTING=ON
+              -DMANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS=60
+            pip: >-
+              fastapi==0.135.3 uvicorn[standard]==0.44.0 httpx==0.28.1
+              websockets==16.0
           # Pinocchio and Coal from the dev image's cmeel pins (Dockerfile);
           # Eigen and the urdfdom headers from apt, as in the images.
           - package: manyforge_collision

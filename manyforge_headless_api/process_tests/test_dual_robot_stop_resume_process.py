@@ -14,19 +14,25 @@ whose only change is the group membership: each robot's two moves form its
 own group (``lite6_arm``, ``ur5e_arm``), as in
 ``mock_dual_arm_separate_groups``. Motions, speeds and scene are as authored.
 
-No fixed wait: every bound is what the Program itself defines, the
-authored planning plus execution timeouts of the work still to do, summed per
-robot sequence (the longer robot bounds). The first, undisturbed cycle is
-bounded by the whole cycle's timeouts; after a Stop and after Resume the bound
-is that of the moves not yet done, so a Resume that redoes a stopped move is
-bounded by that move's own timeouts, never by how long a cycle happened to
-take. The undisturbed duration is measured once and reported for reference.
+No fixed wait: every bound is measured first in this test on the same
+machine, on one undisturbed cycle (itself bounded by the Program's own
+planning and execution timeouts). Held, leaving Stopping and the peer
+finishing are bounded by the undisturbed cycle duration. The run's end after
+Resume is checked as two measured quantities against that undisturbed run:
+Resume accepted -> first resumed motion goal must not exceed Execute
+accepted -> first motion goal, and first resumed goal -> run end must not
+exceed the undisturbed first goal -> run end plus one JTC goal-status period
+per sequential move. Command acceptances are the runner command records'
+``accepted_at_ns``; a motion goal is its operation's acceptance in the
+execution host's event journal (``occurred_at_wall``), on both sides; the
+run end is when the run is first read ended, on both sides.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
@@ -82,6 +88,10 @@ FAILURE_RETRY_ACTION_IDS = (
 STALE_ATTEMPTS = 8
 # A move's final joint position against its goal, on the Mock lane.
 GOAL_TOLERANCE_RAD = 0.01
+# One goal-status period of the stock joint trajectory controller (its
+# action server's 20 Hz status/feedback): how much later a move's end may be
+# seen, per sequential move.
+JTC_GOAL_STATUS_PERIOD_S = 0.05
 
 
 # --- The cycle's Program -------------------------------------------------
@@ -98,8 +108,6 @@ class _Cycle:
     group_moves: Mapping[str, tuple[str, ...]]
     # Each robot's last goal: component -> joint name -> position (rad).
     final_goals: Mapping[str, Mapping[str, float]]
-    # Each motion node's authored planning plus execution timeout.
-    move_bound_s: Mapping[str, float]
     # Bound for the first, undisturbed cycle: the longest robot sequence of
     # authored planning plus execution timeouts.
     timeout_bound_s: float
@@ -111,16 +119,6 @@ class _Cycle:
 
     def scope_nodes(self, scope: str) -> tuple[str, ...]:
         return self.nodes if scope == "all" else self.group_moves[scope]
-
-    def remaining_bound_s(self, statuses: Mapping[str, str]) -> float:
-        """The Program's own bound on the work left: per robot, the authored
-        timeouts of its moves not yet ended with success, summed in sequence;
-        the robots run in parallel, so the longer sequence bounds."""
-
-        return max(
-            sum(self.move_bound_s[node] for node in moves if statuses.get(node) != "success")
-            for moves in self.group_moves.values()
-        )
 
 
 def _authored_nodes(nodes: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -159,7 +157,7 @@ def _write_two_group_workbench(stack: ProcessStack) -> tuple[Path, _Cycle]:
     group_of: dict[str, str] = {}
     group_moves: dict[str, list[str]] = {group: [] for group in GROUP_OF_COMPONENT.values()}
     final_goals: dict[str, dict[str, float]] = {}
-    move_bound_s: dict[str, float] = {}
+    sequence_bounds: dict[str, float] = {}
     for node in _authored_nodes(program["forest"]):
         nodes.append(node["instance_id"])
         if not _is_motion(node):
@@ -174,7 +172,7 @@ def _write_two_group_workbench(stack: ProcessStack) -> tuple[Path, _Cycle]:
         final_goals[component] = {
             row["joint_name"]: row["position_rad"] for row in parameters["goal"]
         }
-        move_bound_s[node["instance_id"]] = (
+        sequence_bounds[component] = sequence_bounds.get(component, 0.0) + (
             parameters["planning_timeout_s"] + parameters["execution_timeout_s"]
         )
     # The four moves this test names, two per robot.
@@ -205,10 +203,7 @@ def _write_two_group_workbench(stack: ProcessStack) -> tuple[Path, _Cycle]:
         group_of=group_of,
         group_moves={group: tuple(moves) for group, moves in group_moves.items()},
         final_goals=final_goals,
-        move_bound_s=move_bound_s,
-        timeout_bound_s=max(
-            sum(move_bound_s[node] for node in moves) for moves in group_moves.values()
-        ),
+        timeout_bound_s=max(sequence_bounds.values()),
     )
 
 
@@ -252,6 +247,22 @@ class _Watch:
         self._follow_events()
         return list(self._accepted.get(program_run_id, ()))
 
+    def first_goal_ns(
+        self, program_run_id: int, after_ns: int, nodes: tuple[str, ...]
+    ) -> int | None:
+        """The first motion goal of ``nodes`` in the run at or after
+        ``after_ns`` (UTC ns): the earliest acceptance of one of their
+        operations in the host's event journal."""
+
+        times = [
+            _wall_ns(event["occurred_at_wall"])
+            for event in self.accepted(program_run_id)
+            if any((participant.get("action_span") or {}).get("node_instance_id") in nodes
+                   for participant in event["payload"]["intent"]["participants"])
+        ]
+        later = [at for at in times if at >= after_ns]
+        return min(later) if later else None
+
     def operations_by_node(self, program_run_id: int) -> dict[str, list[int]]:
         nodes: dict[str, list[int]] = {}
         for event in self.accepted(program_run_id):
@@ -291,6 +302,30 @@ class _Watch:
         raise AssertionError(
             f"no observed joint row of {component_id} names {joint_names}: {response!r}"
         )
+
+
+def _wall_ns(text: str) -> int:
+    """UTC ns of the operation journal's ``YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ``."""
+
+    seconds, fraction = text.removesuffix("Z").split(".")
+    at = datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    return int(at.timestamp()) * 1_000_000_000 + int(fraction.ljust(9, "0")[:9])
+
+
+def _ended_at_ns(
+    watch: _Watch, program_run_id: int, *, deadline: float
+) -> tuple[bool, dict[str, Any], int]:
+    """Poll the run until it is read ended: whether it ended, the last read,
+    and when (UTC ns) the ended run was first read."""
+
+    while True:
+        run = watch.run(program_run_id)
+        read_at_ns = time.time_ns()
+        if run["state"] in ENDED_RUN_STATES:
+            return True, run, read_at_ns
+        if time.monotonic() >= deadline:
+            return False, run, read_at_ns
+        time.sleep(0.02)
 
 
 def _group_rows(controls: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -427,17 +462,33 @@ def _retry_failure_hold(
 
 def _execute(
     stack: ProcessStack, client: HeadlessHttpClient, applied: dict[str, Any], label: str
-) -> tuple[int, float]:
-    """Execute (the run starts held), then Run every group: the run id and
-    when Run was accepted."""
+) -> tuple[int, float, int]:
+    """Execute (the run starts held), then Run every group: the run id, when
+    Run was accepted, and Execute's ``accepted_at_ns`` (its runner command
+    record)."""
 
     started = _start_run(
         stack, scenario_id=applied["scenario_id"],
         source_document_digest=applied["source_document_digest"], applied=applied,
     )
+    # Execute's record: the newest ended `start` row.
+    commands = client.program_cycle_status()["runner_commands"]
+    execute = next(row for row in commands["ended"] if row["kind"] == "start")
     _wait_kernel_attention_reconciled(stack)
     _start_motion(client, started, request_id=f"stop-resume.{label}.run")
-    return started["capture"]["program_run_id"], time.monotonic()
+    return started["capture"]["program_run_id"], time.monotonic(), int(execute["accepted_at_ns"])
+
+
+@dataclass(frozen=True)
+class _Undisturbed:
+    """The undisturbed cycle, measured once."""
+
+    # Run accepted -> run end (monotonic, as read): the Stop-side bounds.
+    duration_s: float
+    # Execute accepted -> first motion goal (UTC ns).
+    to_first_goal_ns: int
+    # First motion goal -> run end read (UTC ns).
+    first_goal_to_end_ns: int
 
 
 def _assert_cycle_completed(
@@ -476,15 +527,12 @@ def _assert_cycle_completed(
 def _undisturbed_cycle(
     stack: ProcessStack, client: HeadlessHttpClient, watch: _Watch,
     applied: dict[str, Any], cycle: _Cycle,
-) -> float:
-    """The cycle's normal duration from Run to its end, measured once."""
+) -> _Undisturbed:
+    """The cycle's normal timings, measured once."""
 
-    program_run_id, run_at = _execute(stack, client, applied, "undisturbed")
-    ended, terminal = _until(
-        lambda: watch.run(program_run_id),
-        lambda run: run["state"] in ENDED_RUN_STATES,
-        deadline=run_at + cycle.timeout_bound_s,
-    )
+    program_run_id, run_at, execute_ns = _execute(stack, client, applied, "undisturbed")
+    ended, terminal, ended_ns = _ended_at_ns(
+        watch, program_run_id, deadline=run_at + cycle.timeout_bound_s)
     duration = time.monotonic() - run_at
     assert ended, (
         f"the undisturbed cycle did not end within the Program's own timeouts "
@@ -494,8 +542,10 @@ def _undisturbed_cycle(
     # Undisturbed: exactly one operation per move, no automatic retry.
     operations = watch.operations_by_node(program_run_id)
     assert all(len(operations[node]) == 1 for node in MOVES), operations
+    first_goal_ns = watch.first_goal_ns(program_run_id, execute_ns, MOVES)
+    assert first_goal_ns is not None, watch.accepted(program_run_id)
     _reset_cycle(client, program_run_id)
-    return duration
+    return _Undisturbed(duration, first_goal_ns - execute_ns, ended_ns - first_goal_ns)
 
 
 # --- Stop moments --------------------------------------------------------
@@ -534,19 +584,19 @@ MOMENTS = (
 
 def _stop_and_resume(
     stack: ProcessStack, client: HeadlessHttpClient, watch: _Watch,
-    applied: dict[str, Any], cycle: _Cycle, moment: _Moment,
+    applied: dict[str, Any], cycle: _Cycle, moment: _Moment, undisturbed: _Undisturbed,
 ) -> dict[str, Any]:
     label = moment.name
-    program_run_id, run_at = _execute(stack, client, applied, label)
+    bound_s = undisturbed.duration_s
+    program_run_id, run_at, _execute_ns = _execute(stack, client, applied, label)
     observed, seen = _until(
         lambda: watch.observe(program_run_id),
         lambda seen: moment.ready(seen) or seen.run["state"] in ENDED_RUN_STATES,
-        deadline=run_at + cycle.timeout_bound_s,
+        deadline=run_at + bound_s,
     )
     assert observed and moment.ready(seen), (
         f"{label}: the moment ({moment.what}) was not observed within the "
-        f"Program's own timeouts ({cycle.timeout_bound_s:.0f} s): "
-        f"statuses {dict(seen.statuses)!r}, "
+        f"undisturbed cycle duration {bound_s:.1f} s: statuses {dict(seen.statuses)!r}, "
         f"executing {sorted(seen.executing)!r}, run state {seen.run['state']!r}"
     )
     groups = cycle.stop_groups(moment.scope)
@@ -561,9 +611,6 @@ def _stop_and_resume(
         if moment.scope != "all" else []
     )
 
-    # The Program's bound on the work left at the Stop: the stopped moves
-    # settle and the peer finishes its move within it.
-    bound_s = cycle.remaining_bound_s(seen.statuses)
     stop_at = time.monotonic()
     stop = _stop(client, program_run_id, moment.scope, f"Stop/Resume matrix: {moment.what}")
     assert stop.get("ok") is True, f"{label}: the Stop of {moment.scope} was not accepted: {stop!r}"
@@ -579,7 +626,7 @@ def _stop_and_resume(
     held_s = time.monotonic() - stop_at
     assert held, (
         f"(a) {label}: stopped group(s) {stopped_groups} did not reach held or mixed "
-        f"within the Program's timeouts of the work left ({bound_s:.0f} s) after the Stop: "
+        f"within the undisturbed cycle duration {bound_s:.1f} s after the Stop: "
         f"{_group_rows(controls)!r}"
     )
 
@@ -596,8 +643,8 @@ def _stop_and_resume(
     settle_s = time.monotonic() - stop_at
     assert was_settled, (
         f"(b) {label}: group(s) {stopped_groups} stayed Stopping "
-        f"(resume_unavailable_reason {STOP_SETTLING_REASON!r}) for the Program's "
-        f"timeouts of the work left ({bound_s:.0f} s) after the Stop: {_group_rows(controls)!r}"
+        f"(resume_unavailable_reason {STOP_SETTLING_REASON!r}) for the undisturbed "
+        f"cycle duration {bound_s:.1f} s after the Stop: {_group_rows(controls)!r}"
     )
 
     # (c) Every stopped node shows a recovery.
@@ -658,8 +705,7 @@ def _stop_and_resume(
                 and all(peer_run["node_statuses"][node] == "success" for node in peer_moving)), (
             f"{label}: the robot outside {moment.scope} must not be held and must finish "
             f"its move(s) {peer_moving} while {moment.scope} stays held, within "
-            f"the Program's timeouts of the work left ({bound_s:.0f} s): violations "
-            f"{violations!r}, statuses "
+            f"{bound_s:.1f} s: violations {violations!r}, statuses "
             f"{peer_run['node_statuses']!r}, groups {peer_rows!r}"
         )
 
@@ -668,9 +714,6 @@ def _stop_and_resume(
     unfinished = [node for node in cycle.scope_nodes(moment.scope)
                   if node in cycle.group_of and statuses.get(node) != "success"]
     assert unfinished, f"{label}: the Stop left no move of {moment.scope} to resume: {statuses!r}"
-    # The Program's bound on the work left at Resume: the moves not yet done,
-    # a stopped move redone in full.
-    bound_s = cycle.remaining_bound_s(statuses)
     resume_at = time.monotonic()
     commands = [_retry_failure_hold(client, watch, program_run_id, node, bound_s=bound_s)
                 for node in failure_holds]
@@ -693,36 +736,56 @@ def _stop_and_resume(
     )
 
     # (e) The run continues: a node of the stopped group ends after Resume,
-    # and the cycle completes.
+    # and the cycle completes, as fast as the undisturbed run did: Resume
+    # accepted -> first resumed goal within Execute accepted -> first goal,
+    # and first resumed goal -> run end within the undisturbed first goal ->
+    # run end plus one JTC goal-status period per sequential move still to run.
+    resume_ns = int(commands[-1]["row"]["accepted_at_ns"])
+    sequential_moves = max(
+        sum(1 for node in moves if statuses.get(node) != "success")
+        for moves in cycle.group_moves.values()
+    )
+    allowance_ns = round(sequential_moves * JTC_GOAL_STATUS_PERIOD_S * 1e9)
+    # Past this, one of the two bounds is exceeded whenever the run ends.
+    deadline = resume_at + (undisturbed.to_first_goal_ns + undisturbed.first_goal_to_end_ns
+                            + allowance_ns) / 1e9
     node_ended, after_resume = _until(
         lambda: watch.run(program_run_id),
         lambda run: any(run["node_statuses"].get(node) in ENDED_NODE_STATUSES
                         for node in unfinished) or run["state"] in ENDED_RUN_STATES,
-        deadline=resume_at + bound_s,
+        deadline=deadline,
     )
     node_end_s = time.monotonic() - resume_at
     assert node_ended and any(after_resume["node_statuses"].get(node) == "success"
                               for node in unfinished), (
-        f"(e) {label}: no node of {moment.scope} {unfinished} ended with success within "
-        f"the Program's timeouts of the work left ({bound_s:.0f} s) after Resume: "
-        f"{after_resume!r}"
+        f"(e) {label}: no node of {moment.scope} {unfinished} ended with success "
+        f"within the undisturbed run's timings after Resume: {after_resume!r}"
     )
-    run_ended, terminal = _until(
-        lambda: watch.run(program_run_id),
-        lambda run: run["state"] in ENDED_RUN_STATES,
-        deadline=resume_at + bound_s,
-    )
+    run_ended, terminal, ended_ns = _ended_at_ns(watch, program_run_id, deadline=deadline)
     run_end_s = time.monotonic() - resume_at
-    assert run_ended, (
-        f"(e) {label}: the run did not end within the Program's timeouts of the "
-        f"work left ({bound_s:.0f} s) after Resume: {terminal!r}"
+    first_goal_ns = watch.first_goal_ns(program_run_id, resume_ns, tuple(unfinished))
+    assert run_ended and first_goal_ns is not None, (
+        f"(e) {label}: the run did not end (first resumed goal at {first_goal_ns}) within "
+        f"the undisturbed run's timings after Resume: {terminal!r}"
+    )
+    to_first_goal_ns = first_goal_ns - resume_ns
+    first_goal_to_end_ns = ended_ns - first_goal_ns
+    assert to_first_goal_ns <= undisturbed.to_first_goal_ns, (
+        f"(e) {label}: Resume accepted -> first resumed motion goal "
+        f"{to_first_goal_ns / 1e6:.1f} ms exceeds the undisturbed Execute accepted -> "
+        f"first motion goal {undisturbed.to_first_goal_ns / 1e6:.1f} ms"
+    )
+    assert first_goal_to_end_ns <= undisturbed.first_goal_to_end_ns + allowance_ns, (
+        f"(e) {label}: first resumed goal -> run end {first_goal_to_end_ns / 1e6:.1f} ms "
+        f"exceeds the undisturbed first goal -> run end "
+        f"{undisturbed.first_goal_to_end_ns / 1e6:.1f} ms plus {sequential_moves} x "
+        f"{JTC_GOAL_STATUS_PERIOD_S * 1e3:.0f} ms"
     )
     _assert_cycle_completed(watch, cycle, program_run_id, terminal, label)
     _reset_cycle(client, program_run_id)
     return {
         "moment": label,
         "scope": moment.scope,
-        "bound_after_resume_s": bound_s,
         "executing_at_stop": sorted(seen.executing),
         "statuses_at_stop": dict(seen.statuses),
         "stopped_groups": stopped_groups,
@@ -734,6 +797,8 @@ def _stop_and_resume(
         "peer": peer,
         "node_end_after_resume_s": round(node_end_s, 3),
         "run_end_after_resume_s": round(run_end_s, 3),
+        "resume_to_first_goal_ms": round(to_first_goal_ns / 1e6, 1),
+        "first_goal_to_run_end_ms": round(first_goal_to_end_ns / 1e6, 1),
     }
 
 
@@ -743,12 +808,15 @@ def test_dual_robot_stop_resume_short_matrix(capsys: pytest.CaptureFixture[str])
         applied, _digest = _load_scenario(stack, WORKBENCH_SCENARIO, scenario_path=project)
         with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as client:
             watch = _Watch(stack, client)
-            undisturbed_s = _undisturbed_cycle(stack, client, watch, applied, cycle)
+            undisturbed = _undisturbed_cycle(stack, client, watch, applied, cycle)
             results = [
-                _stop_and_resume(stack, client, watch, applied, cycle, moment)
+                _stop_and_resume(stack, client, watch, applied, cycle, moment, undisturbed)
                 for moment in MOMENTS
             ]
         with capsys.disabled():
-            print(f"\nStop/Resume matrix (short): undisturbed cycle {undisturbed_s:.2f} s")
+            print(f"\nStop/Resume matrix (short): undisturbed cycle "
+                  f"{undisturbed.duration_s:.2f} s, Execute -> first goal "
+                  f"{undisturbed.to_first_goal_ns / 1e6:.1f} ms, first goal -> run end "
+                  f"{undisturbed.first_goal_to_end_ns / 1e6:.1f} ms")
             for result in results:
                 print("  " + json.dumps(result, sort_keys=True))

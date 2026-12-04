@@ -899,10 +899,10 @@ def test_reload_works_whatever_was_enabled(enabled: str) -> None:
         if enabled == "all":
             _activate_loaded_components(stack)
         elif enabled == "some":
-            one_arm = ["ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]]
-            with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
-                headless.component_actions("enable", one_arm)
-            _wait_lifecycle(stack, one_arm, "enabled")
+            for component_id in ("ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]):
+                with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
+                    headless.component_actions("enable", [component_id])
+                _wait_lifecycle(stack, [component_id], "enabled")
         stack.wait_authoring_admission(expected_allowed=True)
 
         reloaded = load()
@@ -1753,21 +1753,50 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
             assert headless.authoring_admission()["authoring_allowed"] is False
             # A distinct valid Execute is refused by readiness (Runner loss),
             # not by a Manager lease.
-            refused_intent = deepcopy(accepted[0]["payload"]["intent"])
-            refused_intent.pop("request_attribution")  # Journal-only provenance.
+            # It is built as a request: the journal is a record (it leaves out
+            # empty optional fields), not a replay source. It names this run's
+            # identity facts and one of its motion targets, with a joint goal
+            # at that arm's observed position.
+            from manyforge_headless_api.tests.test_models import _planning_motion
+
+            recorded = accepted[0]["payload"]["intent"]
+            recorded_target = recorded["participants"][0]["target"]
+            status = native.diagnostics()["status"]
+            component = next(row for row in status["targets"]["components"]
+                             if row["controllable_component_id"]
+                             == recorded_target["component_id"])
+            target = next(row for row in component["targets"]
+                          if row["command_target_id"] == recorded_target["command_target_id"])
+            command = target["command"]
+            observed = next(
+                row["observed"] for row in status["control_state"]["observed_targets"]
+                if (row["controllable_component_id"], row["command_target_id"],
+                    row["operation_capability_id"]) == (
+                        recorded_target["component_id"], recorded_target["command_target_id"],
+                        target["operation_capability_id"]))
             refused_run_id = 9_000_001
             refused_key = _request_key()
-            refused_intent["program_run_id"] = refused_run_id
-            refused_intent["request_context"]["request_key"] = refused_key
-            for participant in refused_intent["participants"]:
-                participant.pop("execution_scope", None)
-                participant.pop("automatic_retry_context", None)
-                participant["action_span"] = None
-                # The journal omits an empty collision_rules (since 0.4.0); the
-                # request model requires it on motion participants.
-                if participant["payload"]["kind"] == "motion":
-                    participant["payload"].setdefault("collision_rules", [])
-            refused = native.submit(OperationIntentRequest.model_validate(refused_intent),
+            refused_request = {
+                "request_context": {"request_key": refused_key,
+                                    "source_label": "dual_robot_grouped_process_test"},
+                "program_revision": recorded["program_revision"],
+                "program_binding_id": recorded["program_binding_id"],
+                "program_run_id": refused_run_id,
+                "expected_graph_revision": recorded["expected_graph_revision"],
+                "expected_retained_bundle_id": recorded["expected_retained_bundle_id"],
+                "expected_scene_revision": recorded["expected_scene_revision"],
+                "participants": [{
+                    "target": command["target"],
+                    "required_capability_id": target["operation_capability_id"],
+                    "action_span": None,
+                    "payload": _planning_motion("runner-loss-refused", {
+                        "kind": "joint_goal",
+                        "joint_names": [joint["source_joint_name"] for joint in command["joints"]],
+                        "positions_rad": list(observed["positions_rad"]),
+                    }) | {"base_frame": command["base_frame"], "tcp_endpoint": {"kind": "current"}},
+                }],
+            }
+            refused = native.submit(OperationIntentRequest.model_validate(refused_request),
                                     trusted_principal_id=None)
             assert refused["ok"] is False, refused
             assert refused["error"]["code"] != "manager_liveness_not_current", refused

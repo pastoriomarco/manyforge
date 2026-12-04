@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:8c27eaec5cf884535356fe9e157ca15bae5c492a5b7da469bb55b10b645f6ba0",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.0"
+    "manyforge_version": "0.4.1"
   },
   "scenario_id": "mock_ur5_vision_pose_pick",
   "source_snapshot": {

@@ -1377,6 +1377,14 @@ class _ManagerGateway:
                 "poses": response["poses"],
                 "projection_revision": response["projection_revision"],
             }
+        if command == "component_frame_lookup":
+            # RunStartReadResponse (manager_daemon.cpp): the result is `value`.
+            return {
+                "api_version": "manyforge.manager_command_response.v3",
+                "ok": True,
+                "read": "component_frame_lookup",
+                "value": self.scene.lookup_component_frame(members or {}),
+            }
         return {"ok": False, "error": {"code": "manager_command_invalid", "message": command}}
 
 

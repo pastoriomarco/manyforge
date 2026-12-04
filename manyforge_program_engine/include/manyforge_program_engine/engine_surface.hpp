@@ -15,13 +15,11 @@
 // - P1 replier: sends the queued replies (CommandReplies is the loop's
 //   memory hand-off into that queue); it is the one P1 thread that may wait
 //   for socket room.
-// - P2 writer: takes the frames the loop sent (StatusSink::Send) in order
-//   from a FIFO whose capacity is fixed at construction (C3; OD-467 (f): a
-//   transition is never replaced by a later frame), encodes and classifies
-//   each and hands it to the status publisher. The loop's read-model
-//   hand-off (StatusSink::Update, at every change) is the surface's state
-//   that P1 reads and P3's cycle projection read (OD-467 (f): before any
-//   reply the loop sends after it).
+// - P2 writer: takes the newest frame the loop sent (StatusSink::Send, a
+//   pointer swap), encodes it, classifies it and hands it to the status
+//   publisher. The loop's read-model hand-off (StatusSink::Update) makes the
+//   frame the surface's state that P1 reads and P3's cycle projection read
+//   (OD-467: before any reply the loop sends after it).
 // Each lock is a leaf held for a pointer copy, an append or a swap; no lock
 // is held across encoding, a socket or another lock.
 //
@@ -97,10 +95,9 @@ class SurfaceState final : public ValuesSink {
   explicit SurfaceState(std::size_t retained_runs = kMaximumRetainedRunStatuses);
   [[nodiscard]] std::size_t retained_runs() const noexcept { return retained_runs_; }
 
-  /// The read model's newest frame (the loop, at every change:
-  /// StatusPublication::Update, OD-467 (f)). A frame whose `run` is set is
-  /// also retained as the status of its `program_run_id` (the frame's own),
-  /// so a run keeps the last status a frame named it with: its terminal one.
+  /// The read model's newest frame (the loop, StatusPublication::Update). A frame
+  /// whose `run` is set is also
+  /// retained as the status of its `program_run_id` (the frame's own).
   void SetFrame(Frame frame);
   [[nodiscard]] Frame frame() const;
   /// The newest run status seen for `run` (current or retained).
@@ -147,29 +144,22 @@ class StatusOutlet {
 [[nodiscard]] bool IsCriticalChange(const CanonicalValue *previous,
                                     const CanonicalValue &next);
 
-/// The frames the loop may send ahead of the writer (C3): far above what a
-/// turn sends (a few transitions); full is the engine's internal fault.
-inline constexpr std::size_t kStatusFrameCapacity = 1024U;
-
 class StatusPublication final : public StatusSink {
  public:
-  /// `capacity`: at least 1 (std::invalid_argument otherwise).
-  StatusPublication(StatusOutlet &outlet, SurfaceState &state,
-                    std::size_t capacity = kStatusFrameCapacity);
+  StatusPublication(StatusOutlet &outlet, SurfaceState &state);
   ~StatusPublication() override;
   StatusPublication(const StatusPublication &) = delete;
   StatusPublication &operator=(const StatusPublication &) = delete;
 
   /// On the loop: the surface's frame set (P1's reads see it at once,
-  /// OD-467 (f)); a pointer swap under the surface's leaf lock.
-  void Update(Frame frame) override;
-  /// On the loop: appended to the writer's FIFO (never replaced or dropped);
-  /// a full FIFO throws std::runtime_error, which ends the loop's turn as
-  /// the engine's internal fault (C3: never loss, never growth).
-  void Send(Frame frame) override;
+  /// OD-467 (f)).
+  void Update(std::shared_ptr<const CycleFrame> frame) override;
+  /// On the loop: a pointer swap for the writer (newest wins).
+  void Send(std::shared_ptr<const CycleFrame> frame) override;
   /// Starts the writer thread.
   void Start();
-  /// Ends the writer; frames not yet written are dropped with the socket.
+  /// Ends the writer; a frame not yet written is dropped (newest wins at the
+  /// next start: none).
   void Close();
   /// One writer step (the thread's body; tests call it): false when nothing
   /// was pending.
@@ -182,12 +172,9 @@ class StatusPublication final : public StatusSink {
   SurfaceState &state_;
   std::mutex mutex_;
   std::condition_variable_any ready_;
-  /// The FIFO: a ring of `capacity` slots, allocated at construction.
-  std::vector<Frame> frames_;
-  std::size_t head_{0U};
-  std::size_t count_{0U};
-  /// The writer's own (its thread only): the frame last sent.
-  Frame previous_;
+  std::shared_ptr<const CycleFrame> pending_;
+  /// The writer's own (its thread only).
+  std::shared_ptr<const CycleFrame> previous_;
   std::jthread writer_;
 };
 

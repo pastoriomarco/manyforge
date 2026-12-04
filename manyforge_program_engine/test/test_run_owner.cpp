@@ -792,6 +792,40 @@ TEST(FailurePause, AParallelEndingAHeldFailureResolvesItLikeContinue) {
   }
 }
 
+// OD-467 (h): the close of a hold its branch's ending resolved (no command
+// row) retires its operation while its release is still pending: the run is
+// marked changed then, so the status shows the offers as they are now.
+TEST(FailurePause, ARowlessCloseMarksTheRunChangedBeforeItsReleaseIsAnswered) {
+  OwnerRigOptions options;
+  options.arm_policy = RecoveryPolicy::kPauseForOperator;
+  options.arm_stop_scope = std::vector<std::string>{"arm"};
+  options.tool_stop_scope = std::vector<std::string>{"tools"};
+  options.free_move = true;
+  options.nested = true;
+  options.nested_fallback = true;
+  options.free_groups = {"tools"};
+  OwnerRig rig(RecoveryPolicy::kPauseForOperator, false, {}, false, options);
+  FailInOneTurn(rig, {"arm_move", "tool_move"});
+  rig.Scope({"arm_move", "tool_move", "free_move"}, {}, 3U);
+  const auto offers = rig.owner->Offers();
+  const auto arm = std::find_if(offers.begin(), offers.end(), [](const RecoveryOffer &candidate) {
+    return candidate.node_instance_id == "arm_move";
+  });
+  ASSERT_NE(arm, offers.end());
+  rig.Command(1U, "apply_recovery_action", RecoveryAction(*arm, "continue_with_failure"));
+  rig.Result(rig.Sent("apply_operation_recovery")[0]->request_id,
+             {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  rig.Scope({"tool_move", "free_move"}, {}, 4U);
+  rig.Result(rig.Sent("release_program_selection")[0]->request_id, {});
+  const auto closes = rig.Sent("apply_operation_recovery");
+  ASSERT_EQ(closes.size(), 2U);
+  const std::size_t before = rig.sink.changes;
+  rig.Result(closes[1]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  // Its release is sent and not answered yet; the run was marked changed.
+  ASSERT_EQ(rig.Sent("release_program_selection").size(), 2U);
+  EXPECT_GT(rig.sink.changes, before);
+}
+
 // OD-445 (2), (3): a Program Stop that ends the Parallel during the pause
 // only clears the held nodes' rows and offers: nothing is closed or released
 // for them (the run's end settles its holds).

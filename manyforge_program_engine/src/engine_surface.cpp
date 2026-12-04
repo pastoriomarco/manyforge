@@ -284,30 +284,22 @@ bool IsCriticalChange(const CanonicalValue *previous, const CanonicalValue &next
          GroupFacts(*previous) != GroupFacts(next) || QuestionFacts(*previous) != QuestionFacts(next);
 }
 
-StatusPublication::StatusPublication(StatusOutlet &outlet, SurfaceState &state,
-                                     const std::size_t capacity)
-    : outlet_(outlet), state_(state) {
-  if (capacity < 1U)
-    throw std::invalid_argument("the status FIFO holds at least one frame");
-  frames_.resize(capacity);
-}
+StatusPublication::StatusPublication(StatusOutlet &outlet, SurfaceState &state)
+    : outlet_(outlet), state_(state) {}
 
 StatusPublication::~StatusPublication() { Close(); }
 
-void StatusPublication::Update(Frame frame) {
-  // OD-467 (f): P1's reads see the frame from here, on the loop and in its
+void StatusPublication::Update(std::shared_ptr<const CycleFrame> frame) {
+  // OD-467: P1's reads see the frame from here, on the loop and in its
   // order, before any reply the loop sends after it.
   state_.SetFrame(std::move(frame));
 }
 
-void StatusPublication::Send(Frame frame) {
+void StatusPublication::Send(std::shared_ptr<const CycleFrame> frame) {
+  // The socket's copy is the writer's.
   {
     const std::lock_guard lock(mutex_);
-    if (count_ == frames_.size())
-      throw std::runtime_error("the Program status FIFO is full (the P2 writer fell " +
-                               std::to_string(frames_.size()) + " frames behind)");
-    frames_[(head_ + count_) % frames_.size()] = std::move(frame);
-    ++count_;
+    pending_ = std::move(frame);
   }
   ready_.notify_one();
 }
@@ -325,19 +317,13 @@ void StatusPublication::Close() {
 }
 
 bool StatusPublication::WritePending() {
-  Frame frame;
+  std::shared_ptr<const CycleFrame> frame;
   {
     const std::lock_guard lock(mutex_);
-    if (count_ == 0U)
-      return false;
-    frame = std::exchange(frames_[head_], nullptr);
-    head_ = (head_ + 1U) % frames_.size();
-    --count_;
+    frame = std::exchange(pending_, nullptr);
   }
-  // Each frame the loop sent, in order (OD-467 (f): a transition is never
-  // replaced by a later frame); one whose content did not move is not sent.
-  if (previous_ != nullptr && previous_->program_cycle == frame->program_cycle)
-    return true;
+  if (frame == nullptr)
+    return false;
   std::string text;
   try {
     text = content_identity::canonical_json(frame->program_cycle);
@@ -355,7 +341,7 @@ void StatusPublication::Write(const std::stop_token stop) {
   while (!stop.stop_requested()) {
     {
       std::unique_lock lock(mutex_);
-      if (!ready_.wait(lock, stop, [this] { return count_ != 0U; }))
+      if (!ready_.wait(lock, stop, [this] { return pending_ != nullptr; }))
         return;
     }
     static_cast<void>(WritePending());

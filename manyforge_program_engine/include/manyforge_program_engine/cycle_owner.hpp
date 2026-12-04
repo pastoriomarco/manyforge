@@ -34,12 +34,14 @@
 //   by default. A failed phase leaves terminal_awaiting_reset with the typed
 //   cause.
 // - Status (R17, contract §6; OD-467 (f)): the control state v6 frame with
-//   the run status v8, rebuilt at every change into the read model P1's
-//   reads answer from (StatusSink::Update), before anything observes the
-//   change. On P2 every state transition is sent at once, each as its own
-//   frame; a change of progress alone (a running wait's read value) is sent
-//   at once, then at most every 50 ms (NM-7 as refined by OD-467 (f),
-//   StatusRate).
+//   the run status v8, built when something changed and the loop has
+//   nothing left to run (at the end of the turn after which it goes idle,
+//   after the turns' requests were sent), into the read model P1's reads
+//   answer from (StatusSink::Update); a command's reply builds it first
+//   when its row changed (OD-467 (1)). On P2 a state
+//   transition is sent at once; a change of progress alone (a running
+//   wait's read value) is sent at once, then at most every 50 ms (NM-7 as
+//   refined by OD-467 (f), StatusRate).
 // - The cycle journal (OD-419, R16): its own writer, memory first.
 
 #include "manyforge_program_engine/cycle_journal.hpp"
@@ -118,11 +120,11 @@ class StatusSink {
  public:
   using Frame = std::shared_ptr<const CycleFrame>;
   virtual ~StatusSink() = default;
-  /// The read model: the frame after every change, before anything (a
-  /// command's reply, P1's reads) observes the change.
+  /// The read model: the frame after the turns' changes, before anything (a
+  /// command's reply, P1's reads) observes them.
   virtual void Update(Frame frame) = 0;
-  /// P2: `frame` (the newest Update) to send, after every frame sent
-  /// before it; none is replaced or dropped.
+  /// P2: `frame` (the newest Update) to send; it replaces one not yet
+  /// written (newest wins).
   virtual void Send(Frame frame) = 0;
 };
 
@@ -456,14 +458,19 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] static CanonicalValue::Object StatusRow(const Row &row);
   [[nodiscard]] bool Allowed(std::string_view kind) const;
   void SetState(CycleState state);
-  /// Something changed (OD-467 (f)): the journal row, the read model (the
-  /// frame rebuilt now, so a reply after this finds its row, OD-467 (1)),
-  /// and P2: a transition at once, progress alone within NM-7's window.
+  /// Something changed: the journal row, and the change marked
+  /// (`dirty_`); the status follows at BuildStatus.
   void Changed();
+  /// When something changed since the last build (OD-467 (f)): the frame
+  /// built once, into the read model, and to P2: a transition at once,
+  /// progress alone within NM-7's window. At the end of a turn after which
+  /// no run is ready (the loop goes idle), and before an accepted command's
+  /// reply (OD-467 (1)).
+  void BuildStatus();
   /// `frame_` and the values to P2.
   void Send();
   /// An accepted command's reply (to `reply_id`: a resent key's reply is
-  /// another); its row is in the read model since the Changed() that made it.
+  /// another), after the read model shows its row (BuildStatus).
   void ReplyAccepted(std::uint64_t reply_id, const Row &row);
   void Journal();
 
@@ -613,6 +620,7 @@ class CycleOwner final : public LoopClient,
   std::deque<FailureRelease> failure_releases_;
   void RecordFailureRelease(FailureRelease release);
   std::uint64_t next_row_{1U};
+  /// A change not yet in the read model (Changed()).
   bool dirty_{false};
 };
 

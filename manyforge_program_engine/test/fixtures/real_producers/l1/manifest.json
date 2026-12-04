@@ -403,7 +403,7 @@
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:04829731a17d1e4519c710acab55751f5111a73dce0ed1dc50f4f7b1f8010f0c",
     "manyforge_roboplan/src/execution_host_responses.cpp": "sha256:c2e48ec75c0fb6fa79e1b249db1987cbfa0f8916333c7f82dfddaa5938f186c5",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:15c955ae23bdc0acf0ac5bed87de05de6c964cc8d5b96c502282ccc37e3084ee",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:005d4f0d7e2af8670e9f54967ce1f538192304f9f764dd45e6af54afaf5c9edb",
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:e33a28424f1b2950116ae499e0fc3cf3bb13f1415c50ffff845a7cd391bc5892",
     "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:0feb0d333a7f6467204e1595cda093d48a2c87a2c68851b309f1a679608aa930",
     "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:a305a869d22a45c3a6af3670782fbfcffc06ba42e93dc0faaad0d8cbf279bfbf"
   }

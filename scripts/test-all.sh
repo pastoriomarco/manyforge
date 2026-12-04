@@ -5,6 +5,7 @@
 # Usage (from /workspace):
 #   ./scripts/test-all.sh retained # current reduced aggregate
 #   ./scripts/test-all.sh cpp      # retained C++ only
+#   ./scripts/test-all.sh engine   # Program engine C++ (standalone graph)
 #   ./scripts/test-all.sh headless # headless owner and client surfaces
 #   ./scripts/test-all.sh python   # retained Python only
 #   ./scripts/test-all.sh bindings # ROS-free core compiler bindings
@@ -240,6 +241,19 @@ build_manyforge_headless() {
     cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
 }
 
+# The engine's tests build only with the engine as the top-level project;
+# the Headless graph adds it as a subdirectory with them off.
+build_manyforge_program_engine() {
+    local build="$1"
+    mkdir -p "$build"
+    cd "$build"
+    cmake "$WORKSPACE/manyforge_program_engine" -G "$BUILD_GENERATOR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DMANYFORGE_PROGRAM_ENGINE_BUILD_TESTING=ON \
+        -DMANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" 2>&1 | tail -3
+    cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
+}
+
 # Python Program validation, the runner and Composer evaluate expressions
 # through the one C++ engine binding; build just that module when the lane
 # has not built the headless tree yet, and put it on PYTHONPATH.
@@ -360,6 +374,20 @@ run_cpp_tests() {
     build_manyforge_component_manager "$manager_build" ON
     cd "$manager_build"
     if ! require_ctest_tests "manyforge_component_manager"; then
+        FAIL=$((FAIL + 1))
+    elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+run_engine_tests() {
+    section "C++ manyforge_program_engine tests"
+    local engine_build="$BUILD_DIR/program-engine"
+    build_manyforge_program_engine "$engine_build"
+    cd "$engine_build"
+    if ! require_ctest_tests "manyforge_program_engine"; then
         FAIL=$((FAIL + 1))
     elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
         PASS=$((PASS + 1))
@@ -994,6 +1022,9 @@ case "$FILTER" in
         run_cpp_tests
         run_headless_cpp_tests
         ;;
+    engine)
+        run_engine_tests
+        ;;
     headless)
         run_headless_tests
         ;;
@@ -1041,7 +1072,7 @@ case "$FILTER" in
         run_composer_frontend_tests
         ;;
     *)
-        echo "Usage: $0 [retained|cpp|headless|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e]"
+        echo "Usage: $0 [retained|cpp|engine|headless|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e]"
         exit 1
         ;;
 esac

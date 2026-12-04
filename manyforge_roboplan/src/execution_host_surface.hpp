@@ -105,11 +105,6 @@ private:
   [[nodiscard]] CanonicalValue
   ReadVolatileMotionTrace(const Command &command,
                           std::size_t response_capacity) const;
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-  [[nodiscard]] CanonicalValue
-  Ros2ControlTransportDiagnosticValue(Composition &composition) const;
-#endif
-
   [[nodiscard]] CanonicalValue
   DirectControlTargetValue(Composition &composition) const;
 

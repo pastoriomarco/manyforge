@@ -9352,6 +9352,12 @@ RuntimeParticipantExecutionRegistration LogicalGripperRegistration(
 
 // Typed pneumatic adapter over the genuine Core prepared owner. This is a
 // unit provider, not a ROS transport/device acknowledgement fixture.
+// Every targeted fence or reopen a test backend recorded addressed `id`.
+[[nodiscard]] bool OnlyAddressed(const std::vector<std::string>& targets, const std::string& id) {
+  return std::all_of(targets.begin(), targets.end(),
+                     [&](const std::string& target) { return target == id; });
+}
+
 class FinalPneumaticTestBackend final : public IGripperCommandBackend {
  public:
   mutable std::mutex mutex;
@@ -9450,15 +9456,16 @@ class FinalPneumaticTestBackend final : public IGripperCommandBackend {
   }
   GripperCommandResultDTO mark_gripper_grasp_lost(const std::string&, std::uint64_t,
       std::uint64_t, const std::string&, const std::string&, const std::string&) override { return {}; }
-  void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
+  // The targets the engine fenced and reopened, in call order.
+  std::mutex targets_mutex;
+  std::vector<std::string> fenced_targets;
+  std::vector<std::string> reopened_targets;
+  void invalidate_gripper_target_commands(const std::string &gripper_id,
                                         GripperInvalidationReason reason) noexcept override {
-    invalidate_gripper_commands(reason);
-  }
-  Result<void> try_authorize_gripper_target_commands(
-      const std::string &/* gripper_id */) noexcept override {
-    return try_authorize_gripper_commands();
-  }
-  void invalidate_gripper_commands(const GripperInvalidationReason reason) noexcept override {
+    {
+      std::lock_guard target_lock(targets_mutex);
+      fenced_targets.push_back(gripper_id);
+    }
     std::lock_guard lock(mutex);
     ++closes;
     ++status.admission_generation;
@@ -9467,17 +9474,19 @@ class FinalPneumaticTestBackend final : public IGripperCommandBackend {
     if (reason != GripperInvalidationReason::kStop) ++status.lifecycle_generation;
     // A pneumatic Stop never reverses the admitted transaction or erases its result.
   }
-  void authorize_gripper_commands() noexcept override {
-    std::lock_guard lock(mutex);
-    ++opens;
-    status.admission_closed = false;
-  }
-  Result<void> try_authorize_gripper_commands() noexcept override {
+  Result<void> try_authorize_gripper_target_commands(
+      const std::string &gripper_id) noexcept override {
+    {
+      std::lock_guard target_lock(targets_mutex);
+      reopened_targets.push_back(gripper_id);
+    }
     if (authorization_unsettled)
       return Result<void>::Err(ErrorDTO{
           "gripper_cancellation_unsettled",
           "The prior gripper cancellation remains unsettled", {}});
-    authorize_gripper_commands();
+    std::lock_guard lock(mutex);
+    ++opens;
+    status.admission_closed = false;
     return Result<void>::Ok();
   }
 };
@@ -9703,12 +9712,16 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "gripper_cancellation_unsettled");
   EXPECT_EQ(backend.opens, 0);
+  EXPECT_EQ(backend.fenced_targets, (std::vector<std::string>{"gripper.target"}));
+  EXPECT_EQ(backend.reopened_targets, (std::vector<std::string>{"gripper.target"}));
 
   backend.authorization_unsettled = false;
   const auto settled = backend.get_gripper_status("gripper.target");
   EXPECT_TRUE(gripper.reset_gripper(
       "gripper.target", settled.command_id, settled.generation).ok());
   EXPECT_EQ(backend.opens, 1);
+  EXPECT_EQ(backend.fenced_targets, (std::vector<std::string>(2U, "gripper.target")));
+  EXPECT_EQ(backend.reopened_targets, (std::vector<std::string>(2U, "gripper.target")));
 }
 
 
@@ -11112,24 +11125,32 @@ TEST(ResourceAddressedExecutionKernelTest, PneumaticAcknowledgementDoesNotReopen
     }
     GripperCommandResultDTO mark_gripper_grasp_lost(const std::string&, std::uint64_t,
         std::uint64_t, const std::string&, const std::string&, const std::string&) override { return {}; }
-    void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
+    // The targets the engine fenced and reopened, in call order.
+    std::mutex targets_mutex;
+    std::vector<std::string> fenced_targets;
+    std::vector<std::string> reopened_targets;
+    void invalidate_gripper_target_commands(const std::string &gripper_id,
                                           GripperInvalidationReason reason) noexcept override {
-      invalidate_gripper_commands(reason);
-    }
-    Result<void> try_authorize_gripper_target_commands(
-        const std::string &/* gripper_id */) noexcept override {
-      return try_authorize_gripper_commands();
-    }
-    void invalidate_gripper_commands(const GripperInvalidationReason reason) noexcept override {
-      if (reason != GripperInvalidationReason::kStop) pneumatic.invalidate_gripper_commands(reason);
+      {
+        std::lock_guard target_lock(targets_mutex);
+        fenced_targets.push_back(gripper_id);
+      }
+      if (reason != GripperInvalidationReason::kStop)
+        pneumatic.invalidate_gripper_target_commands(gripper_id, reason);
       position_closed = true;
       position.state = GripperCommandState::kIdle;
       ++position.generation;
       ++position.revision;
     }
-    void authorize_gripper_commands() noexcept override {
-      pneumatic.authorize_gripper_commands();
+    Result<void> try_authorize_gripper_target_commands(
+        const std::string &gripper_id) noexcept override {
+      {
+        std::lock_guard target_lock(targets_mutex);
+        reopened_targets.push_back(gripper_id);
+      }
+      static_cast<void>(pneumatic.try_authorize_gripper_target_commands(gripper_id));
       position_closed = false;
+      return Result<void>::Ok();
     }
   } backend;
   FakeClock clock;
@@ -11149,6 +11170,7 @@ TEST(ResourceAddressedExecutionKernelTest, PneumaticAcknowledgementDoesNotReopen
   backend.position.state = GripperCommandState::kExecuting;
   ASSERT_TRUE(position_owner.stop_gripper("position.target", backend.position.command_id,
                                          backend.position.generation).ok());
+  EXPECT_EQ(backend.fenced_targets, (std::vector<std::string>{"position.target"}));
   const auto accepted = kernel.execute(command_operation("pneumatic.shared"));
   ASSERT_TRUE(accepted.ok()) << accepted.error().message;
   // The cell-wide Stop without a hold (today's cell Full Stop).
@@ -11176,9 +11198,17 @@ TEST(ResourceAddressedExecutionKernelTest, PneumaticAcknowledgementDoesNotReopen
   position_request.gripper_id = "position.target";
   EXPECT_FALSE(position_owner.command_gripper(position_request).accepted);
   const auto current = backend.get_gripper_status("position.target");
+  const auto fenced_before_reset = backend.fenced_targets.size();
   ASSERT_TRUE(position_owner.reset_gripper("position.target", current.command_id, current.generation).ok());
   EXPECT_TRUE(position_owner.command_gripper(position_request).accepted);
   EXPECT_EQ(backend.pneumatic.opens, 1); // established explicit Reset, not pneumatic ACK
+  // The pneumatic Stop addressed only its own target; the Reset only the
+  // position target.
+  ASSERT_EQ(backend.fenced_targets.size(), fenced_before_reset + 1U);
+  EXPECT_EQ(backend.fenced_targets.back(), "position.target");
+  EXPECT_TRUE(OnlyAddressed({backend.fenced_targets.begin() + 1,
+                             backend.fenced_targets.end() - 1}, "gripper.target"));
+  EXPECT_EQ(backend.reopened_targets, (std::vector<std::string>{"position.target"}));
 }
 
 TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactBackendCommand) {
@@ -11217,15 +11247,16 @@ TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactB
                                                       const std::string&) override {
         return {};
       }
-      void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
-                                            GripperInvalidationReason reason) noexcept override {
-        invalidate_gripper_commands(reason);
-      }
-      Result<void> try_authorize_gripper_target_commands(
-          const std::string &/* gripper_id */) noexcept override {
-        return try_authorize_gripper_commands();
-      }
-      void invalidate_gripper_commands(GripperInvalidationReason) noexcept override {
+      // The targets the engine fenced and reopened, in call order.
+      std::mutex targets_mutex;
+      std::vector<std::string> fenced_targets;
+      std::vector<std::string> reopened_targets;
+      void invalidate_gripper_target_commands(const std::string &gripper_id,
+                                            GripperInvalidationReason) noexcept override {
+        {
+          std::lock_guard target_lock(targets_mutex);
+          fenced_targets.push_back(gripper_id);
+        }
         std::lock_guard lock(mutex);
         if (!refuse_local_fence) {
           status.state = GripperCommandState::kIdle;
@@ -11234,7 +11265,14 @@ TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactB
         }
         ++invalidations;
       }
-      void authorize_gripper_commands() noexcept override {}
+      Result<void> try_authorize_gripper_target_commands(
+          const std::string &gripper_id) noexcept override {
+        {
+          std::lock_guard target_lock(targets_mutex);
+          reopened_targets.push_back(gripper_id);
+        }
+        return Result<void>::Ok();
+      }
     } backend;
     FakeClock clock;
     ManualScheduler scheduler;
@@ -11467,6 +11505,10 @@ TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactB
     EXPECT_EQ(local_refusal.evidence_items.front().state, StopEvidenceItemStateDTO::kMissing);
     EXPECT_FALSE(local_refusal.evidence_items.front().evidence);
     EXPECT_EQ(backend.invalidations.load(), 3);
+    // Every fence and reopen addressed the commanded target.
+    EXPECT_FALSE(backend.fenced_targets.empty());
+    EXPECT_TRUE(OnlyAddressed(backend.fenced_targets, "gripper.target"));
+    EXPECT_TRUE(OnlyAddressed(backend.reopened_targets, "gripper.target"));
   }
 }
 
@@ -11499,15 +11541,16 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopTranslationDoesNotHoldSess
                                                     const std::string&) override {
       return {};
     }
-    void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
-                                          GripperInvalidationReason reason) noexcept override {
-      invalidate_gripper_commands(reason);
-    }
-    Result<void> try_authorize_gripper_target_commands(
-        const std::string &/* gripper_id */) noexcept override {
-      return try_authorize_gripper_commands();
-    }
-    void invalidate_gripper_commands(GripperInvalidationReason) noexcept override {
+    // The targets the engine fenced and reopened, in call order.
+    std::mutex targets_mutex;
+    std::vector<std::string> fenced_targets;
+    std::vector<std::string> reopened_targets;
+    void invalidate_gripper_target_commands(const std::string &gripper_id,
+                                          GripperInvalidationReason) noexcept override {
+      {
+        std::lock_guard target_lock(targets_mutex);
+        fenced_targets.push_back(gripper_id);
+      }
       if (invalidate_hook) invalidate_hook();
       std::lock_guard lock(mutex);
       status.state = GripperCommandState::kIdle;
@@ -11515,7 +11558,14 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopTranslationDoesNotHoldSess
       ++status.revision;
       ++invalidations;
     }
-    void authorize_gripper_commands() noexcept override {}
+    Result<void> try_authorize_gripper_target_commands(
+        const std::string &gripper_id) noexcept override {
+      {
+        std::lock_guard target_lock(targets_mutex);
+        reopened_targets.push_back(gripper_id);
+      }
+      return Result<void>::Ok();
+    }
   } backend;
   FakeClock clock;
   ManualScheduler scheduler;
@@ -11542,7 +11592,7 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopTranslationDoesNotHoldSess
   ASSERT_EQ(stopped.covered.size(), 1U);
   ASSERT_TRUE(invalidate.Entered());
 
-  // Stop translation is now inside invalidate_gripper_commands.
+  // Stop translation is now inside invalidate_gripper_target_commands.
   auto fence = std::async(std::launch::async,
                           [&] { return gripper.fence_addressed_participant_stop(1U); });
   const bool fenced_while_blocked =
@@ -11571,6 +11621,9 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopTranslationDoesNotHoldSess
   // of the same stage returns the identical result without a second
   // invalidation.
   EXPECT_EQ(backend.invalidations.load(), 2);
+  EXPECT_FALSE(backend.fenced_targets.empty());
+  EXPECT_TRUE(OnlyAddressed(backend.fenced_targets, "gripper.target"));
+  EXPECT_TRUE(OnlyAddressed(backend.reopened_targets, "gripper.target"));
 }
 
 // OD-67 / audit 3.7-3.8: Execute holds submission ordering only through
@@ -11605,21 +11658,29 @@ TEST(ResourceAddressedExecutionKernelTest, BlockedGripperDispatchDoesNotHoldSubm
                                                     const std::string&) override {
       return {};
     }
-    void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
-                                          GripperInvalidationReason reason) noexcept override {
-      invalidate_gripper_commands(reason);
-    }
-    Result<void> try_authorize_gripper_target_commands(
-        const std::string &/* gripper_id */) noexcept override {
-      return try_authorize_gripper_commands();
-    }
-    void invalidate_gripper_commands(GripperInvalidationReason) noexcept override {
+    // The targets the engine fenced and reopened, in call order.
+    std::mutex targets_mutex;
+    std::vector<std::string> fenced_targets;
+    std::vector<std::string> reopened_targets;
+    void invalidate_gripper_target_commands(const std::string &gripper_id,
+                                          GripperInvalidationReason) noexcept override {
+      {
+        std::lock_guard target_lock(targets_mutex);
+        fenced_targets.push_back(gripper_id);
+      }
       std::lock_guard lock(mutex);
       status.state = GripperCommandState::kIdle;
       ++status.generation;
       ++status.revision;
     }
-    void authorize_gripper_commands() noexcept override {}
+    Result<void> try_authorize_gripper_target_commands(
+        const std::string &gripper_id) noexcept override {
+      {
+        std::lock_guard target_lock(targets_mutex);
+        reopened_targets.push_back(gripper_id);
+      }
+      return Result<void>::Ok();
+    }
   } backend;
   FakeClock clock;
   ManualScheduler scheduler;
@@ -11729,12 +11790,16 @@ class CancelTerminalGripperBackend final : public IGripperCommandBackend {
   std::vector<std::string> fenced_targets;
   std::vector<std::string> reopened_targets;
   void invalidate_gripper_target_commands(const std::string &gripper_id,
-                                        GripperInvalidationReason reason) noexcept override {
+                                        GripperInvalidationReason) noexcept override {
     {
       std::lock_guard target_lock(mutex);
       fenced_targets.push_back(gripper_id);
     }
-    invalidate_gripper_commands(reason);
+    std::lock_guard lock(mutex);
+    admission_open = false;
+    status.state = GripperCommandState::kIdle;
+    ++status.generation;
+    ++status.revision;
   }
   Result<void> try_authorize_gripper_target_commands(
       const std::string &gripper_id) noexcept override {
@@ -11742,25 +11807,12 @@ class CancelTerminalGripperBackend final : public IGripperCommandBackend {
       std::lock_guard target_lock(mutex);
       reopened_targets.push_back(gripper_id);
     }
-    return try_authorize_gripper_commands();
-  }
-  void invalidate_gripper_commands(GripperInvalidationReason) noexcept override {
-    std::lock_guard lock(mutex);
-    admission_open = false;
-    status.state = GripperCommandState::kIdle;
-    ++status.generation;
-    ++status.revision;
-  }
-  void authorize_gripper_commands() noexcept override {
-    std::lock_guard lock(mutex);
-    admission_open = true;
-    ++opens;
-  }
-  Result<void> try_authorize_gripper_commands() noexcept override {
     if (cancel_unsettled)
       return Result<void>::Err(ErrorDTO{"gripper_cancellation_unsettled",
                                         "The prior gripper cancellation remains unsettled", {}});
-    authorize_gripper_commands();
+    std::lock_guard lock(mutex);
+    admission_open = true;
+    ++opens;
     return Result<void>::Ok();
   }
 };
@@ -11976,16 +12028,26 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopFencesTheActualReleasedBut
       }
       GripperCommandResultDTO mark_gripper_grasp_lost(const std::string&, std::uint64_t,
           std::uint64_t, const std::string&, const std::string&, const std::string&) override { return {}; }
-      void invalidate_gripper_target_commands(const std::string &/* gripper_id */,
-                                            GripperInvalidationReason reason) noexcept override {
-        invalidate_gripper_commands(reason);
+      // The targets the engine fenced and reopened, in call order.
+      std::mutex targets_mutex;
+      std::vector<std::string> fenced_targets;
+      std::vector<std::string> reopened_targets;
+      void invalidate_gripper_target_commands(const std::string &gripper_id,
+                                            GripperInvalidationReason) noexcept override {
+        {
+          std::lock_guard target_lock(targets_mutex);
+          fenced_targets.push_back(gripper_id);
+        }
+        ++invalidations;
       }
       Result<void> try_authorize_gripper_target_commands(
-          const std::string &/* gripper_id */) noexcept override {
-        return try_authorize_gripper_commands();
+          const std::string &gripper_id) noexcept override {
+        {
+          std::lock_guard target_lock(targets_mutex);
+          reopened_targets.push_back(gripper_id);
+        }
+        return Result<void>::Ok();
       }
-      void invalidate_gripper_commands(GripperInvalidationReason) noexcept override { ++invalidations; }
-      void authorize_gripper_commands() noexcept override {}
     } backend;
     backend.actuation = actuation;
     FakeClock clock;

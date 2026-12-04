@@ -2618,10 +2618,13 @@ BuildRetainedProductComposition(CompositionBuildInput input) {
               old_channel, old_channel->addressed_publication()),
           SceneFrameCoordinateAuthority(*input.bundle, *physical.gripper)));
     }
+    // As a freshly built target view: this view provides its own gripper
+    // target's state only (a tool may have several gripper targets).
     auto frame_resolver = RetainedSceneFrameResolver::create_verified(
         input.collision_shared_model, *input.bundle, input.model_map,
         *retained_model, *input.runtime_unit_id, input.runtime_epoch,
-        std::move(state_sources), input.selected_component_id);
+        std::move(state_sources), input.selected_component_id,
+        gripper_binding.value().command_target_id);
     Require(frame_resolver != nullptr,
             "retained gripper has no candidate frame resolver");
     const std::vector<core::ProgramBindingId> direct_binding_ids{
@@ -4374,9 +4377,7 @@ struct ToolLaunch final {
     const auto binding = *physical.gripper;
     const auto& value = binding.value();
     Require(value.resources.size() == 1U && value.model_groups.size() == 1U &&
-                value.resources.front().source_joint_name && value.control_path &&
-                (targets.empty() || value.controllable_component_id ==
-                                        targets.front().binding.value().controllable_component_id),
+                value.resources.front().source_joint_name && value.control_path,
             "ROS gripper-only component requires one genuine model-backed scalar joint");
     const deployment::FilesystemVerifiedRetainedPlanningModelSource model_source(input.package_root);
     auto model = model_source.get_verified({input.bundle->retained_bundle_id(),

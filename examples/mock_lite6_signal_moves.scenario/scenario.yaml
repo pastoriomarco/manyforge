@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:e7da460a07eb8b0b50337e74d55998b840b9a470de213c2d7d650352058ec4e5",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.0"
+    "manyforge_version": "0.4.1"
   },
   "scenario_id": "mock_lite6_signal_moves",
   "source_snapshot": {

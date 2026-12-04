@@ -163,8 +163,8 @@ void RunStagedRebindPublisherCase(bool commit_succeeds) {
   if (readiness_returned) (void)readiness.get();
   // Invalidate the first exact generation, then issue a new one while the
   // original caller holds the leaf. Both calls are real backend submissions.
-  backend.invalidate_gripper_commands(core::GripperInvalidationReason::kReset);
-  ASSERT_TRUE(backend.try_authorize_gripper_commands().ok());
+  backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
+  ASSERT_TRUE(backend.try_authorize_gripper_target_commands("tool").ok());
   auto contender = std::async(std::launch::async, [&] {
     return backend.command_gripper(make_gripper_request(0.7, 0.2, 0.0,
                                                        "isaac_joint_state_effort", "dwell_elapsed"));

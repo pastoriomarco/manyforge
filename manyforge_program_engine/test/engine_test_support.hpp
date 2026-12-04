@@ -75,9 +75,13 @@ class FakeSender final : public RequestSender {
     if (refusal.has_value())
       return *refusal;
     request.request_id = next++;
+    if (on_send)
+      on_send(request);
     sent.push_back(request);
     return request.request_id;
   }
+  /// Called as each request leaves the loop (what was published then).
+  std::function<void(const el::Request &)> on_send;
   std::uint64_t next{1U};
   std::vector<el::Request> sent;
   std::optional<el::LinkError> refusal;
