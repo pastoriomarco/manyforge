@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_program_engine VERSION 0.4.1 LANGUAGES CXX)
+project(manyforge_program_engine VERSION 0.4.2 LANGUAGES CXX)
 
 # The Program engine (engine-receiver contract §1): one event loop that owns
 # every run's tree, its kept links to the execution host and the Manager,

@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:2a5265ae2560a47bbbb5d656729d48719ee805aca67b9167a14030ef7c2d2821",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "mock_lite6_pneumatic_pick_and_place",
   "source_snapshot": {

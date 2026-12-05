@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:fa8f4c18eb1325ea9d5347ebf079ae5b3c4a4b3743ab4cc3c9b7e2de66c9b4f2",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "mock_lite6_motion_retry",
   "source_snapshot": {

@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:010e90a96d2ab32bb19f8c07628ce0d51fa10c088b7c6c40a8c8d2af574fe09a",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "mock_dual_arm_shared_group",
   "source_snapshot": {

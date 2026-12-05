@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:8c01f9e138e23694739bb461018929af51546917dcfc0dcd0053ed5551e3a59e",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "sim_ur10e_assistant_scene_authoring",
   "source_snapshot": {

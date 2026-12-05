@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>manyforge_io_interfaces</name>
-  <version>0.4.1</version>
+  <version>0.4.2</version>
   <description>I/O bank state and command messages (the ros_io_bank adapter family's protocol).</description>
   <maintainer email="pastoriomarco@gmail.com">Marco Pastorio</maintainer>
   <license>Apache-2.0</license>

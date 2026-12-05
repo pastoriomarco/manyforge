@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:05844e8a48478bbbe3a2a25a18835b853c79a26737d76ede77114a8d61ca5304",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "real_lite6_arm_observation",
   "source_snapshot": {

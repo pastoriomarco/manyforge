@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:d1d1e6e2ff3345b76d7730d3d52a07a59e3a61b7472f70785075fd3483be589a",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.1"
+    "manyforge_version": "0.4.2"
   },
   "scenario_id": "mock_lite6_motion_preemption",
   "source_snapshot": {

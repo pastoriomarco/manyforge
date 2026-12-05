@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## 0.4.2 – 2026-12-05
+
+A patch of 0.4.1 for the published ManyForge image.
+
+### Fixed
+
+- The GUI served by the ManyForge image (`./manyforge run`, port 9000) loads
+  again; since 0.4.0 it showed an empty page. The production build split the
+  third-party code into size-capped chunks that imported each other, so React
+  was not yet defined when the page started. The third-party code is now one
+  chunk. The development workbench (port 3000) was not affected.
+
+### Known issues
+
+- When all components start at once on a loaded machine, a controller manager
+  can occasionally miss a service reply during start-up (present since 0.4.0);
+  the Load then fails at `preparing_components` and can be repeated.
+
 ## 0.4.1 – 2026-12-05
 
 A patch of 0.4.0. Its end-to-end ROS suite, which first ran on the 0.4.0 tag,

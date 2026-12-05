@@ -21,7 +21,6 @@ export default defineConfig(() => {
             groups: [{
               name: 'vendor',
               test: /node_modules[\\/]/,
-              maxSize: 450_000,
               entriesAware: true,
             }],
           },

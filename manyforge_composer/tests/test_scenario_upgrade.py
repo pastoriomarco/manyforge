@@ -175,7 +175,7 @@ def test_check_names_every_conversion_and_writes_nothing(tmp_path: Path) -> None
     assert body["status"] == "available"
     assert [row["conversion"] for row in body["conversions"]] == _ALL
     assert body["backup_path"] is None
-    assert body["backup_pattern"] == f"{project}.before-0.4.1-YYYYMMDDTHHMMSSZ"
+    assert body["backup_pattern"] == f"{project}.before-0.4.2-YYYYMMDDTHHMMSSZ"
     assert _files(project) == before
     assert _siblings(project) == ["cell.scenario"]
 
@@ -196,7 +196,7 @@ def test_upgrade_keeps_the_original_as_backup_and_the_scenario_loads(tmp_path: P
     assert [row["conversion"] for row in body["conversions"]] == _ALL
     backup = Path(body["backup_path"])
     assert backup.parent == project.parent
-    assert backup.name.startswith("cell.scenario.before-0.4.1-")
+    assert backup.name.startswith("cell.scenario.before-0.4.2-")
     # One backup, exactly the original; no copy left behind.
     assert _files(backup) == before
     assert _siblings(project) == sorted(["cell.scenario", backup.name])

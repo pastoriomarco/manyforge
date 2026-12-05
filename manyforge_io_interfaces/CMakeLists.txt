@@ -1,7 +1,7 @@
 # Copyright 2026 Marco Pastorio
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_io_interfaces VERSION 0.4.1)
+project(manyforge_io_interfaces VERSION 0.4.2)
 
 # Buildable alone (e.g. as a PLC bridge's custom-interface workspace).
 find_package(ament_cmake REQUIRED)
