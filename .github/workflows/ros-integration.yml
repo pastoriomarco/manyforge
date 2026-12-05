@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   ros:
-    name: ROS ${{ matrix.suite }} (AMD64 Docker)
+    name: ROS ${{ matrix.suite }} shard ${{ matrix.shard }}/${{ matrix.shards }} (AMD64 Docker)
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -31,7 +31,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [ros, ros-e2e]
+        include:
+          - suite: ros
+            shard: 1
+            shards: 4
+          - suite: ros
+            shard: 2
+            shards: 4
+          - suite: ros
+            shard: 3
+            shards: 4
+          - suite: ros
+            shard: 4
+            shards: 4
+          - suite: ros-e2e
+            shard: 1
+            shards: 3
+          - suite: ros-e2e
+            shard: 2
+            shards: 3
+          - suite: ros-e2e
+            shard: 3
+            shards: 3
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,10 +110,12 @@ jobs:
 
       # Same environment as the ros-jazzy-full Compose service: the image
       # entrypoint, host networking and IPC for DDS, the image user (UID 1000).
-      - name: Run ROS ${{ matrix.suite }} suite in immutable image
+      - name: Run ROS ${{ matrix.suite }} shard ${{ matrix.shard }}/${{ matrix.shards }} in immutable image
         shell: bash
         env:
           SUITE: ${{ matrix.suite }}
+          MANYFORGE_TEST_SHARD_INDEX: ${{ matrix.shard }}
+          MANYFORGE_TEST_SHARD_COUNT: ${{ matrix.shards }}
         run: |
           set -euo pipefail
           image_id="$(docker image inspect "manyforge-ros-ci:${GITHUB_SHA}" --format '{{.Id}}')"
@@ -110,6 +133,8 @@ jobs:
             -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=2G -e CCACHE_COMPILERCHECK=content \
             -e MANYFORGE_BUILD_DIR=/tmp/manyforge-build \
             -e SUITE \
+            -e MANYFORGE_TEST_SHARD_INDEX \
+            -e MANYFORGE_TEST_SHARD_COUNT \
             -v "${GITHUB_WORKSPACE}:/workspace:ro" \
             -v "${CCACHE_HOST_DIR}:/ccache" \
             -v "${BUILD_HOST_DIR}:/tmp/manyforge-build" \
@@ -119,7 +144,7 @@ jobs:
             env -u CCACHE_DISABLE bash -c 'ccache --zero-stats; scripts/test-all.sh "$SUITE"; status=$?; ccache --show-stats; exit "$status"'
 
       - name: Save ccache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CCACHE_HOST_DIR }}
@@ -129,7 +154,7 @@ jobs:
         if: ${{ failure() && matrix.suite == 'ros-e2e' }}
         uses: actions/upload-artifact@v4
         with:
-          name: ros-e2e-evidence
+          name: ros-e2e-evidence-shard-${{ matrix.shard }}
           path: ${{ env.BUILD_HOST_DIR }}/ros-e2e-evidence
           if-no-files-found: ignore
           retention-days: 7

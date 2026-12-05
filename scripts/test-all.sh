@@ -56,6 +56,16 @@ if [[ ! "${BUILD_PARALLEL_LEVEL}" =~ ^[1-9][0-9]*$ ]]; then
     echo "CMAKE_BUILD_PARALLEL_LEVEL must be a positive integer" >&2
     exit 2
 fi
+TEST_SHARD_INDEX="${MANYFORGE_TEST_SHARD_INDEX:-}"
+TEST_SHARD_COUNT="${MANYFORGE_TEST_SHARD_COUNT:-}"
+if [[ -n "$TEST_SHARD_INDEX" || -n "$TEST_SHARD_COUNT" ]]; then
+    if [[ ! "$TEST_SHARD_COUNT" =~ ^[1-9][0-9]*$ ]] ||
+       [[ ! "$TEST_SHARD_INDEX" =~ ^[1-9][0-9]*$ ]] ||
+       (( TEST_SHARD_INDEX > TEST_SHARD_COUNT )); then
+        echo "Invalid test shard specification: MANYFORGE_TEST_SHARD_INDEX=${TEST_SHARD_INDEX:-<unset>} MANYFORGE_TEST_SHARD_COUNT=${TEST_SHARD_COUNT:-<unset>} (require 1 <= index <= count)" >&2
+        exit 2
+    fi
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -876,6 +886,11 @@ run_ros_tests() {
     fi
     cd "$build"
     export PYTHONPATH="$build/headless:${PYTHONPATH:-}"
+    local ctest_args=(--output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S")
+    if [[ -n "$TEST_SHARD_COUNT" ]] && (( TEST_SHARD_COUNT > 1 )); then
+        ctest_args+=(-I "${TEST_SHARD_INDEX},,${TEST_SHARD_COUNT}")
+        echo "  Running ROS integration CTest shard ${TEST_SHARD_INDEX}/${TEST_SHARD_COUNT} (stride ${TEST_SHARD_COUNT})"
+    fi
     if ! python_has_modules manyforge_headless_py; then
         echo -e "${RED}  FAIL: the expression engine binding (manyforge_headless_py) is unavailable${NC}"
         FAIL=$((FAIL + 1))
@@ -888,7 +903,7 @@ run_ros_tests() {
                "Ros2ControlKernelStopIntegrationTest" ); then
         FAIL=$((FAIL + 1))
     elif ( source_ros_integration_environment
-           ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S" ); then
+           ctest "${ctest_args[@]}" ); then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -955,6 +970,10 @@ run_ros_e2e_tests() {
     evidence="$BUILD_DIR/ros-e2e-evidence/$(date -u +%Y%m%dT%H%M%SZ)-$$"
     mkdir -p "$evidence"
     cd "$WORKSPACE"
+    local run_empty_ros_apply=1
+    if [[ -n "$TEST_SHARD_COUNT" ]] && (( TEST_SHARD_COUNT > 1 )) && (( TEST_SHARD_INDEX != TEST_SHARD_COUNT )); then
+        run_empty_ros_apply=0
+    fi
     if ( source_ros_integration_environment
          set +u
          # shellcheck disable=SC1090
@@ -994,26 +1013,61 @@ PY_LAUNCH
          MANYFORGE_ROBOPLAN_CANDIDATE_WORKER="$ros_build/manyforge_roboplan_candidate_worker" \
          MANYFORGE_ROS2_CONTROL_EXECUTION_HOST="$ros_build/manyforge_ros2_control_execution_host" \
          MANYFORGE_PROCESS_TEST_EVIDENCE_ROOT="$evidence"
-         local manager_apply_status=0
-         ctest --test-dir "$headless" --output-on-failure --no-tests=error \
-             --timeout "$CTEST_TEST_TIMEOUT_S" \
-             -R '^ManagerDaemonProcess\.EmptyRosApplyConfiguresInactiveMockThenExplicitActivation$' \
-             > "$evidence/empty-ros-apply-ctest.log" 2>&1 || manager_apply_status=$?
-         cat "$evidence/empty-ros-apply-ctest.log"
-         printf '%s\n' "$manager_apply_status" > "$evidence/empty-ros-apply-ctest.status"
+         if (( run_empty_ros_apply )); then
+             local manager_apply_status=0
+             ctest --test-dir "$headless" --output-on-failure --no-tests=error \
+                 --timeout "$CTEST_TEST_TIMEOUT_S" \
+                 -R '^ManagerDaemonProcess\.EmptyRosApplyConfiguresInactiveMockThenExplicitActivation$' \
+                 > "$evidence/empty-ros-apply-ctest.log" 2>&1 || manager_apply_status=$?
+             cat "$evidence/empty-ros-apply-ctest.log"
+             printf '%s\n' "$manager_apply_status" > "$evidence/empty-ros-apply-ctest.status"
+         fi
          # The run gets its own ROS domain (Fast DDS #6599).
-         ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
-             run_rmw_isolated \
-             pytest "${MOCK_CELL_ROS_PROCESS_TESTS[@]}" -p no:cacheprovider -v ); then
+         if [[ -n "$TEST_SHARD_COUNT" ]] && (( TEST_SHARD_COUNT > 1 )); then
+             ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+                 run_rmw_isolated \
+                 python3 -c '
+import sys
+import pytest
+
+shard_index = int(sys.argv[1])
+shard_count = int(sys.argv[2])
+tests = sys.argv[3:]
+
+class _ShardPlugin:
+    def pytest_collection_modifyitems(self, config, items):
+        selected = [item for idx, item in enumerate(items) if (idx % shard_count) + 1 == shard_index]
+        deselected = [item for idx, item in enumerate(items) if (idx % shard_count) + 1 != shard_index]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+        print(
+            f"[shard {shard_index}/{shard_count}] selected {len(selected)}/{len(selected) + len(deselected)} tests:",
+            flush=True,
+        )
+        for item in selected:
+            print(f"  {item.nodeid}", flush=True)
+
+raise SystemExit(
+    pytest.main([*tests, "-p", "no:cacheprovider", "-v"], plugins=[_ShardPlugin()])
+)
+' "$TEST_SHARD_INDEX" "$TEST_SHARD_COUNT" "${MOCK_CELL_ROS_PROCESS_TESTS[@]}"
+         else
+             ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+                 run_rmw_isolated \
+                 pytest "${MOCK_CELL_ROS_PROCESS_TESTS[@]}" -p no:cacheprovider -v
+         fi ); then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
     fi
-    if [[ -f "$evidence/empty-ros-apply-ctest.status" ]] &&
-       [[ "$(< "$evidence/empty-ros-apply-ctest.status")" == "0" ]]; then
-        PASS=$((PASS + 1))
-    else
-        FAIL=$((FAIL + 1))
+    if (( run_empty_ros_apply )); then
+        if [[ -f "$evidence/empty-ros-apply-ctest.status" ]] &&
+           [[ "$(< "$evidence/empty-ros-apply-ctest.status")" == "0" ]]; then
+            PASS=$((PASS + 1))
+        else
+            FAIL=$((FAIL + 1))
+        fi
     fi
 }
 

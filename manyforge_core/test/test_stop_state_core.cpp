@@ -143,6 +143,12 @@ TEST(StopStateCoreTest, OperationStopStartsTheMovingParticipantAndOwnsTheOperati
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.core.execute"));
   ASSERT_TRUE(operation.ok()) << operation.error().message;
+  // The participant must be moving (dispatched to its engine): a Stop that
+  // lands before preparation retires the operation instead (OD-467 (ae)).
+  ASSERT_TRUE(wait_until([&] {
+    StopControlExecutorTestAccess::WakeAfterClockAdvance(harness.kernel);
+    return harness.engine.execute_calls.load() >= 1;
+  }));
   const auto before = harness.kernel.get_operation_state(operation.value().operation_id);
   ASSERT_TRUE(before.ok());
   const auto stopped = harness.kernel.stop(

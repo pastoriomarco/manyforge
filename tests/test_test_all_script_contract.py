@@ -913,3 +913,104 @@ def test_ros_services_share_the_official_full_lyrical_image() -> None:
     assert "ARG MANYFORGE_ROS_BASE=manyforge-ros-lyrical-full:eval-20261011" in cache
     assert "/opt/ros/lyrical/setup.bash" in cache
     assert "EVALUATION ONLY" not in (_REPO_ROOT / "Dockerfile.ros-lyrical-full").read_text()
+
+
+def test_ros_integration_workflow_shards_suites_and_shares_ccache() -> None:
+    text = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(text)
+    job = workflow["jobs"]["ros"]
+    entries = job["strategy"]["matrix"]["include"]
+
+    by_suite: dict[str, list[tuple[int, int]]] = {}
+    for entry in entries:
+        by_suite.setdefault(entry["suite"], []).append((entry["shard"], entry["shards"]))
+    assert by_suite == {
+        "ros": [(1, 4), (2, 4), (3, 4), (4, 4)],
+        "ros-e2e": [(1, 3), (2, 3), (3, 3)],
+    }
+
+    steps = job["steps"]
+    restore = next(s for s in steps if s.get("name") == "Restore ccache")
+    save = next(s for s in steps if s.get("name") == "Save ccache")
+    run_step = next(s for s in steps if s.get("name", "").startswith("Run ROS "))
+    upload = next(s for s in steps if s.get("name") == "Upload Mock-cell evidence")
+
+    assert restore["with"]["key"] == "ccache-ros-${{ matrix.suite }}-${{ github.run_id }}"
+    assert restore["with"]["restore-keys"] == "ccache-ros-${{ matrix.suite }}-"
+    assert save["with"]["key"] == "ccache-ros-${{ matrix.suite }}-${{ github.run_id }}"
+    assert "matrix.shard == 1" in save["if"]
+    assert "matrix.shard" not in restore["with"]["key"]
+    assert "matrix.shard" not in save["with"]["key"]
+
+    assert run_step["env"]["MANYFORGE_TEST_SHARD_INDEX"] == "${{ matrix.shard }}"
+    assert run_step["env"]["MANYFORGE_TEST_SHARD_COUNT"] == "${{ matrix.shards }}"
+    assert "-e MANYFORGE_TEST_SHARD_INDEX" in run_step["run"]
+    assert "-e MANYFORGE_TEST_SHARD_COUNT" in run_step["run"]
+    assert "matrix.shard" in upload["with"]["name"]
+
+
+@pytest.mark.parametrize(
+    "shard_env",
+    [
+        {"MANYFORGE_TEST_SHARD_INDEX": "1"},
+        {"MANYFORGE_TEST_SHARD_COUNT": "3"},
+        {"MANYFORGE_TEST_SHARD_INDEX": "0", "MANYFORGE_TEST_SHARD_COUNT": "3"},
+        {"MANYFORGE_TEST_SHARD_INDEX": "4", "MANYFORGE_TEST_SHARD_COUNT": "3"},
+        {"MANYFORGE_TEST_SHARD_INDEX": "abc", "MANYFORGE_TEST_SHARD_COUNT": "3"},
+    ],
+)
+def test_invalid_test_shard_env_fails_before_build(
+    shard_env: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    env = {
+        **os.environ,
+        "MANYFORGE_BUILD_DIR": str(tmp_path / "build"),
+        **shard_env,
+    }
+    env.pop("MANYFORGE_TEST_SHARD_INDEX", None)
+    env.pop("MANYFORGE_TEST_SHARD_COUNT", None)
+    env.update(shard_env)
+    completed = subprocess.run(
+        ["bash", str(_TEST_ALL), "ros"],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 2
+    assert "Invalid test shard specification" in completed.stderr
+    assert not (tmp_path / "build").exists()
+
+
+def test_ros_e2e_shard_plugin_partitions_every_test_exactly_once(tmp_path: Path) -> None:
+    source = _TEST_ALL.read_text(encoding="utf-8")
+    assert 'ctest_args+=(-I "${TEST_SHARD_INDEX},,${TEST_SHARD_COUNT}")' in source
+
+    sample = tmp_path / "test_sample.py"
+    sample.write_text(
+        "\n".join(f"def test_case_{i}():\n    assert {i} >= 0\n" for i in range(10)),
+        encoding="utf-8",
+    )
+    snippet = source.split("python3 -c '\n", 1)[1].split(
+        '\n\' "$TEST_SHARD_INDEX"', 1
+    )[0]
+
+    seen: list[str] = []
+    for shard_index in range(1, 4):
+        completed = subprocess.run(
+            ["python3", "-c", snippet, str(shard_index), "3", str(sample)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        selected = re.findall(r"^\s+(\S+::test_case_\d+)$", completed.stdout, re.MULTILINE)
+        assert selected, completed.stdout
+        seen.extend(selected)
+
+    expected = [f"{sample.name}::test_case_{i}" for i in range(10)]
+    assert len(seen) == len(expected)
+    assert sorted(seen) == sorted(expected)
+

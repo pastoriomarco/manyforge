@@ -306,11 +306,15 @@ def test_attention_publication_stays_within_freshness_on_the_real_core_and_kerne
         def phase(name: str, samples: int) -> tuple[list[float], list[float]]:
             mark = relay.mark()
             reads = len(source.read_seconds)
+            # The relay records the Kernel receipt before forwarding its reply.
+            # Match the receipt count with the publisher's acknowledgements.
+            acknowledgements = mark[1] + samples
             _wait_for(
                 lambda: len(relay.since(mark)[1]) >= samples
-                and len(relay.since(mark)[0]) >= samples,
+                and len(relay.since(mark)[0]) >= samples
+                and publisher.counts.published >= acknowledgements,
                 samples * period + 10.0,
-                f"{samples} Kernel receipts in phase {name}",
+                f"{samples} acknowledged Kernel receipts in phase {name}",
             )
             requested, accepted = relay.since(mark)
             report.append(
