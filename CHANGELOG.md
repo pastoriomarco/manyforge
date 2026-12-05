@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
-## 0.4.1 – 2026-12-03
+## 0.4.1 – 2026-12-05
 
 A patch of 0.4.0. Its end-to-end ROS suite, which first ran on the 0.4.0 tag,
 found the defects below; they are fixed, and those process tests now run before
