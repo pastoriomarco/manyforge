@@ -899,10 +899,12 @@ def test_reload_works_whatever_was_enabled(enabled: str) -> None:
         if enabled == "all":
             _activate_loaded_components(stack)
         elif enabled == "some":
-            for component_id in ("ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]):
-                with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
-                    headless.component_actions("enable", [component_id])
-                _wait_lifecycle(stack, [component_id], "enabled")
+            targets = ["ur5e_robot", MOUNTED_GRIPPER["ur5e_robot"]]
+            # The group worker waits for each action result before dispatching
+            # the next. Component lifecycle alone does not expose its lock.
+            with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
+                headless.component_actions("enable", targets)
+            _wait_lifecycle(stack, targets, "enabled")
         stack.wait_authoring_admission(expected_allowed=True)
 
         reloaded = load()

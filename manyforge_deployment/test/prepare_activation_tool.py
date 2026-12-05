@@ -55,7 +55,15 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--runtime-identity", action="store_true")
     parser.add_argument("--takeover-budget", action="store_true")
     parser.add_argument("--no-program", action="store_true")
-    parser.add_argument("--ros2-control", action="store_true")
+    ros2_control = parser.add_mutually_exclusive_group()
+    ros2_control.add_argument("--ros2-control-valid", dest="ros2_control",
+                              action="store_const", const="valid")
+    ros2_control.add_argument("--ros2-control-rejections", dest="ros2_control",
+                              action="store_const", const="rejections")
+    ros2_control.add_argument("--ros2-control-frames", dest="ros2_control",
+                              action="store_const", const="frames")
+    ros2_control.add_argument("--ros2-control-multi-robot", dest="ros2_control",
+                              action="store_const", const="multi_robot")
     parser.add_argument("--real-measured", action="store_true")
     parser.add_argument("--tool-split", action="store_true")
     parser.add_argument("--scene-meshes", action="store_true")
@@ -1488,22 +1496,28 @@ def _check_pose_source_preparation(
 
 
 def _check_ros_preparation(
-    args: argparse.Namespace,
-    request: dict[str, object],
-    scenario_path: Path,
-    document: dict[str, object],
-    root: Path,
+    args: argparse.Namespace, request: dict[str, object], scenario_path: Path,
+    document: dict[str, object], root: Path,
 ) -> None:
-    _check_pose_source_preparation(args, request, root)
-    # The robot checks below are about the one ROS robot component.
+    if args.ros2_control == "valid":
+        _check_pose_source_preparation(args, request, root)
+    # The robot checks below are about the ROS robot components.
     request = _without_pose_sources(request, "deployment")
     _rehash_request(request)
     document = _without_pose_sources(document, "deployment_draft")
-    legacy_world = copy.deepcopy(request)
-    legacy_world["deployment"]["isaac_world"] = "lite6_grf_ros2"
-    _rehash_request(legacy_world)
-    _run(args, legacy_world, root / "ros-legacy-world-selector",
-         expect_error="isaac_world")
+    if args.ros2_control == "valid":
+        _check_ros_valid(args, request, root)
+    elif args.ros2_control == "rejections":
+        _check_ros_rejections(args, request, scenario_path, document, root)
+    elif args.ros2_control == "frames":
+        _check_ros_frames(args, request, scenario_path, document, root)
+    elif args.ros2_control == "multi_robot":
+        _check_ros_multi_robot(args, request, scenario_path, document, root)
+
+
+def _check_ros_valid(
+    args: argparse.Namespace, request: dict[str, object], root: Path,
+) -> None:
     prepared = _run(args, request, root / "ros-valid")
     assert prepared is not None
     bundle = prepared["activation_payload"]["retained_bundle"]
@@ -1712,6 +1726,34 @@ def _check_ros_preparation(
     for field in ("prepared_activation_id", "retained_bundle_id", "graph_revision"):
         assert other[field] != prepared[field], field
 
+    # Authored ordinary jerk compiles into the ROS motion limit row.
+    authored_jerk = copy.deepcopy(request)
+    jerk_settings = {
+        "enabled": True,
+        "joint_limits": [{"source_joint_name": "shoulder_pan_joint",
+                          "override_rad_s3": 40.0}],
+        "preset_reference_time_s": 0.5,
+    }
+    _robot(authored_jerk["deployment"])["target_settings"]["arm"][
+        "ordinary_motion_jerk"] = jerk_settings
+    _rehash_request(authored_jerk)
+    jerk_result = _run(args, authored_jerk, root / "ros-authored-jerk")
+    assert jerk_result is not None
+    assert (jerk_result["activation_payload"]["retained_bundle"]["cell_graph"]
+            ["runtime_units"][0]["configuration"]["motion_target_limits"]
+            == [{**expected_configuration["motion_target_limits"][0],
+                 "ordinary_motion_jerk": jerk_settings}])
+
+
+def _check_ros_rejections(
+    args: argparse.Namespace, request: dict[str, object], scenario_path: Path,
+    document: dict[str, object], root: Path,
+) -> None:
+    legacy_world = copy.deepcopy(request)
+    legacy_world["deployment"]["isaac_world"] = "lite6_grf_ros2"
+    _rehash_request(legacy_world)
+    _run(args, legacy_world, root / "ros-legacy-world-selector",
+         expect_error="isaac_world")
     invalid_kind = copy.deepcopy(request)
     _robot(invalid_kind["deployment"])["configuration"]["runtime_kind"] = "native"
     _rehash_request(invalid_kind)
@@ -1759,126 +1801,26 @@ def _check_ros_preparation(
     _rehash_request(foreign_limit)
     _run(args, foreign_limit, root / "ros-foreign-motion-limit",
          expect_error="requires exactly one TCP-speed maximum")
-    # Authored ordinary jerk compiles into the ROS motion limit row.
-    authored_jerk = copy.deepcopy(request)
-    jerk_settings = {
-        "enabled": True,
-        "joint_limits": [{"source_joint_name": "shoulder_pan_joint",
-                          "override_rad_s3": 40.0}],
-        "preset_reference_time_s": 0.5,
-    }
-    _robot(authored_jerk["deployment"])["target_settings"]["arm"][
-        "ordinary_motion_jerk"] = jerk_settings
-    _rehash_request(authored_jerk)
-    jerk_result = _run(args, authored_jerk, root / "ros-authored-jerk")
-    assert jerk_result is not None
-    assert (jerk_result["activation_payload"]["retained_bundle"]["cell_graph"]
-            ["runtime_units"][0]["configuration"]["motion_target_limits"]
-            == [{**expected_configuration["motion_target_limits"][0],
-                 "ordinary_motion_jerk": jerk_settings}])
+    component_id = _robot(document["deployment_draft"])["component_id"]
+    for separator in ("-", "."):
+        invalid_namespace = copy.deepcopy(document)
+        _robot(invalid_namespace["deployment_draft"])["component_id"] = (
+            f"isaac{separator}ur10e"
+        )
+        # The mounted tool's attachment follows the renamed robot.
+        for attachment in invalid_namespace["deployment_draft"]["attachments"]:
+            if attachment["parent"]["component_id"] == component_id:
+                attachment["parent"]["component_id"] = f"isaac{separator}ur10e"
+        invalid_namespace["deployment_draft"]["components"].sort(
+            key=lambda component: component["component_id"])
+        renamed = _request(scenario_path, invalid_namespace, request["program"])
+        _run(args, renamed, root / f"ros-invalid-namespace-{separator}",
+             expect_error="must be one ROS name token")
 
-    for scenario, expected_error in (
-        # The offline Lite 6 is a mock ROS component now; the
-        # pair is refused only by the existing shared runtime-unit cadence
-        # agreement (50 ms vs the UR10e light scene's 100 ms).
-        (
-            "examples/mock_lite6_pick_and_place.scenario",
-            "disagree on collision_monitor_period_ms",
-        ),
-        # Two ROS robots pass the composition rule; this pair is refused
-        # only by the existing shared runtime-unit cadence agreement.
-        (
-            "examples/sim_lite6_pick_and_place.scenario",
-            "exclusive Isaac topic collision",
-        ),
-    ):
-        _, additional, _ = _scenario_request(args.workspace, scenario)
-        additional = _without_pose_sources(additional, "deployment_draft")
-        unsupported = copy.deepcopy(document)
-        unsupported["deployment_draft"]["components"].extend(
-            additional["deployment_draft"]["components"]
-        )
-        # The added robot brings its mounted tool's attachment.
-        unsupported["deployment_draft"]["attachments"].extend(
-            additional["deployment_draft"]["attachments"]
-        )
-        added_ids = {row["component_id"] for row in additional["deployment_draft"]["components"]}
-        for added in unsupported["deployment_draft"]["components"]:
-            # A robot controller's owner and I/O members carry no frames.
-            if added["component_id"] in added_ids and "model_source" in added:
-                added["frame_prefix"] = added["component_id"] + "/"
-        unsupported["deployment_draft"]["components"].sort(
-            key=lambda component: component["component_id"]
-        )
-        combined = _request(scenario_path, unsupported, request["program"])
-        _run(args, combined, root / Path(scenario).stem, expect_error=expected_error)
-    for index, prefix in enumerate(("second/", "Robot_2/nested/", "0/", "_/", "robot//")):
-        prefixed = copy.deepcopy(request)
-        _robot(prefixed["deployment"])["frame_prefix"] = prefix
-        _rehash_request(prefixed)
-        prefixed_result = _run(args, prefixed, root / f"ros-explicit-prefix-{index}")
-        assert prefixed_result is not None
-        assert prefixed_result["activation_payload"]["retained_bundle"]["cell_graph"]["runtime_units"][0]["configuration"]["controller_profiles"][0]["frame_prefix"] == prefix
-    for index, prefix in enumerate(("literal prefix/", "/robot/", "/", "robot", "robot-b/", "robot.b/",
-                                    "röbot/", "robot/\n", "robot\\/")):
-        bad_format = copy.deepcopy(request)
-        _robot(bad_format["deployment"])["frame_prefix"] = prefix
-        _rehash_request(bad_format)
-        _run(args, bad_format, root / f"ros-invalid-prefix-format-{index}",
-             expect_error="frame_prefix must be empty or use only ASCII letters")
-    bad_prefix = copy.deepcopy(request)
-    _robot(bad_prefix["deployment"])["frame_prefix"] = 1
-    _rehash_request(bad_prefix)
-    _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error="frame_prefix must be a string")
-    # Any number of ROS components with catalog controller profiles is
-    # accepted by the compiler (no hard-coded single-UR10e rule).
-    # The second UR10e is a second robot controller: its owner and every member.
-    two_robots = copy.deepcopy(document)
-    first_owner = _robot(two_robots["deployment_draft"])["owner"]
-    second_rows = [
-        copy.deepcopy(row) for row in two_robots["deployment_draft"]["components"]
-        if row["component_id"] == first_owner or row.get("owner") == first_owner
-    ]
-    for row in second_rows:
-        row["component_id"] = row["component_id"].replace(first_owner, "isaac_ur10e_second", 1)
-        if "owner" in row:
-            row["owner"] = "isaac_ur10e_second"
-    second_owner = _row({"components": second_rows}, "isaac_ur10e_second")
-    second_robot = _robot({"components": second_rows})
-    assert second_robot["component_id"] == "isaac_ur10e_second_robot"
-    # The copy declares the same measured_joints stream row as the
-    # maintained robot profile (the copy carries no tool).
-    second_runtime = second_robot["configuration"]["runtime_configuration"]
-    assert "gripper_target_configurations" not in second_runtime
-    for row in second_runtime["component_streams"]:
-        row["controllable_component_id"] = "isaac_ur10e_second_robot"
-    second_robot["frame_prefix"] = "second/"
-    second_robot["root_pose_in_cell"]["position_m"] = [1.5, 0.0, 0.0]
-    two_robots["deployment_draft"]["components"].extend(second_rows)
-    two_robots["deployment_draft"]["components"].sort(
-        key=lambda component: component["component_id"]
-    )
-    colliding = copy.deepcopy(two_robots)
-    del _row(colliding["deployment_draft"], "isaac_ur10e_second_robot")["frame_prefix"]
-    _run(args, _request(scenario_path, colliding, request["program"]),
-         root / "ros-colliding-frames", expect_error="published TF frame collision")
-    colliding_custom = copy.deepcopy(two_robots)
-    for component in colliding_custom["deployment_draft"]["components"]:
-        if "model_source" in component:  # owners and I/O members carry no frames
-            component["frame_prefix"] = "second/"
-    _run(args, _request(scenario_path, colliding_custom, request["program"]),
-         root / "ros-colliding-custom-prefix", expect_error="published TF frame collision")
-    _run(args, _request(scenario_path, two_robots, request["program"]),
-         root / "ros-exclusive-topic-collision",
-         expect_error="exclusive Isaac topic collision between isaac_ur10e_light_robot and isaac_ur10e_second_robot: /isaac_joint_commands")
-    second_owner["lane"] = "mock"  # its members run on the owner's lane
-    _check_two_ros_robots(
-        args, _request(scenario_path, two_robots, request["program"]),
-        root / "ros-two-robots",
-    )
-    # One ROS runtime unit hosts robots with different controller
-    # profiles (Lite 6 + UR10e) when the cell-wide cadence agrees; each
-    # component carries its own profile.
+
+def _mixed_ros_profiles(
+    args: argparse.Namespace, document: dict[str, object],
+) -> dict[str, object]:
     _, lite6_document, _ = _scenario_request(
         args.workspace, "examples/sim_lite6_pick_and_place.scenario"
     )
@@ -1906,34 +1848,33 @@ def _check_ros_preparation(
     two_profiles["deployment_draft"]["components"].sort(
         key=lambda component: component["component_id"]
     )
-    mixed = _run(args, _request(scenario_path, two_profiles, request["program"]),
-                 root / "ros-two-controller-profiles")
-    assert mixed is not None
-    mixed_runtime = mixed["activation_payload"]["retained_bundle"]["cell_graph"][
-        "runtime_units"
-    ]
-    assert len(mixed_runtime) == 1
-    mixed_rows = {row["component_id"]: row
-                  for row in two_profiles["deployment_draft"]["components"]}
-    assert _without_descriptions(
-        mixed_runtime[0]["configuration"]["controller_profiles"]) == sorted([
-        {"controllable_component_id": "isaac_lite6_robot", "lane": "isaac",
-         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_lite6_robot"], "isaac"),
-         "model_family_id": "lite6", "frame_prefix": "lite6/",
-         "owner_component_id": "isaac_lite6", "member_role": "arm",
-         **_joints(args.workspace, mixed_rows["isaac_lite6_robot"]),
-         **_arm_stop_cancel(mixed_rows["isaac_lite6_robot"])},
-        {"controllable_component_id": "isaac_ur10e_light_robot", "lane": "mock",
-         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_ur10e_light_robot"], "mock"),
-         "model_family_id": "ur10e", "frame_prefix": "",
-         "owner_component_id": "isaac_ur10e_light", "member_role": "arm",
-         **_joints(args.workspace, mixed_rows["isaac_ur10e_light_robot"]),
-         **_arm_stop_cancel(mixed_rows["isaac_ur10e_light_robot"])},
-        {"controllable_component_id": "robotiq_2f_140", "lane": "mock",
-         "lane_row": _lane_row(args.workspace, mixed_rows["robotiq_2f_140"]),
-         "model_family_id": "robotiq_2f_140", "frame_prefix": "",
-         **_joints(args.workspace, mixed_rows["robotiq_2f_140"])},
-    ], key=lambda row: row["controllable_component_id"])
+    return two_profiles
+
+
+def _check_ros_frames(
+    args: argparse.Namespace, request: dict[str, object], scenario_path: Path,
+    document: dict[str, object], root: Path,
+) -> None:
+    for index, prefix in enumerate(("second/", "Robot_2/nested/", "0/", "_/", "robot//")):
+        prefixed = copy.deepcopy(request)
+        _robot(prefixed["deployment"])["frame_prefix"] = prefix
+        _rehash_request(prefixed)
+        prefixed_result = _run(args, prefixed, root / f"ros-explicit-prefix-{index}")
+        assert prefixed_result is not None
+        assert prefixed_result["activation_payload"]["retained_bundle"]["cell_graph"]["runtime_units"][0]["configuration"]["controller_profiles"][0]["frame_prefix"] == prefix
+    for index, prefix in enumerate(("literal prefix/", "/robot/", "/", "robot", "robot-b/", "robot.b/",
+                                    "röbot/", "robot/\n", "robot\\/")):
+        bad_format = copy.deepcopy(request)
+        _robot(bad_format["deployment"])["frame_prefix"] = prefix
+        _rehash_request(bad_format)
+        _run(args, bad_format, root / f"ros-invalid-prefix-format-{index}",
+             expect_error="frame_prefix must be empty or use only ASCII letters")
+    bad_prefix = copy.deepcopy(request)
+    _robot(bad_prefix["deployment"])["frame_prefix"] = 1
+    _rehash_request(bad_prefix)
+    _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error="frame_prefix must be a string")
+    component_id = _robot(document["deployment_draft"])["component_id"]
+    two_profiles = _mixed_ros_profiles(args, document)
     # Both qualified models have disjoint owned frames. Reserve the Lite6's
     # shared root world against an owned output; allow another shared root to
     # use that global parent. The former w + orld alias now fails prefix grammar
@@ -1987,6 +1928,125 @@ def _check_ros_preparation(
                                            label="shared-world test URDF")
         assert b'<link name="world"' in urdf
     _run(args, repeated_world_request, root / "ros-repeated-shared-world")
+
+
+def _check_ros_multi_robot(
+    args: argparse.Namespace, request: dict[str, object], scenario_path: Path,
+    document: dict[str, object], root: Path,
+) -> None:
+    for scenario, expected_error in (
+        # The offline Lite 6 is a mock ROS component now; the
+        # pair is refused only by the existing shared runtime-unit cadence
+        # agreement (50 ms vs the UR10e light scene's 100 ms).
+        (
+            "examples/mock_lite6_pick_and_place.scenario",
+            "disagree on collision_monitor_period_ms",
+        ),
+        # Two ROS robots pass the composition rule; this pair is refused
+        # only by the existing shared runtime-unit cadence agreement.
+        (
+            "examples/sim_lite6_pick_and_place.scenario",
+            "exclusive Isaac topic collision",
+        ),
+    ):
+        _, additional, _ = _scenario_request(args.workspace, scenario)
+        additional = _without_pose_sources(additional, "deployment_draft")
+        unsupported = copy.deepcopy(document)
+        unsupported["deployment_draft"]["components"].extend(
+            additional["deployment_draft"]["components"]
+        )
+        # The added robot brings its mounted tool's attachment.
+        unsupported["deployment_draft"]["attachments"].extend(
+            additional["deployment_draft"]["attachments"]
+        )
+        added_ids = {row["component_id"] for row in additional["deployment_draft"]["components"]}
+        for added in unsupported["deployment_draft"]["components"]:
+            # A robot controller's owner and I/O members carry no frames.
+            if added["component_id"] in added_ids and "model_source" in added:
+                added["frame_prefix"] = added["component_id"] + "/"
+        unsupported["deployment_draft"]["components"].sort(
+            key=lambda component: component["component_id"]
+        )
+        combined = _request(scenario_path, unsupported, request["program"])
+        _run(args, combined, root / Path(scenario).stem, expect_error=expected_error)
+    # Any number of ROS components with catalog controller profiles is
+    # accepted by the compiler (no hard-coded single-UR10e rule).
+    # The second UR10e is a second robot controller: its owner and every member.
+    two_robots = copy.deepcopy(document)
+    first_owner = _robot(two_robots["deployment_draft"])["owner"]
+    second_rows = [
+        copy.deepcopy(row) for row in two_robots["deployment_draft"]["components"]
+        if row["component_id"] == first_owner or row.get("owner") == first_owner
+    ]
+    for row in second_rows:
+        row["component_id"] = row["component_id"].replace(first_owner, "isaac_ur10e_second", 1)
+        if "owner" in row:
+            row["owner"] = "isaac_ur10e_second"
+    second_owner = _row({"components": second_rows}, "isaac_ur10e_second")
+    second_robot = _robot({"components": second_rows})
+    assert second_robot["component_id"] == "isaac_ur10e_second_robot"
+    # The copy declares the same measured_joints stream row as the
+    # maintained robot profile (the copy carries no tool).
+    second_runtime = second_robot["configuration"]["runtime_configuration"]
+    assert "gripper_target_configurations" not in second_runtime
+    for row in second_runtime["component_streams"]:
+        row["controllable_component_id"] = "isaac_ur10e_second_robot"
+    second_robot["frame_prefix"] = "second/"
+    second_robot["root_pose_in_cell"]["position_m"] = [1.5, 0.0, 0.0]
+    two_robots["deployment_draft"]["components"].extend(second_rows)
+    two_robots["deployment_draft"]["components"].sort(
+        key=lambda component: component["component_id"]
+    )
+    colliding = copy.deepcopy(two_robots)
+    del _row(colliding["deployment_draft"], "isaac_ur10e_second_robot")["frame_prefix"]
+    _run(args, _request(scenario_path, colliding, request["program"]),
+         root / "ros-colliding-frames", expect_error="published TF frame collision")
+    colliding_custom = copy.deepcopy(two_robots)
+    for component in colliding_custom["deployment_draft"]["components"]:
+        if "model_source" in component:  # owners and I/O members carry no frames
+            component["frame_prefix"] = "second/"
+    _run(args, _request(scenario_path, colliding_custom, request["program"]),
+         root / "ros-colliding-custom-prefix", expect_error="published TF frame collision")
+    _run(args, _request(scenario_path, two_robots, request["program"]),
+         root / "ros-exclusive-topic-collision",
+         expect_error="exclusive Isaac topic collision between isaac_ur10e_light_robot and isaac_ur10e_second_robot: /isaac_joint_commands")
+    second_owner["lane"] = "mock"  # its members run on the owner's lane
+    _check_two_ros_robots(
+        args, _request(scenario_path, two_robots, request["program"]),
+        root / "ros-two-robots",
+    )
+    # One ROS runtime unit hosts robots with different controller
+    # profiles (Lite 6 + UR10e) when the cell-wide cadence agrees; each
+    # component carries its own profile.
+    two_profiles = _mixed_ros_profiles(args, document)
+    mixed = _run(args, _request(scenario_path, two_profiles, request["program"]),
+                 root / "ros-two-controller-profiles")
+    assert mixed is not None
+    mixed_runtime = mixed["activation_payload"]["retained_bundle"]["cell_graph"][
+        "runtime_units"
+    ]
+    assert len(mixed_runtime) == 1
+    mixed_rows = {row["component_id"]: row
+                  for row in two_profiles["deployment_draft"]["components"]}
+    assert _without_descriptions(
+        mixed_runtime[0]["configuration"]["controller_profiles"]) == sorted([
+        {"controllable_component_id": "isaac_lite6_robot", "lane": "isaac",
+         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_lite6_robot"], "isaac"),
+         "model_family_id": "lite6", "frame_prefix": "lite6/",
+         "owner_component_id": "isaac_lite6", "member_role": "arm",
+         **_joints(args.workspace, mixed_rows["isaac_lite6_robot"]),
+         **_arm_stop_cancel(mixed_rows["isaac_lite6_robot"])},
+        {"controllable_component_id": "isaac_ur10e_light_robot", "lane": "mock",
+         "lane_row": _lane_row(args.workspace, mixed_rows["isaac_ur10e_light_robot"], "mock"),
+         "model_family_id": "ur10e", "frame_prefix": "",
+         "owner_component_id": "isaac_ur10e_light", "member_role": "arm",
+         **_joints(args.workspace, mixed_rows["isaac_ur10e_light_robot"]),
+         **_arm_stop_cancel(mixed_rows["isaac_ur10e_light_robot"])},
+        {"controllable_component_id": "robotiq_2f_140", "lane": "mock",
+         "lane_row": _lane_row(args.workspace, mixed_rows["robotiq_2f_140"]),
+         "model_family_id": "robotiq_2f_140", "frame_prefix": "",
+         **_joints(args.workspace, mixed_rows["robotiq_2f_140"])},
+    ], key=lambda row: row["controllable_component_id"])
     # Components sharing the one ROS execution host must agree on its
     # execution_tick_hz; this checks host cadence, not linked activation.
     mismatched = copy.deepcopy(two_profiles)
@@ -1998,20 +2058,6 @@ def _check_ros_preparation(
     _run(args, _request(scenario_path, mismatched, request["program"]),
          root / "ros-two-controller-profiles-cadence",
          expect_error="disagree on execution_tick_hz")
-    for separator in ("-", "."):
-        invalid_namespace = copy.deepcopy(document)
-        _robot(invalid_namespace["deployment_draft"])["component_id"] = (
-            f"isaac{separator}ur10e"
-        )
-        # The mounted tool's attachment follows the renamed robot.
-        for attachment in invalid_namespace["deployment_draft"]["attachments"]:
-            if attachment["parent"]["component_id"] == component_id:
-                attachment["parent"]["component_id"] = f"isaac{separator}ur10e"
-        invalid_namespace["deployment_draft"]["components"].sort(
-            key=lambda component: component["component_id"])
-        renamed = _request(scenario_path, invalid_namespace, request["program"])
-        _run(args, renamed, root / f"ros-invalid-namespace-{separator}",
-             expect_error="must be one ROS name token")
 
 
 def _write_manager_ros_apply_fixture(

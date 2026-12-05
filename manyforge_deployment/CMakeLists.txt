@@ -1728,9 +1728,21 @@ if(BUILD_TESTING)
     "examples/real_lite6_arm_observation.scenario"
     --real-measured)
   manyforge_add_prepare_activation_test(
-    PrepareActivationRos2Control
+    PrepareActivationRos2ControlValid
     "examples/sim_ur10e_pick_and_place.scenario"
-    --ros2-control)
+    --ros2-control-valid)
+  manyforge_add_prepare_activation_test(
+    PrepareActivationRos2ControlRejections
+    "examples/sim_ur10e_pick_and_place.scenario"
+    --ros2-control-rejections)
+  manyforge_add_prepare_activation_test(
+    PrepareActivationRos2ControlFrames
+    "examples/sim_ur10e_pick_and_place.scenario"
+    --ros2-control-frames)
+  manyforge_add_prepare_activation_test(
+    PrepareActivationRos2ControlMultiRobot
+    "examples/sim_ur10e_pick_and_place.scenario"
+    --ros2-control-multi-robot)
   # Program scene meshes captured into the activation (OD-335).
   manyforge_add_prepare_activation_test(
     PrepareActivationSceneMeshes

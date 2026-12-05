@@ -172,6 +172,7 @@ def keep_failure_evidence(root: Path) -> None:
         if path.is_file() and not path.is_symlink() and (
             path.suffix in {".log", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm"}
             or path.name.startswith("controller_launch")
+            or path.name == "startup-timeout-diag.json"
             or path.name == "readiness-last-snapshot.json"
         ):
             destination = target / path.relative_to(root)
@@ -493,7 +494,40 @@ class ProcessStack:
                 except (OSError, ValueError, KeyError) as error:
                     last_error = error
             time.sleep(0.01)
-        raise RuntimeError(f"the Program engine's links were not served: {last_error}")
+        diag: dict[str, object] = {
+            "timeout_seconds": timeout_seconds,
+            "last_error": repr(last_error) if last_error is not None else None,
+            "sockets": {
+                "execution_engine": host.is_socket(),
+                "manager_engine": manager.is_socket(),
+                "manager_status": status.is_socket(),
+            },
+            "dirs": {
+                "manager": sorted(p.name for p in self.manager_root.iterdir()),
+                "manager_run": sorted(p.name for p in self.manager_run_root.iterdir()),
+                "execution_state": sorted(p.name for p in self.execution_state_root.iterdir()),
+                "execution_run": sorted(p.name for p in self.execution_run_root.iterdir()),
+                "history": sorted(p.name for p in self.history_directory.iterdir()),
+            },
+        }
+        if self.manager is not None:
+            pid = self.manager.pid
+            wchan = None
+            try:
+                wchan = Path(f"/proc/{pid}/wchan").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            diag["manager"] = {
+                "pid": pid,
+                "returncode": self.manager.poll(),
+                "wchan": wchan,
+            }
+        (self.root / "startup-timeout-diag.json").write_text(
+            json.dumps(diag, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+        raise RuntimeError(
+            f"the Program engine's links were not served: {last_error} (diag={json.dumps(diag, sort_keys=True)})"
+        )
 
     def start_program_runner(self) -> None:
         assert self.enable_program_runner
