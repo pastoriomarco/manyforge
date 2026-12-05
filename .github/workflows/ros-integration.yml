@@ -32,13 +32,17 @@ jobs:
       fail-fast: false
       matrix:
         suite: [ros, ros-e2e]
-    env:
-      CCACHE_HOST_DIR: ${{ github.workspace }}/../ccache-ros
-      BUILD_HOST_DIR: ${{ github.workspace }}/../manyforge-build
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || '' }}
+
+      # Outside the read-only workspace mount, as absolute paths: the cache
+      # actions refuse a path with `..` (the ccache was never saved before).
+      - name: Resolve host directories
+        run: |
+          echo "CCACHE_HOST_DIR=${RUNNER_TEMP}/ccache-ros" >> "$GITHUB_ENV"
+          echo "BUILD_HOST_DIR=${RUNNER_TEMP}/manyforge-build" >> "$GITHUB_ENV"
 
       - name: Free runner disk before image pull
         run: |
@@ -121,18 +125,12 @@ jobs:
           path: ${{ env.CCACHE_HOST_DIR }}
           key: ccache-ros-${{ matrix.suite }}-${{ github.run_id }}
 
-      # upload-artifact refuses a path with `..`: resolve it first.
-      - name: Resolve the Mock-cell evidence folder
-        id: evidence
-        if: ${{ failure() && matrix.suite == 'ros-e2e' }}
-        run: echo "path=$(realpath -m "$BUILD_HOST_DIR/ros-e2e-evidence")" >> "$GITHUB_OUTPUT"
-
       - name: Upload Mock-cell evidence
         if: ${{ failure() && matrix.suite == 'ros-e2e' }}
         uses: actions/upload-artifact@v4
         with:
           name: ros-e2e-evidence
-          path: ${{ steps.evidence.outputs.path }}
+          path: ${{ env.BUILD_HOST_DIR }}/ros-e2e-evidence
           if-no-files-found: ignore
           retention-days: 7
 
