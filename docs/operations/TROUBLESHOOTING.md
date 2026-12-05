@@ -298,8 +298,9 @@ blocks Execute. Robot and tool health still follows their own reported states.
 
 **Steps**: `ping` the robot's address from the ManyForge host; check that the
 robot controller card's **Address (site settings key)** names a key in
-`device_addresses`, that `MANYFORGE_DEV_SITE_SETTINGS` was exported before
-`start`, and that the control box is on; then Prepare (or Recover) the robot
+`device_addresses`, that `MANYFORGE_SITE_SETTINGS` was exported before
+`./manyforge run` (`MANYFORGE_DEV_SITE_SETTINGS` before
+`./scripts/compose-dev.sh start`), and that the control box is on; then Prepare (or Recover) the robot
 controller. The full table is in
 [Real robot setup](REAL_ROBOT_SETUP.md#troubleshooting).
 

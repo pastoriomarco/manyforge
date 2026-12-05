@@ -1720,3 +1720,31 @@ def test_the_program_runner_probe_ends_within_its_second(tmp_path, monkeypatch) 
         assert server.next(10.0) is not None
     finally:
         server.close()
+
+
+def test_operator_status_reports_each_owner_while_others_do_not_answer(tmp_path, monkeypatch):
+    # Start-up: the Manager is ready while Composer does not answer yet.
+    class Client:
+        def __init__(self, url, **kwargs):
+            self.composer = url.endswith(":9000")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def manager_status(self):
+            return {"source": {"available": True, "freshness": "fresh", "known_gaps": []},
+                    "status": {"manager_ready": True}}
+        def health(self):
+            if self.composer:
+                raise OSError("connection refused")
+            return {"status": "starting", "headless_projection_ready": False}
+    monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    def runner_down():
+        raise dev_workbench.WorkbenchError("program_runner_unavailable")
+    monkeypatch.setattr(dev_workbench, "_program_runner_health", runner_down)
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    status = dev_workbench.query_operator_status(headless_port=9010, composer_port=9000)
+    assert status["ready"] is False
+    assert status["services"] == {"manager": True, "headless_api": False,
+                                  "program_runner": False, "composer": False}
+    assert status["composer"] is None and status["program_runner"] is None

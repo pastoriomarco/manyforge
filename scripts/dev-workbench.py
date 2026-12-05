@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 # `docker exec` does not inherit shell exports made by the container
 # entrypoint. Keep this tool and every service it starts self-contained: the
@@ -790,35 +790,51 @@ def _program_runner_health() -> dict[str, Any]:
         raise WorkbenchError(f"{error.code}: {error}") from error
 
 
+def _owner_answer(read: Callable[[], Any]) -> dict[str, Any] | None:
+    """An owner's status payload, or None while it does not answer yet."""
+
+    try:
+        answer = read()
+    except (HeadlessClientError, OSError, ValueError, WorkbenchError):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
 def query_operator_status(*, headless_port: int,
                           composer_port: int, scenario_id: str | None = None) -> dict[str, Any]:
     """Read real owner payloads; timing is never a readiness predicate.
 
-    With a Scenario named (the prebuilt image's `run --project`), ready also
-    requires it to be the current, ready Scenario, as `query_status` reads it.
+    Each owner is read on its own, so a start-up shows which owners are ready
+    (`services`) before all of them answer. With a Scenario named (the prebuilt
+    image's `run --project`), ready also requires it to be the current, ready
+    Scenario, as `query_status` reads it.
     """
     with HeadlessHttpClient(f"http://127.0.0.1:{headless_port}", timeout_seconds=1.0) as client:
-        headless = client.health()
-        manager = client.manager_status()
-    runner = _program_runner_health()
+        headless = _owner_answer(client.health)
+        manager = _owner_answer(client.manager_status)
+    runner = _owner_answer(_program_runner_health)
     with HeadlessHttpClient(f"http://127.0.0.1:{composer_port}", timeout_seconds=1.0) as client:
-        composer = client.health()
-    if not all(isinstance(row, dict) for row in (manager, headless, runner, composer)):
-        raise WorkbenchError("owner status must be an object")
-    ready = (_operator_manager_ready(manager)
-             and headless.get("status") == "ready"
-             and headless.get("headless_projection_ready") is True
-             and runner.get("started") is True and runner.get("closed") is False
-             and composer.get("status") == "ready")
+        composer = _owner_answer(client.health)
+    services = {
+        "manager": manager is not None and _operator_manager_ready(manager),
+        "headless_api": headless is not None and headless.get("status") == "ready"
+                        and headless.get("headless_projection_ready") is True,
+        "program_runner": runner is not None and runner.get("started") is True
+                          and runner.get("closed") is False,
+        "composer": composer is not None and composer.get("status") == "ready",
+    }
+    ready = all(services.values())
     try:
         timing = json.loads((STATE_ROOT / "current/workbench-startup-timing.json").read_text())
     except (OSError, ValueError):
         timing = None
-    result = {"ready": ready, "manager": manager, "headless": headless,
+    result = {"ready": ready, "services": services, "manager": manager, "headless": headless,
               "program_runner": runner, "composer": composer, "timing": timing}
     if scenario_id is not None:
-        scenario = query_status(scenario_id=scenario_id, composer_port=composer_port)
-        result.update(ready=ready and scenario.get("ready") is True, scenario=scenario)
+        scenario = _owner_answer(lambda: query_status(scenario_id=scenario_id,
+                                                      composer_port=composer_port))
+        result.update(ready=ready and scenario is not None and scenario.get("ready") is True,
+                      scenario=scenario)
     return result
 
 

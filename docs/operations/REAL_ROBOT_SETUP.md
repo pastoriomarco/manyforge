@@ -134,7 +134,9 @@ the error comes back, the e-stop is still active.
 
 1. Robot on, network checked (`ping`), e-stop released and within reach.
 2. Site file with your robot's key (the examples use `lite6_main`);
-   `MANYFORGE_DEV_SITE_SETTINGS` set; workbench (re)started.
+   `MANYFORGE_SITE_SETTINGS` set before `./manyforge run`
+   (`MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`);
+   ManyForge (re)started.
 3. **Load `examples/real_lite6_arm_observation.scenario`.** Arm only: both I/O
    members are deactivated, and the gripper is display-only (no output), so
    no gripper or wiring is needed. Load prepares the robot controller, then
@@ -167,7 +169,7 @@ first; the values in the files are illustrative):
 | Shown | Meaning | Do |
 | --- | --- | --- |
 | `start` stops with a site settings message | The site file path or content is invalid. | See [Site file errors](TROUBLESHOOTING.md#site-file-errors). |
-| `site_settings_unavailable` (Apply/Load fails, naming the component) | No site settings file is configured. | Set `MANYFORGE_DEV_SITE_SETTINGS` (absolute path), restart the workbench. |
+| `site_settings_unavailable` (Apply/Load fails, naming the component) | No site settings file is configured. | Set `MANYFORGE_SITE_SETTINGS` (`./manyforge run`) or `MANYFORGE_DEV_SITE_SETTINGS` (development workbench) to the file's absolute path, restart ManyForge. |
 | `site_device_address_ref_unknown` | The robot controller card's address key isn't in `device_addresses`. | Fix the key on the robot controller card, or add it to the site file and restart. |
 | `xarm_status_unavailable` (Prepare fails), robot controller fault `fault_communication` | The controller sends no status report: unreachable, off, or the wrong address. | `ping` the address from the host; check power, cable, the address in the site file; then Prepare/Recover the robot controller. |
 | `fault_process_exited` | The robot controller's driver process exited. | Prepare the robot controller (restarts it). |

@@ -107,7 +107,7 @@ section { padding-block: 4.5rem }
 .term-head button { font: 500 0.75rem/1 var(--f-mono); background: transparent; color: var(--cyan-bright); border: 1px solid #3a4652; border-radius: 4px; padding: 5px 9px; cursor: pointer }
 .term pre { margin: 0; padding: 1rem 1.1rem; overflow-x: auto; font: 400 0.82rem/1.65 var(--f-mono) }
 .term .c { color: #7d8a97 }
-.term .p { color: var(--magenta-bright) }
+.term .p { color: var(--magenta-bright); user-select: none; -webkit-user-select: none }
 .term-note { padding: 0 1.1rem 1rem; font: 400 0.8rem/1.5 var(--f-mono); color: #93a0ad }
 .term-note span { white-space: nowrap }
 .platforms { margin-top: 1.5rem; font-size: 0.9rem; color: var(--muted) }
@@ -185,16 +185,16 @@ footer a { color: var(--on-slate) }
       <div class="term">
         <div class="term-head"><span>bash</span><button type="button" id="copy-qs">Copy</button></div>
         <pre id="qs-code"><span class="c"># launcher kit from the release image</span>
-<span class="p">$</span> mkdir -p ~/manyforge &amp;&amp; cd ~/manyforge
-<span class="p">$</span> docker run --rm --entrypoint tar \
+<span class="p">$ </span>mkdir -p ~/manyforge &amp;&amp; cd ~/manyforge
+<span class="p">$ </span>docker run --rm --entrypoint tar \
     ghcr.io/pastoriomarco/manyforge:{{VERSION}} \
     -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
     manyforge_operator/run_session.py \
     manyforge_headless_api/history_export.py | tar -x
 
 <span class="c"># start the Mock pick-and-place example</span>
-<span class="p">$</span> ./manyforge run --project examples/mock_lite6_pick_and_place.scenario</pre>
-        <p class="term-note"><span>Then open http://localhost:9000</span> · <span>./manyforge status</span> · <span>./manyforge stop</span></p>
+<span class="p">$ </span>./manyforge run --project examples/mock_lite6_pick_and_place.scenario</pre>
+        <p class="term-note"><span>Then open http://localhost:9000 (from another machine: http://&lt;this machine&#39;s address&gt;:9000)</span> · <span>./manyforge status</span> · <span>./manyforge stop</span></p>
       </div>
     </div>
   </section>

@@ -26,17 +26,38 @@ concurrency:
 jobs:
   build:
     name: Build the page
+    # manyforge-image runs in main's context (head_branch is main), so the
+    # release is recognised by its tag: vVERSION names the built commit.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      release: ${{ steps.release.outputs.release }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Recognise the release
+        id: release
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          tag="v$(<VERSION)"
+          release=false
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            release=true
+          elif git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag" &&
+              [[ $(git rev-parse "refs/tags/$tag^{commit}") == "$SHA" ]]; then
+            release=true
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "$tag on $SHA: release=$release"
       - name: Build
+        if: steps.release.outputs.release == 'true'
         run: |
           set -euo pipefail
           mkdir -p _site
@@ -45,12 +66,14 @@ jobs:
             docs/media/manyforge-overview-1.png site/robots.txt site/sitemap.xml _site/
           cp -r site/fonts _site/
       - uses: actions/upload-pages-artifact@v3
+        if: steps.release.outputs.release == 'true'
         with:
           path: _site
 
   deploy:
     name: Deploy to GitHub Pages
     needs: build
+    if: needs.build.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -100,7 +100,8 @@ docker run --rm --entrypoint tar ghcr.io/pastoriomarco/manyforge:<VERSION> \
 ./manyforge run --project examples/mock_lite6_pick_and_place.scenario
 ```
 
-Open **http://localhost:9000**, press **Execute**, then **Run**: the Lite 6
+Open **http://localhost:9000** (from another machine,
+`http://<this machine's address>:9000`), press **Execute**, then **Run**: the Lite 6
 picks the part and places it. `./manyforge status` inspects it,
 `./manyforge logs` shows its log and `./manyforge stop` stops it. It runs as
 the container `manyforge` and keeps its data under `.manyforge/` in that
@@ -222,7 +223,7 @@ stop the runtime.
 - **Version:** [VERSION](VERSION) (SemVer). Every package declares the same
   version; `./scripts/ci/verify-version-sync.sh` checks it.
 - **Release notes:** [CHANGELOG.md](CHANGELOG.md). Releases are `vX.Y.Z` tags
-  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, then `v0.4.2`.
+  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, then `v0.4.2`.
 - **Pinned companions:** a release builds the UFACTORY xArm driver from the
   fork `pastoriomarco/xarm_ros2`, branch `lyrical-no-gazebo`, at the commit in
   `Dockerfile.ros-lyrical-full` (`XARM_SOURCE_COMMIT`) and

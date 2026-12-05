@@ -3325,7 +3325,7 @@ simulator_unreachable	Simulator not reachable	The simulator doesn't answer or do
 single_shot_ik_unsupported	Single-shot IK unsupported	This planner backend does not support single-shot inverse kinematics. Use a backend that provides it.
 site_device_address_ref_unknown	Robot address key not in the site settings	The address key on the robot controller card has no entry in the site settings' device_addresses. Fix the key, or add it to the site settings file and restart ManyForge.
 site_overlay_ref	Site overlay reference invalid	An internal check failed: the site overlay reference of the configuration is invalid. Collect the logs and report it.
-site_settings_unavailable	No site settings file	A real robot's address comes from the site settings file, and none is configured. Set MANYFORGE_DEV_SITE_SETTINGS to the file's absolute path and restart ManyForge.
+site_settings_unavailable	No site settings file	A real robot's address comes from the site settings file, and none is configured. Set MANYFORGE_SITE_SETTINGS (./manyforge run) or MANYFORGE_DEV_SITE_SETTINGS (development workbench) to the file's absolute path and restart ManyForge.
 skill_environment_stale	Skill list out of date	The skill was expanded against an older installed skill set. Reload the skills and try again.
 skill_environment_unavailable	Installed skills do not match	The installed skills do not match the active configuration, so skills are unavailable.
 skill_expansion_invalid	Skill could not be expanded	The skill could not be expanded with the given inputs. Check the inputs and try again.

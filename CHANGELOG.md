@@ -18,12 +18,37 @@ A patch of 0.4.1 for the published ManyForge image.
   third-party code into size-capped chunks that imported each other, so React
   was not yet defined when the page started. The third-party code is now one
   chunk. The development workbench (port 3000) was not affected.
+- The `site_settings_unavailable` error, the real-robot guides and the
+  `real_lite6_*` example descriptions name the variable for the prebuilt image,
+  `MANYFORGE_SITE_SETTINGS`, besides the development workbench's
+  `MANYFORGE_DEV_SITE_SETTINGS`.
+- On manyforge.org, selecting a quick-start command by hand no longer copies
+  its `$ ` prompt.
+
+### Changed
+
+- `./manyforge run` prints its start-up phases (container, Manager, Headless
+  API, Program runner, Composer, Scenario) as they are reached, then the time
+  to ready, the address (also from another machine) and the follow-up
+  commands, instead of one long status line. `./manyforge status` still prints
+  the full status.
 
 ### Known issues
 
-- When all components start at once on a loaded machine, a controller manager
-  can occasionally miss a service reply during start-up (present since 0.4.0);
-  the Load then fails at `preparing_components` and can be repeated.
+- Enable can occasionally fail with `component_owner_stalled` on a robot or
+  gripper (seen once on a Jetson Thor after the application had run for about
+  25 minutes; also in 0.4.1): preparing the component's measured joint state
+  took longer than its 4 s bound. Restart with `./manyforge stop` and
+  `./manyforge run`. The cause is under investigation.
+- As in 0.4.1: when all components start at once on a loaded machine, a
+  controller manager can occasionally miss a service reply during start-up; the
+  Load then fails at `preparing_components` and can be repeated. The structural
+  fix (the execution host loads controllers itself) is planned for the next
+  feature release.
+- As in 0.4.1: values written by Program nodes are checked only for their type,
+  and setting a persistent stored pose that refers to a target frame by hand is
+  refused as `frame_missing`. Both fixes are planned for the next feature
+  release.
 
 ## 0.4.1 – 2026-12-05
 
@@ -86,7 +111,11 @@ every release (OD-467).
   key's allowed frames, or a scene resource or target frame that does not exist, is
   not refused when written (0.3 refused it). The error appears when the value is used.
 - Setting a persistent stored pose that refers to a target frame by hand (Composer or
-  API) is refused as `frame_missing`. Both are fixed in 0.4.2.
+  API) is refused as `frame_missing`. Both fixes are planned for the next feature release.
+- When all components start at once on a loaded machine, a controller manager can
+  occasionally miss a service reply during start-up (present since 0.4.0); the Load
+  then fails at `preparing_components` and can be repeated. The structural fix (the
+  execution host loads controllers itself) is planned for the next feature release.
 
 ## 0.4.0 – 2026-12-03
 

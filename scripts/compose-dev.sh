@@ -705,6 +705,8 @@ case "$command" in
     while IFS= read -r variable; do
       [[ $variable != MANYFORGE_AI_* ]] || session_environment+=(--env "$variable")
     done < <(compgen -e)
+    start_seconds=$SECONDS
+    [[ "$product" != true ]] || echo "ManyForge $(<"$repo_root/VERSION"): starting ($image)"
     container_ref=$(docker run -d \
       --name "$container_name" \
       --label "manyforge.dev.ros2-control=$ros2_control" \
@@ -725,6 +727,8 @@ case "$command" in
       "$image_id" \
       python3 scripts/dev-workbench.py "${serve_args[@]}")
     started_container=true
+    [[ "$product" != true ]] || echo "  container started"
+    shown_phases=()
     python3 "$session_helper" "$runtime_root" --session-id "$session_id" --lock-fd "$session_lock_fd" --bind-container-id "$container_ref"
     # The running container is now the process-set boundary. Its launcher
     # takes the root flock before opening any store; contenders recheck all
@@ -738,9 +742,22 @@ case "$command" in
       fi
       if [[ "$operator_mode" == true || "$product" == true ]]; then
         # Not yet ready is expected while it starts: only a timeout reports.
-        if current=$(operator_status true 2>/dev/null); then
-          echo "$current"
-          [[ "$product" != true ]] || echo "ManyForge: http://localhost:9000"
+        current=$(operator_status true 2>/dev/null) && ready=true || ready=false
+        if [[ "$product" == true ]]; then
+          # One line per phase reached; the full row stays in `status`.
+          while IFS=$'\t' read -r phase text; do
+            echo "  $text"
+            shown_phases+=("$phase")
+          done < <(python3 "$repo_root/scripts/lib/startup_progress.py" "${shown_phases[@]}" <<<"$current")
+        fi
+        if [[ "$ready" == true ]]; then
+          if [[ "$product" == true ]]; then
+            echo "ManyForge is ready in $((SECONDS - start_seconds)) s: http://localhost:9000"
+            echo "  From another machine: http://<this machine's address>:9000"
+            echo "  More: ./manyforge status | logs | stop"
+          else
+            echo "$current"
+          fi
           started_container=false
           exit 0
         fi

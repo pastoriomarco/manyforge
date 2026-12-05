@@ -21,6 +21,9 @@ def _copy_retention_helper(launcher: Path) -> None:
     (target.parent / "workbench_session.py").write_text(
         (REPOSITORY_ROOT / "scripts/lib/workbench_session.py").read_text()
     )
+    (target.parent / "startup_progress.py").write_text(
+        (REPOSITORY_ROOT / "scripts/lib/startup_progress.py").read_text()
+    )
     # The session helper loads the shared run selection by file.
     shared = launcher.parents[1] / "manyforge_operator/run_session.py"
     shared.parent.mkdir(exist_ok=True)
@@ -113,7 +116,11 @@ case "$command" in
     printf '%s\\n' "${FAKE_ACTUAL_ID:-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}"
     ;;
   exec)
-    printf '{"ready":true}\\n'
+    if [[ -n ${FAKE_EXEC_STATUS:-} ]]; then
+      printf '%s\\n' "$FAKE_EXEC_STATUS"
+    else
+      printf '{"ready":true}\\n'
+    fi
     ;;
   stop)
     [[ ${FAKE_STOP_FAIL:-false} != true ]] || exit 1
@@ -1493,7 +1500,11 @@ def test_run_starts_the_prebuilt_image_as_operator_mode_without_building(
     completed = subprocess.run(["bash", str(launcher), *arguments], cwd=tmp_path,
         env=environment, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
-    assert "ManyForge: http://localhost:9000" in completed.stdout
+    assert "ManyForge 9.8.7: starting (" + reference + ")" in completed.stdout
+    assert "ManyForge is ready in " in completed.stdout
+    assert "s: http://localhost:9000" in completed.stdout
+    # The status row stays in `status`; `run` prints only the phases.
+    assert '"ready"' not in completed.stdout
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     assert calls[0] == f"image inspect {reference}"
     assert (f"pull {reference}" in calls) == absent
@@ -1640,7 +1651,7 @@ def test_wrapper_maps_product_names_onto_the_launcher_settings(tmp_path: Path) -
     completed = subprocess.run([str(wrapper), "run", "--project", str(folder / "cell.scenario")],
         cwd=tmp_path, env=environment, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
-    assert "ManyForge: http://localhost:9000" in completed.stdout
+    assert "s: http://localhost:9000" in completed.stdout
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     assert calls[0] == "image inspect ghcr.io/pastoriomarco/manyforge:9.8.7"
     serve = next(call for call in calls if call.startswith("run -d "))
@@ -1722,3 +1733,22 @@ def test_wrapper_offers_only_the_product_commands(tmp_path: Path, arguments: tup
     assert completed.returncode == 64
     assert completed.stderr.startswith("Usage: ")
     assert not Path(environment["FAKE_DOCKER_CALLS"]).exists()
+
+
+def test_run_prints_each_start_up_phase_once(tmp_path: Path) -> None:
+    launcher = _copy_writable_launcher(tmp_path)
+    (launcher.parents[1] / "VERSION").write_text("9.8.7\n")
+    status = {"ready": True, "scenario": {"ready": True, "current_scenario": {"scenario_id": "cell"}},
+              "services": {"manager": True, "headless_api": True,
+                           "program_runner": True, "composer": True}}
+    environment = _fake_docker_environment(tmp_path,
+        FAKE_WORKSPACE=str(launcher.parents[1]), MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false", FAKE_IMAGE_ABSENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+        FAKE_EXEC_STATUS=json.dumps(status))
+    completed = subprocess.run(["bash", str(launcher), "run"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    phases = ["  container started", "  Manager ready", "  Headless API ready",
+              "  Program runner ready", "  Composer ready", "  Scenario cell loaded"]
+    assert [line for line in completed.stdout.splitlines() if line in phases] == phases, completed.stdout + completed.stderr
