@@ -421,6 +421,66 @@ DDS profile variables (`FASTRTPS_DEFAULT_PROFILES_FILE`,
 Configure the topology before `start`; a running container keeps the values it
 was started with.
 
+<a id="choosing-the-ros-middleware"></a>
+
+#### Choosing the ROS middleware
+
+`RMW_IMPLEMENTATION` in the shell that runs `start` (or `./manyforge run`)
+selects the ROS middleware for every ROS process of the workbench. Unset, it is
+`rmw_fastrtps_cpp` (Fast DDS). Every ROS participant of the cell (Isaac Sim,
+perception machines, the workbench) must use the same middleware and domain.
+
+The image ships Fast DDS only. To use Cyclone DDS (`rmw_cyclonedds_cpp`):
+
+1. Build Cyclone DDS and its ROS middleware against the image's ROS, in a
+   container, into a folder the workbench container can see. With site
+   settings, the folder that holds the site settings file is mounted read-only
+   at the same path; the example builds under it (here `$HOME`, holding
+   `$HOME/manyforge-site.json`). Use the commits of the image's ROS
+   distribution (Lyrical: `cyclonedds` 11.0.x and `rmw_cyclonedds` 4.1.x):
+
+   ```bash
+   D=$HOME/manyforge-cyclone
+   mkdir -p $D/src/cyclonedds $D/src/rmw_cyclonedds && cd $D
+   curl -fsSL https://codeload.github.com/eclipse-cyclonedds/cyclonedds/tar.gz/c6fbafb7d45fb3c32f65b8f1f858df1c980dfaaf \
+     | tar -xz --strip-components=1 -C src/cyclonedds
+   curl -fsSL https://codeload.github.com/ros2/rmw_cyclonedds/tar.gz/2a685a086d08659a2c7603b6d41afcf9df648dc6 \
+     | tar -xz --strip-components=1 -C src/rmw_cyclonedds
+   docker run --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void \
+     --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$D:$D" -w "$D" \
+     --entrypoint bash ghcr.io/pastoriomarco/manyforge-ros:0.4.2 -c '
+       unset CMAKE_PREFIX_PATH; source /opt/ros/lyrical/setup.bash
+       colcon build --merge-install --install-base install --build-base build \
+         --packages-select cyclonedds rmw_cyclonedds_cpp \
+         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_SHM=OFF'
+   ```
+
+   `--runtime runc -e NVIDIA_VISIBLE_DEVICES=void` is only needed where
+   Docker's default runtime is `nvidia` (Jetson).
+
+2. Start with the build added through `MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS`
+   (see [Development ROS control preparation](#development-ros-control-preparation)):
+
+   ```bash
+   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+   export MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS=$HOME/manyforge-cyclone/install/local_setup.bash
+   export MANYFORGE_SITE_SETTINGS=$HOME/manyforge-site.json
+   ./manyforge run
+   ```
+
+   To go back to Fast DDS, stop and start again without the two variables.
+
+Cyclone DDS uses one network interface. It picks the LAN interface on most
+machines; on a host with many interfaces (Docker bridges, VPN), name it with
+`CYCLONEDDS_URI`, for example
+`<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>`.
+For Isaac Sim, see [Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
+
+ManyForge has also been tested on Zenoh (`rmw_zenoh_cpp`, with its router
+`rmw_zenohd`) on the Mock lane. The image does not include it, and Isaac Sim
+5.1's ROS 2 bridge has no Zenoh support, so a cell with Isaac Sim uses Fast DDS
+or Cyclone DDS.
+
 The launcher builds current C++ owners, the activation preparer and a small
 canonical-empty bootstrap from this checkout. It does not import a maintained
 package or installed Scenario catalog, and it does not run tests or proofs.

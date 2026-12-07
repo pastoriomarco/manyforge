@@ -102,6 +102,28 @@ stays Offline with `simulator_unreachable` and a warning. Its state never
 latches the cell or blocks Execute; robot and tool health still follows their
 own reported states.
 
+<a id="isaac-sim-ros-environment"></a>
+
+Isaac Sim's ROS 2 bridge uses the ROS libraries bundled with Isaac Sim when no
+ROS installation is sourced. Set the distribution, the middleware and the
+library path in the shell that starts Isaac Sim, with the same middleware and
+domain as the workbench ([Choosing the ROS middleware](DEVELOPMENT_WORKBENCH.md#choosing-the-ros-middleware)):
+
+```bash
+export ROS_DISTRO=jazzy
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp      # or rmw_cyclonedds_cpp
+export ROS_DOMAIN_ID=0
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$HOME/isaac-sim/exts/isaacsim.ros2.bridge/jazzy/lib
+./isaac-sim.sh
+```
+
+Without the library path the bridge does not start (Isaac's log shows
+`ROS2 Bridge startup failed`), the Simulation Interfaces extension fails with
+`No module named 'geometry_msgs'`, and the workbench reports the simulator
+unavailable. With Cyclone DDS on a host with many network interfaces (Docker
+bridges, VPN), also name the LAN interface in `CYCLONEDDS_URI`, for example
+`export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>'`.
+
 For the multi-machine Lite6 trocar workflow with Isaac ROS
 YOLOv8/FoundationPose perception, use
 [`ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md`](ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md).

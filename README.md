@@ -156,8 +156,9 @@ simulated run does not qualify a physical robot. See
 Open the matching scene with its ROS 2 bridge and Simulation Interfaces in
 Isaac Sim separately, then load the corresponding `sim_` Scenario. The
 workbench does not start Isaac or load the world. Use the same
-`ROS_DOMAIN_ID` on both machines and leave `ROS_AUTOMATIC_DISCOVERY_RANGE`
-unset (`SUBNET`) so the two hosts discover each other. Keep Isaac at about
+`ROS_DOMAIN_ID` and ROS middleware on both machines and leave `ROS_AUTOMATIC_DISCOVERY_RANGE`
+unset (`SUBNET`) so the two hosts discover each other
+([Isaac Sim ROS environment](docs/operations/STACK_SETUP.md#isaac-sim-ros-environment)). Keep Isaac at about
 real time: the arm controllers follow wall-clock time. A simulation that is
 not playing never blocks Activate or Execute; its robots show **Simulation
 not playing** and refuse new motion until it plays.
