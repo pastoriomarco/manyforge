@@ -21,6 +21,8 @@ if [[ "$SCRIPT_DIR" == "${BASH_SOURCE[0]}" ]]; then
 fi
 # shellcheck source=lib/runtime-availability.sh
 source "$SCRIPT_DIR/lib/runtime-availability.sh"
+# shellcheck source=lib/expression-binding.sh
+source "$SCRIPT_DIR/lib/expression-binding.sh"
 
 # No argument and literal `all` selected the historical product-wide matrix,
 # including bindings, integration, runtime qualification, and native lanes.
@@ -269,19 +271,11 @@ build_manyforge_program_engine() {
 # has not built the headless tree yet, and put it on PYTHONPATH.
 setup_expression_binding() {
     local build="$BUILD_DIR/headless"
-    local pybind11_cmake_dir
     if [[ ! -f "$build/CMakeCache.txt" ]]; then
-        pybind11_cmake_dir="$(
-            python3 -c 'import pybind11; print(pybind11.get_cmake_dir())'
-        )"
-        cmake -S "$WORKSPACE/manyforge_headless" -B "$build" -G "$BUILD_GENERATOR" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \
-            -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON \
-            -Dpybind11_DIR="$pybind11_cmake_dir" 2>&1 | tail -3
+        manyforge_expression_binding_configure "$WORKSPACE" "$build" "$BUILD_GENERATOR" \
+            2>&1 | tail -3
     fi
-    cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" \
-        --target manyforge_headless_py 2>&1 | tail -3
+    manyforge_expression_binding_build "$build" "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -3
     export PYTHONPATH="$build:${PYTHONPATH:-}"
     python_has_modules manyforge_headless_py
 }

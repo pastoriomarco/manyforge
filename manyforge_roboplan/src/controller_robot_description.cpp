@@ -1,6 +1,7 @@
 #include <manyforge_roboplan/controller_robot_description.hpp>
 
 #include <expat.h>
+#include <manyforge_core/expat_location.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -66,7 +67,8 @@ void stop(ModelScan &scan, std::string message) {
 }
 
 [[nodiscard]] std::size_t current_index(const ModelScan &scan) {
-  return static_cast<std::size_t>(XML_GetCurrentByteIndex(scan.parser));
+  return static_cast<std::size_t>(
+      manyforge::core::expat_byte_index(scan.parser));
 }
 
 void XMLCALL start_element(void *user_data, const XML_Char *name,
@@ -118,7 +120,7 @@ void XMLCALL end_element(void *user_data, const XML_Char *) {
   if (scan.error.has_value()) return;
   const auto index = current_index(scan);
   const auto count = static_cast<std::size_t>(
-      std::max(0, XML_GetCurrentByteCount(scan.parser)));
+      manyforge::core::expat_byte_count(scan.parser));
   if (scan.ros2_control_depth != 0U && scan.depth == scan.ros2_control_depth) {
     // An empty element's end handler reports no bytes of its own; its start
     // tag already ended the element.
@@ -165,8 +167,8 @@ void XMLCALL start_doctype(void *user_data, const XML_Char *, const XML_Char *,
   if (scan.error.has_value()) fail(*scan.error);
   if (status != XML_STATUS_OK) {
     fail(std::string("the model URDF is not well-formed XML (line ") +
-         std::to_string(XML_GetCurrentLineNumber(parser.get())) + ": " +
-         XML_ErrorString(XML_GetErrorCode(parser.get())) + ")");
+         std::to_string(manyforge::core::expat_line_number(parser.get())) +
+         ": " + XML_ErrorString(XML_GetErrorCode(parser.get())) + ")");
   }
   if (!scan.root_end_tag.has_value()) fail("the model has no <robot> end tag");
   scan.parser = nullptr;

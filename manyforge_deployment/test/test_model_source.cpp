@@ -724,8 +724,9 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
       (void)preflight_model_source_declaration(qualify(exact_xml)));
   blob_for(exact_xml, exact_xml.urdf_uri).declared_byte_size =
       kMaxModelSourceXmlEntrypointBytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_xml)),
-               ModelSourceError);
+  EXPECT_THROW(
+      static_cast<void>(preflight_model_source_declaration(qualify(exact_xml))),
+      ModelSourceError);
 
   Fixture exact_opaque;
   blob_for(exact_opaque, "asset://test_robot/meshes/base.stl")
@@ -734,7 +735,8 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
       (void)preflight_model_source_declaration(qualify(exact_opaque)));
   blob_for(exact_opaque, "asset://test_robot/meshes/base.stl")
       .declared_byte_size = kMaxModelSourceOpaqueArtifactBytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_opaque)),
+  EXPECT_THROW(static_cast<void>(
+                   preflight_model_source_declaration(qualify(exact_opaque))),
                ModelSourceError);
 
   Fixture exact_closure;
@@ -754,7 +756,8 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
   EXPECT_EQ(exact_plan.total_bytes(), kMaxModelSourceClosureBytes);
   exact_closure.blobs.back().declared_byte_size =
       second_opaque_bytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_closure)),
+  EXPECT_THROW(static_cast<void>(
+                   preflight_model_source_declaration(qualify(exact_closure))),
                ModelSourceError);
 }
 
@@ -1315,7 +1318,8 @@ TEST(ModelSource, ResolvesMaterialReferencesOnceAndRetainsTheirIdentity) {
                         anonymous_definition.urdf_uri).bytes,
                "<material name=\"Steel\"/>",
                "<material><color rgba=\"0.5 0.5 0.5 1\"/></material>");
-  EXPECT_THROW(verify(anonymous_definition), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(anonymous_definition)),
+               ModelSourceError);
 }
 
 TEST(ModelSource, SupportsStrictUrdfOnlyFixedModel) {
@@ -1335,19 +1339,20 @@ TEST(ModelSource, RejectsMissingExtraAndDuplicateCandidateRows) {
   const Fixture fixture;
   auto missing = candidates(fixture);
   missing.pop_back();
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(missing)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(missing))),
                ModelSourceError);
 
   auto duplicate = candidates(fixture);
   duplicate.back() = duplicate.front();
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(duplicate)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(duplicate))),
                ModelSourceError);
 
   auto extra = candidates(fixture);
   extra.push_back(extra.front());
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture), std::move(extra)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(qualify(fixture),
+                                                             std::move(extra))),
                ModelSourceError);
 }
 
@@ -1356,20 +1361,20 @@ TEST(ModelSource, RejectsWrongStoreKeySizeAndDigest) {
   auto wrong_key = candidates(fixture);
   wrong_key.front().resolved_store_key =
       core::ContentAddressedStoreKey("sha256/not-the-declared-digest");
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_key)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_key))),
                ModelSourceError);
 
   auto wrong_size = candidates(fixture);
   wrong_size.front().stored_bytes.push_back('x');
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_size)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_size))),
                ModelSourceError);
 
   auto wrong_digest = candidates(fixture);
   wrong_digest.front().stored_bytes.front() ^= 1;
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_digest)),
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_digest))),
                ModelSourceError);
 }
 
@@ -1383,7 +1388,7 @@ TEST(ModelSource, FailsAtomicallyWithoutExposingOrMutatingATrustedRoot) {
   const auto corrupted_bytes = input.front().stored_bytes;
 
   EXPECT_THROW(
-      verify_model_source_closure(qualify(fixture), input),
+      static_cast<void>(verify_model_source_closure(qualify(fixture), input)),
       ModelSourceError);
   EXPECT_EQ(input.front().logical_uri, original_uri);
   EXPECT_EQ(input.front().resolved_store_key, original_key);
@@ -1399,7 +1404,7 @@ TEST(ModelSource, RejectsUnusedOrMissingClosureDependencies) {
   Fixture unused;
   unused.blobs.push_back(
       {"asset://test_robot/meshes/unused.stl", "model/stl", "unused"});
-  EXPECT_THROW(verify(unused), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(unused)), ModelSourceError);
 
   Fixture missing_reference;
   auto& urdf =
@@ -1410,7 +1415,7 @@ TEST(ModelSource, RejectsUnusedOrMissingClosureDependencies) {
   urdf.bytes.replace(offset,
                      std::string("asset://test_robot/meshes/base.stl").size(),
                      "asset://test_robot/meshes/gone.stl");
-  EXPECT_THROW(verify(missing_reference), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(missing_reference)), ModelSourceError);
 }
 
 TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
@@ -1419,7 +1424,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
   const auto asset_offset = live_urdf.bytes.find("asset://");
   ASSERT_NE(asset_offset, std::string::npos);
   live_urdf.bytes.replace(asset_offset, 8U, "package://");
-  EXPECT_THROW(verify(live_uri), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(live_uri)), ModelSourceError);
 
   Fixture runtime_construct;
   auto& runtime_urdf =
@@ -1428,7 +1433,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
   ASSERT_NE(robot_end, std::string::npos);
   runtime_urdf.bytes.insert(
       robot_end, "<ros2_control name=\"runtime\" type=\"system\"/>");
-  EXPECT_THROW(verify(runtime_construct), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(runtime_construct)), ModelSourceError);
 
   Fixture entity;
   auto& entity_urdf = blob_for(entity, entity.urdf_uri);
@@ -1442,7 +1447,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
                      }),
       entity.blobs.end());
   entity.srdf_uri = std::nullopt;
-  EXPECT_THROW(verify(entity), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(entity)), ModelSourceError);
 
   Fixture malformed;
   auto& malformed_urdf = blob_for(malformed, malformed.urdf_uri);
@@ -1457,7 +1462,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
                      }),
       malformed.blobs.end());
   malformed.srdf_uri = std::nullopt;
-  EXPECT_THROW(verify(malformed), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(malformed)), ModelSourceError);
 }
 
 TEST(ModelSource, EnforcesXmlDepthAndAttributeCountBeforeBuildingTheDom) {
@@ -1583,7 +1588,7 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   duplicate_urdf.bytes.insert(
       material_end + std::string_view("</material>").size(),
       "<material name=\"Steel\"><color rgba=\"1 0 0 1\"/></material>");
-  EXPECT_THROW(verify(duplicate_material), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(duplicate_material)), ModelSourceError);
 
   Fixture unknown_reference;
   auto& unknown_urdf =
@@ -1594,7 +1599,7 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   unknown_urdf.bytes.replace(
       material_reference, std::string_view("<material name=\"Steel\"/>").size(),
       "<material name=\"Missing\"/>");
-  EXPECT_THROW(verify(unknown_reference), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(unknown_reference)), ModelSourceError);
 
   Fixture anonymous_empty;
   auto& anonymous_urdf =
@@ -1605,20 +1610,22 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   anonymous_urdf.bytes.replace(
       named_reference, std::string_view("<material name=\"Steel\"/>").size(),
       "<material/>");
-  EXPECT_THROW(verify(anonymous_empty), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(anonymous_empty)), ModelSourceError);
 
   Fixture empty_named_reference;
   replace_once(blob_for(empty_named_reference,
                         empty_named_reference.urdf_uri).bytes,
                "<material name=\"Steel\"/>", "<material name=\"\"/>");
-  EXPECT_THROW(verify(empty_named_reference), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(empty_named_reference)),
+               ModelSourceError);
 
   Fixture empty_named_top_level;
   replace_once(blob_for(empty_named_top_level,
                         empty_named_top_level.urdf_uri).bytes,
                "<material name=\"Steel\"><color",
                "<material name=\"\"><color");
-  EXPECT_THROW(verify(empty_named_top_level), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(empty_named_top_level)),
+               ModelSourceError);
 
   Fixture empty_top_level;
   auto& empty_top_level_urdf =
@@ -1627,7 +1634,7 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
                "<material name=\"Steel\"><color rgba=\"0.5 0.5 0.5 1\"/>"
                "</material>",
                "<material name=\"Steel\"/>");
-  EXPECT_THROW(verify(empty_top_level), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(empty_top_level)), ModelSourceError);
 }
 
 TEST(ModelSource, RejectsDuplicateSrdfSemanticKeys) {
@@ -1641,7 +1648,7 @@ TEST(ModelSource, RejectsDuplicateSrdfSemanticKeys) {
           return;
         }
         srdf.bytes.insert(robot_end, extra_srdf);
-        EXPECT_THROW(verify(fixture), ModelSourceError);
+        EXPECT_THROW(static_cast<void>(verify(fixture)), ModelSourceError);
       };
 
   expect_duplicate_rejected(
@@ -1737,7 +1744,7 @@ TEST(ModelSource, RejectsInvalidUrdfTopologyAndBindingSymbols) {
   const auto robot_end = duplicate_urdf.bytes.rfind("</robot>");
   ASSERT_NE(robot_end, std::string::npos);
   duplicate_urdf.bytes.insert(robot_end, "<link name=\"base_link\"/>");
-  EXPECT_THROW(verify(duplicate_link), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(duplicate_link)), ModelSourceError);
 
   Fixture cycle;
   auto& cycle_urdf = blob_for(cycle, cycle.urdf_uri);
@@ -1747,7 +1754,7 @@ TEST(ModelSource, RejectsInvalidUrdfTopologyAndBindingSymbols) {
       cycle_end,
       "<joint name=\"joint2\" type=\"fixed\">"
       "<parent link=\"tool0\"/><child link=\"base_link\"/></joint>");
-  EXPECT_THROW(verify(cycle), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(cycle)), ModelSourceError);
 }
 
 TEST(ModelSource, RejectsInvalidRetainedUrdfAndSrdfSemantics) {
@@ -1877,7 +1884,7 @@ TEST(ModelSource, RejectsInvalidSrdfGroupsAndPlacementVirtualJoints) {
   ASSERT_NE(group_name, std::string::npos);
   missing_srdf.bytes.replace(group_name, std::string("manipulator").size(),
                              "different");
-  EXPECT_THROW(verify(missing_group), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(missing_group)), ModelSourceError);
 
   Fixture virtual_joint;
   auto& virtual_srdf =
@@ -1888,7 +1895,7 @@ TEST(ModelSource, RejectsInvalidSrdfGroupsAndPlacementVirtualJoints) {
       srdf_end,
       "<virtual_joint name=\"world\" type=\"fixed\" "
       "parent_frame=\"world\" child_link=\"base_link\"/>");
-  EXPECT_THROW(verify(virtual_joint), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(virtual_joint)), ModelSourceError);
 }
 
 TEST(ModelSource, AcceptsSharedSrdfSubgroupsWithoutCallingThemACycle) {
@@ -2102,7 +2109,7 @@ TEST(ModelSource, RejectsMimicAndSubgroupCyclesWithoutRecursiveWalks) {
       srdf_end,
       "<group name=\"a\"><group name=\"b\"/></group>"
       "<group name=\"b\"><group name=\"a\"/></group>");
-  EXPECT_THROW(verify(subgroup), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(subgroup)), ModelSourceError);
 }
 
 TEST(ModelSource, AcceptsLogicalUrisLongerThanSourceSymbols) {
@@ -2142,8 +2149,9 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       });
   ASSERT_NE(row, plan.artifacts().end());
   EXPECT_EQ(row->artifact_kind, ModelSourceArtifactKind::kPngTexture);
-  EXPECT_THROW(verify_model_source_closure(plan, candidates(fixture)),
-               ModelSourceError);
+  EXPECT_THROW(
+      static_cast<void>(verify_model_source_closure(plan, candidates(fixture))),
+      ModelSourceError);
 
   Fixture collada;
   auto& collada_urdf = blob_for(collada, collada.urdf_uri);
@@ -2181,10 +2189,9 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<YF_dofdist>0</YF_dofdist><shiftx>-0.5</shiftx>"
       "<shifty>1e-2</shifty></technique></extra></camera>"
       "</library_cameras></COLLADA>";
-  EXPECT_NO_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)));
+  EXPECT_NO_THROW(static_cast<void>(verify_model_source_closure(
+      preflight_model_source_declaration(qualify(collada)),
+      candidates(collada))));
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
@@ -2192,21 +2199,19 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<camera id=\"camera\"><extra><technique profile=\"blender\">"
       "<external_path>other.dae</external_path>"
       "</technique></extra></camera></library_cameras></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<library_geometries><extra/></library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
@@ -2214,95 +2219,86 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<library_images><image id=\"texture\"><init_from>"
       "file:///tmp/undeclared.png"
       "</init_from></image></library_images></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<library_geometries><instance_geometry "
       "url=\"other.dae#mesh\"/></library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<instance_material symbol=\"material\" "
       "target=\"other.dae#material\"/></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<skeleton>other.dae#root</skeleton></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<render camera_node=\"other.dae#camera\"/></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" xmlns:xml=\"http://www.w3.org/XML/1998/"
       "namespace\" xml:base=\"https://example.invalid/\" "
       "version=\"1.4.1\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\"><library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2008/03/"
       "COLLADASchema\" version=\"1.5.0\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.0\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               ModelSourceError);
 
   collada_blob.media_type = "application/xml";
   EXPECT_THROW(
-      preflight_model_source_declaration(qualify(collada)),
+      static_cast<void>(preflight_model_source_declaration(qualify(collada))),
       ModelSourceError);
 }
 

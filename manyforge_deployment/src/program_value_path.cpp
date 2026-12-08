@@ -29,14 +29,14 @@ ValuePath parse_value_path(std::string_view text) {
   }
   ValuePath path;
   std::size_t position = 0U;
-  const auto append = [&](ValuePathSegment segment) {
+  const auto append = [&](auto segment) {
     if (path.size() == kMaxValuePathSegments) {
       throw ValuePathError("path_too_deep",
                            quoted + " has more than " +
                                std::to_string(kMaxValuePathSegments) +
                                " segments");
     }
-    path.push_back(std::move(segment));
+    path.emplace_back(std::move(segment));
   };
   const auto name = [&]() {
     const std::size_t start = position;

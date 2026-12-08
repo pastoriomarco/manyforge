@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "manyforge_core/expat_location.hpp"
 #include "manyforge_deployment/content_identity.hpp"
 #include "model_source_contract_internal.hpp"
 #include "manyforge_deployment/canonical_value.hpp"
@@ -287,7 +288,7 @@ void XMLCALL reject_processing_instruction(void* user_data, const XML_Char*,
     }
     std::ostringstream message;
     message << entrypoint_kind << " XML is malformed at line "
-            << XML_GetCurrentLineNumber(parser.get()) << ": "
+            << manyforge::core::expat_line_number(parser.get()) << ": "
             << XML_ErrorString(XML_GetErrorCode(parser.get()));
     fail(message.str());
   }
@@ -614,7 +615,7 @@ void validate_self_contained_collada(std::string_view bytes,
     }
     std::ostringstream message;
     message << "Collada mesh is malformed at line "
-            << XML_GetCurrentLineNumber(parser.get()) << ": "
+            << manyforge::core::expat_line_number(parser.get()) << ": "
             << XML_ErrorString(XML_GetErrorCode(parser.get()));
     fail(message.str());
   }
